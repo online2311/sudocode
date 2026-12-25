@@ -147,6 +147,7 @@ pub struct CompactionOutcome {
 }
 
 pub struct SessionEngine {
+    collaboration_store: std::sync::Mutex<Option<runtime::session_tasks::TaskStore>>,
     interaction_journal:
         std::sync::Mutex<Option<std::sync::Arc<runtime::session_interactions::InteractionJournal>>>,
     agent_directory: std::sync::RwLock<runtime::attention::AgentDirectoryReader>,
@@ -234,6 +235,7 @@ impl SessionEngine {
         };
         Ok(Self {
             interaction_journal: std::sync::Mutex::default(),
+            collaboration_store: std::sync::Mutex::default(),
             agent_directory: std::sync::RwLock::new(session.runtime.agent_directory.clone()),
             runtime_observation: session.host.runtime_observation.clone(),
             runtime_identity: std::sync::Arc::new(std::sync::RwLock::new(runtime_identity)),
@@ -598,6 +600,10 @@ impl SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime.agent_directory.clone();
         session.runtime = runtime;
         session.handle = handle;
+        *self
+            .collaboration_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.runtime_identity
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1526,6 +1532,25 @@ impl engine_core::EngineDelegate for SessionEngine {
         Ok(String::new())
     }
 
+    fn collaboration_input(
+        &self,
+        line: &str,
+    ) -> Result<Option<runtime::collaboration::Reply>, runtime::RuntimeError> {
+        let Ok(Some(commands::SlashCommand::Collaboration { mode, args })) =
+            commands::SlashCommand::parse(line)
+        else {
+            return Ok(None);
+        };
+        let args = args.as_deref().unwrap_or_default();
+        if mode.requested_peer(args).is_some() {
+            return Err(runtime::RuntimeError::new(
+                "Peer offers require an interactive mailbox receiver",
+            ));
+        }
+        self.collaboration_command(mode, args)
+            .map(Some)
+            .map_err(runtime::RuntimeError::new)
+    }
     fn run_management(
         &self,
         line: &str,
@@ -1689,6 +1714,16 @@ pub type EffortResolver =
 /// rare, non-hot-path management ops (export / status / slash / undo), so the
 /// clones cost nothing on the critical path.
 pub trait SessionLifecycle: Send + Sync + 'static {
+    fn receive_assignment(
+        &self,
+        envelope: &runtime::agent_mailbox::MailboxEnvelope,
+        mailbox: &runtime::mailbox::Mailbox,
+    ) -> Result<String, String>;
+    fn collaboration_command(
+        &self,
+        mode: runtime::collaboration::Mode,
+        args: &str,
+    ) -> Result<runtime::collaboration::Reply, String>;
     fn goal_command(&self, args: &str) -> Result<String, String>;
     fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String>;
     fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput);
@@ -1812,7 +1847,133 @@ pub trait SessionLifecycle: Send + Sync + 'static {
     fn cancel_compaction(&self);
 }
 
+impl SessionEngine {
+    fn collaboration_tasks(&self) -> Result<runtime::session_tasks::TaskStore, String> {
+        let cached = self
+            .collaboration_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let store = if let Some(store) = cached {
+            store
+        } else {
+            let session = self
+                .session
+                .try_lock()
+                .map_err(|_| "Session is busy, try again after this turn")?;
+            let store = session.runtime.session().task_store()?;
+            *self
+                .collaboration_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store.clone());
+            store
+        };
+        Ok(store)
+    }
+
+    fn collaboration_mailbox(&self) -> Result<std::sync::Arc<runtime::mailbox::Mailbox>, String> {
+        let (mailbox, name) = {
+            let session = self
+                .session
+                .try_lock()
+                .map_err(|_| "Session is busy, try again after this turn")?;
+            (
+                session.host.mailbox.clone(),
+                session.host.resolved_agent_name(),
+            )
+        };
+        Ok(mailbox.unwrap_or_else(|| crate::peer::attach(&name).mailbox()))
+    }
+}
+
+fn peer_monitor(peer: &str, directory: Option<&serde_json::Value>) -> String {
+    let Some(row) = directory
+        .and_then(|d| d["agents"].as_array())
+        .and_then(|agents| {
+            agents
+                .iter()
+                .find(|row| row["kind"] == "peer" && row["name"] == peer)
+        })
+    else {
+        return format!("\nDirectory · {peer} unknown");
+    };
+    let presence = if row["active"] == true {
+        "online"
+    } else {
+        "not seen online"
+    };
+    let description = row["description"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("summary unavailable");
+    let timestamp = row["description_updated_at"].as_str().unwrap_or("unknown");
+    format!("\nDirectory · {peer} {presence} · {description} · updated {timestamp}")
+}
+
 impl SessionLifecycle for SessionEngine {
+    fn receive_assignment(
+        &self,
+        envelope: &runtime::agent_mailbox::MailboxEnvelope,
+        mailbox: &runtime::mailbox::Mailbox,
+    ) -> Result<String, String> {
+        self.collaboration_tasks()?
+            .receive_assignment(envelope, mailbox)
+    }
+    fn collaboration_command(
+        &self,
+        mode: runtime::collaboration::Mode,
+        args: &str,
+    ) -> Result<runtime::collaboration::Reply, String> {
+        let store = self.collaboration_tasks()?;
+        if let Some(peer) = mode.requested_peer(args) {
+            if peer == self.collaboration_mailbox()?.self_id() {
+                return Err("Choose a different agent for --peer".into());
+            }
+        }
+        let mut result = store.collaborate(mode, args)?;
+        if (args == "status" || result.prompt.is_some())
+            && self.locked_permission_mode() == PermissionMode::ReadOnly
+        {
+            result.message.push_str(
+                "\nSession is read-only. Review session permissions before assigning file changes.",
+            );
+        }
+        if args == "status" {
+            if let Some(run) = store.collaboration()? {
+                if let Some(peer) = run.peer_name() {
+                    let directory = engine_core::EngineDelegate::agent_directory(self);
+                    result
+                        .message
+                        .push_str(&peer_monitor(peer, directory.as_ref().ok()));
+                }
+            }
+        }
+        for pid in &result.cancel {
+            let _ = self.background_tasks.stop(pid);
+        }
+        if mode == runtime::collaboration::Mode::Teamwork
+            && args != "status"
+            && store
+                .collaboration()?
+                .is_some_and(|run| run.pending_delivery())
+        {
+            let mailbox = self
+                .collaboration_mailbox()
+                .map_err(|error| format!("Delivery pending. {error}. Then use /teamwork retry"))?;
+            match store.send_assignment(&mailbox) {
+                Ok(true) => result.message.push_str("\nPeer event sent"),
+                Ok(false) => {}
+                Err(error) => {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        result.message,
+                        "\nPeer delivery pending: {error}. Use /teamwork retry"
+                    );
+                }
+            }
+        }
+        Ok(result)
+    }
     fn goal_command(&self, args: &str) -> Result<String, String> {
         self.lock_session()
             .runtime

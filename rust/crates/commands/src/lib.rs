@@ -177,20 +177,40 @@ const ACP_SLASH_COMMANDS: &[AcpSlashCommandSpec] = &[
 /// The ACP slash-command table (see [`ACP_SLASH_COMMANDS`]).
 #[must_use]
 pub fn acp_slash_commands() -> &'static [AcpSlashCommandSpec] {
-    ACP_SLASH_COMMANDS
+    static TABLES: [std::sync::OnceLock<Vec<AcpSlashCommandSpec>>; 4] =
+        [const { std::sync::OnceLock::new() }; 4];
+    let flags = collaboration_flags();
+    if flags == 0 {
+        return ACP_SLASH_COMMANDS;
+    }
+    TABLES[flags].get_or_init(|| {
+        let mut table = ACP_SLASH_COMMANDS.to_vec();
+        for spec in slash_command_specs()
+            .iter()
+            .filter(|s| matches!(s.name, "teamwork" | "swarm"))
+        {
+            table.push(AcpSlashCommandSpec {
+                name: spec.name,
+                description: spec.summary,
+                input_hint: spec.argument_hint,
+                holds_cwd_lease: false,
+            });
+        }
+        table
+    })
 }
 
 /// `/help` output under ACP: only the commands the ACP delegate implements,
 /// rendered from the same table the client was sent.
 #[must_use]
 pub fn render_acp_slash_command_help() -> String {
-    let width = ACP_SLASH_COMMANDS
+    let width = acp_slash_commands()
         .iter()
         .map(|spec| spec.usage().len())
         .max()
         .unwrap_or(0);
     let mut lines = vec!["Slash commands (ACP mode)".to_string()];
-    lines.extend(ACP_SLASH_COMMANDS.iter().map(|spec| {
+    lines.extend(acp_slash_commands().iter().map(|spec| {
         format!(
             "  {:<width$}  {}",
             spec.usage(),
@@ -206,7 +226,7 @@ pub fn render_acp_slash_command_help() -> String {
 #[must_use]
 pub fn format_acp_unsupported_slash_command(input: &str) -> String {
     let name = input.split_whitespace().next().unwrap_or(input);
-    let available = ACP_SLASH_COMMANDS
+    let available = acp_slash_commands()
         .iter()
         .map(|spec| format!("/{}", spec.name))
         .collect::<Vec<_>>()
@@ -1231,6 +1251,10 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
+    Collaboration {
+        mode: runtime::collaboration::Mode,
+        args: Option<String>,
+    },
     Help,
     Questions {
         interaction_id: Option<String>,
@@ -1483,6 +1507,7 @@ impl SlashCommand {
             Self::Keybindings => "/keybindings",
             Self::PrivacySettings => "/privacy-settings",
             Self::Goal { .. } => "/goal",
+            Self::Collaboration { mode, .. } => mode.slash(),
             Self::Plan { .. } => "/plan",
             Self::Review { .. } => "/review",
             Self::Tasks { .. } => "/tasks",
@@ -1754,6 +1779,29 @@ pub fn validate_slash_command_input(
             SlashCommand::PrivacySettings
         }
         "goal" => SlashCommand::Goal { args: remainder },
+        "teamwork" | "swarm" => {
+            use runtime::collaboration::Mode;
+            let mode = if command == "teamwork" {
+                Mode::Teamwork
+            } else {
+                Mode::Swarm
+            };
+            // Keep archived runs manageable without advertising a disabled
+            // experiment or treating task text (including `-- stop`) as control.
+            let history = matches!(remainder.as_deref(), Some("status" | "stop" | "abandon"))
+                || (mode == Mode::Swarm
+                    && remainder
+                        .as_deref()
+                        .is_some_and(runtime::collaboration::is_control));
+            if mode.enabled() || history {
+                SlashCommand::Collaboration {
+                    mode,
+                    args: remainder,
+                }
+            } else {
+                SlashCommand::Unknown(command.to_owned())
+            }
+        }
         "plan" => SlashCommand::Plan { mode: remainder },
         "review" => SlashCommand::Review { scope: remainder },
         "tasks" | "ps" => SlashCommand::Tasks { args: remainder },
@@ -2282,8 +2330,46 @@ pub fn render_slash_command_help_detail(name: &str) -> Option<String> {
 }
 
 #[must_use]
+fn collaboration_flags() -> usize {
+    use runtime::collaboration::Mode;
+    usize::from(Mode::Teamwork.enabled()) + 2 * usize::from(Mode::Swarm.enabled())
+}
+
+#[must_use]
 pub fn slash_command_specs() -> &'static [SlashCommandSpec] {
-    SLASH_COMMAND_SPECS
+    use runtime::collaboration::Mode;
+    static SPECS: [std::sync::OnceLock<Vec<SlashCommandSpec>>; 4] =
+        [const { std::sync::OnceLock::new() }; 4];
+    let flags = collaboration_flags();
+    if flags == 0 {
+        return SLASH_COMMAND_SPECS;
+    }
+    SPECS[flags].get_or_init(|| {
+        let mut specs = SLASH_COMMAND_SPECS.to_vec();
+        for (mode, summary, hint) in [
+            (
+                Mode::Teamwork,
+                "Delegate, review and verify a task",
+                "[skip-interview] [--peer name] <task> | approve | status | resume | stop",
+            ),
+            (
+                Mode::Swarm,
+                "Coordinate named workers on a shared board",
+                "<task> | board | status | resume | stop",
+            ),
+        ] {
+            if mode.enabled() {
+                specs.push(SlashCommandSpec {
+                    name: &mode.slash()[1..],
+                    aliases: &[],
+                    summary,
+                    argument_hint: Some(hint),
+                    resume_supported: false,
+                });
+            }
+        }
+        specs
+    })
 }
 
 #[must_use]
@@ -2314,6 +2400,9 @@ pub enum TurnPolicy {
 #[must_use]
 pub fn slash_command_turn_policy(command: &SlashCommand) -> TurnPolicy {
     match command {
+        SlashCommand::Collaboration {
+            args: Some(args), ..
+        } if runtime::collaboration::is_control(args) => TurnPolicy::Now,
         // An unknown command is reported at once; it never runs.
         SlashCommand::Help | SlashCommand::Tasks { args: None } | SlashCommand::Unknown(_) => {
             TurnPolicy::Now
@@ -5170,6 +5259,7 @@ pub fn handle_slash_command(
         | SlashCommand::Keybindings
         | SlashCommand::PrivacySettings
         | SlashCommand::Goal { .. }
+        | SlashCommand::Collaboration { .. }
         | SlashCommand::Plan { .. }
         | SlashCommand::Review { .. }
         | SlashCommand::Tasks { .. }
@@ -5800,7 +5890,15 @@ mod tests {
         assert!(!help.contains("/login"));
         assert!(!help.contains("/logout"));
         assert!(help.contains("/account [name]"));
-        assert_eq!(slash_command_specs().len(), 142);
+        let optional = [
+            runtime::collaboration::Mode::Teamwork,
+            runtime::collaboration::Mode::Swarm,
+        ];
+        for mode in optional {
+            assert_eq!(help.contains(mode.slash()), mode.enabled());
+        }
+        let enabled = optional.iter().filter(|mode| mode.enabled()).count();
+        assert_eq!(slash_command_specs().len(), 144 + enabled);
         assert!(resume_supported_slash_commands().len() >= 39);
     }
 
@@ -6255,6 +6353,8 @@ mod tests {
 
     #[test]
     fn lists_and_resolves_enabled_plugin_skills_after_existing_roots() {
+        // Discovery reads HOME, which the compatibility-root test replaces and removes.
+        let _guard = env_guard();
         let workspace = temp_dir("plugin-skills");
         let project_skills = workspace.join(".nexus").join("sudocode").join("skills");
         let plugin_root = workspace.join("plugin").join("skills");
@@ -6299,6 +6399,7 @@ mod tests {
 
     #[test]
     fn disabled_plugin_skills_are_not_projected() {
+        let _guard = env_guard();
         let workspace = temp_dir("disabled-plugin-skills");
         let plugin_root = workspace.join("plugin").join("skills");
         write_skill(&plugin_root, "plugin-plan", "Plugin planning guidance");

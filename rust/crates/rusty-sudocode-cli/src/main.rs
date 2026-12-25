@@ -1869,6 +1869,30 @@ fn run_resume_command(
     command: &SlashCommand,
 ) -> Result<ResumeCommandOutcome, Box<dyn std::error::Error>> {
     match command {
+        SlashCommand::Collaboration {
+            mode,
+            args: Some(args),
+        } if runtime::collaboration::is_control(args) => {
+            let store = session.task_store()?;
+            let mut reply = store.collaborate(*mode, args)?;
+            // A persisted session has no attached host mailbox. Keep the
+            // cancellation pending until the original agent resumes the REPL.
+            if *mode == runtime::collaboration::Mode::Teamwork
+                && args == "stop"
+                && store
+                    .collaboration()?
+                    .is_some_and(|run| run.pending_delivery())
+            {
+                reply.message.push_str(
+                    "\nPeer delivery pending. Resume this session interactively as the original agent and run /teamwork stop to send the pending event.",
+                );
+            }
+            Ok(ResumeCommandOutcome {
+                session: session.clone(),
+                json: Some(serde_json::json!({ "kind": "collaboration", "text": reply.message })),
+                message: Some(reply.message),
+            })
+        }
         SlashCommand::Goal { args } => {
             let store = session.task_store()?;
             let message = store.slash(args.as_deref().unwrap_or_default())?;
@@ -2281,6 +2305,7 @@ fn run_resume_command(
         | SlashCommand::PrivacySettings
         | SlashCommand::Plan { .. }
         | SlashCommand::Review { .. }
+        | SlashCommand::Collaboration { .. }
         | SlashCommand::Tasks { .. }
         | SlashCommand::Theme { .. }
         | SlashCommand::Voice { .. }
@@ -3697,6 +3722,16 @@ fn run_repl_iocraft_dispatch(
                 let mut delivery = engine_events::InputDelivery::Steer;
                 let (prompt, display, kind, ack) = match event {
                     CoordinatorEvent::PeerMessage(msg, ack) => {
+                        if msg.kind == runtime::collaboration::PEER_KIND {
+                            match ttl_lifecycle.receive_assignment(&msg, &peer.mailbox()) {
+                                Ok(message) => {
+                                    repl_output.println(&message);
+                                    let _ = ack.send(());
+                                }
+                                Err(message) => repl_output.println(&message),
+                            }
+                            continue;
+                        }
                         delivery = msg.delivery;
                         // A scheduled job's message arrives through the same
                         // inbox; only its origin differs.
@@ -4025,6 +4060,30 @@ fn run_repl_iocraft_dispatch(
                     }
                     // Try slash command dispatch.
                     let is_slash = match parsed {
+                        Ok(Some(SlashCommand::Collaboration { mode, args })) => {
+                            match ttl_lifecycle
+                                .collaboration_command(mode, args.as_deref().unwrap_or_default())
+                            {
+                                Ok(response) => {
+                                    repl_output.println(&response.message);
+                                    if let Some(prompt) = response.prompt {
+                                        let mut queue = coord.lock().unwrap();
+                                        queue.resume();
+                                        queue.submit_during_turn(
+                                            input_queue::QueuedInput::human(
+                                                prompt,
+                                                display.clone(),
+                                            ),
+                                            input_queue::QueueMode::Queue,
+                                        );
+                                        drop(queue);
+                                        let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
+                                    }
+                                }
+                                Err(error) => repl_output.println(&error),
+                            }
+                            continue;
+                        }
                         Ok(Some(SlashCommand::Memory)) => {
                             pending_slash_selection = cli::memory_ui::select_memory(
                                 &repl_ui_cmd,
@@ -5796,6 +5855,9 @@ impl LiveCli {
         command: SlashCommand,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         Ok(match command {
+            SlashCommand::Collaboration { .. } => {
+                return Err("Collaboration requires the interactive REPL".into())
+            }
             SlashCommand::Goal { args } => {
                 self.out_println(
                     self.lifecycle

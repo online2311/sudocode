@@ -352,6 +352,15 @@ impl ToolExecutor for CliToolExecutor {
         input: &str,
         ctx: &runtime::ToolDispatchContext,
     ) -> Result<ToolOutput, ToolError> {
+        if let Some(binding) = ctx
+            .task_turn
+            .as_ref()
+            .and_then(|turn| turn.collaboration.as_ref())
+        {
+            binding
+                .authorize(&tools::canonicalize_tool_name(tool_name))
+                .map_err(ToolError::new)?;
+        }
         let operation = ctx
             .background_tasks
             .as_ref()
