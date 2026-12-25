@@ -1774,6 +1774,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::WorkspaceWrite,
         },
     ];
+    collaboration::append_specs(&mut specs);
     if cron_tools_disabled() {
         specs.retain(|s| !is_cron_tool(s.name));
     }
@@ -1929,6 +1930,7 @@ fn execute_tool_with_enforcer(
         fs,
     };
     match name {
+        name if is_collaboration_tool(name) => collaboration::dispatch(name, input, ctx, fs),
         "bash" => call.run_bash(),
         "Monitor" => call.run_monitor(),
         "read_file" => {
@@ -4410,6 +4412,7 @@ pub struct AgentRunTelemetry {
 // these twelve fields would go stale on the thirteenth.
 #[derive(Clone)]
 struct AgentJob {
+    collaboration: Option<collaboration::Assignment>,
     manifest: AgentOutput,
     prompt: String,
     system_prompt: SystemPrompt,
@@ -5661,6 +5664,7 @@ fn prepare_agent_job(
         .and_then(|c| c.parent_permission_mode)
         .unwrap_or(PermissionMode::WorkspaceWrite);
     let job = AgentJob {
+        collaboration: None,
         fs: Arc::clone(fs),
         manifest: manifest.clone(),
         prompt: prompt_body,
@@ -5924,6 +5928,7 @@ fn run_spawned_agent_job(job: AgentJob) {
         run_agent_job_returning_text(&job)
     }))
     .unwrap_or_else(|_| Err("sub-agent thread panicked".into()));
+    let outcome = collaboration::complete(&job, outcome);
     let _ = persist_agent_outcome(&job.manifest, outcome, &job.abort_signal, job.fs.as_ref());
     if let Some(link) = &job.subagent {
         link.emit_finished(
@@ -6017,7 +6022,18 @@ fn run_agent_job_returning_text(job: &AgentJob) -> Result<String, String> {
         },
     );
 
-    persist_agent_session(&job.manifest, conv_runtime.session(), job.fs.as_ref());
+    if let Err(error) =
+        persist_agent_session(&job.manifest, conv_runtime.session(), job.fs.as_ref())
+    {
+        if job
+            .collaboration
+            .as_ref()
+            .is_some_and(|a| a.binding.mode == runtime::collaboration::Mode::Swarm)
+        {
+            return Err(format!("Failed to save swarm checkpoint: {error}"));
+        }
+        eprintln!("sudocode: failed to persist agent session: {error}");
+    }
     let final_text = final_text?;
 
     // Fold telemetry into the on-disk manifest BEFORE any downstream
@@ -6378,9 +6394,16 @@ fn build_agent_runtime(
     let allowed_tools = job.allowed_tools.clone();
     // Persist the child's own transcript using the parent's filesystem; it
     // may live in a store that has no path on the host filesystem.
-    let session = Session::new()
+    let mut session = Session::new()
         .with_messages(job.inherited_messages.clone())
         .with_fs_backend(Arc::clone(&job.fs));
+    if let Some(id) = job
+        .collaboration
+        .as_ref()
+        .and_then(|a| a.child_sid.as_ref())
+    {
+        session.session_id.clone_from(id);
+    }
     // Use the config captured at spawn time instead of re-loading from disk.
     // This ensures the subagent thread inherits the parent's auth tokens and
     // provider configuration, preventing 401 Unauthorized errors when the CWD
@@ -6406,7 +6429,8 @@ fn build_agent_runtime(
     // policy before dispatch, including the parent's one-call approval. A
     // second mode-only check here would discard that approval and deny shell
     // commands even after the parent explicitly allowed them.
-    let tool_executor = SubagentToolExecutor::new(allowed_tools).with_fs(Arc::clone(&job.fs));
+    let mut tool_executor = SubagentToolExecutor::new(allowed_tools).with_fs(Arc::clone(&job.fs));
+    tool_executor.collaboration.clone_from(&job.collaboration);
     Ok(ConversationRuntime::new(
         session,
         api_client,
@@ -7937,6 +7961,7 @@ async fn stream_with_provider(
 }
 
 struct SubagentToolExecutor {
+    collaboration: Option<collaboration::Assignment>,
     allowed_tools: BTreeSet<String>,
     enforcer: Option<PermissionEnforcer>,
     /// The sub-agent's abort signal, handed over by
@@ -7954,6 +7979,7 @@ struct SubagentToolExecutor {
 impl SubagentToolExecutor {
     fn new(allowed_tools: BTreeSet<String>) -> Self {
         Self {
+            collaboration: None,
             allowed_tools,
             fs: runtime::host_fs_arc().clone(),
             mailbox: runtime::mailbox::sending_mailbox(),
@@ -8005,6 +8031,22 @@ impl ToolExecutor for SubagentToolExecutor {
         }
         let value = serde_json::from_str(input)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+        if let Some(member) = &self.collaboration {
+            member.binding.actor(&member.pid).map_err(ToolError::new)?;
+            if is_collaboration_tool(tool_name) {
+                return member
+                    .binding
+                    .board(
+                        Some(&member.pid),
+                        tool_name,
+                        &value,
+                        ctx.tool_use_id
+                            .as_deref()
+                            .ok_or_else(|| ToolError::new("Missing board call id"))?,
+                    )
+                    .map_err(ToolError::new);
+            }
+        }
         if canonicalize_tool_name(tool_name) == "AskUserQuestion" {
             let sink = ctx.permission_sink.as_ref().ok_or_else(|| {
                 ToolError::new("worker questions require a session-owned human input route")
@@ -8017,6 +8059,18 @@ impl ToolExecutor for SubagentToolExecutor {
             return question_result(&request, &answers).map_err(ToolError::new);
         }
         let tool_name = tool_name.to_string();
+        let collaboration = match &self.collaboration {
+            Some(member) => member
+                .begin(
+                    &canonicalize_tool_name(&tool_name),
+                    ctx.tool_use_id.as_deref(),
+                    &value,
+                    self.fs.as_ref(),
+                )
+                .map_err(ToolError::new)?
+                .map(|started| (member.clone(), started)),
+            None => None,
+        };
         let enforcer = self.enforcer.clone();
         let abort = self.abort_signal.clone();
         let fs = Arc::clone(&self.fs);
@@ -8034,7 +8088,7 @@ impl ToolExecutor for SubagentToolExecutor {
                 return Err(ToolError::new("tool cancelled before execution"));
             }
             let _mailbox = runtime::mailbox::MailboxScope::enter(mailbox);
-            execute_tool_with_enforcer(
+            let output = execute_tool_with_enforcer(
                 enforcer.as_ref(),
                 &tool_name,
                 &value,
@@ -8042,7 +8096,14 @@ impl ToolExecutor for SubagentToolExecutor {
                 Some(&ctx),
                 &fs,
             )
-            .map_err(ToolError::new)
+            .map_err(ToolError::new);
+            if let Some((member, started)) = &collaboration {
+                let recorded = member.finish(started, output.as_deref().ok(), fs.as_ref());
+                if output.is_ok() {
+                    recorded.map_err(ToolError::new)?;
+                }
+            }
+            output
         })
         .await
         .map_err(|error| ToolError::new(format!("tool task join error: {error}")))?
@@ -8292,8 +8353,11 @@ pub fn is_core_tool(name: &str) -> bool {
     // Compatibility aliases must share their canonical tool's visibility.
     // Otherwise `Agent` is advertised as deferred even though it dispatches to
     // core `agent_spawn`.
-    CORE_TOOLS.contains(&canonicalize_tool_name(name).as_str())
+    is_collaboration_tool(name) || CORE_TOOLS.contains(&canonicalize_tool_name(name).as_str())
 }
+
+mod collaboration;
+pub use collaboration::is_collaboration_tool;
 
 fn deferred_tool_specs() -> Vec<ToolSpec> {
     mvp_tool_specs()
@@ -8522,15 +8586,14 @@ fn store_path(dir: &std::path::Path, name: &str, fs: &dyn FsBackend) -> std::pat
 /// Persist the sub-agent's conversation session to disk, keyed by its unique
 /// `agent_id`, so `pid_output` can read the result and it is available for debug.
 /// It is never resumed by name - sub-agents are throwaway (or forked).
-fn persist_agent_session(manifest: &AgentOutput, session: &Session, fs: &dyn FsBackend) {
-    let Ok(store) = agent_store_dir(fs) else {
-        return;
-    };
+fn persist_agent_session(
+    manifest: &AgentOutput,
+    session: &Session,
+    fs: &dyn FsBackend,
+) -> Result<(), String> {
+    let store = agent_store_dir(fs)?;
     let path = agent_session_path(&store, &manifest.agent_id, fs);
-    if let Err(e) = session.save_to_path(&path) {
-        eprintln!("sudocode: failed to persist agent session: {e}");
-        return;
-    }
+    session.save_to_path(&path).map_err(|e| e.to_string())?;
     let outcome = (|| {
         let raw = fs
             .read_to_string(&manifest.manifest_file)
@@ -8542,6 +8605,7 @@ fn persist_agent_session(manifest: &AgentOutput, session: &Session, fs: &dyn FsB
     if let Err(e) = outcome {
         eprintln!("sudocode: failed to record agent transcript path: {e}");
     }
+    Ok(())
 }
 
 /// A fresh agent id, unique even when two spawns land in the same clock tick.
