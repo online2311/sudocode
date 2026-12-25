@@ -950,12 +950,15 @@ struct ConcurrencyCall {
 fn pending_concurrency_calls(request: &MessageRequest) -> Vec<ConcurrencyCall> {
     // A completion can steer a partially admitted stream. Resume its remaining
     // actions instead of issuing the already completed tool IDs a second time.
-    let completed = current_turn_blocks(request)
-        .filter_map(|block| match block {
-            InputContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
+    // A batch may repeat an ID, as providers that number calls per response do.
+    // Each repeat goes out in its own response.
+    let mut completed = HashMap::<_, usize>::new();
+    for block in current_turn_blocks(request) {
+        if let InputContentBlock::ToolResult { tool_use_id, .. } = block {
+            *completed.entry(tool_use_id.as_str()).or_default() += 1;
+        }
+    }
+    let mut issued = HashSet::new();
     request
         .messages
         .iter()
@@ -993,7 +996,16 @@ fn pending_concurrency_calls(request: &MessageRequest) -> Vec<ConcurrencyCall> {
         })
         .expect("tool_concurrency requires TOOL_BATCH JSON")
         .into_iter()
-        .filter(|call| !completed.contains(call["id"].as_str().expect("call id")))
+        .filter(
+            |call| match completed.get_mut(call["id"].as_str().expect("call id")) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    false
+                }
+                _ => true,
+            },
+        )
+        .take_while(|call| issued.insert(call["id"].to_string()))
         .map(|call| ConcurrencyCall {
             stream_wait_for: call["stream_wait_for"].as_str().map(str::to_string),
             stream_fail_after: call["stream_fail_after"].as_bool().unwrap_or(false),
@@ -2374,7 +2386,10 @@ fn stream_token_cost_reporting(_request: &MessageRequest, _scenario: Scenario) -
     final_text_sse_with_usage("token cost reporting parity complete.", 1_000, 500)
 }
 
-fn stream_single_turn_text(_request: &MessageRequest, _scenario: Scenario) -> String {
+fn stream_single_turn_text(request: &MessageRequest, _scenario: Scenario) -> String {
+    if request.messages.last().is_some_and(|message| message.content.iter().any(|block| matches!(block, InputContentBlock::Text { text } if text.contains("REVIEW_VERDICT_APPROVED")))) {
+        return final_text_sse("APPROVED");
+    }
     final_text_sse("The answer is 4")
 }
 
