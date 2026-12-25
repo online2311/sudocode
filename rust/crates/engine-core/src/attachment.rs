@@ -282,6 +282,14 @@ impl EngineDelegate for DeferredDelegate {
             .map_err(RuntimeError::new)?
             .prepare_prompt(blocks, policy)
     }
+    fn collaboration_input(
+        &self,
+        line: &str,
+    ) -> Result<Option<runtime::collaboration::Reply>, RuntimeError> {
+        self.get()
+            .map_err(RuntimeError::new)?
+            .collaboration_input(line)
+    }
     fn run_management(
         &self,
         line: &str,

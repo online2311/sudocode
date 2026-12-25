@@ -38,6 +38,7 @@ enum ResponseDelivery {
 /// The engine's provider client. Produces an incremental
 /// [`AssistantEventStream`]; renders nothing.
 pub struct EngineApiClient {
+    collaboration: Option<runtime::collaboration::Mode>,
     require_model_mount: bool,
     client: ProviderClient,
     session_id: String,
@@ -169,6 +170,9 @@ impl EngineApiClient {
         publish: bool,
     ) -> Option<Vec<api::ToolDefinition>> {
         let mut tools = self.request_tools(request)?;
+        if self.collaboration.is_some() {
+            return Some(tools);
+        }
         if let Some(turn) = self.managed_mcp.active() {
             // Bound dynamic schemas relative to this model. The normal request
             // preflight also includes these definitions in the context budget.
@@ -307,6 +311,7 @@ impl EngineApiClient {
 
         Ok(Self {
             require_model_mount: access.require_mount,
+            collaboration: None,
             client,
             session_id: session_id.to_string(),
             model: resolved.model_id.clone(),
@@ -403,8 +408,16 @@ impl EngineApiClient {
         let revealed = self.revealed_tools.get().is_some()
             || !pre_compact_discovered_tools.is_empty()
             || !tools::extract_discovered_tool_names(messages).is_empty();
-        self.tool_definitions(revealed)
-            .map_or_else(Vec::new, <[_]>::to_vec)
+        let mut defs = self
+            .tool_definitions(revealed)
+            .map_or_else(Vec::new, <[_]>::to_vec);
+        defs.retain(|def| {
+            self.collaboration.map_or_else(
+                || !tools::is_collaboration_tool(&def.name),
+                |mode| mode.allows(&def.name),
+            )
+        });
+        defs
     }
 
     async fn start_stream(
@@ -499,6 +512,9 @@ impl api::RetryNotifier for RetrySinkNotifier {
 
 #[async_trait]
 impl ApiClient for EngineApiClient {
+    fn set_collaboration(&mut self, mode: Option<runtime::collaboration::Mode>) {
+        self.collaboration = mode;
+    }
     fn requires_model_mount(&self) -> bool {
         self.require_model_mount
     }

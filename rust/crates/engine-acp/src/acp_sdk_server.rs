@@ -3371,6 +3371,21 @@ pub(crate) async fn run_acp_on_transport(
                             ));
                     subagent_completions.store(completion_version, Ordering::SeqCst);
                     let mut meta = initialize_meta(subagent_version);
+                    for mode in [
+                        runtime::collaboration::Mode::Teamwork,
+                        runtime::collaboration::Mode::Swarm,
+                    ] {
+                        let key = mode.slash().trim_start_matches('/');
+                        if !hosted
+                            && mode.enabled()
+                            && subagent_completions::negotiated(
+                                req.client_capabilities.meta.as_ref(),
+                                key,
+                            )
+                        {
+                            meta.get_mut("sudocode").unwrap()[key] = json!({"version": 1});
+                        }
+                    }
                     let mut negotiate = |key: &str| {
                         let enabled = !hosted
                             && subagent_completions::negotiated(
@@ -3890,6 +3905,7 @@ pub(crate) async fn run_acp_on_transport(
                                 if live_cwd != cwd {
                                     return Err(AcpError::invalid_params("session cwd mismatch"));
                                 }
+                                session_ops::check_live_session(&engine, &sid)?;
                                 // A live engine retains its prompt/memory snapshot and
                                 // children. New settings apply on a true cold rebuild.
                                 return Ok((engine, sid, cwd));
@@ -3903,6 +3919,9 @@ pub(crate) async fn run_acp_on_transport(
                                     memory,
                                 )?;
                                 let session_id = engine.session_handle().id;
+                                if session_id != sid {
+                                    return Err(AcpError::internal("hosted session id mismatch"));
+                                }
                                 return Ok((engine, session_id, cwd));
                             }
                             let lease_cwd = session_lease_cwd(&cwd);

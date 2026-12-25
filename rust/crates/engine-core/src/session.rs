@@ -121,6 +121,15 @@ pub trait EngineDelegate: Send + Sync + 'static {
         Ok(blocks)
     }
 
+    /// A user command may start a normal model turn after the engine has
+    /// admitted its trace and checked the expected context.
+    fn collaboration_input(
+        &self,
+        _line: &str,
+    ) -> Result<Option<runtime::collaboration::Reply>, RuntimeError> {
+        Ok(None)
+    }
+
     /// Execute session management under the same admission and commit boundary.
     fn run_management(
         &self,
@@ -925,6 +934,24 @@ fn execute_turn_worker(
             tx: turn_tx.clone(),
             table: turn_table.clone(),
         };
+        if let Some((line, _)) = &input.management {
+            if let Some(reply) = worker.collaboration_input(line)? {
+                observer.on_text_delta(&reply.message);
+                if let Some(text) = reply.prompt {
+                    input.blocks = vec![ContentBlock::Text { text }];
+                    input.management = None;
+                } else {
+                    return Ok(TurnComplete {
+                        iterations: 0,
+                        turn_usage: TokenUsage::default(),
+                        session_usage: TokenUsage::default(),
+                        cancelled: false,
+                        response_model: None,
+                        auto_compaction: None,
+                    });
+                }
+            }
+        }
         if input.management.is_none() && worker.requires_host_context() {
             let (answer_tx, answer_rx) = oneshot::channel();
             let _lease = prompter.table.begin_request(

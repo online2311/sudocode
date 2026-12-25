@@ -436,6 +436,24 @@ fn load_failure_attributes(
     Some(attributes)
 }
 
+/// A retained route can outlive deletion by another process.
+pub(crate) fn check_live_session(engine: &SessionEngine, sid: &str) -> Result<(), crate::AcpError> {
+    let session = engine.session_snapshot();
+    if session.session_id != sid {
+        return Err(crate::AcpError::invalid_params("session id mismatch"));
+    }
+    if session.fs_handle().fenced_locks() {
+        session
+            .completion_writer()
+            .and_then(|writer| writer.check())
+            .map_err(|error| match error.as_str() {
+                "session_deleted" => crate::AcpError::session_not_found(sid),
+                _ => crate::AcpError::internal(error),
+            })?;
+    }
+    Ok(())
+}
+
 /// Open a persisted session (`session/load`). The caller has entered the cwd
 /// lease + scope.
 pub(crate) fn open_loaded_session(
@@ -452,6 +470,7 @@ pub(crate) fn open_loaded_session(
         if registry.cwd(session_id).as_ref() != Some(&cwd) {
             return Err(crate::AcpError::invalid_params("session cwd mismatch"));
         }
+        check_live_session(&engine, session_id)?;
         engine
             .reconfigure(mcp_servers, prompt_overrides, memory)
             .map_err(crate::AcpError::internal)?;
