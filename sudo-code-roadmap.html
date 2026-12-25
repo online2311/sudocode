@@ -5087,6 +5087,21 @@ Logged here so the insight isn't lost to discussion-only memory.</p>
 
 <h2 id="goal-4">Goal 4 · Agent storage, communication and execution</h2>
 
+<h3 id="session-collaboration">Experimental session collaboration</h3>
+<p>The <code>experimental.teamwork</code> and <code>experimental.swarm</code>
+settings default to off. The session task store tracks one active collaboration
+run. The coordinator delegates through the existing subagent runtime and
+permission checks. The REPL reads run and member status through the engine.</p>
+<p><code>/teamwork</code> offers assignment approval, local delegation and
+peer handoff. A peer accepts or declines the offer. After delivery the sender
+can start local verification. Completion requires review and verification.
+<code>/swarm</code> coordinates named workers through a shared, sequenced board
+and requires verification. File ownership depends on how the coordinator
+divides the work.</p>
+<p>Before graduation, verify interrupted delivery, cancellation across peers,
+member wake-up after restart and rejection of stale verification results.
+See the <a href="docs/usage.md#teamwork-and-swarm-in-the-repl-experimental">REPL guide</a>.</p>
+
 <h3 id="agent-attention">Agent attention and inline navigation</h3>
 <p><b>CCB validation.</b> Read
 <code>src/hooks/useSwarmPermissionPoller.ts</code> and
