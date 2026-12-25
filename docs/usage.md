@@ -994,6 +994,88 @@ from the TTL your sessions last learned from evidence, or 5m before any has;
 `/cache ttl` shows which. The advice reads the same frozen decision as
 `scode cache stats` and uses no extra model call.
 
+## Teamwork and Swarm in the REPL (experimental)
+
+Both commands are off by default. Enable either or both in `settings.json`.
+
+```json
+{"experimental": {"teamwork": true, "swarm": true}}
+```
+
+For a single launch, use `SUDOCODE_EXPERIMENT_TEAMWORK=1 scode` or
+`SUDOCODE_EXPERIMENT_SWARM=1 scode`. Leave the process-wide `coordinatorMode`
+off. Each session can have one active collaboration run, including an
+assignment awaiting approval.
+
+### Teamwork
+
+Enter `/teamwork Fix the inventory count after an order is cancelled`.
+Review the displayed assignment and enter `/teamwork approve` to dispatch it.
+To edit an idle local assignment, enter a patch such as
+`/teamwork spec {"how_to_verify":"cargo test --locked"}`. Review the revised
+spec and approve the displayed version, for example `/teamwork approve 2`.
+Earlier approvals and verification results no longer apply. Until you approve
+an assignment or accept an offer, other prompts run as ordinary turns. A leading
+`[skip-interview]` skips this initial review. Tool permissions still apply.
+The coordinator delegates implementation and requests independent review and
+verification before finishing.
+
+To send an assignment to a configured peer, use `/teamwork --peer author
+Check the inventory fix` and approve it. Both sessions need Teamwork enabled.
+The recipient chooses `/teamwork accept` or `/teamwork decline`. A session with
+another assignment or an active goal, or with Teamwork off, declines
+automatically. After accepting, use `/teamwork progress <update>` or
+`/teamwork blocked <reason>`. After the work finishes, the recipient can send
+a result with `/teamwork deliver <summary>`.
+Inspect the result and use `/teamwork confirm` to begin local verification.
+For file deliveries, both peers need access to the same contents at the same
+workspace-relative paths. The sender includes SHA-256 digests for recorded
+worker files. The receiving session checks them at confirmation, during
+review and verification, and before closing the run. File contents are not
+transferred. Declare files changed through shell commands in the worker's
+`files` list. Declared files must exist when reviewed. Leave out files the
+worker deletes, since a delivery only carries files that exist. Use `progress`
+for text updates. `deliver` requires at least one recorded file. Both peers must use local workspaces with matching Git
+origin, committed HEAD and project subdirectory. Without a usable origin,
+use the same Git common directory. Outside Git, use the same local directory.
+Virtual backends without a local workspace identity cannot verify peer files.
+To retry a failed local review or verification, ask the coordinator to reuse
+the check's name, role and file list with a revised brief. Other failed
+checks remain open.
+Use `/teamwork retry` if the session reports pending delivery. A cancellation
+request needs the other peer to acknowledge it with `/teamwork stop`. If the
+peer cannot answer, use `/teamwork abandon` after stopping to release this
+session. The peer may still be working on the files.
+Until a run closes, a reply that reaches another session of the same agent
+waits there, along with later messages from that peer. Resume the session it
+names to continue.
+If delivery crosses a cancellation request, the sender sees `Stopped` and
+`Delivered`. Inspect the files manually. The stopped run cannot be confirmed
+or verified, and the session can start a new assignment.
+
+### Swarm
+
+Enter `/swarm Split the lexer and parser fixes between two workers` to start
+immediately. Give workers separate files to limit conflicting edits. The
+coordinator can post follow-ups for named members with `@name` on a shared
+board. Use `/swarm board` to see up to 50 recent posts in sequence order.
+Use `/swarm board 0 10` for the first ten posts, then follow the displayed
+next command. Reading history leaves member cursors unchanged.
+The coordinator requests a verifier to run a shell check before finishing.
+
+Use `/teamwork status` or `/swarm status` to inspect the phase and members.
+If a coordinator turn ends with work outstanding, use `/teamwork resume` or
+`/swarm resume` to continue a running assignment. `/teamwork stop` and
+`/swarm stop` end the run and request cancellation of working members.
+Start a new assignment after stopping. Existing file edits remain in place.
+
+After disabling an experiment, reopen the session with `scode --resume latest`.
+You can still use `status`, `stop`, `/teamwork abandon` and `/swarm board`
+without a model request.
+For a one-time report, run `scode --resume latest '/teamwork status'`.
+Use the interactive REPL to send a cancellation request to a peer.
+Use `/skills teamwork` or `/skills swarm` to invoke a skill with the same name.
+
 ## Background tasks in the REPL
 
 Background Bash/PowerShell terminals and this session's background sub-agents
