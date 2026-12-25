@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["vendor/command-group", "vendor/codex-mermaid"]
+exclude = ["crates/.omc", "vendor/command-group", "vendor/codex-mermaid"]
 resolver = "2"
 
 [workspace.package]
