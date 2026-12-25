@@ -317,6 +317,7 @@ pub type AssistantEventStream =
 /// abort signal for instant cancellation.
 #[async_trait]
 pub trait ApiClient: Send {
+    fn set_collaboration(&mut self, _mode: Option<crate::collaboration::Mode>) {}
     /// A new/resumed context or a durably committed compaction. Optional local
     /// instrumentation must not change the request or reset cumulative usage.
     fn cache_context_boundary(&mut self, _segment: u64) {}

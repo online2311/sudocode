@@ -40,6 +40,64 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         }
     }
 
+    // Member completions enter the normal inbox. Resume pending recipients
+    // under the newly admitted turn's permissions, model and completion journal.
+    #[allow(clippy::await_holding_lock)]
+    pub(super) async fn dispatch_swarm_wakes(
+        &mut self,
+        observer: &mut Option<&mut dyn RuntimeObserver>,
+        prompter: &mut Option<&mut dyn PermissionPrompter>,
+    ) -> Result<(), RuntimeError> {
+        let Some(binding) = self
+            .task_turn
+            .as_ref()
+            .and_then(|turn| turn.collaboration.as_ref())
+            .filter(|binding| binding.mode == crate::collaboration::Mode::Swarm)
+        else {
+            return Ok(());
+        };
+        let Ok(ready) = binding.ready_members() else {
+            return Ok(());
+        };
+        if ready.is_empty() {
+            return Ok(());
+        }
+        let abort = self.hook_abort_signal.for_current_turn();
+        let executor = Arc::clone(&self.tool_executor);
+        let mut executor = executor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        executor.set_abort_signal(abort.clone());
+        let mut scheduler = self.new_response_scheduler(&*executor, abort.clone());
+        scheduler.initialize_context(self.dispatch_context(observer, prompter));
+        for name in ready {
+            let mut parent = ConversationMessage::assistant(Vec::new());
+            parent.model = Some(self.running_model().to_owned());
+            scheduler.enqueue(
+                format!("swarm-wake-{}", uuid::Uuid::new_v4()),
+                "swarm".into(),
+                serde_json::json!({"action":"wake", "name":name}).to_string(),
+                Some(parent),
+            )?;
+            loop {
+                let update = tokio::select! {
+                    biased;
+                    () = abort.cancelled() => {
+                        scheduler.cancel();
+                        return Ok(());
+                    }
+                    update = scheduler.next(prompter) => update,
+                };
+                let done = matches!(update, tool_execution::ToolUpdate::Completed { .. });
+                self.observe_tool_update(update, &mut scheduler, 0, observer);
+                if done {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn observe_tool_update(
         &mut self,
         update: tool_execution::ToolUpdate,

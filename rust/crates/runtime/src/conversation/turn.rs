@@ -48,6 +48,29 @@ enum TurnDisposition {
     EmptyPostTool,
 }
 
+// Park only after the complete tool batch succeeds. A missing or failed
+// sibling result must be visible to the model before the member can wait.
+fn swarm_parked(results: &[ConversationMessage], count: usize) -> bool {
+    if count == 0 || count > results.len() {
+        return false;
+    }
+    let mut parked = false;
+    for message in &results[results.len() - count..] {
+        let [ContentBlock::ToolResult {
+            tool_name,
+            output,
+            is_error: false,
+            ..
+        }] = message.blocks.as_slice()
+        else {
+            return false;
+        };
+        parked |= tool_name == "swarm_wait"
+            && serde_json::from_str::<serde_json::Value>(output).is_ok_and(|v| v["parked"] == true);
+    }
+    parked
+}
+
 impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     pub(super) async fn run_turn_with_blocks_inner(
         &mut self,
@@ -84,6 +107,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 return Ok(self.cancelled_turn_state(&mut state));
             }
             self.commit_turn_inputs(&mut observer, &mut prompter)
+                .await?;
+            self.dispatch_swarm_wakes(&mut observer, &mut prompter)
                 .await?;
             let final_answer = self.prepare_turn_iteration(&mut state)?;
             if !self
@@ -146,7 +171,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             if let Some(action) = response.context_action {
                 self.apply_tool_context_action(action, exchange_start, &mut observer)?;
             }
-            if pending_tool_count == 0 && self.turn_inputs.seal_if_empty() {
+            let parked = swarm_parked(&state.tool_results, pending_tool_count);
+            if (pending_tool_count == 0 || parked) && self.turn_inputs.seal_if_empty() {
                 break;
             }
             state.steps.completed = state.steps.completed.saturating_add(1);
@@ -201,6 +227,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         } else {
             None
         };
+        self.api_client.set_collaboration(
+            self.task_turn
+                .as_ref()
+                .and_then(|turn| turn.collaboration.as_ref())
+                .map(|c| c.mode),
+        );
         if let Some(text) = reminder {
             blocks.insert(0, ContentBlock::Text { text });
         } else {

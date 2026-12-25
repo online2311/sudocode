@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::fs_backend::FsBackend;
+use crate::mailbox::AssignmentOwner;
 use crate::session_snapshot as snapshot;
 use crate::session_writer::{ExecutionOwner, ExecutionOwnerState, SessionWriter};
 use crate::{Session, Todo, TodoStatus, TodoStore, TurnSummary};
@@ -44,6 +45,10 @@ struct Outcome {
 
 #[derive(Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collaboration: Option<crate::collaboration::Run>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    teamwork_receipts: Vec<Uuid>,
     version: u32,
     session_id: String,
     tasks: Tasks,
@@ -59,14 +64,22 @@ impl State {
                 version: 1,
                 session_id: sid.into(),
                 tasks: Tasks::default(),
+                collaboration: None,
+                teamwork_receipts: Vec::new(),
                 progress: None,
                 claim: None,
                 outcomes: VecDeque::new(),
             });
         };
         let state: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if state.version != 1 || state.session_id != sid {
-            return Err("Session task identity or version mismatch".into());
+        if !matches!(state.version, 1 | 2) {
+            return Err(format!(
+                "Unsupported session task version {}. Upgrade scode before editing this session.",
+                state.version
+            ));
+        }
+        if state.session_id != sid {
+            return Err("Session task identity mismatch".into());
         }
         state.tasks.validate()?;
         if state
@@ -104,6 +117,14 @@ impl State {
     fn apply(&mut self, command: Command) -> Result<(), String> {
         let previous = self.goal_id();
         self.tasks.apply(command)?;
+        if self.tasks.ready()
+            && self
+                .collaboration
+                .as_ref()
+                .is_some_and(crate::collaboration::Run::active)
+        {
+            return Err("Stop the active collaboration before resuming a goal".into());
+        }
         if self.goal_id() != previous {
             self.progress = Some(Progress {
                 goal_id: self.goal_id(),
@@ -120,6 +141,7 @@ pub struct TaskStore {
     fs: Arc<dyn FsBackend>,
     path: String,
     interactions: String,
+    transcript: String,
     sid: String,
     writer: Arc<SessionWriter>,
 }
@@ -143,6 +165,7 @@ impl Session {
             interactions: crate::session_interactions::storage_path(path)
                 .to_string_lossy()
                 .into_owned(),
+            transcript: path.to_string_lossy().into_owned(),
             sid: self.session_id.clone(),
             writer: self.persisted_writer()?,
         })
@@ -190,7 +213,62 @@ fn todo_override() -> bool {
     std::env::var_os("SUDOCODE_TODO_STORE").is_some()
 }
 
+/// How a session settled a peer offer.
+pub(crate) enum Intake {
+    Settled(String),
+    Declined(&'static str),
+}
+
 impl TaskStore {
+    pub(crate) fn collaboration_fs(&self) -> &dyn FsBackend {
+        self.fs.as_ref()
+    }
+
+    pub(crate) fn collaboration_sid(&self) -> &str {
+        &self.sid
+    }
+
+    pub(crate) fn assignment_owner(&self) -> AssignmentOwner {
+        AssignmentOwner {
+            sid: self.sid.clone(),
+            transcript: self.transcript.clone(),
+        }
+    }
+
+    pub(crate) fn owner_exists(&self, owner: &AssignmentOwner) -> Result<bool, String> {
+        self.fs.exists(&owner.transcript).map_err(|e| e.to_string())
+    }
+
+    /// Whether another session still needs peer events for `run`. A deleted
+    /// session, or one that finished or abandoned the run, does not.
+    pub(crate) fn owner_awaits(&self, owner: &AssignmentOwner, run: Uuid) -> Result<bool, String> {
+        if !self.owner_exists(owner)? {
+            return Ok(false);
+        }
+        let path = storage_path(Path::new(&owner.transcript));
+        let (bytes, _) = snapshot::inspect(self.fs.as_ref(), &path.to_string_lossy())?;
+        Ok(State::decode(bytes.as_deref(), &owner.sid)?
+            .collaboration
+            .is_some_and(|current| current.id == run && current.busy()))
+    }
+
+    pub(crate) fn collaboration_owner(&self) -> Result<ExecutionOwner, String> {
+        self.writer.execution_owner()
+    }
+
+    pub(crate) fn check_collaboration_owner(&self, owner: &ExecutionOwner) -> Result<(), String> {
+        let state = self.writer.execution_owner_state(Some(owner))?;
+        if matches!(
+            state,
+            ExecutionOwnerState::Current | ExecutionOwnerState::Retired
+        ) || (state == ExecutionOwnerState::Unverified
+            && self.writer.execution_owner_state(None)? == ExecutionOwnerState::Retired)
+        {
+            return Ok(());
+        }
+        Err("Another session owns this collaboration or its execution is unconfirmed".into())
+    }
+
     fn read(&self) -> Result<State, String> {
         // Some backends have no conditional write support. Ordinary turns
         // with no task state must remain usable on those backends.
@@ -211,6 +289,10 @@ impl TaskStore {
         let mut state = State::decode(bytes.as_deref(), &self.sid)?;
         let value = apply(&mut state)?;
         state.tasks.validate()?;
+        // A v1 writer would silently drop the run and its delivery receipts.
+        if state.collaboration.is_some() || !state.teamwork_receipts.is_empty() {
+            state.version = 2;
+        }
         let updated = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
         if bytes.as_deref() == Some(updated.as_slice()) {
             return Ok(value);
@@ -235,6 +317,54 @@ impl TaskStore {
             state.apply(command)?;
             Ok(project(state))
         })
+    }
+
+    /// Keep receipt identity after a later run replaces the visible task slot.
+    /// Commit it atomically with intake, so a crash before the commit is retryable.
+    /// An error is retried. An offer this session cannot take is `Declined`.
+    pub(crate) fn receive_offer(
+        &self,
+        id: Uuid,
+        apply: impl FnOnce(&mut Option<crate::collaboration::Run>) -> Result<Intake, String>,
+    ) -> Result<Intake, String> {
+        self.change(|state| {
+            if state.teamwork_receipts.contains(&id) {
+                return Ok(Intake::Settled("Duplicate teamwork offer".into()));
+            }
+            if state.tasks.ready() {
+                return Ok(Intake::Declined("Session has an active goal"));
+            }
+            if state.teamwork_receipts.len() >= 4096 {
+                return Ok(Intake::Declined("Session assignment limit reached"));
+            }
+            let message = apply(&mut state.collaboration)?;
+            if state.collaboration.as_ref().is_some_and(|run| run.id == id) {
+                state.teamwork_receipts.push(id);
+            }
+            Ok(message)
+        })
+    }
+
+    pub(crate) fn update_run<T>(
+        &self,
+        f: impl FnOnce(&mut Option<crate::collaboration::Run>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.change(|state| {
+            let result = f(&mut state.collaboration)?;
+            if state.tasks.ready()
+                && state
+                    .collaboration
+                    .as_ref()
+                    .is_some_and(crate::collaboration::Run::active)
+            {
+                return Err("Pause the active goal before starting collaboration".into());
+            }
+            Ok(result)
+        })
+    }
+
+    pub fn collaboration(&self) -> Result<Option<crate::collaboration::Run>, String> {
+        Ok(self.read()?.collaboration)
     }
 
     pub fn command(&self, command: Command) -> Result<Value, String> {
@@ -360,6 +490,7 @@ impl TaskStore {
 /// another context cannot redirect a late tool result to the new task.
 #[derive(Clone, Debug)]
 pub struct TaskTurn {
+    pub collaboration: Option<crate::collaboration::Binding>,
     pub store: TaskStore,
     bound: Arc<Mutex<Option<(Uuid, Uuid)>>>,
     ticket: Option<Uuid>,
@@ -387,7 +518,9 @@ impl TaskTurn {
                 return Err("Goal continuation superseded".into());
             }
         }
+        let collaboration = state.collaboration.as_ref().filter(|run| run.running());
         let turn = Self {
+            collaboration: collaboration.map(|run| run.bind(store.clone())),
             store,
             bound: Arc::new(Mutex::new(state.binding())),
             ticket,
@@ -411,7 +544,10 @@ impl TaskTurn {
             message.push_str("\nRespect new user direction. Keep TodoWrite concise for multi-step work, skip it for a simple step. Verify the outcome before update_goal complete. Propose corrections with update_goal proposed and wait for the user's decision.\n</system-reminder>");
             message
         });
-        Ok((turn, context))
+        Ok((
+            turn,
+            context.or_else(|| collaboration.map(crate::collaboration::Run::reminder)),
+        ))
     }
 
     fn change<T>(&self, f: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {

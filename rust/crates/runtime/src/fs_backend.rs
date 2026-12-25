@@ -204,6 +204,11 @@ fn managed_vfs_root(agent: Option<&str>, concern: ManagedRoot) -> Option<String>
 /// Every method mirrors a common `std::fs` operation. Implementations must be
 /// thread-safe so a single backend can be shared across the runtime.
 pub trait FsBackend: Send + Sync + std::any::Any {
+    /// Only local backends may expose the workspace for host Git queries.
+    fn host_workspace_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Open complete durable records. Reopening a Nexus log requires a trusted
     /// initialization binding to a fresh WAL path with unlimited retention.
     fn record_log(&self, _path: &str, _mode: RecordLogMode) -> io::Result<Arc<dyn RecordLog>> {
@@ -596,6 +601,10 @@ fn lexical_join(root: &str, path: &str) -> io::Result<String> {
 
 // Blanket impl: Arc<dyn FsBackend> delegates to the inner backend.
 impl FsBackend for Arc<dyn FsBackend> {
+    fn host_workspace_root(&self) -> Option<std::path::PathBuf> {
+        (**self).host_workspace_root()
+    }
+
     fn record_log(&self, path: &str, mode: RecordLogMode) -> io::Result<Arc<dyn RecordLog>> {
         (**self).record_log(path, mode)
     }
@@ -834,6 +843,10 @@ fn platform_link(alias: &str, target: &str) -> io::Result<()> {
 }
 
 impl FsBackend for StdFsBackend {
+    fn host_workspace_root(&self) -> Option<std::path::PathBuf> {
+        current_workspace_root().ok()
+    }
+
     fn record_log(&self, path: &str, mode: RecordLogMode) -> io::Result<Arc<dyn RecordLog>> {
         Ok(Arc::new(record_log::NativeRecordLog::open(path, mode)?))
     }
@@ -2125,6 +2138,13 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
             self.write(path, data)
         } else {
             write_atomic_staged(self, path, data)
+        }
+    }
+
+    fn host_workspace_root(&self) -> Option<std::path::PathBuf> {
+        match &self.path_view {
+            KernelPathView::HostRoot(root) => Some(root.into()),
+            _ => None,
         }
     }
 

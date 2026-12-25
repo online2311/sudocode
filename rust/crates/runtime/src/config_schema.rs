@@ -417,6 +417,16 @@ const EXPERIMENTAL_CHILDREN: &[FieldSchema] = &[
         "Independent runtime continuations from completed session turns",
     ),
     FieldSchema::leaf(
+        "teamwork",
+        FieldType::Bool,
+        "Delegate and verify session assignments",
+    ),
+    FieldSchema::leaf(
+        "swarm",
+        FieldType::Bool,
+        "Coordinate named workers on a shared board",
+    ),
+    FieldSchema::leaf(
         "coordinatorMode",
         FieldType::Bool,
         "Coordinator role prompt + worker-delegation tool allowlist",

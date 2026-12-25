@@ -37,6 +37,8 @@ pub enum Experiment {
     /// Coordinator mode: role-prompt swap + hard tool allowlist so the
     /// main agent orchestrates workers instead of editing directly.
     CoordinatorMode,
+    Teamwork,
+    Swarm,
     /// Spawn config/plugin-defined MCP servers and advertise their
     /// `mcp__*` tools to the model. (ACP session-injected MCP servers
     /// are an explicit per-session request and are NOT gated by this.)
@@ -55,6 +57,8 @@ pub const RETIRED_KEYS: &[&str] = &["peerDescriptions", "promptViewport"];
 impl Experiment {
     pub const ALL: &'static [Experiment] = &[
         Experiment::CoordinatorMode,
+        Experiment::Teamwork,
+        Experiment::Swarm,
         Experiment::McpConfigServers,
         Experiment::SharedSessionHistory,
         Experiment::NonblockingInteractions,
@@ -66,6 +70,8 @@ impl Experiment {
     pub fn key(self) -> &'static str {
         match self {
             Experiment::CoordinatorMode => "coordinatorMode",
+            Experiment::Teamwork => "teamwork",
+            Experiment::Swarm => "swarm",
             Experiment::McpConfigServers => "mcpConfigServers",
             Experiment::SharedSessionHistory => "sharedSessionHistory",
             Experiment::NonblockingInteractions => "nonblockingInteractions",
@@ -77,6 +83,8 @@ impl Experiment {
     pub fn env_suffix(self) -> &'static str {
         match self {
             Experiment::CoordinatorMode => "COORDINATOR_MODE",
+            Experiment::Teamwork => "TEAMWORK",
+            Experiment::Swarm => "SWARM",
             Experiment::McpConfigServers => "MCP_CONFIG_SERVERS",
             Experiment::SharedSessionHistory => "SHARED_SESSION_HISTORY",
             Experiment::NonblockingInteractions => "NONBLOCKING_INTERACTIONS",
@@ -91,7 +99,10 @@ impl Experiment {
         match self {
             Experiment::CoordinatorMode => Some("SUDOCODE_COORDINATOR_MODE"),
             Experiment::McpConfigServers => Some("SUDOCODE_ENABLE_MCP"),
-            Experiment::SharedSessionHistory | Experiment::NonblockingInteractions => None,
+            Experiment::Teamwork
+            | Experiment::Swarm
+            | Experiment::SharedSessionHistory
+            | Experiment::NonblockingInteractions => None,
         }
     }
 }

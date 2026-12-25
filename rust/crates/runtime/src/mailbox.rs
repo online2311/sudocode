@@ -467,6 +467,13 @@ pub struct Mailbox {
     handovers: Handovers,
 }
 
+/// The session a teamwork run belongs to. Its transcript locates the saved run.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AssignmentOwner {
+    pub(crate) sid: String,
+    pub(crate) transcript: String,
+}
+
 impl Mailbox {
     pub fn new(backend: Arc<dyn FsBackend>, self_id: String, convention: InboxConvention) -> Self {
         Self::with_backend(MailboxBackend::Fixed(backend), self_id, convention)
@@ -976,6 +983,86 @@ impl Mailbox {
             .map_err(|e| format!("announce {} at {dir}: {e}", self.self_id))
     }
 
+    fn assignment_path(&self, sender: &str, run: uuid::Uuid) -> String {
+        format!(
+            "{}/{}/teamwork/{}-{run}.json",
+            self.convention.agents_dir(),
+            self.self_id(),
+            a2a::conversation_id(self.self_id(), sender)
+        )
+    }
+
+    pub(crate) fn assignment_owner(
+        &self,
+        sender: &str,
+        run: uuid::Uuid,
+    ) -> Result<Option<AssignmentOwner>, String> {
+        let fs = self.backend.resolve()?;
+        let path = self.assignment_path(sender, run);
+        if !fs.exists(&path).map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let data = fs.read(&path).map_err(|e| e.to_string())?;
+        let (peer, id, owner): (String, uuid::Uuid, AssignmentOwner) =
+            serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        if peer != sender || id != run {
+            return Err("Invalid teamwork binding".into());
+        }
+        Ok(Some(owner))
+    }
+
+    /// Publish completion only after the receiving session snapshot is durable.
+    pub(crate) fn assignment_receipt(
+        &self,
+        sender: &str,
+        run: uuid::Uuid,
+        commit: bool,
+    ) -> Result<bool, String> {
+        let fs = self.backend.resolve()?;
+        let path = format!("{}.received", self.assignment_path(sender, run));
+        if commit {
+            fs.write_atomic(&path, b"received")
+                .map_err(|e| e.to_string())?;
+        }
+        fs.exists(&path).map_err(|e| e.to_string())
+    }
+
+    /// Bind a logical peer offer to the first receiving SID. Reader leases
+    /// alone cannot prevent redelivery to a fresh session after restart.
+    pub(crate) fn claim_assignment(
+        &self,
+        sender: &str,
+        run: uuid::Uuid,
+        owner: &AssignmentOwner,
+    ) -> Result<bool, String> {
+        use crate::fs_backend::WriteOutcome;
+        let fs = self.backend.resolve()?;
+        let dir = format!("/{}/teamwork", self.self_id());
+        let dir = format!("{}{dir}", self.convention.agents_dir());
+        fs.create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = self.assignment_path(sender, run);
+        let bytes = serde_json::to_vec(&(sender, run, owner)).map_err(|e| e.to_string())?;
+        if fs.fenced_locks() {
+            let _lock = fs
+                .try_lock(&format!("{path}.lock"), 30_000)
+                .map_err(|e| e.to_string())?
+                .ok_or("Teamwork claim busy")?;
+            if !fs.exists(&path).map_err(|e| e.to_string())? {
+                fs.write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
+            }
+        } else if matches!(
+            fs.write_if_version(&path, None, &bytes)
+                .map_err(|e| e.to_string())?,
+            WriteOutcome::Committed(_)
+        ) {
+            return Ok(true);
+        }
+        // A resumed session may spell its transcript path differently.
+        Ok(self
+            .assignment_owner(sender, run)?
+            .is_some_and(|actual| actual.sid == owner.sid))
+    }
+
     /// Index the conversation under BOTH agents, then create the transcript.
     ///
     /// Both directions, because whichever side sends first provisions, and the
@@ -1164,7 +1251,10 @@ impl Mailbox {
     /// link catching up, while a plain file's failure is the disk's answer and
     /// is reported as it is. A refusal is never queued.
     fn queue_unsent(&self, envelope: &MailboxEnvelope, unsent: Unsent) -> String {
-        let retried = !unsent.refused
+        // Teamwork persists its own pending event. A second queue could
+        // replay a superseded assignment after the owner stopped the run.
+        let retried = envelope.kind != crate::collaboration::PEER_KIND
+            && !unsent.refused
             && self
                 .backend
                 .resolve()
@@ -1216,6 +1306,9 @@ impl Mailbox {
                  not be read to check ({read_error})"
             ),
         };
+        if sent.kind == crate::collaboration::PEER_KIND {
+            return Err(uncertain);
+        }
         let send_id = sent.send_id.as_deref().unwrap_or_default();
         Err(match self.outbox.queue(sent) {
             Ok(()) => format!(

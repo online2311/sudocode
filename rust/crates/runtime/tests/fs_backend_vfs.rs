@@ -458,6 +458,9 @@ fn local_workspace_paths_and_virtual_paths_share_one_authorized_object() {
     let kernel = kernel_with_root_backend();
     let mount = canonical_workspace_mount();
     let fs = vfs_backend(&kernel).with_local_workspace(&mount).unwrap();
+    // A host-looking mount does not authorize querying the host Git repository.
+    assert_eq!(vfs_backend(&kernel).host_workspace_root(), None);
+    assert_eq!(fs.host_workspace_root(), None);
     let path = mount.join("project.txt").to_string_lossy().into_owned();
     assert_eq!(fs.working_root().unwrap(), mount.to_string_lossy());
     assert_eq!(fs.normalize("project.txt").unwrap(), path);
