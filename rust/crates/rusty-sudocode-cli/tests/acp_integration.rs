@@ -6996,6 +6996,112 @@ async fn acp_completion_rebind_ignores_late_receipts_and_quarantines_bad_ack() {
     workspace.cleanup();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn collaboration_reconnect_checks_permissions_and_deletion() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("collaboration-reconnect");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let spawn = || {
+        spawn_stdio_client_with_args_and_env(
+            &workspace,
+            &[],
+            &[("SUDOCODE_EXPERIMENT_TEAMWORK", "1")],
+        )
+    };
+    let mut creator = spawn();
+    let (_, init) = creator
+        .send_request(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sudocode":{
+                "teamwork":{"version":1},"swarm":{"version":1}
+            }}}}),
+        )
+        .await;
+    let capabilities = &init["result"]["_meta"]["sudocode"];
+    assert_eq!(capabilities["teamwork"]["version"], 1, "{init}");
+    assert!(capabilities.get("swarm").is_none(), "{init}");
+    let sid = scenario_session_new(&mut creator, &workspace.root).await;
+    set_permission_mode(&mut creator, &sid, "workspace-write").await;
+    run_slash_command(&mut creator, &sid, "/teamwork durable assignment").await;
+    let (before, _) = run_slash_command(&mut creator, &sid, "/teamwork status").await;
+    assert!(!before.contains("Session is read-only"), "{before}");
+    creator.shutdown().await;
+
+    let load = json!({"sessionId":sid,"cwd":workspace.root,"mcpServers":[]});
+    let mut client = spawn();
+    scenario_initialize(&mut client).await;
+    let (_, loaded) = client.send_request("session/load", load.clone()).await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let (after, _) = run_slash_command(&mut client, &sid, "/teamwork status").await;
+    assert!(after.contains("durable assignment"), "{after}");
+    assert!(after.contains("Session is read-only"), "{after}");
+
+    let transcript = find_session_transcript(&workspace.root, &sid);
+    let tasks = transcript.with_extension("tasks.json");
+    assert!(tasks.is_file());
+    runtime::SessionStore::from_cwd(&workspace.root)
+        .unwrap()
+        .delete_session(&transcript)
+        .unwrap();
+    let (_, live) = client.send_request("session/load", load.clone()).await;
+    assert_eq!(live["error"]["code"], -32002, "{live}");
+    client.shutdown().await;
+    let mut cold = spawn();
+    scenario_initialize(&mut cold).await;
+    let (_, deleted) = cold.send_request("session/load", load).await;
+    assert!(deleted.get("error").is_some(), "{deleted}");
+    cold.shutdown().await;
+    // Reclamation retries asynchronously after the live writer exits.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while tasks.exists() {
+        assert!(std::time::Instant::now() < deadline, "retained {tasks:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(server.captured_requests().await.len(), 0);
+    workspace.cleanup();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn collaboration_admission_is_bound_to_one_session() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("collaboration-admission");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let mut client = spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &[],
+        &[
+            ("SUDOCODE_EXPERIMENT_TEAMWORK", "1"),
+            ("SUDOCODE_EXPERIMENT_SWARM", "1"),
+        ],
+    );
+    scenario_initialize(&mut client).await;
+    let first = scenario_session_new(&mut client, &workspace.root).await;
+    let second = scenario_session_new(&mut client, &workspace.root).await;
+    let (offer, _) = run_slash_command(&mut client, &first, "/teamwork first assignment").await;
+    assert!(offer.contains("Review this assignment"), "{offer}");
+    let (running, _) = run_slash_command(
+        &mut client,
+        &second,
+        &format!("/swarm second assignment {SCENARIO_PREFIX}single_turn_text"),
+    )
+    .await;
+    assert!(running.contains("/swarm Running"), "{running}");
+    let (status, _) = run_slash_command(&mut client, &first, "/teamwork status").await;
+    assert!(
+        status.contains("first assignment") && !status.contains("second assignment"),
+        "{status}"
+    );
+    let (stop, _) = run_slash_command(&mut client, &second, "/swarm stop").await;
+    assert!(stop.contains("Stopped"), "{stop}");
+    assert_eq!(server.captured_requests().await.len(), 1);
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 /// Management uses the same optimistic admission and durable commit as model work.
 #[cfg(unix)]
 #[tokio::test]
