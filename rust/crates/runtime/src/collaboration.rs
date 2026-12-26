@@ -202,7 +202,10 @@ impl Member {
     fn overlaps(&self, other: &Self) -> bool {
         self.files.is_empty()
             || other.files.is_empty()
-            || self.files.iter().any(|file| other.files.contains(file))
+            || self
+                .files
+                .iter()
+                .any(|file| other.files.iter().any(|other| paths_overlap(file, other)))
     }
 }
 
@@ -210,14 +213,34 @@ impl Member {
 /// peers can compare it. `None` when it is empty or leaves the workspace.
 #[must_use]
 pub fn artifact_path(path: &std::path::Path) -> Option<String> {
-    let parts = path
-        .components()
-        .map(|part| match part {
-            std::path::Component::Normal(name) => name.to_str(),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let mut parts = Vec::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => parts.push(name.to_str()?),
+            _ => return None,
+        }
+    }
     (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+pub(super) fn path_key(path: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(any(windows, target_os = "macos")) {
+        std::borrow::Cow::Owned(path.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+pub(super) fn paths_overlap(a: &str, b: &str) -> bool {
+    let a = path_key(a);
+    let b = path_key(b);
+    let is_parent = |dir: &str, child: &str| {
+        child
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    a == b || is_parent(&a, &b) || is_parent(&b, &a)
 }
 
 /// In the order that ready members start: a check must see the finished work.
@@ -233,7 +256,10 @@ fn admits<'a>(
         if role != "worker" || member.role != "worker" {
             return Err("Wait for current work before reviewing or verifying".into());
         }
-        if paths.clone().any(|path| member.paths().any(|p| p == path)) {
+        if paths
+            .clone()
+            .any(|path| member.paths().any(|p| paths_overlap(p, path)))
+        {
             return Err("Another active member owns this file. Wait for its result.".into());
         }
     }
@@ -550,26 +576,8 @@ impl Run {
             start = remote.command(args, &mut self.phase, start)?;
         }
         let mut message = self.status();
-        if self.phase == Phase::Stopped
-            && self
-                .remote
-                .as_ref()
-                .is_some_and(|r| r.pending() || r.awaiting_reply())
-        {
-            message.push_str("\nWaiting for the peer. Use /teamwork abandon to release this session without its reply.");
-        } else if self.phase == Phase::Verified {
-            if self.remote.as_ref().is_some_and(peer::Remote::executing) {
-                message.push_str(
-                    "\nUse /teamwork deliver <summary> to send the verified result, or /teamwork stop.",
-                );
-            } else if self
-                .remote
-                .as_ref()
-                .is_some_and(|r| !r.executing() && r.awaiting_reply())
-            {
-                message
-                    .push_str("\nPeer requested cancellation. Use /teamwork stop to acknowledge.");
-            }
+        if let Some(hint) = self.peer_hint() {
+            message.push_str(hint);
         }
         if self.phase == Phase::Interview {
             let _ = write!(message, "\nReview this assignment: {}", self.request);
@@ -595,6 +603,22 @@ impl Run {
             }),
             cancel,
         })
+    }
+
+    fn peer_hint(&self) -> Option<&'static str> {
+        let remote = self.remote.as_ref()?;
+        match self.phase {
+            Phase::Stopped if remote.pending() || remote.awaiting_reply() => Some(
+                "\nWaiting for the peer. Use /teamwork abandon to release this session without its reply.",
+            ),
+            Phase::Verified if remote.executing() => Some(
+                "\nUse /teamwork deliver <summary> to send the verified result, or /teamwork stop.",
+            ),
+            Phase::Verified if remote.awaiting_reply() => {
+                Some("\nPeer requested cancellation. Use /teamwork stop to acknowledge.")
+            }
+            _ => None,
+        }
     }
 
     fn board_page(&self, args: &str) -> Result<String, String> {
@@ -685,7 +709,7 @@ impl Run {
             if member.role == "worker" {
                 continue;
             }
-            if member.files.is_empty() || member.files.iter().any(|f| f == path) {
+            if member.files.is_empty() || member.files.iter().any(|f| paths_overlap(f, path)) {
                 member.evidence = None;
             }
         }
@@ -701,7 +725,7 @@ impl Run {
                 || member
                     .files
                     .iter()
-                    .any(|file| scope.iter().any(|allowed| allowed == file));
+                    .any(|file| scope.iter().any(|allowed| paths_overlap(allowed, file)));
             if overlaps || downstream.contains(name) {
                 member.evidence = None;
             }
@@ -822,19 +846,22 @@ impl Run {
     }
 
     /// Why an accepted verdict stopped counting, for a run that has no other.
-    /// A review of named files compares only those, so it has no such reason.
     fn outdated_verdict(&self, role: &str, observed: &Observed) -> Option<String> {
         let (name, reason) = self
             .members
             .iter()
-            .filter(|(_, m)| {
-                m.role == role
-                    && m.status != "killed"
-                    && m.revision == self.revision
-                    && m.evidence.is_some()
-                    && (role != "reviewer" || m.files.is_empty())
-            })
-            .find_map(|(name, m)| Some((name, observed.outdates(m.artifacts.as_ref()?)?)))?;
+            .filter(|(_, m)| m.role == role && m.status != "killed" && m.evidence.is_some())
+            .find_map(|(name, m)| {
+                let checked = m.artifacts.as_ref()?;
+                let reason = if role == "reviewer" && !m.files.is_empty() {
+                    observed.head_move(checked)?
+                } else if m.revision == self.revision {
+                    observed.outdates(checked)?
+                } else {
+                    return None;
+                };
+                Some((name, reason))
+            })?;
         Some(format!(
             "The result of {role} {name} no longer holds: {reason}. Check the workspace, then add a {role} with a new name."
         ))
@@ -885,19 +912,30 @@ impl Run {
                 .iter()
                 .any(|m| delivered(m) && m.files.is_empty() && m.evidence.is_some() && holds(m));
             let reviewed = |path: &str, digest: &Option<String>| {
+                let key = path_key(path);
                 reviewers.iter().any(|m| {
                     delivered(m)
                         && m.evidence.is_some()
-                        && m.files.iter().any(|file| file == path)
-                        && m.artifacts.as_ref().and_then(|a| a.digests().get(path)) == Some(digest)
+                        && m.files.iter().any(|file| path_key(file) == key)
+                        && m.artifacts.as_ref().is_some_and(|a| {
+                            !observed.head_moved(a)
+                                && a.digests()
+                                    .iter()
+                                    .any(|(p, d)| path_key(p) == key && d == digest)
+                        })
                 })
             };
             // An absent path that no file tool touched and no check saw was only
             // planned. Otherwise its absence is a deletion to review.
             let only_planned = |path: &str| {
+                let key = path_key(path);
                 !self.members.values().any(|m| {
-                    let seen = m.artifacts.as_ref().and_then(|a| a.digests().get(path));
-                    seen.is_some_and(Option::is_some) || m.written.iter().any(|w| w == path)
+                    let seen = m.artifacts.as_ref().is_some_and(|a| {
+                        a.digests()
+                            .iter()
+                            .any(|(p, d)| path_key(p) == key && d.is_some())
+                    });
+                    seen || m.written.iter().any(|w| path_key(w) == key)
                 })
             };
             let files = observed.artifacts.digests();
@@ -1362,8 +1400,13 @@ impl Binding {
                 }
             } else {
                 // The environment may be repaired without a change to the check.
-                let same_check =
-                    previous.status == "environment_blocked" || previous.files == files;
+                let same_check = previous.status == "environment_blocked"
+                    || (previous.files.len() == files.len()
+                        && previous
+                            .files
+                            .iter()
+                            .zip(files)
+                            .all(|(a, b)| path_key(a) == path_key(b)));
                 if !run.retry_check(previous, role, brief) || !same_check {
                     return Err("Member name reserved; retry only the same failed check and files on this revision".into());
                 }

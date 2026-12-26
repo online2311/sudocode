@@ -204,3 +204,45 @@ fn a_switch_during_a_check_fails_it() {
         .any(|body| body.contains("changed during verification: HEAD moved")));
     exit(team.cli);
 }
+
+#[test]
+fn scoped_reviewer_verdict_invalidates_when_head_moves() {
+    let mut team = committed_team("teamwork");
+    let root = team.env.workspace_root().to_path_buf();
+    team.call(
+        &json!({
+            "action": "add",
+            "name": "review-scoped",
+            "role": "reviewer",
+            "files": ["work.txt"],
+            "brief": team::APPROVE
+        }),
+        "Sub-agent reviewer review-scoped: completed",
+    );
+
+    // Move HEAD to a commit changing base.txt outside work.txt, then run a fresh verifier.
+    sh(
+        &root,
+        &format!("echo other > base.txt; git add base.txt; {COMMIT}"),
+    );
+    let verify = team.runs("grep -q work work.txt");
+    team.add("verify-fresh", "verifier", &verify, "completed");
+
+    // Finish must reject the outdated scoped review and explain that HEAD moved.
+    team.finish("The result of reviewer review-scoped no longer holds: HEAD moved from");
+
+    // A fresh scoped review at the new HEAD holds even after committing the checked file itself.
+    team.call(
+        &json!({
+            "action": "add",
+            "name": "review-scoped-2",
+            "role": "reviewer",
+            "files": ["work.txt"],
+            "brief": team::APPROVE
+        }),
+        "Sub-agent reviewer review-scoped-2: completed",
+    );
+    sh(&root, &format!("git add work.txt; {COMMIT}"));
+    team.finish("/teamwork Verified");
+    exit(team.cli);
+}

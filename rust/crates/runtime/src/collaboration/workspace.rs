@@ -40,25 +40,64 @@ fn git_identity(root: &Path) -> Result<String, String> {
     let head = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
     let prefix = git(&["rev-parse", "--show-prefix"])?;
     let origin = git(&["config", "--local", "--get", "remote.origin.url"])?;
-    if let Some((scheme, location)) = origin.split_once("://") {
-        // Credentials and signed URL parameters are not repository identity.
-        let location = location.split(['?', '#']).next().unwrap_or_default();
-        if let Some((authority, path)) = location.split_once('/') {
-            let host = authority.rsplit('@').next().unwrap_or_default();
-            if !host.is_empty() && !path.is_empty() {
-                return Ok(digest(&["origin", scheme, host, path, &head, &prefix]));
-            }
-        }
-    } else if let Some((host, path)) = origin.split_once(':') {
-        // SCP-style SSH origin. A drive letter denotes a local path.
-        if host.len() > 1 && !host.contains(['/', '\\']) && !path.is_empty() {
-            return Ok(digest(&["ssh-origin", host, path, &head, &prefix]));
-        }
+    if let Some((host, path)) = normalize_git_origin(&origin) {
+        return Ok(digest(&["git-origin", &host, path, &head, &prefix]));
     }
     // Relative remotes can name unrelated repositories in different clones.
     let common = git(&["rev-parse", "--git-common-dir"])?;
     let common = root.join(common).canonicalize().map_err(|_| GIT_ERROR)?;
     directory_identity(&common, "git-common", &head, &prefix)
+}
+
+fn normalize_repo_path(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_matches('/');
+    let stripped = trimmed
+        .strip_suffix(".git")
+        .unwrap_or(trimmed)
+        .trim_matches('/');
+    (!stripped.is_empty()).then_some(stripped)
+}
+
+fn normalize_git_origin(origin: &str) -> Option<(String, &str)> {
+    if let Some((scheme, location)) = origin.split_once("://") {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "http" | "ssh" | "git"
+        ) {
+            return None;
+        }
+        // Credentials and signed URL parameters are not repository identity.
+        let location = location.split(['?', '#']).next().unwrap_or_default();
+        let (authority, path) = location.split_once('/')?;
+        let host_port = authority.rsplit('@').next().unwrap_or_default();
+        let host = if let Some(rest) = host_port.strip_prefix('[') {
+            let (ipv6, tail) = rest.split_once(']')?;
+            if !tail.is_empty() && !tail.starts_with(':') {
+                return None;
+            }
+            format!("[{}]", ipv6.to_ascii_lowercase())
+        } else {
+            host_port
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let norm_path = normalize_repo_path(path)?;
+        return (!host.is_empty()).then_some((host, norm_path));
+    }
+    let (host_part, path_part) = origin.split_once(':')?;
+    // SCP-style SSH origin. A drive letter denotes a local path.
+    if host_part.len() <= 1 || host_part.contains(['/', '\\']) || path_part.contains('\\') {
+        return None;
+    }
+    let host = host_part
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let norm_path = normalize_repo_path(path_part)?;
+    (!host.is_empty()).then_some((host, norm_path))
 }
 
 fn directory_identity(dir: &Path, kind: &str, head: &str, prefix: &str) -> Result<String, String> {

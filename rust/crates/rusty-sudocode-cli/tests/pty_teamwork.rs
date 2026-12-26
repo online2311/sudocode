@@ -254,7 +254,7 @@ fn git(env: &TestEnv, args: &[&str]) {
     assert!(result.status.success(), "{result:?}");
 }
 
-fn reject_other_base(env: &TestEnv, lead: &mut pty_expect::PtySession) {
+fn reject_other_base(env: &TestEnv, lead: &mut pty_expect::PtySession, artifact: &std::path::Path) {
     git(
         env,
         &["commit", "--allow-empty", "-m", "unrelated revision"],
@@ -263,19 +263,27 @@ fn reject_other_base(env: &TestEnv, lead: &mut pty_expect::PtySession) {
     lead.expect("Peer workspace or base revision mismatch")
         .unwrap();
     git(env, &["checkout", "--detach", "HEAD^"]);
-    git(
-        env,
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://example.invalid/other.git",
-        ],
-    );
-    lead.send("/teamwork confirm\r").unwrap();
-    lead.expect("Peer workspace or base revision mismatch")
-        .unwrap();
-    git(env, &["remote", "remove", "origin"]);
+    for mismatch in [
+        "https://example.invalid/other.git",
+        "file://localhost/Org/Repo.git",
+    ] {
+        git(env, &["remote", "set-url", "origin", mismatch]);
+        lead.send("/teamwork confirm\r").unwrap();
+        lead.expect("Peer workspace or base revision mismatch")
+            .unwrap();
+    }
+    std::fs::write(artifact, "modified").unwrap();
+    for equivalent in [
+        "https://github.com/Org/Repo/",
+        "ssh://git@github.com:22/Org/Repo.git",
+        "git@github.com:Org/Repo",
+    ] {
+        git(env, &["remote", "set-url", "origin", equivalent]);
+        lead.send("/teamwork confirm\r").unwrap();
+        lead.expect("Peer artifact mismatch: \"draft.txt\"")
+            .unwrap();
+    }
+    std::fs::write(artifact, "original").unwrap();
 }
 
 #[test]
@@ -283,6 +291,15 @@ fn two_peers_require_acceptance_and_local_verification() {
     let env = TestEnv::new_mock("teamwork-duet");
     git(&env, &["init"]);
     git(&env, &["commit", "--allow-empty", "-m", "base"]);
+    git(
+        &env,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://token@GitHub.com/Org/Repo.git/",
+        ],
+    );
     let flags = [("SUDOCODE_EXPERIMENT_TEAMWORK", "1")];
     node_home::pin_agent_name(env.workspace_root(), "author");
     let mut worker = env.spawn_with_env(&[], &flags);
@@ -344,12 +361,7 @@ fn two_peers_require_acceptance_and_local_verification() {
         .unwrap();
     lead.expect("review draft ready").unwrap();
     lead.expect("/teamwork confirm").unwrap();
-    reject_other_base(&env, &mut lead);
-    std::fs::write(&artifact, "modified").unwrap();
-    lead.send("/teamwork confirm\r").unwrap();
-    lead.expect("Peer artifact mismatch: \"draft.txt\"")
-        .unwrap();
-    std::fs::write(&artifact, "original").unwrap();
+    reject_other_base(&env, &mut lead, &artifact);
     let before = common::turn_status_marker(&lead);
     lead.send("/teamwork confirm\r").unwrap();
     common::expect_turn_complete_after(

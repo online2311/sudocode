@@ -233,9 +233,11 @@ impl SessionEngine {
             session_id: Some(session.handle.id.clone()),
             os_pid: Some(std::process::id()),
         };
+        let collaboration_store =
+            std::sync::Mutex::new(session.runtime.session().task_store().ok());
         Ok(Self {
             interaction_journal: std::sync::Mutex::default(),
-            collaboration_store: std::sync::Mutex::default(),
+            collaboration_store,
             agent_directory: std::sync::RwLock::new(session.runtime.agent_directory.clone()),
             runtime_observation: session.host.runtime_observation.clone(),
             runtime_identity: std::sync::Arc::new(std::sync::RwLock::new(runtime_identity)),
@@ -603,7 +605,8 @@ impl SessionEngine {
         *self
             .collaboration_store
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            session.runtime.session().task_store().ok();
         self.runtime_identity
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

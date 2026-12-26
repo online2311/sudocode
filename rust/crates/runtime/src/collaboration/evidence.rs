@@ -65,15 +65,21 @@ impl Observed {
         Ok(Self { artifacts, moves })
     }
 
+    pub(super) fn head_move(&self, earlier: &Artifacts) -> Option<String> {
+        // A check that ended since then has not been compared.
+        let unknown = || Some("the Git HEAD of the check was not compared".into());
+        self.moves
+            .get(&earlier.head)
+            .cloned()
+            .unwrap_or_else(unknown)
+    }
+
+    pub(super) fn head_moved(&self, earlier: &Artifacts) -> bool {
+        self.head_move(earlier).is_some()
+    }
+
     pub(super) fn outdates(&self, checked: &Artifacts) -> Option<String> {
-        checked.outdated_with(&self.artifacts, |head| {
-            // A check that ended since then has not been compared.
-            let unknown = || Some("the Git HEAD of the check was not compared".into());
-            self.moves
-                .get(&head.cloned())
-                .cloned()
-                .unwrap_or_else(unknown)
-        })
+        checked.outdated_with(&self.artifacts, |_| self.head_move(checked))
     }
 }
 
@@ -228,10 +234,11 @@ impl Artifacts {
             .and_then(|root| changes(&root, old, new))
             .is_some_and(|changes| {
                 changes.outside == 0
-                    && changes
-                        .files
-                        .iter()
-                        .all(|file| self.files.contains_key(file))
+                    && changes.files.iter().all(|file| {
+                        self.files
+                            .keys()
+                            .any(|checked| super::path_key(checked) == super::path_key(file))
+                    })
             });
         (!only_checked_files).then(|| {
             format!(
@@ -296,15 +303,19 @@ impl Binding {
                 .values_mut()
                 .find(|m| m.agent_id == pid)
                 .ok_or("Unknown worker")?;
-            member
-                .written
-                .retain(|path| Some(path.as_str()) != untouched);
+            member.written.retain(|path| {
+                untouched.is_none_or(|u| super::path_key(path) != super::path_key(u))
+            });
             if let Some(path) = actual {
-                if !member.written.iter().any(|written| written == path) {
+                let key = super::path_key(path);
+                if !member
+                    .written
+                    .iter()
+                    .any(|written| super::path_key(written) == key)
+                {
                     member.written.push(path.to_owned());
                 }
-                let path = path.to_owned();
-                run.invalidate_checks_for_file(&path);
+                run.invalidate_checks_for_file(path);
             }
             Ok(())
         })
@@ -314,11 +325,11 @@ impl Binding {
     /// Returns whether this call added the claim.
     pub fn record_write(&self, pid: &str, path: &str) -> Result<bool, String> {
         self.update(|run| {
-            if run
-                .members
-                .values()
-                .any(|m| m.agent_id != pid && m.status == "working" && m.paths().any(|p| p == path))
-            {
+            if run.members.values().any(|m| {
+                m.agent_id != pid
+                    && m.status == "working"
+                    && m.paths().any(|p| super::paths_overlap(p, path))
+            }) {
                 return Err("Another active worker owns this artifact".into());
             }
             let member = run
@@ -326,12 +337,13 @@ impl Binding {
                 .values_mut()
                 .find(|m| m.agent_id == pid && m.status == "working" && m.role == "worker")
                 .ok_or("Only an active worker may claim a write")?;
+            let key = super::path_key(path);
             if let Some(scope) = &member.return_scope {
-                if !scope.iter().any(|allowed| allowed == path) {
+                if !scope.iter().any(|allowed| super::path_key(allowed) == key) {
                     return Err(format!("Write outside targeted return scope: {path}"));
                 }
             }
-            if member.written.iter().any(|p| p == path) {
+            if member.written.iter().any(|p| super::path_key(p) == key) {
                 return Ok(false);
             }
             if member.written.len() >= 64 {

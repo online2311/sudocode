@@ -813,3 +813,84 @@ fn a_revised_spec_voids_scoped_reviews_and_drops_members_that_never_started() {
     );
     exit(cli);
 }
+
+#[test]
+fn curdir_paths_normalize_and_parent_child_directories_conflict() {
+    let env = TestEnv::new_mock("teamwork-curdir-overlap");
+    std::fs::create_dir_all(env.workspace_root().join("dir")).unwrap();
+    let mut cli = start(&env);
+
+    // Bare "." is still rejected as empty workspace root.
+    call(
+        &env,
+        &mut cli,
+        "dot-root",
+        &json!({"action": "add", "name": "invalid", "files": ["."], "brief": "x"}),
+        "Expected up to 64 relative files paths",
+    );
+
+    // "./dir" normalizes to "dir" and blocks "./dir/file.txt" while active.
+    let hold = shell(&env, "while [ ! -f go ]; do sleep 0.05; done");
+    request(
+        &env,
+        &mut cli,
+        "parent",
+        &json!({
+            "action": "add",
+            "name": "parent",
+            "files": ["./dir"],
+            "required": false,
+            "brief": hold
+        }),
+    );
+    wait_status(&env, &cli, "parent", "working");
+    assert_eq!(members(&env)["parent"]["files"], json!(["dir"]));
+
+    request(
+        &env,
+        &mut cli,
+        "child",
+        &json!({
+            "action": "add",
+            "name": "child",
+            "files": ["./dir/file.txt"],
+            "brief": write(&env, "./dir/file.txt")
+        }),
+    );
+    assert_eq!(
+        members(&env)["child"]["status"],
+        "queued",
+        "child path under claimed directory must queue behind parent: {:#}",
+        members(&env)
+    );
+    assert_eq!(members(&env)["child"]["files"], json!(["dir/file.txt"]));
+
+    // Unscoped active worker trying to write inside "./dir/other.txt" is also denied while parent works.
+    request(
+        &env,
+        &mut cli,
+        "intruder",
+        &json!({
+            "action": "add",
+            "name": "intruder",
+            "required": false,
+            "brief": write(&env, "dir/other.txt")
+        }),
+    );
+    wait_status(&env, &cli, "intruder", "delivered");
+    assert!(
+        !env.workspace_root().join("dir/other.txt").exists(),
+        "write inside active parent directory claim must be denied"
+    );
+
+    request(
+        &env,
+        &mut cli,
+        "retire-parent",
+        &json!({"action": "kill", "name": "parent"}),
+    );
+    std::fs::write(env.workspace_root().join("go"), "").unwrap();
+    wait_status(&env, &cli, "child", "delivered");
+    assert!(env.workspace_root().join("dir/file.txt").exists());
+    exit(cli);
+}

@@ -355,6 +355,49 @@ fn failed_checkpoint_preserves_the_pending_call() {
 }
 
 #[cfg(unix)]
+fn retire_swarm_checks(env: &TestEnv, cli: &mut pty_expect::PtySession) {
+    use serde_json::{json, Value};
+    let send = |cli: &mut pty_expect::PtySession, prefix: &str, calls: Value, label: &str| {
+        let before = common::turn_status_marker(cli);
+        let prompt = env.tool_batch_prompt(&calls);
+        cli.send(&format!("{prefix}{prompt}\r")).unwrap();
+        common::expect_turn_complete_after(cli, &before, Duration::from_secs(20), label);
+    };
+    let hold = env.tool_batch_prompt(&json!([
+        {"id": "hold", "name": "bash", "input": {"command": "sleep 60"}}
+    ]));
+    for round in 0..2 {
+        let range = (round * 17)..((round + 1) * 17);
+        let adds: Vec<Value> = range
+            .clone()
+            .map(|i| {
+                json!({
+                    "id": format!("add-r{i}"),
+                    "name": "swarm",
+                    "input": {"action": "add", "name": format!("retired-{i}"), "role": "verifier", "brief": hold}
+                })
+            })
+            .collect();
+        send(
+            cli,
+            if round == 0 { "/swarm " } else { "" },
+            Value::Array(adds),
+            "batch add retired",
+        );
+        let kills: Vec<Value> = range
+            .map(|i| {
+                json!({
+                    "id": format!("kill-r{i}"),
+                    "name": "swarm",
+                    "input": {"action": "kill", "name": format!("retired-{i}")}
+                })
+            })
+            .collect();
+        send(cli, "", Value::Array(kills), "batch kill retired");
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn board_broadcast_keeps_completed_verifier_evidence_and_killed_members_free_capacity() {
     use serde_json::{json, Value};
@@ -365,163 +408,89 @@ fn board_broadcast_keeps_completed_verifier_evidence_and_killed_members_free_cap
     );
     cli.set_default_timeout(Duration::from_secs(20));
     common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
+    std::fs::write(env.workspace_root().join("result.txt"), "ok\n").unwrap();
+    retire_swarm_checks(&env, &mut cli);
 
-    let artifact = env.workspace_root().join("result.txt");
-    std::fs::write(&artifact, "ok\n").unwrap();
-
-    let send_turn = |cli: &mut pty_expect::PtySession, prefix: &str, calls: Value, label: &str| {
+    let send_turn = |cli: &mut pty_expect::PtySession, calls: Value, label: &str| {
         let before = common::turn_status_marker(cli);
         let prompt = env.tool_batch_prompt(&calls);
-        cli.send(&format!("{prefix}{prompt}\r")).unwrap();
+        cli.send(&format!("{prompt}\r")).unwrap();
         common::expect_turn_complete_after(cli, &before, Duration::from_secs(20), label);
     };
-
-    // Add and retire 34 members (> 32 active limit) across two batches.
-    let hold = env.tool_batch_prompt(&json!([
-        {"id": "hold", "name": "bash", "input": {"command": "sleep 60"}}
-    ]));
-    for round in 0..2 {
-        let start_idx = round * 17;
-        let end_idx = start_idx + 17;
-        let adds: Vec<Value> = (start_idx..end_idx)
-            .map(|i| {
-                json!({
-                    "id": format!("add-r{i}"),
-                    "name": "swarm",
-                    "input": {
-                        "action": "add",
-                        "name": format!("retired-{i}"),
-                        "role": "verifier",
-                        "brief": hold,
-                    }
-                })
-            })
-            .collect();
-        send_turn(
-            &mut cli,
-            if round == 0 { "/swarm " } else { "" },
-            Value::Array(adds),
-            "batch add retired",
-        );
-        let kills: Vec<Value> = (start_idx..end_idx)
-            .map(|i| {
-                json!({
-                    "id": format!("kill-r{i}"),
-                    "name": "swarm",
-                    "input": {"action": "kill", "name": format!("retired-{i}")}
-                })
-            })
-            .collect();
-        send_turn(&mut cli, "", Value::Array(kills), "batch kill retired");
-    }
+    let add_member = |cli: &mut pty_expect::PtySession, id: &str, input: Value, expected: &str| {
+        let prompt = env.tool_batch_prompt(&json!([{"id": id, "name": "swarm", "input": input}]));
+        cli.send(&format!("{prompt}\r")).unwrap();
+        cli.expect(expected).unwrap();
+    };
 
     // Active capacity must still admit workers and verifiers after 34 retired checks.
-    let add_alice = env.tool_batch_prompt(&json!([{
-        "id": "add-alice",
-        "name": "swarm",
-        "input": {
-            "action": "add",
-            "name": "alice",
-            "files": ["result.txt"],
-            "brief": "PARITY_SCENARIO:single_turn_text Report result.txt"
-        }
-    }]));
-    cli.send(&format!("{add_alice}\r")).unwrap();
-    cli.expect("Sub-agent worker alice: completed").unwrap();
+    add_member(
+        &mut cli,
+        "add-alice",
+        json!({"action": "add", "name": "alice", "files": ["result.txt"], "brief": "PARITY_SCENARIO:single_turn_text Report result.txt"}),
+        "Sub-agent worker alice: completed",
+    );
+    let check = env.tool_batch_prompt(
+        &json!([{"id": "chk", "name": "bash", "input": {"command": "grep -q ok result.txt"}}]),
+    );
+    add_member(
+        &mut cli,
+        "add-v1",
+        json!({"action": "add", "name": "inspector-1", "role": "verifier", "brief": check}),
+        "Sub-agent verifier inspector-1: completed",
+    );
 
-    let check = env.tool_batch_prompt(&json!([{
-        "id": "chk",
-        "name": "bash",
-        "input": {"command": "grep -q ok result.txt"}
-    }]));
-    let add_v1 = env.tool_batch_prompt(&json!([{
-        "id": "add-v1",
-        "name": "swarm",
-        "input": {"action": "add", "name": "inspector-1", "role": "verifier", "brief": check}
-    }]));
-    cli.send(&format!("{add_v1}\r")).unwrap();
-    cli.expect("Sub-agent verifier inspector-1: completed")
-        .unwrap();
-
-    // Coordinator @all wakes waiting worker alice, but must NOT wake completed verifier inspector-1 or wipe its evidence.
+    // Both coordinator @all and worker @all wake alice without waking inspector-1 or wiping its evidence.
     send_turn(
         &mut cli,
-        "",
         json!([{"id": "bcast-1", "name": "swarm_post_message", "input": {"text": "@all check update"}}]),
         "coordinator @all broadcast",
     );
     cli.expect("Sub-agent worker alice: completed").unwrap();
-
-    // Worker @all also wakes alice, while inspector-1 stays delivered at generation 1 with evidence intact.
-    let worker_bcast = env.tool_batch_prompt(&json!([{
-        "id": "wb",
-        "name": "swarm_post_message",
-        "input": {"text": "@all worker broadcast"}
-    }]));
-    let add_announcer = env.tool_batch_prompt(&json!([{
-        "id": "add-announcer",
-        "name": "swarm",
-        "input": {"action": "add", "name": "announcer", "brief": worker_bcast}
-    }]));
-    cli.send(&format!("{add_announcer}\r")).unwrap();
-    cli.expect("Sub-agent worker announcer: completed").unwrap();
+    let worker_bcast = env.tool_batch_prompt(
+        &json!([{"id": "wb", "name": "swarm_post_message", "input": {"text": "@all worker broadcast"}}]),
+    );
+    add_member(
+        &mut cli,
+        "add-announcer",
+        json!({"action": "add", "name": "announcer", "brief": worker_bcast}),
+        "Sub-agent worker announcer: completed",
+    );
     cli.expect("Sub-agent worker alice: completed").unwrap();
 
     let tasks_path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
         .unwrap()
         .with_extension("tasks.json");
-    let read_members = || -> Value {
+    let assert_verifier = |name: &str| {
         let raw = std::fs::read(&tasks_path).unwrap();
-        serde_json::from_slice::<Value>(&raw).unwrap()["collaboration"]["members"].clone()
+        let saved = &serde_json::from_slice::<Value>(&raw).unwrap()["collaboration"]["members"];
+        assert_eq!(saved[name]["status"], "delivered", "{saved:#}");
+        assert_eq!(saved[name]["generation"], 1, "{saved:#}");
+        assert!(saved[name]["pending"].is_null(), "{saved:#}");
+        assert_eq!(saved[name]["evidence"], "`grep -q ok result.txt`");
     };
-    let saved = read_members();
-    assert_eq!(saved["inspector-1"]["status"], "delivered", "{saved:#}");
-    assert_eq!(saved["inspector-1"]["generation"], 1, "{saved:#}");
-    assert!(saved["inspector-1"]["pending"].is_null(), "{saved:#}");
-    assert_eq!(
-        saved["inspector-1"]["evidence"], "`grep -q ok result.txt`",
-        "{saved:#}"
-    );
+    assert_verifier("inspector-1");
 
     // Re-verify after worker turns, mention @inspector-2 directly, and confirm finish succeeds.
-    let add_v2 = env.tool_batch_prompt(&json!([{
-        "id": "add-v2",
-        "name": "swarm",
-        "input": {"action": "add", "name": "inspector-2", "role": "verifier", "brief": check}
-    }]));
-    cli.send(&format!("{add_v2}\r")).unwrap();
-    cli.expect("Sub-agent verifier inspector-2: completed")
-        .unwrap();
-
+    add_member(
+        &mut cli,
+        "add-v2",
+        json!({"action": "add", "name": "inspector-2", "role": "verifier", "brief": check}),
+        "Sub-agent verifier inspector-2: completed",
+    );
     send_turn(
         &mut cli,
-        "",
-        json!([
-            {"id": "ping-v2", "name": "swarm_post_message", "input": {"text": "@inspector-2 status?"}}
-        ]),
+        json!([{"id": "ping-v2", "name": "swarm_post_message", "input": {"text": "@inspector-2 status?"}}]),
         "post @inspector-2",
     );
+    assert_verifier("inspector-2");
 
-    let saved = read_members();
-    assert_eq!(saved["inspector-2"]["status"], "delivered", "{saved:#}");
-    assert_eq!(saved["inspector-2"]["generation"], 1, "{saved:#}");
-    assert!(saved["inspector-2"]["pending"].is_null(), "{saved:#}");
-    assert_eq!(
-        saved["inspector-2"]["evidence"], "`grep -q ok result.txt`",
-        "{saved:#}"
+    add_member(
+        &mut cli,
+        "fin",
+        json!({"action": "finish"}),
+        "/swarm Verified",
     );
-
-    let finish = env.tool_batch_prompt(&json!([
-        {"id": "fin", "name": "swarm", "input": {"action": "finish"}}
-    ]));
-    cli.send(&format!("{finish}\r")).unwrap();
-    cli.expect("/swarm Verified").unwrap_or_else(|e| {
-        panic!(
-            "finish failed: {e:?} {}",
-            cli.render(common::screen_contents)
-        )
-    });
-
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }

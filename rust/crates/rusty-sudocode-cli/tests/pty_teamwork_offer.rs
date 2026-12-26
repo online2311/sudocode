@@ -320,3 +320,53 @@ fn verified_incoming_offer_guides_delivery_and_stops_cleanly() {
     cli.expect("Review this assignment").unwrap();
     exit(cli);
 }
+
+#[cfg(unix)]
+#[test]
+fn incoming_offer_settles_while_first_turn_holds_session() {
+    let env = TestEnv::new_mock("offer-eager-store");
+    let lead = Mailbox::workspace_local(&local_pair_root_in(env.config_home()), "lead".into());
+    node_home::pin_agent_name(env.workspace_root(), "author");
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_EXPERIMENT_TEAMWORK", "1")],
+    );
+    cli.set_default_timeout(TIMEOUT);
+    common::expect_input_line_cleared(&cli, TIMEOUT, "ready");
+
+    // Start Turn 1 immediately so self.session is locked before any /teamwork command runs.
+    let busy = env.workspace_root().join("busy");
+    let release = env.workspace_root().join("release");
+    let hold = env.tool_batch_prompt(&json!([{
+        "id": "hold",
+        "name": "bash",
+        "input": {"command": "touch busy; until [ -e release ]; do sleep 0.05; done"}
+    }]));
+    let before = common::turn_status_marker(&cli);
+    cli.send(&format!("{hold}\r")).unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !busy.exists() {
+        assert!(std::time::Instant::now() < deadline, "turn 1 never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Offer arrives mid-turn and must intake using the eagerly cached TaskStore.
+    lead.send(teamwork::event(RUN, "assign", "Concurrent offer"))
+        .unwrap();
+    cli.expect("/teamwork accept or /teamwork decline")
+        .unwrap_or_else(|e| {
+            panic!(
+                "mid-turn intake: {e:?} {}",
+                cli.render(common::screen_contents)
+            )
+        });
+    assert!(
+        !cli.render(common::screen_contents)
+            .contains("Session is busy"),
+        "eager collaboration_store must avoid session lock contention"
+    );
+
+    std::fs::write(release, "").unwrap();
+    common::expect_turn_complete_after(&cli, &before, TIMEOUT, "turn 1 finish");
+    exit(cli);
+}
