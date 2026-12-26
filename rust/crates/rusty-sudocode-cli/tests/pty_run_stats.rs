@@ -37,43 +37,8 @@ fn run_stats_reports_recorded_failures_goals_and_survives_malformed_rows() {
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 
-    // One malformed row, one verified run without rework, one with a return and
-    // one stopped by its environment. A rotated file holds the older events.
     let ledger = env.config_home().join("cache/run-stats/events.jsonl");
-    assert!(ledger.exists(), "expected ledger at {}", ledger.display());
-    let mut existing = std::fs::read_to_string(&ledger).unwrap();
-    existing.push_str("{corrupt row\n");
-    for (run, kind) in [
-        (1, "verified"),
-        (2, "return"),
-        (2, "verified"),
-        (3, "environment_blocked"),
-        (3, "verified"),
-        (4, "check_failed"),
-    ] {
-        let row = json!({
-            "at_unix_secs": 1, "sid": "s", "type": "collaboration_event",
-            "run": format!("00000000-0000-4000-8000-{run:012}"), "mode": "teamwork", "kind": kind,
-        });
-        existing.push_str(&row.to_string());
-        existing.push('\n');
-    }
-    // A resumed goal: only its last outcome counts, with the usage up to then.
-    for (status, turns) in [("stalled", 4), ("complete", 6)] {
-        let row = json!({
-            "at_unix_secs": 1, "sid": "s", "type": "goal_outcome",
-            "goal": "00000000-0000-4000-8000-0000000000aa",
-            "status": status, "turns": turns, "tokens": 0, "elapsed_ms": 0,
-        });
-        existing.push_str(&row.to_string());
-        existing.push('\n');
-    }
-    std::fs::write(&ledger, existing).unwrap();
-    let old = json!({
-        "at_unix_secs": 1, "sid": "s", "type": "tool_failure",
-        "tool": "read_file", "failure_kind": "invalid_input",
-    });
-    std::fs::write(ledger.with_extension("jsonl.1"), format!("{old}\n")).unwrap();
+    seed_ledger_events(&ledger);
 
     // JSON output.
     let mut json_cmd = env.spawn(&["run", "stats", "--json"]);
@@ -120,4 +85,43 @@ fn run_stats_reports_recorded_failures_goals_and_survives_malformed_rows() {
     text_cmd.expect("budget_exhausted").unwrap();
     text_cmd.expect("first-pass rate    66.7%").unwrap();
     assert_eq!(text_cmd.expect_eof().unwrap(), 0);
+}
+
+fn seed_ledger_events(ledger: &std::path::Path) {
+    // One malformed row, one verified run without rework, one with a return and
+    // one stopped by its environment. A rotated file holds the older events.
+    assert!(ledger.exists(), "expected ledger at {}", ledger.display());
+    let mut existing = std::fs::read_to_string(ledger).unwrap();
+    existing.push_str("{corrupt row\n");
+    for (run, kind) in [
+        (1, "verified"),
+        (2, "return"),
+        (2, "verified"),
+        (3, "environment_blocked"),
+        (3, "verified"),
+        (4, "check_failed"),
+    ] {
+        let row = json!({
+            "at_unix_secs": 1, "sid": "s", "type": "collaboration_event",
+            "run": format!("00000000-0000-4000-8000-{run:012}"), "mode": "teamwork", "kind": kind,
+        });
+        existing.push_str(&row.to_string());
+        existing.push('\n');
+    }
+    // A resumed goal: only its last outcome counts, with the usage up to then.
+    for (status, turns) in [("stalled", 4), ("complete", 6)] {
+        let row = json!({
+            "at_unix_secs": 1, "sid": "s", "type": "goal_outcome",
+            "goal": "00000000-0000-4000-8000-0000000000aa",
+            "status": status, "turns": turns, "tokens": 0, "elapsed_ms": 0,
+        });
+        existing.push_str(&row.to_string());
+        existing.push('\n');
+    }
+    std::fs::write(ledger, existing).unwrap();
+    let old = json!({
+        "at_unix_secs": 1, "sid": "s", "type": "tool_failure",
+        "tool": "read_file", "failure_kind": "invalid_input",
+    });
+    std::fs::write(ledger.with_extension("jsonl.1"), format!("{old}\n")).unwrap();
 }
