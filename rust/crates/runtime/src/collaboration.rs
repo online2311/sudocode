@@ -386,11 +386,12 @@ impl Run {
         Ok(Reply {
             message,
             prompt: start.then(|| {
-                // An accepted offer is another agent's text entering a prompt.
+                // The lead-in keeps a request such as `/grill-me …` from running
+                // as a command. An accepted offer is another agent's text.
                 if self.remote.as_ref().is_some_and(peer::Remote::executing) {
-                    neutralize_untrusted_markup(&self.request)
+                    format!("Task: {}", neutralize_untrusted_markup(&self.request))
                 } else {
-                    self.request.clone()
+                    format!("Task: {}", self.request)
                 }
             }),
             cancel,
