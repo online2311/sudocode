@@ -575,6 +575,7 @@ impl CliToolExecutor {
     fn begin_question(
         &self,
         request: &QuestionPromptRequest,
+        shown: Option<runtime::PromptShown>,
     ) -> Result<runtime::PromptReply<Result<Vec<runtime::QuestionPromptAnswer>, String>>, ToolError>
     {
         let mut guard = self
@@ -584,7 +585,7 @@ impl CliToolExecutor {
         let prompter = guard
             .as_mut()
             .ok_or_else(|| ToolError::new("question requires an interactive prompter"))?;
-        Ok(prompter.begin_question(request))
+        Ok(prompter.begin_question(request, shown))
     }
 
     async fn execute_ask_user_question(
@@ -604,7 +605,7 @@ impl CliToolExecutor {
         }
 
         let answers = self
-            .begin_question(&request)?
+            .begin_question(&request, None)?
             .await
             .map_err(ToolError::new)?;
         tools::question_result(&request, &answers).map_err(ToolError::new)
@@ -683,7 +684,7 @@ impl CliToolExecutor {
         }
 
         let answers = self
-            .begin_question(&request)?
+            .begin_question(&request, None)?
             .await
             .map_err(ToolError::new)?;
         // No interactive answer is not approval. One-shot/pipe callers can

@@ -87,6 +87,9 @@ pub enum PermissionPromptDecision {
 /// An owned reply future lets a prompt wait without borrowing the dispatcher.
 pub type PromptReply<T> = futures::future::BoxFuture<'static, T>;
 
+/// Fires when a queued prompt reaches the user. Dropped if the host has no queue.
+pub type PromptShown = tokio::sync::oneshot::Sender<()>;
+
 /// One input owner per session, shared by permissions and questions across hosts.
 /// Queueing a prompt never holds a tool or provider polling thread.
 #[derive(Clone, Default)]
@@ -135,6 +138,7 @@ pub trait PermissionPrompter {
     fn begin_decision(
         &mut self,
         request: &PermissionRequest,
+        _shown: Option<PromptShown>,
     ) -> PromptReply<PermissionPromptDecision> {
         let decision = self.decide(request);
         Box::pin(std::future::ready(decision))
@@ -366,12 +370,13 @@ impl PermissionPromptSink {
 
 impl PermissionPrompter for PermissionPromptSink {
     fn decide(&mut self, request: &PermissionRequest) -> PermissionPromptDecision {
-        futures::executor::block_on(self.begin_decision(request))
+        futures::executor::block_on(self.begin_decision(request, None))
     }
 
     fn begin_decision(
         &mut self,
         request: &PermissionRequest,
+        _shown: Option<PromptShown>,
     ) -> PromptReply<PermissionPromptDecision> {
         use crate::session_interactions::{InteractionReply, InteractionRequest};
         if self.session.is_none() {
@@ -618,6 +623,7 @@ pub trait QuestionPrompter: Send {
     fn begin_question(
         &mut self,
         request: &QuestionPromptRequest,
+        _shown: Option<PromptShown>,
     ) -> PromptReply<Result<Vec<QuestionPromptAnswer>, String>> {
         let answer = self.ask(request);
         Box::pin(std::future::ready(answer))
@@ -640,6 +646,7 @@ pub(crate) struct ToolApproval<'a> {
     pub source: Option<&'a str>,
     pub granted: Option<&'a PermissionRequest>,
     pub origin: crate::session_interactions::InteractionOrigin,
+    pub shown: Option<PromptShown>,
 }
 
 enum PermissionEvaluation {
@@ -863,7 +870,7 @@ impl PermissionPolicy {
                         Ok(None) => {}
                     }
                 }
-                let reply = prompter.map(|p| p.begin_decision(&request));
+                let reply = prompter.map(|p| p.begin_decision(&request, approval.shown));
                 Box::pin(async move {
                     let decision = match reply {
                         Some(reply) => Some(reply.await),

@@ -331,6 +331,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 source: source.as_deref(),
                 granted: self.approval.as_ref().map(|approval| &approval.request),
                 origin,
+                shown: None,
             },
             prompter
                 .as_mut()

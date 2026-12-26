@@ -1842,7 +1842,7 @@ impl PermissionPrompter for PrompterAdapter {
         let attention = self.tx.clone();
         let changed = self.clone();
         let legacy = runtime::PermissionPromptSink::new(
-            move |request, agent| bridge.permission(request, agent),
+            move |request, agent| bridge.permission(request, agent, None),
             move || attention.attention(),
             move || changed.table.refresh(&changed.tx),
         );
@@ -1871,15 +1871,16 @@ impl PermissionPrompter for PrompterAdapter {
     }
 
     fn decide(&mut self, request: &PermissionRequest) -> PermissionPromptDecision {
-        let reply = self.begin_decision(request);
+        let reply = self.begin_decision(request, None);
         tokio::task::block_in_place(|| futures::executor::block_on(reply))
     }
 
     fn begin_decision(
         &mut self,
         request: &PermissionRequest,
+        shown: Option<runtime::PromptShown>,
     ) -> runtime::PromptReply<PermissionPromptDecision> {
-        self.permission(request.clone(), None)
+        self.permission(request.clone(), None, shown)
     }
 }
 
@@ -1888,12 +1889,14 @@ impl PrompterAdapter {
         &self,
         request: PermissionRequest,
         agent: Option<runtime::PermissionPromptOrigin>,
+        shown: Option<runtime::PromptShown>,
     ) -> runtime::PromptReply<PermissionPromptDecision> {
         let (answer_tx, answer_rx) = oneshot::channel();
         self.table.enqueue(
             &self.tx,
             PendingAnswer::Permission(answer_tx),
             agent,
+            shown,
             |id| EngineEvent::PermissionRequest { id, request },
             async move {
                 answer_rx
@@ -1929,13 +1932,14 @@ impl QuestionPrompter for QuestionAdapter {
         &mut self,
         request: &QuestionPromptRequest,
     ) -> Result<Vec<QuestionPromptAnswer>, String> {
-        let reply = self.begin_question(request);
+        let reply = self.begin_question(request, None);
         tokio::task::block_in_place(|| futures::executor::block_on(reply))
     }
 
     fn begin_question(
         &mut self,
         request: &QuestionPromptRequest,
+        shown: Option<runtime::PromptShown>,
     ) -> runtime::PromptReply<Result<Vec<QuestionPromptAnswer>, String>> {
         let request = request.clone();
         let (answer_tx, answer_rx) = oneshot::channel();
@@ -1943,6 +1947,7 @@ impl QuestionPrompter for QuestionAdapter {
             &self.tx,
             PendingAnswer::Question(answer_tx),
             None,
+            shown,
             |id| EngineEvent::QuestionRequest { id, request },
             async move {
                 answer_rx.await.unwrap_or_else(|_| {

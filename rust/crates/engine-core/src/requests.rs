@@ -195,12 +195,16 @@ impl RequestTable {
         tx: &EventSink,
         answer: PendingAnswer,
         agent: Option<runtime::PermissionPromptOrigin>,
+        shown: Option<runtime::PromptShown>,
         event: impl FnOnce(RequestId) -> EngineEvent,
         reply: impl std::future::Future<Output = T> + Send + 'static,
     ) -> runtime::PromptReply<T> {
         let (lease, event) = self.register(tx, answer, agent, event);
         self.interaction.enqueue(move || async move {
             lease.present(event);
+            if let Some(shown) = shown {
+                let _ = shown.send(());
+            }
             let answer = reply.await;
             drop(lease);
             answer

@@ -107,12 +107,13 @@ impl runtime::QuestionPrompter for IocraftQuestionPrompter {
         &mut self,
         request: &runtime::QuestionPromptRequest,
     ) -> Result<Vec<runtime::QuestionPromptAnswer>, String> {
-        futures::executor::block_on(self.begin_question(request))
+        futures::executor::block_on(self.begin_question(request, None))
     }
 
     fn begin_question(
         &mut self,
         request: &runtime::QuestionPromptRequest,
+        _shown: Option<runtime::PromptShown>,
     ) -> runtime::PromptReply<Result<Vec<runtime::QuestionPromptAnswer>, String>> {
         let this = self.clone();
         let request = request.clone();
@@ -146,15 +147,16 @@ impl runtime::PermissionPrompter for IocraftQuestionPrompter {
         &mut self,
         request: &runtime::PermissionRequest,
     ) -> runtime::PermissionPromptDecision {
-        futures::executor::block_on(self.begin_decision(request))
+        futures::executor::block_on(self.begin_decision(request, None))
     }
 
     fn begin_decision(
         &mut self,
         request: &runtime::PermissionRequest,
+        _shown: Option<runtime::PromptShown>,
     ) -> runtime::PromptReply<runtime::PermissionPromptDecision> {
         let question = permission_question(request);
-        let reply = runtime::QuestionPrompter::begin_question(self, &question);
+        let reply = runtime::QuestionPrompter::begin_question(self, &question, None);
         Box::pin(async move {
             match reply.await {
                 Ok(answers) if answers.first().is_some_and(|a| a.value == "allow") => {
@@ -238,14 +240,14 @@ impl SessionPrompts {
         let worker = match event {
             EngineEvent::PermissionRequest { request, .. } => relay_prompt_reply(
                 commands,
-                prompter.begin_decision(request),
+                prompter.begin_decision(request, None),
                 move |decision| EngineCommand::PermissionAnswer { id, decision },
             ),
-            EngineEvent::QuestionRequest { request, .. } => {
-                relay_prompt_reply(commands, prompter.begin_question(request), move |answers| {
-                    EngineCommand::QuestionAnswer { id, answers }
-                })
-            }
+            EngineEvent::QuestionRequest { request, .. } => relay_prompt_reply(
+                commands,
+                prompter.begin_question(request, None),
+                move |answers| EngineCommand::QuestionAnswer { id, answers },
+            ),
             _ => unreachable!(),
         };
         self.active = Some(ActivePrompt {

@@ -224,9 +224,9 @@ pub use oauth::{
 pub use permissions::{
     PermissionContext, PermissionMode, PermissionOutcome, PermissionOverride, PermissionPolicy,
     PermissionPromptDecision, PermissionPromptOrigin, PermissionPromptSink, PermissionPrompter,
-    PermissionRequest, PromptQueue, PromptReply, PromptText, QuestionField, QuestionKind,
-    QuestionOption, QuestionPresentation, QuestionPromptAnswer, QuestionPromptRequest,
-    QuestionPrompter,
+    PermissionRequest, PromptQueue, PromptReply, PromptShown, PromptText, QuestionField,
+    QuestionKind, QuestionOption, QuestionPresentation, QuestionPromptAnswer,
+    QuestionPromptRequest, QuestionPrompter,
 };
 pub use plugin_lifecycle::{
     DegradedMode, DiscoveryResult, PluginHealthcheck, PluginLifecycle, PluginLifecycleEvent,
