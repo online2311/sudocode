@@ -5087,6 +5087,14 @@ Logged here so the insight isn't lost to discussion-only memory.</p>
 
 <h2 id="goal-4">Goal 4 · Agent storage, communication and execution</h2>
 
+<h3 id="interview-mode">Experimental interview mode</h3>
+<p><code>experimental.grillMe</code> enables <code>/grill-me</code> in the REPL
+and ACP. The agent explores the repository read-only and asks one decision at a
+time through the existing question interface. Validate decision order, handling
+of skipped questions and transitions to plan review or implementation across
+model providers before graduation. See the
+<a href="docs/usage.md#interview-mode-experimental">interview guide</a>.</p>
+
 <h3 id="session-collaboration">Experimental session collaboration</h3>
 <p>The <code>experimental.teamwork</code> and <code>experimental.swarm</code>
 settings default to off. The session task store tracks one active collaboration
