@@ -1,6 +1,8 @@
 //! Session task semantics shared by commands, tools and the runtime.
 //! Storage, claim ownership and host scheduling live outside this crate.
 
+mod required_checks;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -34,6 +36,23 @@ impl TaskSpec {
         })
     }
 
+    /// The commands that must pass before the task is done: what `how_to_verify`
+    /// puts in backticks. The rest of it is for whoever judges the result.
+    #[must_use]
+    pub fn required_checks(&self) -> Vec<String> {
+        required_checks::parse(&self.how_to_verify)
+    }
+
+    /// One line that tells a person what is enforced.
+    #[must_use]
+    pub fn required_checks_line(&self) -> String {
+        let checks = self.required_checks();
+        if checks.is_empty() {
+            return "Required checks · none".into();
+        }
+        format!("Required checks · `{}`", checks.join("`, `"))
+    }
+
     #[must_use]
     pub fn document(&self, implementation: &str, legacy: bool) -> String {
         if legacy && self.objective.is_empty() {
@@ -65,6 +84,24 @@ impl TaskSpec {
         .map(|(label, value)| format!("## {label}\n{value}"))
         .collect::<Vec<_>>()
         .join("\n\n")
+    }
+}
+
+/// Commands as one short line for a person, each named once.
+pub fn quote_commands<'a>(commands: impl IntoIterator<Item = &'a str>) -> String {
+    const LIMIT: usize = 200;
+    let mut names: Vec<String> = Vec::new();
+    for command in commands {
+        let command = command.replace(char::is_control, " ");
+        let name = format!("`{}`", command.trim());
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let line = names.join(", ");
+    match line.char_indices().nth(LIMIT) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
     }
 }
 

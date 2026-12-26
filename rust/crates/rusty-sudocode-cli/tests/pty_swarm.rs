@@ -33,7 +33,7 @@ fn verifier_evidence_is_bound_to_the_delivered_file() {
         cli.expect("Sub-agent verifier inspector: completed")
             .unwrap();
         cli.send("/swarm status\r").unwrap();
-        cli.expect("evidence read").unwrap();
+        cli.expect("evidence `grep -q first result.txt`").unwrap();
         if changed {
             std::fs::write(&artifact, "later").unwrap();
         }

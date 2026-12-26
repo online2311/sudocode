@@ -423,7 +423,7 @@ fn revised_checks_require_fresh_approval_and_exact_foreground_commands() {
     let task = env.prompt("Check the parser", "single_turn_text");
     cli.send(&format!("/teamwork {task}\r")).unwrap();
     cli.expect("Review this assignment").unwrap();
-    cli.send("/teamwork spec {\"how_to_verify\":\"printf checked\"}\r")
+    cli.send("/teamwork spec {\"how_to_verify\":\"`printf checked`\"}\r")
         .unwrap();
     cli.expect("/teamwork approve 2").unwrap();
     cli.send("/teamwork approve 1\r").unwrap();
@@ -434,7 +434,7 @@ fn revised_checks_require_fresh_approval_and_exact_foreground_commands() {
     common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "revised task");
     for (name, command, expected) in [
         ("unrelated", "true", "evidence missing or failed"),
-        ("proper", "printf checked", "evidence check-proper"),
+        ("proper", "printf checked", "evidence `printf checked`"),
     ] {
         let check = env.tool_batch_prompt(
             &json!([{"id":format!("check-{name}"),"name":"bash","input":{"command":command}}]),

@@ -2373,7 +2373,7 @@ fn automatic_compaction_continues_after_a_long_summary() {
     let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     // Leave enough room for the summary AND the unchanged thinking budget;
     // still exceed the proactive threshold on the enlarged original history.
-    config["models"]["claude-sonnet"]["contextWindow"] = json!(105_000);
+    config["models"]["claude-sonnet"]["contextWindow"] = json!(105_500);
     config["models"]["claude-sonnet"]["maxOutputTokens"] = json!(32_000);
     std::fs::write(config_path, config.to_string()).unwrap();
     let path = fixture(&workspace);

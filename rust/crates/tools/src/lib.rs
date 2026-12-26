@@ -1426,7 +1426,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "create_goal",
-            description: "Start the single session goal only on explicit user request.",
+            description: "Start the single session goal only on explicit user request. Backticks in how_to_verify mark shell commands that must pass.",
             input_schema: {
                 let mut schema = task_spec_schema(true);
                 schema["properties"]["budget"] = json!({
@@ -1456,7 +1456,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
             name: "write_plan",
             description: concat!(
                 "Submit a plan only if the user requests a plan review or a consequential trade-off needs their judgment. ",
-                "Investigate first. Inherit the goal's task fields, supplying missing or revised context, constraints and verification. ",
+                "Investigate first. Inherit the goal's task fields, supplying missing or revised context, constraints and verification. Backticks in how_to_verify mark shell commands that must pass. ",
                 "Describe remaining work only. After submission wait for explicit approval before implementation. Only relevant read-only investigation may continue."
             ),
             input_schema: with_task_template(json!({
@@ -8149,7 +8149,6 @@ impl ToolExecutor for SubagentToolExecutor {
             Some(member) => member
                 .begin(
                     &canonicalize_tool_name(&tool_name),
-                    ctx.tool_use_id.as_deref(),
                     &value,
                     self.fs.as_ref(),
                 )?

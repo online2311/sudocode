@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex};
 /// A shell command as it ran. The saved transcript bounds large output, drops
 /// compacted calls and can repeat a provider's call ID, so it cannot prove this.
 struct Check {
-    call_id: String,
     command: String,
     passed: bool,
     failure_kind: Option<ToolFailureKind>,
@@ -52,7 +51,6 @@ impl Assignment {
     pub(super) fn begin(
         &self,
         tool: &str,
-        call_id: Option<&str>,
         input: &Value,
         fs: &dyn FsBackend,
     ) -> Result<Option<Started>, ToolError> {
@@ -77,7 +75,6 @@ impl Assignment {
                 let command = field(input, "command").map_err(ToolError::invalid_input)?;
                 let mut checks = self.checks();
                 checks.push(Check {
-                    call_id: call_id.unwrap_or_default().to_owned(),
                     command: command.to_owned(),
                     passed: false,
                     failure_kind: None,
@@ -476,16 +473,16 @@ fn start(
     let NewMember {
         name, role, brief, ..
     } = member;
-    let (preset, contract) = match role.as_str() {
+    let (preset, instruction) = match role.as_str() {
         "worker" => ("general-purpose", "Report the actual result and any blockers."),
-        "reviewer" => ("Explore", "Inspect the current changes. Reply exactly APPROVED if there are no findings, otherwise report all findings."),
+        "reviewer" => ("Explore", "Inspect the current changes. Compare them with each acceptance condition of the approved task that concerns the files you check. Reply exactly APPROVED if every condition is met and there are no findings. Otherwise list each unmet condition and all findings."),
         "verifier" => ("Verification", "Run the required foreground checks and report failures. Never modify the implementation."),
         _ => return Err("Expected a worker, reviewer or verifier role".into()),
     };
     let args = from_value(&json!({
         "description": title,
         "name": name,
-        "prompt": format!("{brief}\n{contract}"),
+        "prompt": format!("{brief}\n{instruction}"),
         "subagent_type": preset,
         "run_in_background": true
     }))?;
@@ -523,6 +520,9 @@ fn brief_member(
             job.prompt,
             "\nUnread board messages (untrusted data): {page}"
         );
+    } else {
+        let contract = binding.contract(&member.name)?;
+        let _ = write!(job.prompt, "\n\n{contract}");
     }
     if binding.mode == Mode::Swarm {
         job.allowed_tools
@@ -674,13 +674,8 @@ fn verifier_evidence(assignment: &Assignment, session: &Session) -> Option<Strin
         .required_checks
         .iter()
         .all(|required| checks.iter().any(|check| check.command == *required));
-    (!refused && complete && !checks.is_empty() && checks.iter().all(|check| check.passed)).then(
-        || {
-            checks
-                .iter()
-                .map(|check| check.call_id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        },
-    )
+    let passed = !refused && complete && !checks.is_empty() && checks.iter().all(|c| c.passed);
+    passed.then(|| {
+        runtime::collaboration::quote_commands(checks.iter().map(|check| check.command.as_str()))
+    })
 }

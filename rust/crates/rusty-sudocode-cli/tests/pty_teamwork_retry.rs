@@ -230,7 +230,7 @@ fn a_reused_call_id_does_not_hide_a_failed_check() {
     let mut cli = start(&env);
     for (name, commands, expected) in [
         ("hidden", ["true", "exit 3"], "evidence missing or failed"),
-        ("passing", ["true", "echo ok"], "evidence same, same"),
+        ("passing", ["true", "echo ok"], "evidence `true`, `echo ok`"),
     ] {
         let verify = env.tool_batch_prompt(&json!([
             {"id":"same","name":"bash","input":{"command":commands[0]}},

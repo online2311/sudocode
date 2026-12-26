@@ -716,7 +716,7 @@ fn a_revised_spec_voids_scoped_reviews_and_drops_members_that_never_started() {
     );
     wait_status(&env, &cli, "late", "blocked");
 
-    cli.send("/teamwork spec {\"how_to_verify\":\"printf checked\"}\r")
+    cli.send("/teamwork spec {\"how_to_verify\":\"`printf checked`\"}\r")
         .unwrap();
     cli.expect("spec 2").unwrap();
     let before = common::turn_status_marker(&cli);

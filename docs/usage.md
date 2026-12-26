@@ -1138,7 +1138,7 @@ assignment awaiting approval.
 Enter `/teamwork Fix the inventory count after an order is cancelled`. Review
 the displayed assignment and enter `/teamwork approve` to dispatch it. To edit
 an idle local assignment, enter a patch such as
-`/teamwork spec {"how_to_verify":"cargo test --locked"}`. Review the revised
+``/teamwork spec {"how_to_verify":"`cargo test --locked`"}``. Review the revised
 spec and approve the displayed version, for example `/teamwork approve 2`.
 Earlier approvals and verification results no longer apply, and members that
 have not started are removed. Until you approve an assignment or accept an
@@ -1146,6 +1146,17 @@ offer, other prompts run as ordinary turns. A leading `[skip-interview]` skips
 this initial review. Tool permissions still apply. The coordinator delegates
 implementation and requests independent review and verification before
 finishing.
+
+Commands in backticks in `how_to_verify` are required checks. A verifier must run
+each one exactly as written, and the run cannot finish until they pass. Write
+other conditions in plain words, for example `The title is centred`. The reviewer
+judges them. The assignment and `/teamwork status` list the `Required checks`, or
+`none`. A passing verifier's evidence in the status is the commands that passed.
+This proves that they passed, not that they test the right thing.
+
+Every member receives the approved task beside the coordinator's brief, and
+follows the task where the two conflict. Reviewers and verifiers also get the
+list of files to check. Swarm members get the original request the same way.
 
 The coordinator can add members before their turn comes. A member stays `queued`
 until the members in its `depends_on` list finish and no active member owns the

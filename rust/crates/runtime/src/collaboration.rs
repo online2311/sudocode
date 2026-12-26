@@ -15,6 +15,7 @@ mod peer;
 mod workspace;
 pub use evidence::Artifacts;
 use evidence::Observed;
+pub use goal::quote_commands;
 pub use peer::PEER_KIND;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -925,6 +926,9 @@ impl Run {
         );
         if self.mode == Mode::Teamwork {
             let _ = write!(s, " · spec {}", self.specs.len());
+            if let Some(spec) = self.specs.last() {
+                let _ = write!(s, "\n{}", spec.required_checks_line());
+            }
         }
         if let Some(peer) = &self.peer {
             let _ = write!(s, "\nPeer {peer}");
@@ -967,7 +971,12 @@ impl Run {
             if !m.depends_on.is_empty() {
                 let _ = write!(s, " · depends_on {}", m.depends_on.join(","));
             }
-            let paths = m.paths().map(String::as_str).collect::<Vec<_>>();
+            let mut paths: Vec<&str> = Vec::new();
+            for path in m.paths() {
+                if !paths.contains(&path.as_str()) {
+                    paths.push(path);
+                }
+            }
             if !paths.is_empty() {
                 let _ = write!(s, " · {}", paths.join(", "));
             }
@@ -1021,16 +1030,38 @@ impl Binding {
     fn record(&self, kind: CollaborationKind, role: Option<&str>) {
         record_collaboration(self.store.sid(), self.id, self.mode, kind, role);
     }
+    /// What every member needs beside its brief. The coordinator writes the
+    /// brief, so it alone could move the goal that the work is judged by.
+    pub fn contract(&self, name: &str) -> Result<String, String> {
+        self.update(|run| {
+            let member = run.members.get(name).ok_or("Unknown member")?;
+            let spec = run.specs.last().ok_or("Missing task")?;
+            let mut text = format!(
+                "Approved task for the whole run. If the assignment above conflicts with it, follow this task and report the conflict.\n{}",
+                spec.markdown()
+            );
+            if member.role != "worker" {
+                let files: Vec<_> = if member.files.is_empty() {
+                    run.deliverables().into_keys().collect()
+                } else {
+                    member.files.clone()
+                };
+                let _ = write!(text, "\n\nFiles to check: {}", json!(files));
+            }
+            // A peer writes the task it offers and the names of its files.
+            Ok(if run.remote.is_some() {
+                neutralize_untrusted_markup(&text)
+            } else {
+                text
+            })
+        })
+    }
     pub fn required_checks(&self) -> Result<Vec<String>, String> {
         self.update(|run| {
-            Ok(run.specs.last().map_or_else(Vec::new, |spec| {
-                spec.how_to_verify
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            }))
+            Ok(run
+                .specs
+                .last()
+                .map_or_else(Vec::new, goal::TaskSpec::required_checks))
         })
     }
     pub fn authorize(&self, tool: &str) -> Result<(), String> {
