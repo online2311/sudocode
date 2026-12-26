@@ -32,13 +32,17 @@ const SAFE_GIT_ENV_VARS: &[&str] = &[
     "ProgramData",
 ];
 
+/// The repository chooses the program in this setting, and Git runs it when it
+/// reads the index. Queries that nobody asked for must not start it.
+pub(crate) const NO_FSMONITOR: [&str; 2] = ["-c", "core.fsmonitor=false"];
+
 /// Inherited `GIT_DIR`, `GIT_WORK_TREE` and config overrides can redirect a query
 /// to a different checkout. Keep discovery relative to `root`, preserve user home
 /// and platform system environment variables (such as `~/.gitconfig`
 /// `safe.directory`), and never fetch or prompt interactively.
 pub(crate) fn git(root: &Path) -> Command {
     let mut command = Command::new("git");
-    command.current_dir(root).env_clear();
+    command.args(NO_FSMONITOR).current_dir(root).env_clear();
     for key in SAFE_GIT_ENV_VARS {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);

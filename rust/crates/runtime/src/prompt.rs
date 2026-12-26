@@ -8,6 +8,7 @@ use crate::json::{JsonError, JsonValue};
 use crate::config::{ConfigError, ConfigLoader, RuntimeConfig};
 use crate::fs_backend::{FsBackend, StdFsBackend};
 use crate::git_context::GitContext;
+use crate::workspace_mark::NO_FSMONITOR;
 
 /// Errors raised while assembling the final system prompt.
 #[derive(Debug)]
@@ -644,6 +645,7 @@ fn push_context_file(
 
 fn read_git_status(cwd: &Path) -> Option<String> {
     let output = Command::new("git")
+        .args(NO_FSMONITOR)
         .args(["--no-optional-locks", "status", "--short", "--branch"])
         .current_dir(cwd)
         .output()
@@ -682,6 +684,7 @@ fn read_git_diff(cwd: &Path) -> Option<String> {
 
 fn read_git_output(cwd: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
+        .args(NO_FSMONITOR)
         .args(args)
         .current_dir(cwd)
         .output()
