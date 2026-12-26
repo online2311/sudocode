@@ -343,33 +343,87 @@ fn model_switch_aliases_new_subdirs_and_emptied_edits_stay_guarded() {
 }
 
 #[test]
-fn std_fs_new_subdirectory_twice_without_read_succeeds() {
-    let dir = tempfile::tempdir().unwrap();
-    let _scope = runtime::WorkspaceRootScope::enter(dir.path());
-    let views = runtime::FileViews::default();
-    let ctx = runtime::ToolDispatchContext {
-        file_views: Some(views),
-        ..Default::default()
-    };
-    let registry = tools::GlobalToolRegistry::builtin();
-    registry
-        .execute_with_abort_and_context(
-            "write_file",
-            &json!({"path": "./new_dir/sub/file.txt", "content": "first"}),
-            None,
-            Some(&ctx),
-        )
-        .expect("first write into missing subdirectory should succeed");
-    registry
-        .execute_with_abort_and_context(
-            "write_file",
-            &json!({"path": "./new_dir/sub/file.txt", "content": "second"}),
-            None,
-            Some(&ctx),
-        )
-        .expect("second write to own newly-created subdirectory file should succeed");
+fn new_subdirectory_twice_without_read_succeeds_in_pty() {
+    let env = TestEnv::new_mock("write-guard-new-subdir-pty");
+    let mut cli = start(&env, &[]);
+    let first = turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([write("sub-first", "./new_dir/sub/file.txt", "first")]),
+    );
+    assert_eq!(first.matches(UNREAD).count(), 0, "{first}");
+    let second = turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([write("sub-second", "./new_dir/sub/file.txt", "second")]),
+    );
+    assert_eq!(second.matches(UNREAD).count(), 0, "{second}");
+    assert_eq!(second.matches(CHANGED).count(), 0, "{second}");
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("new_dir/sub/file.txt")).unwrap(),
+        std::fs::read_to_string(env.workspace_root().join("new_dir/sub/file.txt")).unwrap(),
         "second"
     );
+    exit(cli);
+}
+
+#[test]
+fn image_paths_with_utf8_or_valid_image_bytes_do_not_deadlock_write_file() {
+    use base64::Engine as _;
+    let env = TestEnv::new_mock("write-guard-images");
+    let file = |name: &str| env.workspace_root().join(name);
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII=")
+        .unwrap();
+    std::fs::write(file("placeholder.png"), "utf8-not-a-valid-png\n").unwrap();
+    std::fs::write(file("icon.png"), &png_bytes).unwrap();
+
+    let mut cli = start(&env, &[]);
+
+    // `placeholder.png` cannot be decoded by `read_file`, so `write_file` must not deadlock on it.
+    // `icon.png` is a valid readable image, so an unread write is refused until `read_file` runs.
+    let body = turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([
+            read("try-read-placeholder", "placeholder.png"),
+            write(
+                "replace-placeholder",
+                "placeholder.png",
+                "fixed-placeholder"
+            ),
+            write("unread-icon", "icon.png", "blocked")
+        ]),
+    );
+    assert_eq!(body.matches(UNREAD).count(), 1, "{body}");
+    assert_eq!(
+        std::fs::read_to_string(file("placeholder.png")).unwrap(),
+        "fixed-placeholder"
+    );
+    assert_eq!(std::fs::read(file("icon.png")).unwrap(), png_bytes);
+
+    let after_read = turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([
+            read("read-icon", "icon.png"),
+            write("replace-icon", "icon.png", "replaced-after-read")
+        ]),
+    );
+    let parsed: Value = serde_json::from_str(&after_read).unwrap();
+    let last_msg = parsed["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert_eq!(last_msg.matches(UNREAD).count(), 0, "{last_msg}");
+    assert_eq!(
+        std::fs::read_to_string(file("icon.png")).unwrap(),
+        "replaced-after-read"
+    );
+    exit(cli);
 }

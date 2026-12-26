@@ -603,6 +603,16 @@ impl Tasks {
                 goal.stalled_turns = 0;
             }
             Command::Edit(ref patch) | Command::Propose(ref patch) => {
+                if self
+                    .goal
+                    .as_ref()
+                    .is_some_and(|goal| goal.status == Status::Complete)
+                {
+                    return Err(
+                        "The goal is already complete. Use /goal <objective> to start a new goal, or /goal resume to reopen it."
+                            .into(),
+                    );
+                }
                 let current = self.spec().ok_or(MISSING)?;
                 let spec = current.overlay(patch)?;
                 if *current == spec {
@@ -621,6 +631,12 @@ impl Tasks {
             }
             Command::Set(status, reason) => {
                 let goal = self.goal.as_mut().ok_or(MISSING)?;
+                if goal.status == Status::Complete {
+                    return Err(
+                        "The goal is already complete. Use /goal <objective> to start a new goal, or /goal resume to reopen it."
+                            .into(),
+                    );
+                }
                 if status == Status::Blocked
                     && reason.as_deref().is_none_or(|s| s.trim().is_empty())
                 {
@@ -679,6 +695,12 @@ impl Tasks {
 
     fn replace_spec(&mut self, id: Uuid) -> Result<(), String> {
         let goal = self.goal.as_mut().ok_or("No goal")?;
+        if goal.status == Status::Complete {
+            return Err(
+                "The goal is already complete. Use /goal <objective> to start a new goal, or /goal resume to reopen it."
+                    .into(),
+            );
+        }
         goal.task_spec_ref = id;
         goal.stalled_turns = 0;
         self.proposed = None;

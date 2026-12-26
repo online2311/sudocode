@@ -29,9 +29,9 @@ pub(super) fn execute(
         return run();
     };
     let (output, recorded) = match canonicalize_tool_name(name).as_str() {
-        "bash" | "PowerShell" => {
+        tool @ ("bash" | "PowerShell") => {
             let command = input["command"].as_str().unwrap_or_default();
-            let started = turn.begin_check(command, fs.as_ref());
+            let started = turn.begin_check_for_tool(tool, command, fs.as_ref());
             let output = run();
             let recorded = started.map_or(Ok(()), |started| {
                 turn.finish_check(started, output.as_deref().ok())

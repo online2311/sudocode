@@ -54,8 +54,14 @@ struct StallTracker {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     last_environment: Vec<String>,
     /// The turn saved a new confirmed or rejected decision.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     new_finding: bool,
-    completed_todos: usize,
+    /// Todo items newly completed during the current goal turn.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    turn_completed_todos: BTreeSet<String>,
+    /// Todo items already completed earlier in this session.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    completed_todo_items: BTreeSet<String>,
     /// Calls whose latest run failed, oldest first.
     #[serde(skip_serializing_if = "VecDeque::is_empty")]
     failing_calls: VecDeque<String>,
@@ -66,11 +72,17 @@ impl StallTracker {
         *self == Self::default()
     }
 
+    fn clear_turn_progress(&mut self) {
+        self.new_finding = false;
+        self.turn_completed_todos.clear();
+    }
+
     /// A resume starts the counts again but keeps the facts they compare with.
     fn reset_counters(&mut self) {
         self.no_progress_turns = 0;
         self.last_failures.clear();
         self.last_environment.clear();
+        self.clear_turn_progress();
     }
 
     /// The next stalled turns must be told to change their approach.
@@ -120,21 +132,26 @@ fn call_identity(tool: &str, input: &str) -> String {
 
 /// One line that tells a person what went wrong.
 fn failure_detail(output: &str) -> String {
-    let value = serde_json::from_str::<Value>(output).unwrap_or_default();
-    let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
     let line = |text: &str| {
         text.lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
             .map(|line| line.chars().take(160).collect::<String>())
     };
-    if value.is_object() {
-        line(text("stderr"))
-            .or_else(|| line(text("returnCodeInterpretation")))
-            .unwrap_or_default()
-    } else {
-        line(output).unwrap_or_default()
+    if output.trim_start().starts_with('{') {
+        let mut stream = serde_json::Deserializer::from_str(output).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next() {
+            if value.is_object() {
+                let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+                let tail = &output[stream.byte_offset()..];
+                return line(text("stderr"))
+                    .or_else(|| line(text("returnCodeInterpretation")))
+                    .or_else(|| line(tail))
+                    .unwrap_or_default();
+            }
+        }
     }
+    line(output).unwrap_or_default()
 }
 
 impl TurnFacts {
@@ -528,14 +545,20 @@ impl State {
         if self.tasks.plan_document().as_deref() != Some(document) {
             return Err("Plan changed during review".into());
         }
-        self.tasks.approve(revision)
+        self.tasks.approve(revision)?;
+        self.work.unreviewed_spec = None;
+        Ok(())
     }
 
     fn apply(&mut self, command: Command) -> Result<(), String> {
         let previous = self.goal_id();
         let resumes = matches!(command, Command::Resume(_));
         let clears = matches!(command, Command::Clear);
+        let user_spec = matches!(command, Command::Accept | Command::Edit(_));
         self.tasks.apply(command)?;
+        if user_spec {
+            self.work.unreviewed_spec = None;
+        }
         if self.tasks.ready()
             && self
                 .collaboration
@@ -545,11 +568,32 @@ impl State {
             return Err("Stop the active collaboration before resuming a goal".into());
         }
         if self.goal_id() != previous {
+            let mut completed_todo_items = std::mem::take(&mut self.stall.completed_todo_items);
+            if let Some(progress) = &self.progress {
+                completed_todo_items.extend(
+                    progress
+                        .counted
+                        .iter()
+                        .map(|s| s.trim())
+                        .chain(
+                            progress
+                                .items
+                                .iter()
+                                .filter(|t| t.status == TodoStatus::Completed)
+                                .map(|t| t.content.trim()),
+                        )
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                );
+            }
             self.progress = Some(Progress {
                 goal_id: self.goal_id(),
                 ..Progress::default()
             });
-            self.stall = StallTracker::default();
+            self.stall = StallTracker {
+                completed_todo_items,
+                ..StallTracker::default()
+            };
             self.work = Work::default();
             self.outcomes.clear();
         } else if resumes {
@@ -1020,7 +1064,7 @@ pub struct TaskTurn {
 
 impl TaskTurn {
     pub fn begin(store: TaskStore, ticket: Option<Uuid>) -> Result<(Self, Option<String>), String> {
-        let state = store.read()?;
+        let mut state = store.read()?;
         let owner = store.writer.execution_owner()?;
         if let Some(ticket) = ticket {
             if !state.tasks.ready()
@@ -1037,6 +1081,15 @@ impl TaskTurn {
             {
                 return Err("Goal continuation superseded".into());
             }
+        }
+        if state.tasks.ready()
+            && (state.stall.new_finding || !state.stall.turn_completed_todos.is_empty())
+        {
+            store.change(|s| {
+                s.stall.clear_turn_progress();
+                Ok(())
+            })?;
+            state.stall.clear_turn_progress();
         }
         let collaboration = state
             .collaboration
@@ -1097,7 +1150,7 @@ impl TaskTurn {
         };
         let current = self.store.read()?;
         if workspace.is_none() {
-            if used_tools || current.workspace.is_none() {
+            if current.workspace.is_none() {
                 return Ok(());
             }
             return self.store.change(|state| {
@@ -1167,7 +1220,12 @@ impl TaskTurn {
                     goal.checked = proof.checked;
                 }
             } else {
+                let created_by_model = matches!(command, Command::Create(..));
                 state.apply(command)?;
+                if created_by_model {
+                    state.work.unreviewed_spec =
+                        state.tasks.goal.as_ref().map(|goal| goal.task_spec_ref);
+                }
             }
             let replaced = before.filter(|goal| state.goal_id() != Some(goal.id));
             let status = state.tasks.goal.as_ref().map(|g| g.status);
@@ -1227,20 +1285,60 @@ impl TaskTurn {
         let mut invalid = false;
         let update = self.change(|state| {
             let mut nudge = None;
+            let goal_ready = state.tasks.ready();
             if let Some(items) = items {
                 let goal_id = state.goal_id();
                 let progress = state.progress.get_or_insert_with(|| Progress {
                     goal_id,
                     ..Progress::default()
                 });
+                let use_override = todo_override();
+                for existing in progress
+                    .counted
+                    .iter()
+                    .map(|s| s.trim())
+                    .chain(
+                        progress
+                            .items
+                            .iter()
+                            .filter(|t| t.status == TodoStatus::Completed)
+                            .map(|t| t.content.trim()),
+                    )
+                    .filter(|s| !s.is_empty())
+                {
+                    state.stall.completed_todo_items.insert(existing.to_owned());
+                }
+                if use_override {
+                    for existing in TodoStore::open(&self.store.fs)
+                        .list()
+                        .iter()
+                        .filter(|t| t.status == TodoStatus::Completed)
+                    {
+                        let key = existing.content.trim();
+                        if !key.is_empty() {
+                            state.stall.completed_todo_items.insert(key.to_owned());
+                        }
+                    }
+                }
                 for item in &items {
                     if item.status == TodoStatus::Completed
                         && progress.counted.insert(item.content.clone())
                     {
                         progress.streak += 1;
                     }
+                    let key = item.content.trim();
+                    if !key.is_empty() {
+                        if item.status == TodoStatus::Completed {
+                            if state.stall.completed_todo_items.insert(key.to_owned()) && goal_ready
+                            {
+                                state.stall.turn_completed_todos.insert(key.to_owned());
+                            }
+                        } else {
+                            state.stall.turn_completed_todos.remove(key);
+                        }
+                    }
                 }
-                if todo_override() {
+                if use_override {
                     let _ = TodoStore::open(&self.store.fs).set(items);
                 } else {
                     progress.items = items;
@@ -1254,10 +1352,13 @@ impl TaskTurn {
             }
             let decisions = patch
                 .map(|patch| {
-                    state.stall.new_finding |= state
+                    let finding = state
                         .decisions
                         .apply_patch(patch)
                         .inspect_err(|_| invalid = true)?;
+                    if goal_ready {
+                        state.stall.new_finding |= finding;
+                    }
                     Ok::<_, String>(state.decisions.clone())
                 })
                 .transpose()?;
@@ -1326,14 +1427,10 @@ impl TaskTurn {
             let mut cause = None;
             let finished = summary.filter(|summary| !summary.cancelled);
             if let Some(summary) = finished {
-                let completed_todos = state.progress.as_ref().map_or(0, |p| {
-                    let done = |todo: &&Todo| todo.status == TodoStatus::Completed;
-                    p.items.iter().filter(done).count()
-                });
                 let mut facts = TurnFacts::collect(summary, &mut state.stall.failing_calls);
                 let new_finding = std::mem::take(&mut state.stall.new_finding);
-                facts.progress |= new_finding || completed_todos > state.stall.completed_todos;
-                state.stall.completed_todos = completed_todos;
+                let new_todos = !std::mem::take(&mut state.stall.turn_completed_todos).is_empty();
+                facts.progress |= new_finding || new_todos;
                 if was_active {
                     let idle = self.ticket.is_some() && summary.tool_results.is_empty();
                     if let Some((status, stop, reason)) =
@@ -1344,10 +1441,14 @@ impl TaskTurn {
                         cause = Some(stop);
                     }
                 }
-            } else if was_active {
-                goal.status = Status::Paused;
-                goal.reason =
-                    Some("Turn failed or was interrupted. Use /goal resume to continue.".into());
+            } else {
+                state.stall.clear_turn_progress();
+                if was_active {
+                    goal.status = Status::Paused;
+                    goal.reason = Some(
+                        "Turn failed or was interrupted. Use /goal resume to continue.".into(),
+                    );
+                }
             }
             let stopped = ((was_active || ended) && goal.status != Status::Active)
                 .then(|| (goal.clone(), cause));

@@ -114,6 +114,9 @@ impl Remote {
     pub(super) fn incoming(&self) -> bool {
         self.state == State::Incoming
     }
+    pub(super) fn cancel_requested(&self) -> bool {
+        self.state == State::CancelRequested
+    }
     pub(super) fn executing(&self) -> bool {
         self.state == State::Executing
     }
@@ -140,6 +143,9 @@ impl Remote {
     }
     pub(super) fn confirmed(&self) -> bool {
         self.state == State::Confirmed
+    }
+    pub(super) fn files(&self) -> impl Iterator<Item = &String> {
+        self.files.keys()
     }
     pub(super) fn delivery_files(
         &self,
@@ -229,6 +235,11 @@ impl Remote {
             }
             (State::Incoming, "approve") => {
                 return Err("Review the peer request and use /teamwork accept or decline".into())
+            }
+            (State::CancelRequested, "approve") => {
+                return Err(
+                    "Peer requested cancellation. Use /teamwork stop to acknowledge.".into(),
+                )
             }
             (State::Review, "confirm") if *phase == Phase::Running => {
                 self.state = State::Confirmed;

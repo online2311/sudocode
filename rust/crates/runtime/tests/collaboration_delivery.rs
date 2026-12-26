@@ -24,6 +24,39 @@ fn wait_for(path: &Path) {
     }
 }
 
+struct ProcessGuard {
+    original_cwd: Option<std::path::PathBuf>,
+    original_path: Option<std::ffi::OsString>,
+    answer: std::path::PathBuf,
+}
+
+impl ProcessGuard {
+    fn enter(cwd: &Path, shim_dir: &Path) -> Self {
+        let original_cwd = std::env::current_dir().ok();
+        let original_path = std::env::var_os("PATH");
+        pause_git(shim_dir);
+        std::env::set_current_dir(cwd).unwrap();
+        Self {
+            original_cwd,
+            original_path,
+            answer: shim_dir.join("answer"),
+        }
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.answer, "");
+        match &self.original_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+        if let Some(cwd) = &self.original_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+}
+
 /// Only `git` in this process pauses, so the commands of the test itself run
 /// before `PATH` changes.
 fn pause_git(dir: &Path) {
@@ -107,8 +140,7 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
         .member_done("pid-a", Some("pid-a".into()), None)
         .unwrap();
 
-    std::env::set_current_dir(&root).unwrap();
-    pause_git(&shim);
+    let _guard = ProcessGuard::enter(&root, &shim);
     let deliver = || {
         let store = store.clone();
         std::thread::spawn(move || store.collaborate(Mode::Teamwork, "deliver finished"))

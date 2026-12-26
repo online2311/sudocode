@@ -57,10 +57,20 @@ pub(super) enum Started {
     Check(usize),
     Write {
         path: String,
+        redirected: Option<String>,
         added: bool,
         /// Content before the call, if the file was readable.
         before: Option<Vec<u8>>,
     },
+}
+
+impl Started {
+    pub(super) fn redirected_path(&self) -> Option<&str> {
+        match self {
+            Self::Write { redirected, .. } => redirected.as_deref(),
+            Self::Check(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -86,7 +96,7 @@ impl Assignment {
     ) -> Result<Option<Started>, ToolError> {
         match tool {
             "write_file" | "edit_file" => {
-                let path = workspace_path(&input["path"], fs).map_err(ToolError::invalid_input)?;
+                let (path, redirected) = effective_write_path(tool, input, fs)?;
                 // Read before the claim. Content that a parallel call writes
                 // after it then never looks untouched.
                 let file = workspace_file(&path, fs).map_err(ToolError::new)?;
@@ -97,6 +107,7 @@ impl Assignment {
                     .map_err(ToolError::policy_denied)?;
                 Ok(Some(Started::Write {
                     path,
+                    redirected,
                     added,
                     before,
                 }))
@@ -154,6 +165,7 @@ impl Assignment {
             }
             Started::Write {
                 path,
+                redirected: _,
                 added,
                 before,
             } => {
@@ -243,6 +255,204 @@ fn resolved(path: &Path) -> Option<PathBuf> {
         let rest = path.strip_prefix(parent).ok()?;
         Some(parent.canonicalize().ok()?.join(rest))
     })
+}
+
+fn walk_no_symlinks(
+    root: &str,
+    rel_path: &Path,
+    label: &str,
+    fs: &dyn FsBackend,
+) -> Result<(), ToolError> {
+    let host_root = fs.host_workspace_root();
+    let mut stack: Vec<(String, Option<PathBuf>)> = Vec::new();
+    for component in rel_path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Ok(());
+                }
+            }
+            std::path::Component::Normal(part) => {
+                let Some(part_str) = part.to_str() else {
+                    return Err(ToolError::invalid_input("Invalid artifact name"));
+                };
+                let (next, next_host) = match stack.last() {
+                    Some((dir, host_dir)) => (
+                        fs.join_path(dir, part_str),
+                        host_dir.as_ref().map(|h| h.join(part)),
+                    ),
+                    None => (
+                        fs.join_path(root, part_str),
+                        host_root.as_ref().map(|h| h.join(part)),
+                    ),
+                };
+                if let Some(host_path) = &next_host {
+                    match std::fs::symlink_metadata(host_path) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(ToolError::policy_denied(format!(
+                                "Artifact crosses a symbolic link: {}",
+                                json!(label)
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                match fs.symlink_metadata(&next) {
+                    Ok(meta) if meta.is_symlink => {
+                        return Err(ToolError::policy_denied(format!(
+                            "Artifact crosses a symbolic link: {}",
+                            json!(label)
+                        )));
+                    }
+                    Ok(meta) if !meta.is_dir => break,
+                    Ok(_) => stack.push((next, next_host)),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(ToolError::new(e.to_string())),
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let can_pop = matches!(
+                    out.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                );
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn strip_workspace_root<'a>(
+    path: &'a Path,
+    root: &Path,
+    canon_root: Option<&Path>,
+) -> Option<&'a Path> {
+    if let Ok(stripped) = path.strip_prefix(root) {
+        return Some(stripped);
+    }
+    let canon_root = canon_root?;
+    let ancestors: Vec<_> = path.ancestors().collect();
+    ancestors
+        .into_iter()
+        .rev()
+        .find(|anc| anc.canonicalize().ok().as_deref() == Some(canon_root))
+        .and_then(|anc| path.strip_prefix(anc).ok())
+}
+
+fn reject_workspace_symlinks(raw: &str, rel: &str, fs: &dyn FsBackend) -> Result<(), ToolError> {
+    let root = fs
+        .working_root()
+        .map_err(|e| ToolError::new(e.to_string()))?;
+    let root_path = Path::new(&root);
+    let canon_root = fs.host_workspace_root().and_then(|r| r.canonicalize().ok());
+    let raw_path = Path::new(raw);
+    let raw_inside = if raw_path.is_absolute() {
+        strip_workspace_root(raw_path, root_path, canon_root.as_deref())
+    } else {
+        Some(raw_path)
+    };
+    if let Some(inside) = raw_inside {
+        walk_no_symlinks(&root, inside, raw, fs)?;
+    }
+    // Also check the lexically cleaned workspace-joined path so leading `../<ws_name>/...`
+    // spellings cannot skip live symlinks inside the workspace.
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        root_path.join(raw_path)
+    };
+    let cleaned = lexical_clean_path(&joined);
+    if let Some(cleaned_inside) = strip_workspace_root(&cleaned, root_path, canon_root.as_deref()) {
+        walk_no_symlinks(&root, cleaned_inside, raw, fs)?;
+    }
+    walk_no_symlinks(&root, Path::new(rel), rel, fs)
+}
+
+fn effective_write_path(
+    tool: &str,
+    input: &Value,
+    fs: &dyn FsBackend,
+) -> Result<(String, Option<String>), ToolError> {
+    let raw = input["path"]
+        .as_str()
+        .ok_or_else(|| ToolError::invalid_input("Expected a file path"))?;
+    let raw_rel = workspace_path(&input["path"], fs).map_err(ToolError::invalid_input)?;
+    reject_workspace_symlinks(raw, &raw_rel, fs)?;
+
+    let root = fs
+        .working_root()
+        .map_err(|e| ToolError::new(e.to_string()))?;
+    let in_drafts = runtime::is_in_drafts(Path::new(raw), Path::new(&root));
+    let redirect = if in_drafts {
+        false
+    } else if tool == "write_file" {
+        let content = input["content"].as_str().unwrap_or_default();
+        runtime::detect_file_intent(raw, content, None) == runtime::FileIntent::Draft
+    } else {
+        let probe = fs
+            .normalize_allow_missing(raw)
+            .unwrap_or_else(|_| raw.to_owned());
+        let existing = fs.read_to_string(&probe).ok();
+        let new_str = input["new_string"].as_str().unwrap_or_default();
+        let sample = existing.as_deref().unwrap_or(new_str);
+        runtime::detect_file_intent(raw, sample, None) == runtime::FileIntent::Draft
+    };
+    if !redirect {
+        return Ok((raw_rel, None));
+    }
+
+    let requested = Path::new(raw);
+    let file_name = requested
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("draft");
+    let candidate_rel = format!("{}/{file_name}", runtime::DRAFTS_DIR_NAME);
+    let candidate_full = fs.join_path(&root, &candidate_rel);
+    let target_rel =
+        if Path::new(&candidate_full).exists() || fs.exists(&candidate_full).unwrap_or(false) {
+            let stem = requested
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("draft");
+            let ext = requested
+                .extension()
+                .and_then(|e| e.to_str())
+                .map_or_default(|e| format!(".{e}"));
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            format!("{}/{stem}_{ts}{ext}", runtime::DRAFTS_DIR_NAME)
+        } else {
+            candidate_rel
+        };
+    let target_full = fs.join_path(&root, &target_rel);
+    let resolved_rel = workspace_path(&json!(target_full), fs).map_err(ToolError::invalid_input)?;
+    reject_workspace_symlinks(&target_full, &resolved_rel, fs)?;
+    Ok((resolved_rel.clone(), Some(resolved_rel)))
 }
 
 #[must_use]
@@ -381,6 +591,77 @@ fn board(
 /// How long a kill waits for the agent to end. Most end at once.
 const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+fn descendant_task_ids(tasks: &BackgroundTasks, pids: &[String]) -> Vec<String> {
+    let all = tasks.snapshots();
+    let root_count = pids.len();
+    let mut owned: Vec<String> = pids.to_vec();
+    let mut idx = 0;
+    while idx < owned.len() {
+        let parent = owned[idx].clone();
+        for task in &all {
+            if task.parent_id.as_deref() == Some(parent.as_str()) && !owned.contains(&task.id) {
+                owned.push(task.id.clone());
+            }
+        }
+        idx += 1;
+    }
+    owned.into_iter().skip(root_count).collect()
+}
+
+fn has_active_child_tasks(tasks: Option<&BackgroundTasks>, pids: &[String]) -> bool {
+    let Some(tasks) = tasks.filter(|_| !pids.is_empty()) else {
+        return false;
+    };
+    let children = descendant_task_ids(tasks, pids);
+    !children.is_empty()
+        && tasks
+            .snapshots()
+            .into_iter()
+            .any(|task| children.contains(&task.id) && task.status.is_active())
+}
+
+fn request_stop_for_pids(tasks: Option<&BackgroundTasks>, pids: &[String]) {
+    let Some(tasks) = tasks else {
+        return;
+    };
+    for pid in pids.iter().filter(|pid| !pid.is_empty()) {
+        if tasks.stop(pid).is_err() {
+            for snapshot in tasks.snapshots() {
+                if snapshot.parent_id.as_deref() == Some(pid.as_str())
+                    && snapshot.status.is_active()
+                {
+                    let _ = tasks.stop(&snapshot.id);
+                }
+            }
+        }
+    }
+}
+
+fn wait_for_member_background_tasks(
+    tasks: Option<&BackgroundTasks>,
+    pids: &[String],
+    deadline: Option<std::time::Instant>,
+) -> bool {
+    let Some(tasks) = tasks.filter(|_| !pids.is_empty()) else {
+        return true;
+    };
+    request_stop_for_pids(Some(tasks), pids);
+    for child in descendant_task_ids(tasks, pids) {
+        let wait_for = match deadline {
+            Some(limit) => {
+                let remaining = limit.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                remaining
+            }
+            None => std::time::Duration::from_secs(3600),
+        };
+        let _ = tasks.wait(&child, wait_for, None);
+    }
+    !has_active_child_tasks(Some(tasks), pids)
+}
+
 fn coordinate(
     binding: &Binding,
     input: &Value,
@@ -393,18 +674,60 @@ fn coordinate(
         "wake" => wake(binding, field(input, "name")?, ctx, fs),
         "return" => return_work(binding, input, ctx, fs),
         "kill" => {
+            let name = field(input, "name")?;
             let id = binding.manage(action, input, fs.as_ref())?;
+            let pids = binding.member_agent_ids(name).unwrap_or_else(|_| {
+                if id.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![id.clone()]
+                }
+            });
+            let deadline = std::time::Instant::now() + KILL_WAIT;
+            request_stop_for_pids(ctx.background_tasks.as_ref(), &pids);
+            let mut running_pids = Vec::new();
+            for pid in &pids {
+                if super::abort_registered_agent(pid) {
+                    running_pids.push(pid.clone());
+                }
+            }
+            let mut agent_stopped = true;
+            for pid in &running_pids {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if super::global_agent_registry()
+                    .await_agent(pid, Some(remaining))
+                    .is_err()
+                {
+                    agent_stopped = false;
+                }
+            }
+            let children_stopped = wait_for_member_background_tasks(
+                ctx.background_tasks.as_ref(),
+                &pids,
+                Some(deadline),
+            );
             let mut note = "";
-            if !super::abort_registered_agent(&id) {
-                binding.member_stopped(&id)?;
-            } else if super::global_agent_registry()
-                .await_agent(&id, Some(KILL_WAIT))
-                .is_err()
-            {
+            if agent_stopped && children_stopped {
+                binding.set_member_stopping(name, false)?;
+            } else {
+                binding.set_member_stopping(name, true)?;
+                if !children_stopped {
+                    if let Some(tasks) = ctx.background_tasks.clone() {
+                        let binding_bg = binding.clone();
+                        let name_bg = name.to_owned();
+                        std::thread::spawn(move || {
+                            for pid in &running_pids {
+                                let _ = super::global_agent_registry().await_agent(pid, None);
+                            }
+                            let _ = wait_for_member_background_tasks(Some(&tasks), &pids, None);
+                            let _ = binding_bg.set_member_stopping(&name_bg, false);
+                        });
+                    }
+                }
                 note =
                     ". Its last command has not ended yet, so its files stay reserved until then";
             }
-            Ok(format!("Retired member {}{note}", field(input, "name")?))
+            Ok(format!("Retired member {name}{note}"))
         }
         _ => binding.manage(action, input, fs.as_ref()),
     }
@@ -630,61 +953,78 @@ fn brief_member(
     Ok(())
 }
 
-pub(super) fn complete(job: &AgentJob, outcome: Result<String, String>) -> Result<String, String> {
-    let Some(a) = &job.collaboration else {
-        return outcome;
-    };
-    let mut outcome = settle(job, a, outcome);
-    let _ = a.binding.member_stopped(&a.pid);
-    let blocked = a.binding.blocked_dependents(&a.pid).unwrap_or_default();
-    if !blocked.is_empty() {
-        outcome = with_note(
-            outcome,
-            &format!("Members blocked by this result: {}.", blocked.join(", ")),
-        );
+pub(super) fn append_note(text: String, note: Option<&str>) -> String {
+    match note {
+        Some(note) if !note.is_empty() => format!("{text}\n\n{note}"),
+        _ => text,
     }
-    outcome
 }
 
-fn with_note(outcome: Result<String, String>, note: &str) -> Result<String, String> {
-    let add = |text: String| format!("{text}\n\n{note}");
-    outcome.map(add).map_err(add)
+pub(super) fn complete(
+    job: &AgentJob,
+    outcome: Result<String, String>,
+) -> (Result<String, String>, Option<String>) {
+    let Some(a) = &job.collaboration else {
+        return (outcome, None);
+    };
+    let (outcome, mut notes) = settle(job, a, outcome);
+    let tasks = job.subagent.as_ref().and_then(|s| s.tasks.as_ref());
+    let pids = a
+        .binding
+        .member_agent_ids_by_pid(&a.pid)
+        .unwrap_or_else(|_| vec![a.pid.clone()]);
+    if !has_active_child_tasks(tasks, &pids) {
+        let _ = a.binding.member_stopped(&a.pid);
+    }
+    let blocked = a.binding.blocked_dependents(&a.pid).unwrap_or_default();
+    if !blocked.is_empty() {
+        notes.push(format!(
+            "Members blocked by this result: {}.",
+            blocked.join(", ")
+        ));
+    }
+    let combined = (!notes.is_empty()).then(|| notes.join("\n\n"));
+    match outcome {
+        Ok(text) => (Ok(text), combined),
+        Err(error) => (Err(append_note(error, combined.as_deref())), None),
+    }
 }
 
 /// Record how the member's work ended.
 fn settle(
     job: &AgentJob,
     a: &Assignment,
-    mut outcome: Result<String, String>,
-) -> Result<String, String> {
+    outcome: Result<String, String>,
+) -> (Result<String, String>, Vec<String>) {
     if outcome.is_err() || job.abort_signal.is_aborted() {
         let _ = a.binding.member_done(&a.pid, None, None);
-        return outcome;
+        return (outcome, Vec::new());
     }
     if let Some(detail) = environment_failure(a) {
-        a.binding.member_environment_blocked(&a.pid, &detail)?;
-        return with_note(
+        if let Err(error) = a.binding.member_environment_blocked(&a.pid, &detail) {
+            return (Err(error), Vec::new());
+        }
+        return (
             outcome,
-            &format!("Check stopped by its environment: {detail}. Repair it, then add the same check again. If the work itself is at fault, kill the check and return the work."),
+            vec![format!("Check stopped by its environment: {detail}. Repair it, then add the same check again. If the work itself is at fault, kill the check and return the work.")],
         );
     }
-    let note = match evidence(job, a, outcome.as_deref().unwrap_or_default()) {
+    match evidence(job, a, outcome.as_deref().unwrap_or_default()) {
         Ok(evidence) => {
             let note = (evidence.is_none() && a.role == "verifier")
                 .then(|| missing_evidence(a, outcome.as_deref().unwrap_or_default()));
-            a.binding
-                .member_done(&a.pid, Some(a.pid.clone()), evidence)?;
-            note
+            if let Err(error) = a.binding.member_done(&a.pid, Some(a.pid.clone()), evidence) {
+                return (Err(error), Vec::new());
+            }
+            (outcome, note.into_iter().collect())
         }
         Err(error) => {
-            a.binding.member_done(&a.pid, None, None)?;
-            return Err(error);
+            if let Err(done_err) = a.binding.member_done(&a.pid, None, None) {
+                return (Err(done_err), Vec::new());
+            }
+            (Err(error), Vec::new())
         }
-    };
-    if let Some(note) = note {
-        outcome = with_note(outcome, &note);
     }
-    outcome
 }
 
 /// What proves the member's verdict, or `None` for work and failed checks.
@@ -713,6 +1053,12 @@ fn evidence(job: &AgentJob, a: &Assignment, reply: &str) -> Result<Option<String
     Ok(evidence)
 }
 
+fn is_executed_check(check: &Check) -> bool {
+    !(check.exit_code.is_none()
+        && check.background.is_none()
+        && check.failure_kind == Some(ToolFailureKind::InvalidInput))
+}
+
 /// A check that could not run says nothing about the work, unless another one
 /// ran and failed. Only the required commands count when the task declares
 /// them, each by its latest run.
@@ -722,7 +1068,7 @@ fn environment_failure(a: &Assignment) -> Option<String> {
     }
     let checks = a.checks();
     let mut latest = BTreeMap::new();
-    for check in checks.iter() {
+    for check in checks.iter().filter(|check| is_executed_check(check)) {
         if a.required_checks.is_empty() || a.required_checks.contains(&check.command) {
             latest.insert(check.command.as_str(), check);
         }
@@ -744,13 +1090,16 @@ fn environment_failure(a: &Assignment) -> Option<String> {
 fn effective_checks(checks: &[Check]) -> Vec<&Check> {
     let mut latest_fg = BTreeMap::new();
     for (idx, check) in checks.iter().enumerate() {
-        if check.background.is_none() {
+        if is_executed_check(check) && check.background.is_none() {
             latest_fg.insert(check.command.as_str(), idx);
         }
     }
     let mut seen_fg = std::collections::BTreeSet::new();
     let mut out = Vec::with_capacity(checks.len());
     for check in checks {
+        if !is_executed_check(check) {
+            continue;
+        }
         if check.background.is_some() {
             out.push(check);
         } else if seen_fg.insert(check.command.as_str()) {
@@ -865,10 +1214,23 @@ fn verifier_evidence(assignment: &Assignment, session: &Session, reply: &str) ->
         .messages()
         .iter()
         .skip(assignment.prior)
-        .flat_map(|message| &message.blocks)
-        .any(|block| {
-            matches!(block, ContentBlock::ToolResult { tool_name, is_error: true, .. }
-                if matches!(super::canonicalize_tool_name(tool_name).as_str(), "bash" | "PowerShell"))
+        .any(|message| {
+            message.blocks.iter().any(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    tool_name,
+                    is_error: true,
+                    ..
+                } if matches!(
+                    super::canonicalize_tool_name(tool_name).as_str(),
+                    "bash" | "PowerShell"
+                ) =>
+                {
+                    runtime::session_history::tool_failure_kind(message, tool_use_id)
+                        != Some(ToolFailureKind::InvalidInput)
+                }
+                _ => false,
+            })
         });
     let raw_checks = assignment.checks();
     let checks = effective_checks(&raw_checks);

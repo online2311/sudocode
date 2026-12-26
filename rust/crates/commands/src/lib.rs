@@ -189,10 +189,15 @@ pub fn acp_slash_commands() -> &'static [AcpSlashCommandSpec] {
             .iter()
             .filter(|s| matches!(s.name, "teamwork" | "swarm" | "grill-me"))
         {
+            let input_hint = if spec.name == "teamwork" {
+                Some("[skip-interview] <task> | spec <JSON> | approve [N] | abandon | status | resume | stop")
+            } else {
+                spec.argument_hint
+            };
             table.push(AcpSlashCommandSpec {
                 name: spec.name,
                 description: spec.summary,
-                input_hint: spec.argument_hint,
+                input_hint,
                 holds_cwd_lease: false,
             });
         }
@@ -1786,7 +1791,12 @@ pub fn validate_slash_command_input(
         "grill-me" if runtime::interview::enabled() && runtime::interview::is_command(trimmed) => {
             SlashCommand::GrillMe { task: remainder }
         }
-        "teamwork" | "swarm" => {
+        "teamwork" | "swarm"
+            if matches!(
+                trimmed.split_whitespace().next(),
+                Some("/teamwork" | "/swarm")
+            ) =>
+        {
             use runtime::collaboration::Mode;
             let mode = if command == "teamwork" {
                 Mode::Teamwork
@@ -1795,11 +1805,11 @@ pub fn validate_slash_command_input(
             };
             // Keep archived runs manageable without advertising a disabled
             // experiment or treating task text (including `-- stop`) as control.
-            let history = matches!(remainder.as_deref(), Some("status" | "stop" | "abandon"))
-                || (mode == Mode::Swarm
-                    && remainder
-                        .as_deref()
-                        .is_some_and(runtime::collaboration::is_control));
+            let history = match (mode, remainder.as_deref()) {
+                (_, Some("status" | "stop")) | (Mode::Teamwork, Some("abandon")) => true,
+                (Mode::Swarm, Some(args)) => args == "board" || args.starts_with("board "),
+                _ => false,
+            };
             if mode.enabled() || history {
                 SlashCommand::Collaboration {
                     mode,
@@ -2426,8 +2436,13 @@ pub enum TurnPolicy {
 pub fn slash_command_turn_policy(command: &SlashCommand) -> TurnPolicy {
     match command {
         SlashCommand::Collaboration {
-            args: Some(args), ..
-        } if runtime::collaboration::is_control(args) => TurnPolicy::Now,
+            mode,
+            args: Some(args),
+        } if runtime::collaboration::is_control(args)
+            && !(*mode == runtime::collaboration::Mode::Swarm && args == "abandon") =>
+        {
+            TurnPolicy::Now
+        }
         // An unknown command is reported at once; it never runs.
         SlashCommand::Help | SlashCommand::Tasks { args: None } | SlashCommand::Unknown(_) => {
             TurnPolicy::Now

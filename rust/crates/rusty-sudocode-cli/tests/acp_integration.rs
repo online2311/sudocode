@@ -8681,6 +8681,13 @@ async fn acp_purged_background_terminal_is_still_reaped_on_close() {
     let workspace = TestWorkspace::new("purged-terminal-ownership");
     workspace.create();
     workspace.write_sudocode_json(&server.base_url());
+    let settings_dir = workspace.root.join(".nexus/sudocode");
+    fs::create_dir_all(&settings_dir).unwrap();
+    fs::write(
+        settings_dir.join("settings.json"),
+        json!({"sandbox": {"namespaceRestrictions": false}}).to_string(),
+    )
+    .unwrap();
     let _release = CompletionFixtureRelease(workspace.root.join("release-purged"));
     let mut client = spawn_stdio_client_danger(&workspace);
     initialize_task_completions(&mut client).await;
@@ -12469,6 +12476,297 @@ async fn acp_cron_methods_manage_the_shared_store_and_report_changes() {
             .any(|c| c["cron_id"] == id.as_str()),
         "{listed}"
     );
+
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+#[cfg(unix)]
+async fn verify_acp_teamwork_skip_interview_context(
+    client: &mut AcpTestClient,
+    server: &MockAnthropicService,
+    sid: &str,
+) {
+    let prompt_id = client
+        .send_request_no_wait(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [
+                    {"type": "image", "data": TINY_PNG_BASE64, "mimeType": "image/png"},
+                    {"type": "text", "text": format!("/teamwork [skip-interview] inspect architecture {SCENARIO_PREFIX}single_turn_text")}
+                ],
+                "_meta": {
+                    "traceId": "collab:1",
+                    "sudocode": {
+                        "managedMcp": {
+                            "runId": "run-1",
+                            "promptSeq": 1,
+                            "traceId": "collab:1",
+                            "servers": [{"id": "server", "revision": 7, "alias": "parity"}]
+                        },
+                        "knowledgeContext": {
+                            "runId": "run-1",
+                            "promptSeq": 1,
+                            "traceId": "collab:1",
+                            "state": "blocked",
+                            "mode": "legacy",
+                            "rules": "COLLAB_KNOWLEDGE_RULES_MARKER"
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+    let mut saw_mcp_resolve = false;
+    let skip_resp = loop {
+        let (_, msg) = client
+            .recv_until(RECV_TIMEOUT, |m| {
+                is_response_to(m, prompt_id) || is_server_request(m, "_sudocode/mcp/resolve")
+            })
+            .await
+            .unwrap();
+        if is_server_request(&msg, "_sudocode/mcp/resolve") {
+            saw_mcp_resolve = true;
+            client
+                .send_raw(&json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {"status": "disabled"}
+                }))
+                .await;
+        } else {
+            break msg;
+        }
+    };
+    assert_eq!(skip_resp["result"]["stopReason"], "end_turn", "{skip_resp}");
+    assert!(
+        skip_resp["result"]["usage"]["totalTokens"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "skip-interview coordinator turn must report usage: {skip_resp}"
+    );
+    assert!(saw_mcp_resolve, "coordinator turn must preserve managedMcp");
+    let captured = server.captured_requests().await;
+    assert_eq!(captured.len(), 1);
+    assert!(
+        captured[0].raw_body.contains("\"type\":\"image\"")
+            || captured[0].raw_body.contains("Image attachment"),
+        "coordinator turn must preserve inline image attachment: {}",
+        captured[0].raw_body
+    );
+    assert!(
+        captured[0]
+            .raw_body
+            .contains("COLLAB_KNOWLEDGE_RULES_MARKER"),
+        "coordinator turn must preserve knowledgeContext: {}",
+        captured[0].raw_body
+    );
+    for sub in ["/teamwork status", "/teamwork stop"] {
+        let (_, resp) = run_slash_command(client, sid, sub).await;
+        assert!(resp["result"].get("usage").is_none(), "{resp}");
+    }
+}
+
+#[cfg(unix)]
+async fn verify_acp_teamwork_spec_approve_resume(client: &mut AcpTestClient, sid: &str) {
+    let (preview_text, preview_resp) =
+        run_slash_command(client, sid, "/teamwork draft parser plan").await;
+    assert!(
+        preview_text.contains("Review this assignment"),
+        "{preview_text}"
+    );
+    assert!(
+        preview_resp["result"].get("usage").is_none(),
+        "{preview_resp}"
+    );
+    let spec_cmd = format!(
+        "/teamwork spec {}",
+        json!({"objective": format!("revised parser plan {SCENARIO_PREFIX}single_turn_text")})
+    );
+    let (_, spec_resp) = run_slash_command(client, sid, &spec_cmd).await;
+    assert!(spec_resp["result"].get("usage").is_none(), "{spec_resp}");
+    for model_cmd in ["/teamwork approve 2", "/teamwork resume"] {
+        let (_, resp) = run_slash_command(client, sid, model_cmd).await;
+        assert!(
+            resp["result"]["usage"]["totalTokens"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+            "{model_cmd} coordinator turn must report usage: {resp}"
+        );
+    }
+    let (_, stop_resp) = run_slash_command(client, sid, "/teamwork stop").await;
+    assert!(stop_resp["result"].get("usage").is_none(), "{stop_resp}");
+    for multi_slash in ["//teamwork comment text", "//swarm comment text"] {
+        let (text, resp) = run_slash_command(client, sid, multi_slash).await;
+        assert!(text.contains("is not supported"), "{text}");
+        assert!(resp["result"].get("usage").is_none(), "{resp}");
+    }
+}
+
+#[cfg(unix)]
+async fn verify_acp_swarm_steering_and_usage(
+    client: &mut AcpTestClient,
+    enabled: &std::path::Path,
+    sid: &str,
+) {
+    let gate = enabled.join("release-swarm-turn");
+    let _release = CompletionFixtureRelease(gate.clone());
+    let held = json!([{
+        "id": "post-swarm",
+        "name": "swarm_post_message",
+        "stream_wait_for": gate,
+        "input": {"text": "claiming parser slice"}
+    }]);
+    let swarm_prompt_id = client
+        .send_request_no_wait(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": format!("/swarm coordinate slices {SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{held}")}]
+            }),
+        )
+        .await;
+    let ready = enabled.join("release-swarm-turn.ready");
+    timeout(RECV_TIMEOUT, async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("swarm coordinator turn reached tool gate");
+    let (_, steered) = submit_acp_session_input(
+        client,
+        sid,
+        "steer-into-swarm",
+        "steer",
+        "STEERED_COORDINATOR_NOTE".to_string(),
+    )
+    .await;
+    assert!(
+        steered.get("error").is_none(),
+        "_sudocode/session/input must be allowed during coordinator turn: {steered}"
+    );
+    fs::write(&gate, "go").unwrap();
+    let (_, swarm_resp) = client
+        .recv_until(RECV_TIMEOUT, |m| is_response_to(m, swarm_prompt_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        swarm_resp["result"]["stopReason"], "end_turn",
+        "{swarm_resp}"
+    );
+    assert!(
+        swarm_resp["result"]["usage"]["totalTokens"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "swarm coordinator turn must report usage: {swarm_resp}"
+    );
+    let (board_text, board_resp) = run_slash_command(client, sid, "/swarm board").await;
+    assert!(board_text.contains("claiming parser slice"), "{board_text}");
+    assert!(board_resp["result"].get("usage").is_none(), "{board_resp}");
+    let (_, status_resp) = run_slash_command(client, sid, "/swarm status").await;
+    assert!(
+        status_resp["result"].get("usage").is_none(),
+        "{status_resp}"
+    );
+    let (_, resume_resp) = run_slash_command(client, sid, "/swarm resume").await;
+    assert!(
+        resume_resp["result"]["usage"]["totalTokens"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "swarm resume must report usage: {resume_resp}"
+    );
+    let (_, stop_resp) = run_slash_command(client, sid, "/swarm stop").await;
+    assert!(stop_resp["result"].get("usage").is_none(), "{stop_resp}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_collaboration_coordinator_turns_report_usage_and_preserve_context() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("collaboration-coordinator-turns");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let enabled = workspace.root.join("enabled");
+    let disabled = workspace.root.join("disabled");
+    for (dir, settings) in [
+        (
+            &enabled,
+            json!({"experimental": {"teamwork": true, "swarm": true}}),
+        ),
+        (&disabled, json!({})),
+    ] {
+        let cfg = dir.join(".nexus/sudocode");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("settings.json"), settings.to_string()).unwrap();
+    }
+
+    let mut client = spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &["--permission-mode", "danger-full-access"],
+        &[
+            ("SUDOCODE_EXPERIMENT_TEAMWORK", ""),
+            ("SUDOCODE_EXPERIMENT_SWARM", ""),
+        ],
+    );
+    let (_, init) = client
+        .send_request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "_meta": {
+                        "sudocode": {
+                            "managedMcp": {"version": 1},
+                            "knowledgeContext": {"version": 1}
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        init["result"]["_meta"]["sudocode"]["managedMcp"]["version"], 1,
+        "{init}"
+    );
+    assert_eq!(
+        init["result"]["_meta"]["sudocode"]["knowledgeContext"]["version"], 1,
+        "{init}"
+    );
+
+    let disabled_sid = scenario_session_new(&mut client, &disabled).await;
+    let (refused_abandon, refused_resp) =
+        run_slash_command(&mut client, &disabled_sid, "/swarm abandon").await;
+    assert!(
+        refused_abandon.contains("is not supported"),
+        "{refused_abandon}"
+    );
+    assert!(
+        refused_resp["result"].get("usage").is_none(),
+        "{refused_resp}"
+    );
+
+    let sid = scenario_session_new(&mut client, &enabled).await;
+    let commands = client.last_available_commands.as_ref().unwrap()["params"]["update"]
+        ["availableCommands"]
+        .as_array()
+        .unwrap();
+    let teamwork_hint = commands
+        .iter()
+        .find(|c| c["name"] == "teamwork")
+        .and_then(|c| c["input"]["hint"].as_str())
+        .expect("teamwork command hint");
+    for unsupported in ["--peer", "accept", "decline", "deliver"] {
+        assert!(
+            !teamwork_hint.contains(unsupported),
+            "ACP teamwork hint must omit {unsupported}: {teamwork_hint}"
+        );
+    }
+
+    verify_acp_teamwork_skip_interview_context(&mut client, &server, &sid).await;
+    verify_acp_teamwork_spec_approve_resume(&mut client, &sid).await;
+    verify_acp_swarm_steering_and_usage(&mut client, &enabled, &sid).await;
 
     client.shutdown().await;
     workspace.cleanup();

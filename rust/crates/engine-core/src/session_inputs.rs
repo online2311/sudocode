@@ -616,9 +616,14 @@ fn is_collaboration_command(text: &str) -> bool {
         _ => return false,
     };
     let remainder = parts.next().map(str::trim).filter(|s| !s.is_empty());
-    let history = matches!(remainder, Some("status" | "stop" | "abandon"))
-        || (mode == runtime::collaboration::Mode::Swarm
-            && remainder.is_some_and(runtime::collaboration::is_control));
+    let history = match (mode, remainder) {
+        (_, Some("status" | "stop"))
+        | (runtime::collaboration::Mode::Teamwork, Some("abandon")) => true,
+        (runtime::collaboration::Mode::Swarm, Some(args)) => {
+            args == "board" || args.starts_with("board ")
+        }
+        _ => false,
+    };
     mode.enabled() || history
 }
 

@@ -126,16 +126,28 @@ fn seed_ledger_events(ledger: &std::path::Path) {
     std::fs::write(ledger.with_extension("jsonl.1"), format!("{old}\n")).unwrap();
 }
 
+fn run_stats_json(env: &TestEnv, extra_args: &[&str]) -> Value {
+    let mut args = vec!["run", "stats", "--json"];
+    args.extend_from_slice(extra_args);
+    let mut cmd = env.spawn(&args);
+    cmd.resize(120, 240).unwrap();
+    cmd.expect("\"schema_version\": 1").unwrap();
+    assert_eq!(cmd.expect_eof().unwrap(), 0);
+    let screen = cmd.render(common::screen_contents);
+    let start = screen.find('{').expect("json start");
+    let end = screen.rfind('}').expect("json end");
+    serde_json::from_str(&screen[start..=end]).unwrap()
+}
+
 #[test]
 fn run_stats_limit_scopes_malformed_rows_and_reads_canonical_rotated_path() {
-    assert_eq!(
-        runtime::run_ledger::rotated_path(std::path::Path::new("cache/run-stats/ledger.log")),
-        std::path::Path::new("cache/run-stats/ledger.log.1")
-    );
-    assert_eq!(
-        runtime::run_ledger::rotated_path(std::path::Path::new("cache/run-stats/events")),
-        std::path::Path::new("cache/run-stats/events.1")
-    );
+    // Missing ledger directory returns an empty report without creating directories or lock files.
+    let empty_env = TestEnv::new_mock("run-stats-empty");
+    let empty_ledger_dir = empty_env.config_home().join("cache/run-stats");
+    let empty_report = run_stats_json(&empty_env, &[]);
+    assert_eq!(empty_report["total_events"], 0, "{empty_report}");
+    assert_eq!(empty_report["malformed_rows"], 0, "{empty_report}");
+    assert!(!empty_ledger_dir.exists());
 
     let env = TestEnv::new_mock("run-stats-limit");
     let ledger_dir = env.config_home().join("cache/run-stats");
@@ -171,14 +183,7 @@ fn run_stats_limit_scopes_malformed_rows_and_reads_canonical_rotated_path() {
     )
     .unwrap();
 
-    let mut limited = env.spawn(&["run", "stats", "--json", "--limit", "2"]);
-    limited.resize(120, 240).unwrap();
-    limited.expect("\"schema_version\": 1").unwrap();
-    assert_eq!(limited.expect_eof().unwrap(), 0);
-    let screen = limited.render(common::screen_contents);
-    let start = screen.find('{').expect("json start");
-    let end = screen.rfind('}').expect("json end");
-    let report: Value = serde_json::from_str(&screen[start..=end]).unwrap();
+    let report = run_stats_json(&env, &["--limit", "2"]);
     assert_eq!(report["total_events"], 2, "{report}");
     assert_eq!(
         report["malformed_rows"], 1,
@@ -197,20 +202,33 @@ fn run_stats_limit_scopes_malformed_rows_and_reads_canonical_rotated_path() {
         "{report}"
     );
 
-    // Also verify read_report across non-.jsonl rotated paths and edge limits.
-    let custom_dir = tempfile::tempdir().unwrap();
-    let custom = custom_dir.path().join("ledger.log");
-    std::fs::write(
-        custom_dir.path().join("ledger.log.1"),
-        format!("{}\n", row("grep_search", "invalid_input")),
-    )
-    .unwrap();
-    std::fs::write(&custom, format!("{}\n", row("bash", "execution_failure"))).unwrap();
-    let full_custom = engine_core::run_report::read_report(&custom, None);
-    assert_eq!(full_custom.total_events, 2);
-    assert_eq!(full_custom.malformed_rows, 0);
+    let full = run_stats_json(&env, &[]);
+    assert_eq!(full["total_events"], 3, "{full}");
+    assert_eq!(full["malformed_rows"], 3, "{full}");
+    assert_eq!(
+        full["tool_failures"]["by_kind"]["invalid_input"], 1,
+        "{full}"
+    );
 
-    let zero = engine_core::run_report::read_report(&ledger, Some(0));
-    assert_eq!(zero.total_events, 0);
-    assert_eq!(zero.malformed_rows, 0);
+    let zero = run_stats_json(&env, &["--limit", "0"]);
+    assert_eq!(zero["total_events"], 0, "{zero}");
+    assert_eq!(zero["malformed_rows"], 0, "{zero}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_env = TestEnv::new_mock("run-stats-readonly");
+        let ro_dir = ro_env.config_home().join("cache/run-stats");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        std::fs::write(
+            ro_dir.join("events.jsonl"),
+            format!("{}\n", row("bash", "execution_failure")),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_report = run_stats_json(&ro_env, &[]);
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(ro_report["total_events"], 1, "{ro_report}");
+        assert!(!ro_dir.join("events.jsonl.lock").exists());
+    }
 }

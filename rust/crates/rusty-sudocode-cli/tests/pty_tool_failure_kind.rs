@@ -461,59 +461,121 @@ if "CAPITAL_BASH_OK" in cmd:
     assert!(content.contains("blocked by post hook"), "{content}");
 }
 
-#[tokio::test]
-async fn cli_tool_executor_classifies_interview_and_mcp_errors() {
-    use runtime::{ToolDispatchContext, ToolExecutor, ToolFailureKind};
+fn configure_broken_mcp_resource_server(env: &TestEnv) {
+    const SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if "id" not in request:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"],
+                  "capabilities": {"tools": {}, "resources": {}},
+                  "serverInfo": {"name": "t", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": []}
+    else:
+        sys.exit(1)
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#;
+    let script = env.workspace_root().join("mcp_res.py");
+    std::fs::write(&script, SERVER).unwrap();
+    let cfg = json!({
+        "mcpServers": {
+            "broken": {"command": common::resolve_python(), "args": [script], "toolCallTimeoutMs": 1500}
+        }
+    });
+    std::fs::write(env.config_home().join("settings.json"), cfg.to_string()).unwrap();
+}
 
-    let registry = tools::GlobalToolRegistry::builtin()
-        .with_runtime_tools(vec![tools::RuntimeToolDefinition {
-            name: "ListMcpResourcesTool".into(),
-            description: Some("list".into()),
-            input_schema: json!({"type": "object"}),
-            required_permission: runtime::PermissionMode::ReadOnly,
-            is_concurrency_safe: true,
-        }])
-        .unwrap();
-    let executor = engine_host::tool_executor::CliToolExecutor::new(None, registry, None);
-
-    let unconfigured_mcp = executor
-        .execute("ListMcpResourcesTool", "{}")
-        .await
-        .unwrap_err();
-    assert_eq!(
-        unconfigured_mcp.kind(),
-        ToolFailureKind::Environment,
-        "{unconfigured_mcp}"
-    );
-
-    let ctx = ToolDispatchContext {
-        interview: true,
-        ..Default::default()
-    };
-
-    let bad_q = executor
-        .execute_with_context("AskUserQuestion", "{}", &ctx)
-        .await
-        .unwrap_err();
-    assert_eq!(bad_q.kind(), ToolFailureKind::InvalidInput, "{bad_q}");
-
-    let missing_summary = executor
-        .execute_with_context(runtime::interview::FINISH, "{}", &ctx)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        missing_summary.kind(),
-        ToolFailureKind::InvalidInput,
-        "{missing_summary}"
-    );
-
-    let bad_next = executor
-        .execute_with_context(
+#[test]
+fn interview_and_mcp_failures_classify_accurately_in_live_cli() {
+    let env = TestEnv::new_mock("interview-and-mcp-failure-kinds");
+    configure_broken_mcp_resource_server(&env);
+    let capture = CaptureServer::new(Box::new(|_req, n| match n {
+        1 => tool_use(
+            "mcp-env",
+            "ListMcpResourcesTool",
+            &json!({"server": "broken"}),
+        ),
+        2 => tool_use("mcp-bad", "ReadMcpResourceTool", &json!({})),
+        3 => text("MCP_KINDS_DONE"),
+        4 => tool_use("grill-bad-q", "AskUserQuestion", &json!({})),
+        5 => tool_use("grill-no-sum", runtime::interview::FINISH, &json!({})),
+        6 => text("GRILL_FIRST_DONE"),
+        7 => tool_use(
+            "grill-bad-next",
             runtime::interview::FINISH,
-            r#"{"summary":"agreed","next":"bogus"}"#,
-            &ctx,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(bad_next.kind(), ToolFailureKind::InvalidInput, "{bad_next}");
+            &json!({"summary": "agreed", "next": "bogus"}),
+        ),
+        _ => text("GRILL_SECOND_DONE"),
+    }));
+    capture.configure_env(env.config_home());
+
+    let timeout = env.timeout();
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[
+            ("SUDOCODE_ENABLE_MCP", "1"),
+            ("SUDOCODE_EXPERIMENT_GRILL_ME", "1"),
+        ],
+    );
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+
+    for (prompt, marker) in [
+        ("check mcp", "MCP_KINDS_DONE"),
+        ("/grill-me plan sync", "GRILL_FIRST_DONE"),
+        ("/grill-me plan sync next", "GRILL_SECOND_DONE"),
+    ] {
+        let before = common::turn_status_marker(&cli);
+        cli.send(&format!("{prompt}\r")).unwrap();
+        if prompt == "check mcp" {
+            cli.expect("[env]").unwrap();
+        }
+        cli.expect(marker)
+            .unwrap_or_else(|e| panic!("{marker}: {e:?}\n{}", cli.render(common::screen_contents)));
+        common::expect_turn_complete_after(&cli, &before, timeout, marker);
+    }
+
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    let bodies = capture.bodies();
+    let wire_payloads = bodies
+        .iter()
+        .map(|b| b["messages"].to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wire_payloads.contains("[failure_kind=environment]"),
+        "{wire_payloads}"
+    );
+    assert!(
+        wire_payloads.contains("[failure_kind=invalid_input]"),
+        "{wire_payloads}"
+    );
+
+    // Verify via the real `scode run stats --json` CLI output (no in-process unit calls).
+    let mut stats_cli = env.spawn(&["run", "stats", "--json"]);
+    stats_cli.expect("\"invalid_input\"").unwrap();
+    assert_eq!(stats_cli.expect_eof().unwrap(), 0);
+
+    let ledger =
+        std::fs::read_to_string(env.config_home().join("cache/run-stats/events.jsonl")).unwrap();
+    let kinds: Vec<Value> = ledger
+        .lines()
+        .map(|row| serde_json::from_str::<Value>(row).unwrap()["failure_kind"].clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "environment",
+            "invalid_input",
+            "invalid_input",
+            "invalid_input",
+            "invalid_input",
+        ],
+        "{ledger}"
+    );
 }

@@ -938,6 +938,8 @@ Three experimental commands join this table when enabled in `settings.json` or
   and `_meta.sudocode.swarm: {"version": 1}` when requested under
   `clientCapabilities._meta.sudocode` (see
   [Teamwork and Swarm](usage.md#teamwork-and-swarm-in-the-repl-experimental)).
+  `initialize` reflects the startup workspace and environment settings; per-session
+  workspace enablement is authoritative via `available_commands_update`.
   Dispatching (`/teamwork [skip-interview] <task>`, `/teamwork approve [N]`,
   `/swarm <task>`) and `resume` run coordinator model turns and report `usage`;
   spec previews and management subcommands (`status`, `stop`, `abandon`,

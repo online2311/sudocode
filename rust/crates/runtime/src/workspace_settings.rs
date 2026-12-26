@@ -38,10 +38,14 @@ impl<T: Clone> WorkspaceSettings<T> {
     /// to, else of the first workspace installed.
     pub(crate) fn get(&self, root: Option<&Path>) -> Option<T> {
         let state = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        root.and_then(|root| state.nearest(root))
-            .or_else(|| scoped_workspace_root().and_then(|root| state.nearest(&root)))
-            .or_else(|| state.values.get(state.first.as_ref()?))
-            .cloned()
+        match root {
+            Some(root) => state.nearest(root),
+            None => match scoped_workspace_root() {
+                Some(scoped) => state.nearest(&scoped),
+                None => state.values.get(state.first.as_ref()?),
+            },
+        }
+        .cloned()
     }
 }
 
@@ -49,9 +53,15 @@ impl<T> State<T> {
     /// A directory without its own settings belongs to the workspace around it,
     /// as a sub-agent's worktree does.
     fn nearest(&self, root: &Path) -> Option<&T> {
-        self.values.get(root).or_else(|| {
-            let root = std::fs::canonicalize(root).ok()?;
-            root.ancestors().find_map(|parent| self.values.get(parent))
-        })
+        root.ancestors()
+            .find_map(|parent| self.values.get(parent))
+            .or_else(|| {
+                let canonical = root
+                    .ancestors()
+                    .find_map(|ancestor| std::fs::canonicalize(ancestor).ok())?;
+                canonical
+                    .ancestors()
+                    .find_map(|parent| self.values.get(parent))
+            })
     }
 }

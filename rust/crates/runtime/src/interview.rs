@@ -104,7 +104,10 @@ impl Interview {
                 self.failures = 0;
                 self.skipped.insert(id.clone());
             }
-            Some(Outcome::Plan) => self.phase = Phase::Plan,
+            Some(Outcome::Plan) => {
+                self.failures = 0;
+                self.phase = Phase::Plan;
+            }
             Some(Outcome::Implement) => return Transition::Release,
             Some(Outcome::Stop(message)) => return Transition::Stop(message.clone()),
             None => {}

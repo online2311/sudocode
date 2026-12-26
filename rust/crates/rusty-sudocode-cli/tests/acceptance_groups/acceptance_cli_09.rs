@@ -17,11 +17,20 @@ mod pty_collaboration_permissions;
 #[path = "../pty_collaboration_resume.rs"]
 mod pty_collaboration_resume;
 
+#[path = "../pty_experimental_gating.rs"]
+mod pty_experimental_gating;
+
 #[path = "../pty_goal_budget_and_stall.rs"]
 mod pty_goal_budget_and_stall;
 
+#[path = "../pty_goal_budget_stall.rs"]
+mod pty_goal_budget_stall;
+
 #[path = "../pty_goal_completion_check.rs"]
 mod pty_goal_completion_check;
+
+#[path = "../pty_goal_verification.rs"]
+mod pty_goal_verification;
 
 #[path = "../pty_grill_me.rs"]
 mod pty_grill_me;
@@ -31,6 +40,9 @@ mod pty_member_contract;
 
 #[path = "../pty_memory_provenance_staleness.rs"]
 mod pty_memory_provenance_staleness;
+
+#[path = "../pty_peer_teamwork.rs"]
+mod pty_peer_teamwork;
 
 #[path = "../pty_run_stats.rs"]
 mod pty_run_stats;
@@ -55,6 +67,9 @@ mod pty_tool_failure_kind;
 
 #[path = "../pty_workspace_changes.rs"]
 mod pty_workspace_changes;
+
+#[path = "../pty_workspace_drift.rs"]
+mod pty_workspace_drift;
 
 #[path = "../pty_write_guard.rs"]
 mod pty_write_guard;

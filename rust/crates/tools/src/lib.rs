@@ -921,7 +921,7 @@ impl GlobalToolRegistry {
     pub fn deferred_tool_listing(&self) -> Vec<(String, String)> {
         let builtin = mvp_tool_specs()
             .into_iter()
-            .filter(|spec| !is_core_tool(spec.name))
+            .filter(|spec| !is_core_tool(spec.name) && !is_collaboration_tool(spec.name))
             .map(|spec| (spec.name.to_string(), spec.description.to_string()));
         let runtime = self
             .runtime_tools
@@ -1056,10 +1056,13 @@ impl GlobalToolRegistry {
     }
 
     fn searchable_tool_specs(&self) -> Vec<SearchableToolSpec> {
-        let builtin = mvp_tool_specs().into_iter().map(|spec| SearchableToolSpec {
-            name: spec.name.to_string(),
-            description: spec.description.to_string(),
-        });
+        let builtin = mvp_tool_specs()
+            .into_iter()
+            .filter(|spec| !is_collaboration_tool(spec.name))
+            .map(|spec| SearchableToolSpec {
+                name: spec.name.to_string(),
+                description: spec.description.to_string(),
+            });
         let runtime = self.runtime_tools.iter().map(|tool| SearchableToolSpec {
             name: tool.name.clone(),
             description: tool.description.clone().unwrap_or_default(),
@@ -3631,12 +3634,14 @@ fn run_read_file(
     views: Option<&runtime::FileViews>,
     fs: &dyn FsBackend,
 ) -> Result<String, String> {
-    if runtime::image_input::is_image_path(&input.path) {
-        return to_pretty_json(
-            runtime::image_input::read_image(fs, &input.path).map_err(io_to_string)?,
-        );
-    }
     let seen = views.and_then(|_| runtime::FileViews::before(fs, &input.path));
+    if runtime::image_input::is_image_path(&input.path) {
+        let output = runtime::image_input::read_image(fs, &input.path).map_err(io_to_string)?;
+        if let Some((views, seen)) = views.zip(seen) {
+            views.read(seen);
+        }
+        return to_pretty_json(output);
+    }
     let output = read_file(fs, &input.path, input.offset, input.limit).map_err(io_to_string)?;
     if let Some((views, seen)) = views.zip(seen) {
         views.read(seen);
@@ -3795,12 +3800,14 @@ fn run_write_file(
     // for the kernel backend) so the draft redirect lands in the same
     // namespace the write targets.
     let intent = runtime::detect_file_intent(&input.path, &input.content, None);
-    let actual_path = match intent {
-        runtime::FileIntent::Draft => {
-            let workspace_root = std::path::PathBuf::from(fs.working_root().unwrap_or_default());
-            runtime::redirect_to_drafts(&std::path::PathBuf::from(&input.path), &workspace_root, fs)
-        }
-        runtime::FileIntent::Final => std::path::PathBuf::from(&input.path),
+    let workspace_root = std::path::PathBuf::from(fs.working_root().unwrap_or_default());
+    let requested = std::path::PathBuf::from(&input.path);
+    let actual_path = if intent == runtime::FileIntent::Draft
+        && !runtime::is_in_drafts(&requested, &workspace_root)
+    {
+        runtime::redirect_to_drafts(&requested, &workspace_root, fs)
+    } else {
+        requested
     };
 
     let path = actual_path.to_str().unwrap_or(&input.path);
@@ -3822,9 +3829,14 @@ fn run_edit_file(
     views: Option<&runtime::FileViews>,
     fs: &dyn FsBackend,
 ) -> Result<String, String> {
-    // Read existing content for intent detection through the backend so a
-    // co-hosted agent inspects the VFS, not the host filesystem.
-    let existing_content = fs.read_to_string(&input.path).ok();
+    // Read existing content for intent detection through the backend after
+    // normalizing against `working_root()` (`WorkspaceRootScope`), so both
+    // co-hosted VFS agents and `StdFsBackend` sessions whose scoped workspace
+    // differs from process `cwd` inspect the actual target file.
+    let probe_path = fs
+        .normalize_allow_missing(&input.path)
+        .unwrap_or_else(|_| input.path.clone());
+    let existing_content = fs.read_to_string(&probe_path).ok();
     let content_for_detection = existing_content.as_deref().unwrap_or(&input.new_string);
 
     // Detect file intent
@@ -3833,12 +3845,13 @@ fn run_edit_file(
     // Draft files should not be edited from workspace root - they're in .drafts/
     // If file is draft and not in .drafts/, redirect
     let workspace_root = std::path::PathBuf::from(fs.working_root().unwrap_or_default());
+    let requested = std::path::PathBuf::from(&input.path);
     let actual_path = if intent == runtime::FileIntent::Draft
-        && !runtime::is_in_drafts(&std::path::PathBuf::from(&input.path), &workspace_root)
+        && !runtime::is_in_drafts(&requested, &workspace_root)
     {
-        runtime::redirect_to_drafts(&std::path::PathBuf::from(&input.path), &workspace_root, fs)
+        runtime::redirect_to_drafts(&requested, &workspace_root, fs)
     } else {
-        std::path::PathBuf::from(&input.path)
+        requested
     };
 
     let path = actual_path.to_str().unwrap_or(&input.path);
@@ -6019,11 +6032,18 @@ fn spawn_agent_job(job: AgentJob) -> Result<(), String> {
 fn run_spawned_agent_job(job: AgentJob) {
     // Worker threads carry the parent turn's workspace root with them.
     let _workspace = job.workspace.enter();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_agent_job_returning_text(&job)
+    let raw_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_agent_job_unsummarized(&job)
     }))
     .unwrap_or_else(|_| Err("sub-agent thread panicked".into()));
-    let outcome = collaboration::complete(&job, outcome);
+    let (settled, note) = collaboration::complete(&job, raw_outcome);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        settled.map(|final_text| {
+            let parent_text = summarize_agent_result_for_parent(&job, final_text);
+            collaboration::append_note(parent_text, note.as_deref())
+        })
+    }))
+    .unwrap_or_else(|_| Err("sub-agent thread panicked".into()));
     let _ = persist_agent_outcome(&job.manifest, outcome, &job.abort_signal, job.fs.as_ref());
     if let Some(link) = &job.subagent {
         link.emit_finished(
@@ -6073,6 +6093,11 @@ fn subagent_max_multi_turns() -> usize {
 }
 
 fn run_agent_job_returning_text(job: &AgentJob) -> Result<String, String> {
+    let final_text = run_agent_job_unsummarized(job)?;
+    Ok(summarize_agent_result_for_parent(job, final_text))
+}
+
+fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, String> {
     let mailbox = Arc::new(
         runtime::mailbox::Mailbox::workspace(Arc::clone(&job.fs), job.manifest.agent_id.clone())
             .map_err(|error| error.to_string())?,
@@ -6139,20 +6164,23 @@ fn run_agent_job_returning_text(job: &AgentJob) -> Result<String, String> {
     if let Err(err) = record_agent_telemetry(&job.manifest, cumulative_telemetry, job.fs.as_ref()) {
         eprintln!("sudocode: failed to record agent telemetry on manifest: {err}");
     }
+    Ok(final_text)
+}
 
+fn summarize_agent_result_for_parent(job: &AgentJob, final_text: String) -> String {
     // If the worker's final text exceeds the summary threshold, save
     // the FULL text to a sibling `.full.md` file (so the parent can
     // `read_file` the raw output) and condense the parent-facing
     // return via a summarizer sub-turn. Aborted mid-work?
     // Skip summarization — abort semantics are "stop everything now."
     if job.abort_signal.is_aborted() {
-        return Ok(final_text);
+        return final_text;
     }
     let (parent_text, full_path) = match maybe_summarize_agent_result(job, &final_text) {
         Ok(bundle) => bundle,
         Err(err) => {
             eprintln!("sudocode: agent summarizer failed ({err}); falling back to full text");
-            (final_text.clone(), None)
+            (final_text, None)
         }
     };
     if let Some(path) = full_path {
@@ -6165,7 +6193,7 @@ fn run_agent_job_returning_text(job: &AgentJob) -> Result<String, String> {
             eprintln!("sudocode: failed to record full-result path on manifest: {err}");
         }
     }
-    Ok(parent_text)
+    parent_text
 }
 
 /// Extract per-turn telemetry from a [`runtime::TurnSummary`].
@@ -8139,7 +8167,7 @@ impl ToolExecutor for SubagentToolExecutor {
                 "tool `{tool_name}` is not enabled for this sub-agent"
             )));
         }
-        let value = serde_json::from_str(input).map_err(|error| {
+        let mut value: Value = serde_json::from_str(input).map_err(|error| {
             ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
         })?;
         if let Some(member) = &self.collaboration {
@@ -8173,6 +8201,11 @@ impl ToolExecutor for SubagentToolExecutor {
                 .map(|started| (member.clone(), started)),
             None => None,
         };
+        if let Some((_, started)) = &collaboration {
+            if let Some(redirected) = started.redirected_path() {
+                value["path"] = Value::String(redirected.to_owned());
+            }
+        }
         let enforcer = self.enforcer.clone();
         let abort = self.abort_signal.clone();
         let fs = Arc::clone(&self.fs);
@@ -8461,7 +8494,10 @@ pub fn is_core_tool(name: &str) -> bool {
     // Compatibility aliases must share their canonical tool's visibility.
     // Otherwise `Agent` is advertised as deferred even though it dispatches to
     // core `agent_spawn`.
-    is_collaboration_tool(name) || CORE_TOOLS.contains(&canonicalize_tool_name(name).as_str())
+    let canonical = canonicalize_tool_name(name);
+    is_collaboration_tool(name)
+        || is_collaboration_tool(&canonical)
+        || CORE_TOOLS.contains(&canonical.as_str())
 }
 
 mod collaboration;
@@ -8471,7 +8507,7 @@ pub use collaboration::is_collaboration_tool;
 fn deferred_tool_specs() -> Vec<ToolSpec> {
     mvp_tool_specs()
         .into_iter()
-        .filter(|spec| !is_core_tool(spec.name))
+        .filter(|spec| !is_core_tool(spec.name) && !is_collaboration_tool(spec.name))
         .collect()
 }
 

@@ -222,38 +222,79 @@ fn memory_confines_staleness_to_workspace_rejects_bad_expiry_and_forgets_continu
 }
 
 #[test]
-fn file_memory_provider_uses_context_cwd_for_staleness() {
-    use runtime::memory::{FileMemoryProvider, MemoryContext, MemoryPromptVariant, MemoryProvider};
+fn memory_staleness_follows_target_cwd_and_strips_yaml_path_comments() {
+    let env = TestEnv::new_mock("memory-cwd-comments");
+    let ambient = env.workspace_root();
+    fs::create_dir_all(ambient.join("src")).unwrap();
+    fs::write(ambient.join("src/only_in_ambient.rs"), "// ambient\n").unwrap();
 
-    let ambient = tempfile::tempdir().unwrap();
-    let target_ws = tempfile::tempdir().unwrap();
-    let mem_dir = tempfile::tempdir().unwrap();
-    fs::create_dir_all(target_ws.path().join("src")).unwrap();
-    fs::write(target_ws.path().join("src/only_in_target.rs"), "// ok\n").unwrap();
+    let target_ws = ambient.join("subworkspace");
+    let mem_dir = target_ws.join(".nexus/sudocode/memory");
+    fs::create_dir_all(&mem_dir).unwrap();
+    fs::create_dir_all(target_ws.join("src")).unwrap();
+    fs::write(target_ws.join("src/only_in_target.rs"), "// target\n").unwrap();
+    fs::write(target_ws.join("src/hash#ok.rs"), "// hash in filename\n").unwrap();
+
     fs::write(
-        mem_dir.path().join("fact.md"),
-        "---\nname: target-fact\ndescription: Target workspace file\ntype: project\npaths: [src/only_in_target.rs, src/missing_in_target.rs]\n---\n\nTARGET_FACT_BODY\n",
+        mem_dir.join("fact.md"),
+        "---\nname: target-fact\ndescription: Target workspace file\ntype: project\npaths: # tracked files\n  # comment inside list\n  - src/only_in_target.rs # exists in target cwd\n  - src/only_in_ambient.rs # missing in target cwd\n---\n\nTARGET_FACT_BODY\n",
+    )
+    .unwrap();
+    fs::write(
+        mem_dir.join("inline.md"),
+        "---\nname: inline-commented\ndescription: Inline paths with trailing comment\ntype: project\npaths: [src/only_in_target.rs, \"src/hash#ok.rs\"] # inline list comment\n---\n\nINLINE_COMMENT_BODY\n",
     )
     .unwrap();
 
-    // Even when ambient WorkspaceRootScope points elsewhere, ctx.cwd governs staleness.
-    let _ambient_scope = runtime::WorkspaceRootScope::enter(ambient.path());
-    let ctx = MemoryContext::resolve(
-        Some(mem_dir.path()),
-        Some(target_ws.path()),
-        None,
-        MemoryPromptVariant::Compact,
-    );
-    let block = FileMemoryProvider::new(runtime::host_fs())
-        .system_prompt_block(&ctx)
-        .expect("memory prompt block");
-    assert!(block.contains("TARGET_FACT_BODY"), "{block}");
+    // 1. Spawn `scode system-prompt --cwd <target_ws>` while process cwd is `ambient`.
+    let mut prompt_cmd = env.spawn(&["system-prompt", "--cwd", target_ws.to_str().unwrap()]);
+    prompt_cmd.resize(120, 300).unwrap();
+    prompt_cmd.expect("INLINE_COMMENT_BODY").unwrap();
+    prompt_cmd.expect("TARGET_FACT_BODY").unwrap();
+    assert_eq!(prompt_cmd.expect_eof().unwrap(), 0);
+
+    // 2. Spawn interactive session in `target_ws` and verify exact wire system prompt.
+    let capture = CaptureServer::new(Box::new(
+        |_req, _| json!({"type": "text", "text": "CWD_MEM_OK"}),
+    ));
+    capture.configure_env(env.config_home());
+
+    let timeout = env.timeout();
+    let backend = env.backend_args();
+    let mut args: Vec<&str> = backend.iter().map(String::as_str).collect();
+    args.extend(["--permission-mode", "read-only"]);
+    let mut cli = common::spawn_scode_in_dir_with_env(
+        &target_ws,
+        &args,
+        timeout,
+        &[
+            ("HOME", env.config_home()),
+            ("USERPROFILE", env.config_home()),
+            ("SUDO_CODE_CONFIG_HOME", env.config_home()),
+        ],
+    )
+    .unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
+    cli.send("verify cwd memory\r").unwrap();
+    cli.expect("CWD_MEM_OK").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "verify cwd memory");
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    let sys = capture.bodies()[0]["system"].to_string();
+    assert!(sys.contains("TARGET_FACT_BODY"), "{sys}");
+    assert!(sys.contains("INLINE_COMMENT_BODY"), "{sys}");
     assert!(
-        block.contains("[stale: missing path src/missing_in_target.rs — verify or remove]"),
-        "only src/missing_in_target.rs should be marked stale: {block}"
+        sys.contains("[stale: missing path src/only_in_ambient.rs — verify or remove]"),
+        "file missing from target cwd must be flagged stale without trailing YAML comment: {sys}"
     );
     assert!(
-        !block.contains("only_in_target.rs"),
-        "src/only_in_target.rs exists in ctx.cwd and must not be marked stale: {block}"
+        !sys.contains("only_in_target.rs"),
+        "src/only_in_target.rs exists in target cwd and must not have YAML comment appended: {sys}"
+    );
+    assert!(
+        !sys.contains("hash#ok.rs"),
+        "quoted path containing '#' must stay intact and not be flagged stale: {sys}"
     );
 }

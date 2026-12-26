@@ -960,6 +960,13 @@ fn explicit_and_automatic_background_agents_share_the_task_browser() {
 #[test]
 fn stopping_one_background_task_keeps_its_sibling_running() {
     let (env, _release) = task_env("background-stop-one");
+    let settings_dir = env.workspace_root().join(".nexus/sudocode");
+    fs::create_dir_all(&settings_dir).unwrap();
+    fs::write(
+        settings_dir.join("settings.json"),
+        json!({"sandbox": {"namespaceRestrictions": false}}).to_string(),
+    )
+    .unwrap();
     for name in ["one", "two"] {
         for (level, next) in [("parent", "child"), ("child", "grandchild")] {
             fs::write(

@@ -78,6 +78,30 @@ impl Observed {
     pub(super) fn outdates(&self, checked: &Artifacts) -> Option<String> {
         checked.outdated_with(&self.artifacts, |_| self.head_move(checked))
     }
+
+    pub(super) fn scoped_outdates(
+        &self,
+        checked: &Artifacts,
+        files: &[String],
+        covered: impl Fn(&str, Option<&Option<String>>) -> bool,
+    ) -> Option<String> {
+        fn digest<'a>(artifacts: &'a Artifacts, key: &str) -> Option<&'a Option<String>> {
+            artifacts
+                .digests()
+                .iter()
+                .find(|(path, _)| super::path_key(path) == key)
+                .map(|(_, digest)| digest)
+        }
+        if let Some(path) = files.iter().find(|file| {
+            let key = super::path_key(file);
+            let now = digest(&self.artifacts, &key);
+            digest(checked, &key) != now && !covered(file, now)
+        }) {
+            let path = neutralize_untrusted_markup(&json!(path).to_string());
+            return Some(format!("{path} changed"));
+        }
+        self.head_move(checked)
+    }
 }
 
 /// Paths to check, and whether each one may be absent.
@@ -120,10 +144,12 @@ impl Artifacts {
             paths.extend(expected.keys().map(|path| (path.clone(), false)));
         }
         let root = fs.working_root().map_err(|e| e.to_string())?;
+        let host_root = fs.host_workspace_root();
         let mut budget = 64 * 1024 * 1024_u64;
         let mut files = BTreeMap::new();
         'paths: for (path, may_be_absent) in paths {
             let mut full = root.clone();
+            let mut host_full = host_root.clone();
             for component in Path::new(&path).components() {
                 let Component::Normal(part) = component else {
                     return Err(format!(
@@ -131,6 +157,14 @@ impl Artifacts {
                         json!(path)
                     ));
                 };
+                if let Some(host_dir) = &mut host_full {
+                    host_dir.push(part);
+                    if std::fs::symlink_metadata(&*host_dir)
+                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                    {
+                        return Err(format!("Artifact crosses a symbolic link: {}", json!(path)));
+                    }
+                }
                 full = fs.join_path(&full, part.to_str().ok_or("Invalid artifact name")?);
                 let metadata = match fs.symlink_metadata(&full) {
                     Ok(metadata) => metadata,
@@ -334,7 +368,10 @@ impl Binding {
                 .ok_or("Only an active worker may claim a write")?;
             let key = super::path_key(path);
             if let Some(scope) = &member.return_scope {
-                if !scope.iter().any(|allowed| super::path_key(allowed) == key) {
+                if !scope
+                    .iter()
+                    .any(|allowed| super::path_within(allowed, path))
+                {
                     return Err(format!("Write outside targeted return scope: {path}"));
                 }
             }

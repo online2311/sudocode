@@ -145,6 +145,9 @@ impl MemoryEntry {
             }
             let indent = line.len() - line.trim_start().len();
             let content = line.trim_start();
+            if content.starts_with('#') {
+                continue;
+            }
             // Field names are matched case-insensitively. A model asked to
             // write these files does not always mirror the case it was shown —
             // `TYPE: FEEDBACK` is a common variation — and an unparsed memory
@@ -154,7 +157,7 @@ impl MemoryEntry {
 
             if in_paths {
                 if let Some(item) = content.strip_prefix("- ") {
-                    push_paths(&mut paths, item);
+                    push_paths(&mut paths, strip_yaml_comment(item));
                     continue;
                 }
                 in_paths = false;
@@ -167,7 +170,8 @@ impl MemoryEntry {
                     continue;
                 }
                 if let Some(value) = key.strip_prefix("paths:") {
-                    let value = content[content.len() - value.len()..].trim();
+                    let raw_value = &content[content.len() - value.len()..];
+                    let value = strip_yaml_comment(raw_value).trim();
                     in_paths = value.is_empty();
                     push_paths(&mut paths, value);
                     continue;

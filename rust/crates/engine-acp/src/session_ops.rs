@@ -669,6 +669,16 @@ pub(crate) fn starts_interview(engine: &SessionEngine, prompt: &str) -> bool {
     runtime::interview::is_command(prompt) && runtime::interview::enabled()
 }
 
+/// Whether `prompt` routes to a collaboration command in `engine`'s workspace.
+#[must_use]
+pub(crate) fn is_collaboration_command(engine: &SessionEngine, prompt: &str) -> bool {
+    let _scope = WorkspaceRootScope::enter(engine.session_cwd());
+    matches!(
+        commands::SlashCommand::parse(prompt.trim_start()),
+        Ok(Some(commands::SlashCommand::Collaboration { .. }))
+    )
+}
+
 /// Whether `prompt` (`/name …`) is a slash command that must run under the
 /// process-cwd lease (a runtime-construction path). Unknown commands only print
 /// a hint, so they do not. Whether an experiment adds commands does not matter:

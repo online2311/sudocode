@@ -91,6 +91,18 @@ fn denied(reason: String) -> ToolOutput {
     ToolOutput::text(reason).with_failure_kind(Some(ToolFailureKind::PolicyDenied))
 }
 
+fn hook_failure_kind(hook: &HookRunResult) -> Option<ToolFailureKind> {
+    if hook.is_cancelled() {
+        None
+    } else if hook.is_denied() {
+        Some(ToolFailureKind::PolicyDenied)
+    } else if hook.is_failed() {
+        Some(ToolFailureKind::Environment)
+    } else {
+        None
+    }
+}
+
 pub(super) struct ApprovedInvocation {
     pub receipt: crate::turn_input::InteractionReceipt,
     pub request: crate::PermissionRequest,
@@ -422,35 +434,48 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         );
     }
 
+    fn finish_pre_hook(&mut self, index: usize, hook: HookRunResult) {
+        let call = &mut self.calls[index];
+        if let Some(input) = hook.updated_input() {
+            call.input = input.into();
+        }
+        call.parallel = self.executor.is_concurrency_safe(&call.name, &call.input);
+        call.phase = Phase::Prepared;
+        if !(hook.is_cancelled() || hook.is_failed() || hook.is_denied()) {
+            call.pre_hook = hook;
+            return;
+        }
+        let action = if hook.is_cancelled() {
+            "cancelled"
+        } else if hook.is_failed() {
+            "failed for"
+        } else {
+            "denied"
+        };
+        let reason = format_hook_message(
+            &hook,
+            &format!("PreToolUse hook {action} tool `{}`", call.name),
+        );
+        let is_denied = hook.is_denied();
+        let kind = hook_failure_kind(&hook);
+        call.pre_hook = hook;
+        if is_denied {
+            self.deny(index, reason);
+        } else {
+            let text = merge_hook_feedback(self.calls[index].pre_hook.messages(), reason, true);
+            let output = ToolOutput::text(text).with_failure_kind(kind);
+            self.complete(index, output, true, None);
+        }
+    }
+
     fn advance(&mut self, index: usize, stage: Stage) {
+        if let Stage::Prepared(hook) = stage {
+            self.finish_pre_hook(index, hook);
+            return;
+        }
         let call = &mut self.calls[index];
         match stage {
-            Stage::Prepared(hook) => {
-                if let Some(input) = hook.updated_input() {
-                    call.input = input.into();
-                }
-                call.parallel = self.executor.is_concurrency_safe(&call.name, &call.input);
-                call.phase = Phase::Prepared;
-                let denial = if hook.is_cancelled() || hook.is_failed() || hook.is_denied() {
-                    let action = if hook.is_cancelled() {
-                        "cancelled"
-                    } else if hook.is_failed() {
-                        "failed for"
-                    } else {
-                        "denied"
-                    };
-                    Some(format_hook_message(
-                        &hook,
-                        &format!("PreToolUse hook {action} tool `{}`", call.name),
-                    ))
-                } else {
-                    None
-                };
-                call.pre_hook = hook;
-                if let Some(reason) = denial {
-                    self.deny(index, reason);
-                }
-            }
+            Stage::Prepared(_) => unreachable!(),
             Stage::Authorized(ToolAuthorization::Decision(PermissionOutcome::Allow)) => {
                 call.phase = Phase::Authorized;
             }
@@ -515,8 +540,8 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 let failed = hook.is_denied() || hook.is_failed() || hook.is_cancelled();
                 output.text = merge_hook_feedback(hook.messages(), output.text, failed);
                 let is_error = call.is_error || failed;
-                if output.failure_kind.is_none() && failed && !hook.is_cancelled() {
-                    output.failure_kind = Some(ToolFailureKind::PolicyDenied);
+                if output.failure_kind.is_none() {
+                    output.failure_kind = hook_failure_kind(&hook);
                 }
                 self.complete(index, output, is_error, None);
             }

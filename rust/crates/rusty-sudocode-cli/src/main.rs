@@ -792,7 +792,7 @@ fn merge_prompt_with_stdin(prompt: &str, stdin_content: Option<&str>) -> String 
     if trimmed.is_empty() {
         return prompt.to_string();
     }
-    if prompt.is_empty() {
+    if prompt.trim().is_empty() {
         return trimmed.to_string();
     }
     format!("{prompt}\n\n{trimmed}")
@@ -945,6 +945,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
             let effective_prompt = merge_prompt_with_stdin(&prompt, stdin_context.as_deref());
+            cli::args::validate_noninteractive_prompt(&effective_prompt)?;
             let session_start = Instant::now();
             let wait_model = model.clone();
             let mut cli = LiveCli::new(
@@ -1116,6 +1117,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             cli::args::load_slash_experiments();
             print_help_topic(topic, output_format)?;
+        }
+        CliAction::RunHelp { output_format } => {
+            const MESSAGE: &str = "Run\n  Usage            scode run stats [--json] [--limit <N>] [--output-format <format>]\n  Purpose          inspect local operational reliability stats (tool failures, goals, collaboration)\n  Options          --json emits machine-readable JSON · --limit <N> bounds aggregation to recent events\n  Formats          text (default), json\n  Related          scode cache stats · scode status · scode doctor";
+            match output_format {
+                CliOutputFormat::Text => println!("{MESSAGE}"),
+                CliOutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "kind": "help",
+                        "topic": "run",
+                        "command": "run",
+                        "message": MESSAGE,
+                    }))?
+                ),
+            }
         }
         CliAction::Help { output_format } => {
             cli::args::load_slash_experiments();
@@ -4163,17 +4179,29 @@ fn run_repl_iocraft_dispatch(
                                 Ok(response) => {
                                     repl_output.println(&response.message);
                                     if let Some(prompt) = response.prompt {
+                                        let input = input_queue::QueuedInput::<()>::command(
+                                            prompt,
+                                            display.clone(),
+                                        )
+                                        .with_pasted(pasted.clone())
+                                        .input;
+                                        let next = input_queue::NextTurn {
+                                            echoes: vec![input.view()],
+                                            inputs: vec![input],
+                                            consumed: 0,
+                                        };
                                         let mut queue = coord.lock().unwrap();
                                         queue.resume();
-                                        queue.submit_during_turn(
-                                            input_queue::QueuedInput::human(
-                                                prompt,
-                                                display.clone(),
-                                            ),
-                                            input_queue::QueueMode::Queue,
-                                        );
+                                        queue.start_turn();
                                         drop(queue);
-                                        let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
+                                        runner_handle = Some(spawn_iocraft_turn(
+                                            Arc::clone(&cli_shared),
+                                            ReplWork::Prompt(next),
+                                            repl_output.clone(),
+                                            repl_ui_cmd.clone(),
+                                            repl_spinner.clone(),
+                                            coord_tx.clone(),
+                                        ));
                                     }
                                 }
                                 Err(error) => repl_output.println(&error),

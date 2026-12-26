@@ -624,9 +624,11 @@ async fn drive_prompt(
             "Tool execution is paused by the user",
         ));
     }
-    // The engine starts the interview from the original prompt, including attachments.
-    let is_management_slash = prompt_text.starts_with('/')
-        && !session_ops::starts_interview(&admitted_engine, &prompt_text);
+    // The engine starts the interview or collaboration from the original prompt,
+    // including attachments.
+    let is_management_slash = prompt_text.trim_start().starts_with('/')
+        && !session_ops::starts_interview(&admitted_engine, &prompt_text)
+        && !session_ops::is_collaboration_command(&admitted_engine, &prompt_text);
     // Bang mode skips host system reminders before looking for the command.
     let is_management =
         is_management_slash || commands::bash_mode::parse_bang_prompt(&prompt_text).is_some();
@@ -641,17 +643,14 @@ async fn drive_prompt(
         .map_err(AcpError::invalid_params)?;
     let session_cwd = registry.cwd(&sid);
     let cwd_lease = registry.cwd_lease();
-    let subagents = registry.subagents(&sid);
-    if let Some(subagents) = &subagents {
+    if let Some(subagents) = registry.subagents(&sid) {
         subagents.set_connection(cx.clone()).await?;
     }
     // Connection setup can yield. Stop or replacement during that wait must
     // still invalidate the original prompt admission.
-    let Some(engine) = registry.engine(&sid) else {
-        return Err(AcpError::invalid_params(format!(
-            "unknown sessionId: {sid}"
-        )));
-    };
+    let engine = registry
+        .engine(&sid)
+        .ok_or_else(|| AcpError::invalid_params(format!("unknown sessionId: {sid}")))?;
     let (current_epoch, is_paused) = engine.tool_control();
     if is_paused || current_epoch != admitted_epoch || !Arc::ptr_eq(&engine, &admitted_engine) {
         return Err(AcpError::invalid_params(
@@ -866,8 +865,9 @@ async fn collect_prompt_events(
                 Some(EngineEvent::ContextCommitted(context)) => committed_context = Some(context),
                 Some(EngineEvent::TurnComplete(complete)) => {
                     let auto_compacted = complete.auto_compaction.as_ref().is_some_and(|event| event.removed_message_count > 0 || event.report.as_ref().is_none_or(|report| report.outcome == runtime::CompactionOutcome::TargetMet));
-                    if !is_management { session_ops::record_turn_usage(engine, &complete); }
-                    let usage = if is_management { None } else { session_ops::build_prompt_usage(engine, &complete, auto_compacted) };
+                    let suppress_usage = is_management || (complete.iterations == 0 && complete.response_model.is_none());
+                    if !suppress_usage { session_ops::record_turn_usage(engine, &complete); }
+                    let usage = if suppress_usage { None } else { session_ops::build_prompt_usage(engine, &complete, auto_compacted) };
                     break Ok((if complete.cancelled { StopReason::Cancelled } else { StopReason::EndTurn }, usage));
                 }
                 Some(EngineEvent::PromptRejected { message }) => break Err(AcpError::invalid_params(message)),
@@ -3383,12 +3383,13 @@ pub(crate) async fn run_acp_on_transport(
                                 subagent_completions::META_KEY,
                             ));
                     subagent_completions.store(completion_version, Ordering::SeqCst);
-                    if !hosted {
+                    let init_workspace_scope = (!hosted).then(|| {
                         let root = runtime::current_workspace_root_or_default();
                         if let Ok(settings) = runtime::ConfigLoader::default_for(&root).load() {
                             engine_host::install_workspace_settings(&root, &settings);
                         }
-                    }
+                        runtime::WorkspaceRootScope::enter(&root)
+                    });
                     let mut meta = initialize_meta(subagent_version);
                     for mode in [
                         runtime::collaboration::Mode::Teamwork,
@@ -3405,6 +3406,7 @@ pub(crate) async fn run_acp_on_transport(
                             meta.get_mut("sudocode").unwrap()[key] = json!({"version": 1});
                         }
                     }
+                    drop(init_workspace_scope);
                     let mut negotiate = |key: &str| {
                         let enabled = !hosted
                             && subagent_completions::negotiated(

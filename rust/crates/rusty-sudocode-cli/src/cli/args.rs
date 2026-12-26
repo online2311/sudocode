@@ -517,6 +517,9 @@ pub(crate) enum CliAction {
         topic: LocalHelpTopic,
         output_format: CliOutputFormat,
     },
+    RunHelp {
+        output_format: CliOutputFormat,
+    },
     Help {
         output_format: CliOutputFormat,
     },
@@ -612,13 +615,34 @@ pub(crate) fn parse_args_with_prompt_overrides(
     let cli = crate::startup::measure("clap", || {
         // Preserve legacy trailing prompt semantics, but let print-mode flags occur
         // after the positional task. `--` escapes task text beginning with a dash.
+        let headless = super::headless::requested(args);
         let mut command = Cli::command();
-        if super::headless::requested(args) {
+        if headless {
             command = command.mut_arg("prompt_words", |arg| arg.trailing_var_arg(false));
         }
-        command
-            .try_get_matches_from(std::iter::once("scode".to_string()).chain(args.iter().cloned()))
-            .and_then(|matches| Cli::from_arg_matches(&matches))
+        let tokens = || std::iter::once("scode".to_string()).chain(args.iter().cloned());
+        let matches = match command.try_get_matches_from(tokens()) {
+            Ok(matches) => Ok(matches),
+            Err(err)
+                if headless
+                    && !matches!(
+                        err.kind(),
+                        clap::error::ErrorKind::DisplayHelp
+                            | clap::error::ErrorKind::DisplayVersion
+                    )
+                    && args
+                        .iter()
+                        .take_while(|a| a.as_str() != "--")
+                        .any(|a| a == "run") =>
+            {
+                Cli::command()
+                    .mut_arg("prompt_words", |arg| arg.trailing_var_arg(false))
+                    .mut_subcommand("run", |sub| sub.name("__disabled_run_subcommand__"))
+                    .try_get_matches_from(tokens())
+            }
+            Err(err) => Err(err),
+        };
+        matches.and_then(|matches| Cli::from_arg_matches(&matches))
     });
 
     match cli {
@@ -1294,19 +1318,26 @@ fn is_help_flag(value: &str) -> bool {
     value == "--help" || value == "-h"
 }
 
-fn local_help_topic_for_subcommand(subcommand: &str) -> Option<LocalHelpTopic> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalHelpSelection {
+    Topic(LocalHelpTopic),
+    Run,
+}
+
+fn local_help_topic_for_subcommand(subcommand: &str) -> Option<LocalHelpSelection> {
     match subcommand {
-        "status" => Some(LocalHelpTopic::Status),
-        "sandbox" => Some(LocalHelpTopic::Sandbox),
-        "doctor" => Some(LocalHelpTopic::Doctor),
-        "acp" => Some(LocalHelpTopic::Acp),
-        "init" => Some(LocalHelpTopic::Init),
-        "state" => Some(LocalHelpTopic::State),
-        "export" => Some(LocalHelpTopic::Export),
-        "version" => Some(LocalHelpTopic::Version),
-        "system-prompt" => Some(LocalHelpTopic::SystemPrompt),
-        "dump-manifests" => Some(LocalHelpTopic::DumpManifests),
-        "bootstrap-plan" => Some(LocalHelpTopic::BootstrapPlan),
+        "status" => Some(LocalHelpSelection::Topic(LocalHelpTopic::Status)),
+        "sandbox" => Some(LocalHelpSelection::Topic(LocalHelpTopic::Sandbox)),
+        "doctor" => Some(LocalHelpSelection::Topic(LocalHelpTopic::Doctor)),
+        "acp" => Some(LocalHelpSelection::Topic(LocalHelpTopic::Acp)),
+        "init" => Some(LocalHelpSelection::Topic(LocalHelpTopic::Init)),
+        "state" => Some(LocalHelpSelection::Topic(LocalHelpTopic::State)),
+        "export" => Some(LocalHelpSelection::Topic(LocalHelpTopic::Export)),
+        "version" => Some(LocalHelpSelection::Topic(LocalHelpTopic::Version)),
+        "system-prompt" => Some(LocalHelpSelection::Topic(LocalHelpTopic::SystemPrompt)),
+        "dump-manifests" => Some(LocalHelpSelection::Topic(LocalHelpTopic::DumpManifests)),
+        "bootstrap-plan" => Some(LocalHelpSelection::Topic(LocalHelpTopic::BootstrapPlan)),
+        "run" => Some(LocalHelpSelection::Run),
         _ => None,
     }
 }
@@ -1326,7 +1357,7 @@ fn global_option_takes_value(value: &str) -> bool {
     )
 }
 
-fn local_help_topic_from_args(args: &[String]) -> Option<LocalHelpTopic> {
+fn local_help_topic_from_args(args: &[String]) -> Option<LocalHelpSelection> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1374,11 +1405,14 @@ fn parse_local_help_action(args: &[String]) -> Option<Result<CliAction, String>>
         }
     }
 
-    let topic = local_help_topic_from_args(args)?;
-    Some(Ok(CliAction::HelpTopic {
-        topic,
-        output_format,
-    }))
+    let action = match local_help_topic_from_args(args)? {
+        LocalHelpSelection::Topic(topic) => CliAction::HelpTopic {
+            topic,
+            output_format,
+        },
+        LocalHelpSelection::Run => CliAction::RunHelp { output_format },
+    };
+    Some(Ok(action))
 }
 
 // ---------------------------------------------------------------------------

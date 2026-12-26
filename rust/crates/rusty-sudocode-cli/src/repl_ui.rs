@@ -203,6 +203,14 @@ impl QuestionPromptView {
         matches!(self.presentation, runtime::QuestionPresentation::Interview)
     }
 
+    fn interview_keys(&self) -> &'static str {
+        if self.title.as_deref() == Some("Interview summary") && !self.allow_custom_input {
+            "← Stop · Esc cancel"
+        } else {
+            INTERVIEW_KEYS
+        }
+    }
+
     /// The earlier answer's option when there is one, else the recommended one.
     fn initial_cursor(&self) -> usize {
         self.initial_option()
@@ -534,7 +542,7 @@ impl FuzzySelectState {
             lines.push(caption.muted(&format!("  {hint}")));
         }
         if self.question.is_interview() {
-            lines.push(caption.muted(&format!("  {INTERVIEW_KEYS}")));
+            lines.push(caption.muted(&format!("  {}", self.question.interview_keys())));
         }
         lines.join("\n")
     }
@@ -1070,7 +1078,7 @@ fn format_question_panel(
         ));
     }
     let arrow_hint = if question.is_interview() {
-        INTERVIEW_KEYS
+        question.interview_keys()
     } else if question.back_value.is_none() {
         ""
     } else if question.options.iter().any(|o| o.is_navigable) {
@@ -1989,10 +1997,22 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         }
                     }
                     // An interview asks one field at a time. Only an explicit
-                    // Left press sends zero choices, even with a draft or checks.
+                    // Left press outside free-text composition sends zero choices.
                     KeyCode::Left | KeyCode::BackTab if question.is_some() => {
                         let answer = if interview {
-                            if code != KeyCode::Left || !modifiers.is_empty() || kind != KeyEventKind::Press {
+                            let composing_free_text = match &current_slot {
+                                InputSlot::DialPad(q) => {
+                                    !dialpad_input.read().is_empty()
+                                        || Some(dialpad_cursor.get()) == q.custom_row()
+                                }
+                                InputSlot::FuzzySelect(fs) => !fs.filter.is_empty(),
+                                InputSlot::TextInput => false,
+                            };
+                            if code != KeyCode::Left
+                                || !modifiers.is_empty()
+                                || kind != KeyEventKind::Press
+                                || composing_free_text
+                            {
                                 return;
                             }
                             clear_interview_draft();

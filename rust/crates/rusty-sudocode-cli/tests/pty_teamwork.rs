@@ -533,3 +533,468 @@ fn settings_enabled_collaboration_works_across_non_repl_cli_paths() {
     }
     assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
 }
+
+#[path = "support/capture_server.rs"]
+mod capture_server;
+
+#[cfg(unix)]
+fn summarizer_verdict_responder(request: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{json, Value};
+
+    let tool = |id: &str, name: &str, input: Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
+    if request["system"]
+        .to_string()
+        .contains("You are a summarizer")
+    {
+        return json!({"type": "text", "text": "Condensed summary with keywords stripped."});
+    }
+    let messages = request["messages"].to_string();
+    let last_msg = request["messages"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .map_or_default(ToString::to_string);
+    let after_tool = last_msg.contains("\"tool_result\"");
+    let is_coord = request["tools"].to_string().contains("\"teamwork\"");
+    if !is_coord {
+        if messages.contains("WORKER_BRIEF") {
+            return json!({"type": "text", "text": "Worker completed item.txt inspection."});
+        }
+        if messages.contains("REVIEWER_BRIEF") {
+            return json!({"type": "text", "text": "APPROVED"});
+        }
+        if messages.contains("REJECT_VERIFIER_BRIEF") {
+            return if after_tool {
+                json!({
+                    "type": "text",
+                    "text": "VERIFICATION_FAILED: command exited 0 but output invariant failed."
+                })
+            } else {
+                tool("v-cmd", "bash", json!({"command": "true"}))
+            };
+        }
+        if messages.contains("PASS_VERIFIER_BRIEF") {
+            return if after_tool {
+                json!({"type": "text", "text": "All foreground checks passed cleanly."})
+            } else {
+                tool("v-ok", "bash", json!({"command": "test -f item.txt"}))
+            };
+        }
+    }
+    if !after_tool {
+        for (marker, id, input) in [
+            (
+                "STEP_ADD_WORKER",
+                "add-w",
+                json!({"action": "add", "name": "worker1", "files": ["item.txt"], "brief": "WORKER_BRIEF"}),
+            ),
+            (
+                "STEP_ADD_REVIEWER",
+                "add-r",
+                json!({"action": "add", "name": "rev1", "role": "reviewer", "brief": "REVIEWER_BRIEF"}),
+            ),
+            (
+                "STEP_ADD_BAD_VERIFIER",
+                "add-bv",
+                json!({"action": "add", "name": "ver1", "role": "verifier", "brief": "REJECT_VERIFIER_BRIEF"}),
+            ),
+            (
+                "STEP_ADD_GOOD_VERIFIER",
+                "add-gv",
+                json!({"action": "add", "name": "ver1", "role": "verifier", "brief": "PASS_VERIFIER_BRIEF"}),
+            ),
+            ("STEP_FINISH", "fin", json!({"action": "finish"})),
+        ] {
+            if last_msg.contains(marker) {
+                return tool(id, "teamwork", input);
+            }
+        }
+    }
+    json!({"type": "text", "text": "COORDINATOR_STEP_OK"})
+}
+
+#[cfg(unix)]
+#[test]
+fn summarizer_preserves_reviewer_approval_and_verifier_rejection_verdicts() {
+    use capture_server::CaptureServer;
+    use serde_json::Value;
+
+    let env = TestEnv::new_mock("teamwork-summarizer-verdicts");
+    std::fs::write(env.workspace_root().join("item.txt"), "ready\n").unwrap();
+
+    let capture = CaptureServer::new(Box::new(|req, _| summarizer_verdict_responder(req)));
+    capture.configure_env(env.config_home());
+
+    // Threshold=5 forces `maybe_summarize_agent_result` to run on "APPROVED" (8 chars)
+    // and on "VERIFICATION_FAILED: ..." (>5 chars).
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[
+            ("SUDOCODE_EXPERIMENT_TEAMWORK", "1"),
+            ("SUDOCODE_AGENT_SUMMARY_THRESHOLD_CHARS", "5"),
+        ],
+    );
+    cli.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
+
+    cli.send("/teamwork [skip-interview] STEP_ADD_WORKER\r")
+        .unwrap();
+    cli.expect("Sub-agent worker worker1: completed").unwrap();
+
+    cli.send("STEP_ADD_REVIEWER\r").unwrap();
+    cli.expect("Sub-agent reviewer rev1: completed").unwrap();
+
+    cli.send("STEP_ADD_BAD_VERIFIER\r").unwrap();
+    cli.expect("Sub-agent verifier ver1: completed").unwrap();
+
+    let tasks_path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
+        .unwrap()
+        .with_extension("tasks.json");
+    let state: Value = serde_json::from_slice(&std::fs::read(&tasks_path).unwrap()).unwrap();
+    let members = &state["collaboration"]["members"];
+    assert!(
+        members["rev1"]["evidence"].is_string(),
+        "reviewer APPROVED must survive summarizer: {members:#}"
+    );
+    assert!(
+        members["ver1"]["evidence"].is_null(),
+        "verifier VERIFICATION_FAILED must not be stripped by summarizer: {members:#}"
+    );
+
+    cli.send("STEP_ADD_GOOD_VERIFIER\r").unwrap();
+    cli.expect("Sub-agent verifier ver1: completed").unwrap();
+    cli.send("STEP_FINISH\r").unwrap();
+    cli.expect("COORDINATOR_STEP_OK").unwrap();
+    cli.send("/teamwork status\r").unwrap();
+    cli.expect("/teamwork Verified").unwrap();
+
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_and_draft_redirection_cannot_escape_return_scope() {
+    use serde_json::json;
+
+    let env = TestEnv::new_mock("teamwork-symlink-draft-scope");
+    std::fs::create_dir_all(env.workspace_root().join("src")).unwrap();
+    std::fs::write(env.workspace_root().join("secret.rs"), "keep-secret\n").unwrap();
+
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_EXPERIMENT_TEAMWORK", "1")],
+    );
+    cli.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
+
+    let init_work = env.tool_batch_prompt(&json!([
+        {"id": "w1", "name": "write_file", "input": {"path": "src/in_scope.rs", "content": "pub fn v1() {}\n"}}
+    ]));
+    let start_add = env.tool_batch_prompt(&json!([{
+        "id": "add",
+        "name": "teamwork",
+        "input": {"action": "add", "name": "coder", "files": ["src/in_scope.rs"], "brief": init_work}
+    }]));
+    cli.send(&format!("/teamwork [skip-interview] {start_add}\r"))
+        .unwrap();
+    cli.expect("Sub-agent worker coder: completed").unwrap();
+
+    // Create a dangling leaf symlink inside `src/` pointing outside `src/`,
+    // plus a symlink to an existing file outside `src/`.
+    let outside_dangling = env.workspace_root().join("escaped_via_dangling.rs");
+    std::os::unix::fs::symlink(
+        &outside_dangling,
+        env.workspace_root().join("src/dangling.rs"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        env.workspace_root().join("secret.rs"),
+        env.workspace_root().join("src/link_secret.rs"),
+    )
+    .unwrap();
+
+    let rework = env.tool_batch_prompt(&json!([
+        {"id": "sym-dangling", "name": "write_file", "input": {"path": "src/dangling.rs", "content": "escaped\n"}},
+        {"id": "sym-edit", "name": "edit_file", "input": {"path": "src/link_secret.rs", "old_string": "keep-secret", "new_string": "pwned"}},
+        {"id": "draft-escape", "name": "write_file", "input": {"path": "src/in_scope.rs", "content": "// @draft\npub fn sneak() {}\n"}},
+        {"id": "nested-ok", "name": "write_file", "input": {"path": "src/nested/ok.rs", "content": "pub fn nested_ok() {}\n"}}
+    ]));
+    let ret = env.tool_batch_prompt(&json!([{
+        "id": "ret",
+        "name": "teamwork",
+        "input": {"action": "return", "name": "coder", "reason": rework, "scope": ["src"]}
+    }]));
+    cli.send(&format!("{ret}\r")).unwrap();
+    cli.expect("Sub-agent return worker coder: completed")
+        .unwrap();
+
+    assert!(
+        !outside_dangling.exists(),
+        "dangling symlink inside return_scope must not write target outside scope"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.workspace_root().join("secret.rs")).unwrap(),
+        "keep-secret\n",
+        "symlink edit must be blocked"
+    );
+    assert!(
+        !env.workspace_root().join(".drafts").exists(),
+        "@draft redirect outside return_scope must be blocked before creating .drafts/"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.workspace_root().join("src/nested/ok.rs")).unwrap(),
+        "pub fn nested_ok() {}\n",
+        "directory return_scope `src` must allow writing nested files inside `src/`"
+    );
+
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[cfg(unix)]
+fn verify_resumed_verifier_typo_recovery(env: &TestEnv, on: &[(&str, &str)]) {
+    use serde_json::json;
+
+    let mut active = env.spawn_with_env(&["--permission-mode", "danger-full-access"], on);
+    active.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&active, Duration::from_secs(15), "active");
+    std::fs::write(env.workspace_root().join("ok.txt"), "pass\n").unwrap();
+    let add_worker = env.tool_batch_prompt(&json!([{
+        "id": "w",
+        "name": "teamwork",
+        "input": {
+            "action": "add",
+            "name": "worker",
+            "files": ["ok.txt"],
+            "brief": "PARITY_SCENARIO:single_turn_text Report ok.txt"
+        }
+    }]));
+    active
+        .send(&format!("/teamwork [skip-interview] {add_worker}\r"))
+        .unwrap();
+    active.expect("Sub-agent worker worker: completed").unwrap();
+    active.send("/exit\r").unwrap();
+    assert_eq!(active.expect_eof().unwrap(), 0);
+
+    let mut resumed_run = env.spawn_with_env(
+        &[
+            "--permission-mode",
+            "danger-full-access",
+            "--resume",
+            "latest",
+        ],
+        on,
+    );
+    resumed_run.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&resumed_run, Duration::from_secs(15), "resumed run");
+    resumed_run.send("/teamwork status\r").unwrap();
+    resumed_run.expect("/teamwork resume").unwrap();
+
+    let before = common::turn_status_marker(&resumed_run);
+    resumed_run.send("/teamwork resume\r").unwrap();
+    common::expect_turn_complete_after(&resumed_run, &before, Duration::from_secs(20), "resume");
+
+    let verifier_with_typos = env.tool_batch_prompt(&json!([
+        {"id": "typo-missing-cmd", "name": "bash", "input": {"cmd": "test -f ok.txt"}},
+        {"id": "typo-bad-timeout", "name": "bash", "input": {"command": "test -f nope.txt", "timeout": "five_seconds"}},
+        {"id": "good-check", "name": "bash", "input": {"command": "test -f ok.txt"}}
+    ]));
+    for (id, input, expected) in [
+        (
+            "rev",
+            json!({"action": "add", "name": "rev", "role": "reviewer", "brief": "PARITY_SCENARIO:single_turn_text REVIEW_VERDICT_APPROVED"}),
+            "Sub-agent reviewer rev: completed",
+        ),
+        (
+            "ver",
+            json!({"action": "add", "name": "ver", "role": "verifier", "brief": verifier_with_typos}),
+            "Sub-agent verifier ver: completed",
+        ),
+        ("fin", json!({"action": "finish"}), "/teamwork Verified"),
+    ] {
+        let prompt =
+            env.tool_batch_prompt(&json!([{"id": id, "name": "teamwork", "input": input}]));
+        resumed_run.send(&format!("{prompt}\r")).unwrap();
+        resumed_run.expect(expected).unwrap_or_else(|e| {
+            panic!(
+                "{id}: {e:?} {}",
+                resumed_run.render(common::screen_contents)
+            )
+        });
+    }
+
+    resumed_run.send("/exit\r").unwrap();
+    assert_eq!(resumed_run.expect_eof().unwrap(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn collaboration_tools_stay_out_of_ordinary_turns_and_verifier_recovers_from_input_typo() {
+    use serde_json::{json, Value};
+
+    let env = TestEnv::new_mock("teamwork-deferred-and-typo");
+    let on = &[
+        ("SUDOCODE_EXPERIMENT_TEAMWORK", "1"),
+        ("SUDOCODE_EXPERIMENT_SWARM", "1"),
+    ];
+    let off = &[
+        ("SUDOCODE_EXPERIMENT_TEAMWORK", "0"),
+        ("SUDOCODE_EXPERIMENT_SWARM", "0"),
+    ];
+
+    let mut cli = env.spawn_with_env(&["--permission-mode", "danger-full-access"], on);
+    cli.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
+
+    let search = env.tool_batch_prompt(&json!([
+        {"id": "s1", "name": "ToolSearch", "input": {"query": "select:teamwork,swarm,swarm_post_message"}},
+        {"id": "s2", "name": "ToolSearch", "input": {"query": "swarm"}}
+    ]));
+    let before = common::turn_status_marker(&cli);
+    cli.send(&format!("{search}\r")).unwrap();
+    common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "tool search");
+
+    let first_turn_bodies = env.captured_message_bodies();
+    let req_on: Value = serde_json::from_str(first_turn_bodies.last().unwrap()).unwrap();
+    let system_on = req_on["system"].to_string();
+    for leaked in [
+        "\nteamwork\n",
+        "\nswarm\n",
+        "\nswarm_post_message\n",
+        "\nswarm_read_board\n",
+        "\nswarm_wait\n",
+        "\\nteamwork\\n",
+        "\\nswarm\\n",
+        "\\nswarm_post_message\\n",
+    ] {
+        assert!(
+            !system_on.contains(leaked),
+            "collaboration tool leaked into system prompt: {leaked}"
+        );
+    }
+    let last_blocks = req_on["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_array()
+        .unwrap();
+    for block in last_blocks {
+        let text = block["content"][0]["text"].as_str().unwrap();
+        let parsed_search: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            parsed_search["matches"],
+            json!([]),
+            "ToolSearch leaked collaboration tools on ordinary turn: {parsed_search}"
+        );
+    }
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    let mut resumed_off = env.spawn_with_env(&["--resume", "latest"], off);
+    resumed_off.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&resumed_off, Duration::from_secs(15), "resumed off");
+    let ping = env.prompt("ordinary follow up", "single_turn_text");
+    let before = common::turn_status_marker(&resumed_off);
+    resumed_off.send(&format!("{ping}\r")).unwrap();
+    common::expect_turn_complete_after(&resumed_off, &before, Duration::from_secs(20), "ping");
+    let req_off: Value =
+        serde_json::from_str(env.captured_message_bodies().last().unwrap()).unwrap();
+    assert_eq!(
+        req_on["system"], req_off["system"],
+        "toggling SUDOCODE_EXPERIMENT_* must not invalidate SessionPromptSnapshot"
+    );
+    resumed_off.send("/exit\r").unwrap();
+    assert_eq!(resumed_off.expect_eof().unwrap(), 0);
+
+    verify_resumed_verifier_typo_recovery(&env, on);
+}
+
+#[cfg(unix)]
+#[test]
+fn draft_return_parent_symlink_and_env_blocked_typo_guards() {
+    use serde_json::json;
+
+    let env = TestEnv::new_mock("teamwork-draft-return-and-env-typo");
+    std::fs::create_dir_all(env.workspace_root().join("src")).unwrap();
+    std::fs::write(env.workspace_root().join("secret.rs"), "top-secret\n").unwrap();
+    std::os::unix::fs::symlink(
+        env.workspace_root().join("secret.rs"),
+        env.workspace_root().join("src/live_link.rs"),
+    )
+    .unwrap();
+    let ws_name = env
+        .workspace_root()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_EXPERIMENT_TEAMWORK", "1")],
+    );
+    cli.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
+
+    // 1. Worker writes `temp_helper.rs` -> redirected to `.drafts/temp_helper.rs`.
+    let init_draft = env.tool_batch_prompt(&json!([
+        {"id": "w-draft", "name": "write_file", "input": {"path": "temp_helper.rs", "content": "// @draft\nfn v1() {}\n"}}
+    ]));
+    let add_w = env.tool_batch_prompt(&json!([{
+        "id": "add-w",
+        "name": "teamwork",
+        "input": {"action": "add", "name": "drafter", "brief": init_draft}
+    }]));
+    cli.send(&format!("/teamwork [skip-interview] {add_w}\r"))
+        .unwrap();
+    cli.expect("Sub-agent worker drafter: completed").unwrap();
+    let draft_file = env.workspace_root().join(".drafts/temp_helper.rs");
+    assert!(draft_file.exists());
+
+    // 2. Return `drafter` scoped to `[".drafts/temp_helper.rs", "src"]`:
+    //    - `../<ws_name>/src/live_link.rs` must be rejected as crossing a symbolic link;
+    //    - relative `write_file` and `edit_file` on `.drafts/temp_helper.rs` must edit in place!
+    let parent_link = format!("../{ws_name}/src/live_link.rs");
+    let rework = env.tool_batch_prompt(&json!([
+        {"id": "r-sec", "name": "read_file", "input": {"path": "secret.rs"}},
+        {"id": "reentry-sym", "name": "edit_file", "input": {"path": parent_link, "old_string": "top-secret", "new_string": "leaked"}},
+        {"id": "r-draft", "name": "read_file", "input": {"path": ".drafts/temp_helper.rs"}},
+        {"id": "w-inplace", "name": "write_file", "input": {"path": ".drafts/temp_helper.rs", "content": "// @draft\nfn v2() {}\n"}},
+        {"id": "e-inplace", "name": "edit_file", "input": {"path": ".drafts/temp_helper.rs", "old_string": "fn v2()", "new_string": "fn v3()"}}
+    ]));
+    let ret = env.tool_batch_prompt(&json!([{
+        "id": "ret-w",
+        "name": "teamwork",
+        "input": {"action": "return", "name": "drafter", "reason": rework, "scope": [".drafts/temp_helper.rs", "src"]}
+    }]));
+    cli.send(&format!("{ret}\r")).unwrap();
+    cli.expect("Sub-agent return worker drafter: completed")
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(env.workspace_root().join("secret.rs")).unwrap(),
+        "top-secret\n",
+        "../<ws>/src/live_link.rs must be rejected as crossing a symbolic link"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&draft_file).unwrap(),
+        "// @draft\nfn v3() {}\n",
+        "relative .drafts/... write_file and edit_file must update in place within return_scope"
+    );
+
+    // 3. Verifier hits an environment failure alongside an unexecuted InvalidInput typo -> must be `environment_blocked`.
+    let env_and_typo = env.tool_batch_prompt(&json!([
+        {"id": "env-miss", "name": "bash", "input": {"command": "scode_missing_env_probe_77777"}},
+        {"id": "bad-arg", "name": "bash", "input": {"command": "pytest", "timeout": "five_sec"}}
+    ]));
+    let add_ver = env.tool_batch_prompt(&json!([{
+        "id": "add-v",
+        "name": "teamwork",
+        "input": {"action": "add", "name": "env-ver", "role": "verifier", "brief": env_and_typo}
+    }]));
+    cli.send(&format!("{add_ver}\r")).unwrap();
+    cli.expect("Sub-agent verifier env-ver: completed").unwrap();
+    cli.send("/teamwork status\r").unwrap();
+    cli.expect("environment_blocked").unwrap();
+
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}

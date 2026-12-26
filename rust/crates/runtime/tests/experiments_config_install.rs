@@ -63,8 +63,55 @@ fn config_flags_apply_when_env_is_silent_and_env_still_overrides() {
         // The named workspace wins over the thread's.
         assert!(is_enabled_in(Some(&on), Experiment::McpConfigServers));
     }
-    // A directory inside a workspace uses the settings of that workspace.
+    // A directory inside a workspace uses the settings of that workspace,
+    // including an uncreated child subpath queried through a symlinked root.
     assert!(is_enabled_in(Some(&worktree), Experiment::McpConfigServers));
+    #[cfg(unix)]
+    {
+        let symlink_on = dir.path().join("symlink-on");
+        std::os::unix::fs::symlink(&on, &symlink_on).unwrap();
+        let future_subpath = symlink_on.join("uncreated/future/worktree");
+        assert!(is_enabled_in(
+            Some(&future_subpath),
+            Experiment::McpConfigServers
+        ));
+    }
+
+    // An uninstalled workspace must never inherit from `first` or from the
+    // thread's scoped workspace, and scoping to an uninstalled workspace must
+    // not fall back to `first` either.
+    let uninstalled = dir.path().join("uninstalled");
+    std::fs::create_dir_all(&uninstalled).unwrap();
+    assert!(!is_enabled_in(
+        Some(&uninstalled),
+        Experiment::McpConfigServers
+    ));
+    {
+        let _scope = WorkspaceRootScope::enter(&on);
+        assert!(!is_enabled_in(
+            Some(&uninstalled),
+            Experiment::McpConfigServers
+        ));
+    }
+    {
+        let _scope = WorkspaceRootScope::enter(&uninstalled);
+        assert!(!is_enabled(Experiment::McpConfigServers));
+    }
+
+    // Virtual / non-host workspace roots (not present on host disk) must also
+    // isolate from `first` and match their virtual subdirectories via lexical
+    // ancestor walk before canonicalize fallback.
+    let vfs_a = std::path::Path::new("/vfs/sudocode-nonexistent-ws-a");
+    let vfs_a_sub = vfs_a.join("packages/worker");
+    let vfs_b = std::path::Path::new("/vfs/sudocode-nonexistent-ws-b");
+    init_workspace_flags(
+        vfs_a,
+        BTreeMap::from([(String::from("coordinatorMode"), true)]),
+    );
+    assert!(is_enabled_in(Some(vfs_a), Experiment::CoordinatorMode));
+    assert!(is_enabled_in(Some(&vfs_a_sub), Experiment::CoordinatorMode));
+    assert!(!is_enabled_in(Some(vfs_b), Experiment::CoordinatorMode));
+    assert!(!is_enabled_in(Some(vfs_b), Experiment::McpConfigServers));
 
     // Reloading a workspace replaces its own flags only.
     init_workspace_flags(&on, BTreeMap::new());

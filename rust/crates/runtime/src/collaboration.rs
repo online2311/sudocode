@@ -101,6 +101,8 @@ struct Member {
     artifacts: Option<Artifacts>,
     brief: String,
     agent_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    past_agent_ids: Vec<String>,
     role: String,
     status: String,
     revision: u64,
@@ -155,6 +157,7 @@ impl Member {
             artifacts: None,
             brief: spec.brief.clone(),
             agent_id: String::new(),
+            past_agent_ids: Vec::new(),
             role: spec.role.clone(),
             status: "queued".into(),
             revision,
@@ -211,6 +214,12 @@ impl Member {
 
     /// Hand the assignment to a new agent. Earlier evidence no longer counts.
     fn start(&mut self, pid: &str, revision: u64) {
+        if !self.agent_id.is_empty()
+            && self.agent_id != pid
+            && !self.past_agent_ids.contains(&self.agent_id)
+        {
+            self.past_agent_ids.push(self.agent_id.clone());
+        }
         self.agent_id = pid.into();
         self.status = "working".into();
         self.revision = revision;
@@ -220,6 +229,14 @@ impl Member {
         self.evidence = None;
         self.return_scope = None;
         self.reason = None;
+    }
+
+    fn all_agent_ids(&self) -> Vec<String> {
+        let mut ids = self.past_agent_ids.clone();
+        if !self.agent_id.is_empty() && !ids.contains(&self.agent_id) {
+            ids.push(self.agent_id.clone());
+        }
+        ids
     }
 
     /// The files that this member may be changing. A returned worker keeps only
@@ -257,12 +274,21 @@ pub fn artifact_path(path: &std::path::Path) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-pub(super) fn path_key(path: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn path_key(path: &str) -> std::borrow::Cow<'_, str> {
     if cfg!(any(windows, target_os = "macos")) {
         std::borrow::Cow::Owned(path.to_lowercase())
     } else {
         std::borrow::Cow::Borrowed(path)
     }
+}
+
+pub(super) fn path_within(allowed: &str, path: &str) -> bool {
+    let allowed = path_key(allowed);
+    let path = path_key(path);
+    allowed == path
+        || path
+            .strip_prefix(allowed.as_ref())
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub(super) fn paths_overlap(a: &str, b: &str) -> bool {
@@ -439,6 +465,9 @@ fn check_assignment(name: &str, role: &str, brief: &str) -> Result<(), String> {
 impl TaskStore {
     pub fn collaborate(&self, mode: Mode, args: &str) -> Result<Reply, String> {
         let args = args.trim();
+        if mode == Mode::Swarm && args == "abandon" {
+            return Err("Use /teamwork abandon".into());
+        }
         if !mode.enabled_in(self.workspace()) && !is_control(args) {
             return Err(format!("{} is disabled", mode.slash()));
         }
@@ -503,15 +532,27 @@ impl TaskStore {
             }
             run.accept_delivery(args, delivery)?;
             let mut reply = run.command(args, start && run.phase == Phase::Running, peer_action)?;
-            if args == "status"
-                && run.working()
-                && self.collaboration_owner_retired(run.owner.as_ref())?
-            {
-                let _ = write!(
-                    reply.message,
-                    "\nThe process that ran the active members ended. Use {0} resume to continue without them, or {0} stop.",
-                    mode.slash()
-                );
+            if args == "status" && run.phase == Phase::Running {
+                let unclaimed = run.owner.as_ref() != Some(&self.collaboration_owner()?);
+                let can_resume = match &run.owner {
+                    Some(previous) => self.check_collaboration_owner(previous, false).is_ok(),
+                    None => self.collaboration_owner_retired(None)?,
+                };
+                if unclaimed && can_resume {
+                    if run.working() {
+                        let _ = write!(
+                            reply.message,
+                            "\nThe process that ran the active members ended. Use {0} resume to continue without them, or {0} stop.",
+                            mode.slash()
+                        );
+                    } else {
+                        let _ = write!(
+                            reply.message,
+                            "\nUse {0} resume to claim execution in this session, or {0} stop.",
+                            mode.slash()
+                        );
+                    }
+                }
             }
             Ok(reply)
         })
@@ -605,14 +646,20 @@ impl Run {
             {
                 self.phase = Phase::Stopped;
                 for member in self.members.values_mut() {
+                    cancel.extend(member.all_agent_ids());
                     match member.status.as_str() {
-                        "working" => cancel.push(member.agent_id.clone()),
-                        "queued" | "blocked" => {}
-                        _ => continue,
+                        "working" | "queued" | "blocked" => member.status = "stopped".into(),
+                        _ => {}
                     }
-                    member.status = "stopped".into();
                 }
             }
+            "approve"
+                if self.mode == Mode::Teamwork
+                    && self.phase == Phase::Interview
+                    && self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.incoming() || r.cancel_requested()) => {}
             "approve" if self.mode == Mode::Teamwork && self.phase == Phase::Interview => {
                 self.phase = Phase::Running;
                 start = true;
@@ -635,7 +682,12 @@ impl Run {
         if let Some(hint) = self.peer_hint() {
             message.push_str(hint);
         }
-        if self.phase == Phase::Interview {
+        if self.phase == Phase::Interview
+            && !self
+                .remote
+                .as_ref()
+                .is_some_and(peer::Remote::cancel_requested)
+        {
             let _ = write!(message, "\nReview this assignment: {}", self.request);
             if self.remote.as_ref().is_some_and(peer::Remote::incoming) {
                 message.push_str("\nUse /teamwork accept or /teamwork decline.");
@@ -667,6 +719,9 @@ impl Run {
             Phase::Stopped if remote.pending() || remote.awaiting_reply() => Some(
                 "\nWaiting for the peer. Use /teamwork abandon to release this session without its reply.",
             ),
+            Phase::Interview | Phase::Running | Phase::Verified if remote.cancel_requested() => {
+                Some("\nPeer requested cancellation. Use /teamwork stop to acknowledge.")
+            }
             Phase::Verified if remote.executing() => Some(
                 "\nUse /teamwork deliver <summary> to send the verified result, or /teamwork stop.",
             ),
@@ -943,6 +998,25 @@ impl Run {
 
     /// Why an accepted verdict stopped counting, for a run that has no other.
     fn outdated_verdict(&self, role: &str, observed: &Observed) -> Option<String> {
+        let covered_by_other = |path: &str, now: Option<&Option<String>>| {
+            let Some(digest) = now else {
+                return false;
+            };
+            let key = path_key(path);
+            self.members.values().any(|other| {
+                other.role == "reviewer"
+                    && other.status != "killed"
+                    && other.delivered()
+                    && other.evidence.is_some()
+                    && other.files.iter().any(|file| path_key(file) == key)
+                    && other.artifacts.as_ref().is_some_and(|a| {
+                        !observed.head_moved(a)
+                            && a.digests()
+                                .iter()
+                                .any(|(p, d)| path_key(p) == key && d == digest)
+                    })
+            })
+        };
         let (name, reason) = self
             .members
             .iter()
@@ -950,7 +1024,7 @@ impl Run {
             .find_map(|(name, m)| {
                 let checked = m.artifacts.as_ref()?;
                 let reason = if role == "reviewer" && !m.files.is_empty() {
-                    observed.head_move(checked)?
+                    observed.scoped_outdates(checked, &m.files, covered_by_other)?
                 } else if m.revision == self.revision {
                     observed.outdates(checked)?
                 } else {
@@ -1227,7 +1301,12 @@ impl Binding {
             );
             if member.role != "worker" {
                 let files: Vec<_> = if member.files.is_empty() {
-                    run.deliverables().into_keys().collect()
+                    let mut all: std::collections::BTreeSet<String> =
+                        run.deliverables().into_keys().collect();
+                    if let Some(remote) = run.remote.as_ref().filter(|r| r.confirmed()) {
+                        all.extend(remote.files().cloned());
+                    }
+                    all.into_iter().collect()
                 } else {
                     member.files.clone()
                 };
@@ -1524,10 +1603,41 @@ impl Binding {
     /// The agent of a killed member ended, so its files are free again.
     pub fn member_stopped(&self, pid: &str) -> Result<(), String> {
         self.update(|run| {
-            if let Some(member) = run.members.values_mut().find(|m| m.agent_id == pid) {
+            if let Some(member) = run
+                .members
+                .values_mut()
+                .find(|m| m.agent_id == pid || m.past_agent_ids.iter().any(|p| p == pid))
+            {
                 member.stopping = false;
             }
             Ok(())
+        })
+    }
+
+    pub fn set_member_stopping(&self, name: &str, stopping: bool) -> Result<(), String> {
+        self.update(|run| {
+            let member = run.members.get_mut(name).ok_or("Unknown member")?;
+            member.stopping = stopping;
+            Ok(())
+        })
+    }
+
+    pub fn member_agent_ids(&self, name: &str) -> Result<Vec<String>, String> {
+        self.update(|run| {
+            run.members
+                .get(name)
+                .map(Member::all_agent_ids)
+                .ok_or_else(|| "Unknown member".into())
+        })
+    }
+
+    pub fn member_agent_ids_by_pid(&self, pid: &str) -> Result<Vec<String>, String> {
+        self.update(|run| {
+            run.members
+                .values()
+                .find(|m| m.agent_id == pid || m.past_agent_ids.iter().any(|p| p == pid))
+                .map(Member::all_agent_ids)
+                .ok_or_else(|| "Unknown member".into())
         })
     }
 

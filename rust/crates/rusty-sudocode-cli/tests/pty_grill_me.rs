@@ -840,3 +840,112 @@ fn skipped_followup_in_plan_phase_blocks_write_plan_until_resolved() {
     );
     exit(cli);
 }
+
+#[test]
+fn left_arrow_preserves_in_progress_free_text_and_summary_shows_stop_hint() {
+    let env = TestEnv::new_mock("grill-left-free-text");
+    let mut cli = start(&env, &[ENABLED]);
+    let many_options: Vec<Value> = (1..=10)
+        .map(|i| {
+            let mut opt = json!({
+                "label": format!("Option {i}"),
+                "value": format!("opt{i}"),
+            });
+            if i == 1 {
+                opt["recommended"] = json!(true);
+                opt["description"] = json!("Default option.");
+            }
+            opt
+        })
+        .collect();
+    let batch = env.tool_batch_prompt(&json!([
+        {
+            "id": "step",
+            "name": "AskUserQuestion",
+            "input": {"questions": [{
+                "id": "direction",
+                "prompt": DIRECTION,
+                "kind": "single_select",
+                "options": [
+                    {"label": "Both directions", "value": "both", "recommended": true, "description": "Keep uploads and downloads in sync."},
+                    {"label": "Upload only", "value": "upload"}
+                ]
+            }]}
+        },
+        {
+            "id": "step",
+            "name": "AskUserQuestion",
+            "input": {"questions": [{
+                "id": "region",
+                "prompt": "Which region should sync first?",
+                "kind": "single_select",
+                "options": many_options
+            }]}
+        },
+        {
+            "id": "step",
+            "name": "finish_interview",
+            "input": {"next": "implement", "summary": "Custom sync summary."}
+        }
+    ]));
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("/grill-me custom input guard {batch}\r"))
+        .unwrap();
+
+    // 1. DialPad: move cursor to `[+]` row (empty text) and press Left -> must NOT skip.
+    let first_panel = panel(&env, &cli, DIRECTION);
+    assert!(first_panel.contains("← Skip"), "{first_panel}");
+    cli.send("\x1b[B\x1b[B").unwrap();
+    panel(&env, &cli, "> [+]");
+    cli.send("\x1b[D").unwrap();
+    assert_eq!(
+        env.captured_message_bodies().len(),
+        1,
+        "Left on `[+]` custom row must not skip the interview question"
+    );
+
+    // Type custom text, press Left -> must NOT clear or skip; finish typing and press Enter.
+    cli.send("delta sync").unwrap();
+    panel(&env, &cli, "delta sync");
+    cli.send("\x1b[D").unwrap();
+    panel(&env, &cli, "delta sync");
+    assert_eq!(
+        env.captured_message_bodies().len(),
+        1,
+        "Left while typing custom DialPad answer must not skip"
+    );
+    cli.send(" only\r").unwrap();
+
+    // 2. FuzzySelect (>9 options): type filter/custom text, press Left -> must NOT skip.
+    let fuzzy_panel = panel(&env, &cli, "Which region should sync first?");
+    assert!(fuzzy_panel.contains("← Skip"), "{fuzzy_panel}");
+    cli.send("custom-region").unwrap();
+    panel(&env, &cli, "custom-region");
+    cli.send("\x1b[D").unwrap();
+    panel(&env, &cli, "custom-region");
+    assert_eq!(
+        env.captured_message_bodies().len(),
+        2,
+        "Left while typing in FuzzySelect must not skip"
+    );
+    cli.send("\r").unwrap();
+
+    // 3. Interview summary handoff prompt displays `← Stop`, not `← Skip`.
+    let handoff = panel(&env, &cli, "Stop with this summary");
+    assert!(
+        handoff.contains("← Stop") && !handoff.contains("← Skip"),
+        "Interview summary handoff should label Left as ← Stop:\n{handoff}"
+    );
+    cli.send("\x1b[D").unwrap();
+    common::expect_turn_complete_after(&cli, &turn, env.timeout(), "stopped at summary");
+
+    let bodies = env.captured_message_bodies();
+    assert_eq!(bodies.len(), 3);
+    let dialpad_ans = question_result(&bodies[1]);
+    assert_eq!(dialpad_ans["status"], "answered");
+    assert_eq!(dialpad_ans["answers"][0]["value"], "delta sync only");
+    let fuzzy_ans = question_result(&bodies[2]);
+    assert_eq!(fuzzy_ans["status"], "answered");
+    assert_eq!(fuzzy_ans["answers"][0]["value"], "custom-region");
+    exit(cli);
+}

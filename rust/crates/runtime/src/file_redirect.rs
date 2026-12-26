@@ -42,8 +42,8 @@ pub fn redirect_to_drafts(
 
     let mut dest_path = drafts_dir.join(file_name);
 
-    // Handle naming collision
-    if dest_path.exists() {
+    // Handle naming collision across both host and VFS backends.
+    if dest_path.exists() || fs.exists(&dest_path.to_string_lossy()).unwrap_or(false) {
         let stem = requested_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -63,11 +63,52 @@ pub fn redirect_to_drafts(
     dest_path
 }
 
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let can_pop = matches!(
+                    out.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                );
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Check if a path is inside the `.drafts/` directory.
 #[must_use]
 pub fn is_in_drafts(path: &Path, workspace_root: &Path) -> bool {
-    let drafts_dir = workspace_root.join(DRAFTS_DIR_NAME);
-    path.starts_with(&drafts_dir)
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace_root.join(path)
+    };
+    let cleaned = lexical_clean(&full);
+    let drafts_dir = lexical_clean(&workspace_root.join(DRAFTS_DIR_NAME));
+    if cleaned.starts_with(&drafts_dir) {
+        return true;
+    }
+    if let Ok(canon_root) = workspace_root.canonicalize() {
+        let canon_drafts = canon_root.join(DRAFTS_DIR_NAME);
+        for ancestor in cleaned.ancestors() {
+            if let Ok(canon_anc) = ancestor.canonicalize() {
+                if let Ok(rest) = cleaned.strip_prefix(ancestor) {
+                    return canon_anc.join(rest).starts_with(&canon_drafts);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Get the drafts directory path for a workspace.

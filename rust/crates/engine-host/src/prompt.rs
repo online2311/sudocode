@@ -117,6 +117,10 @@ pub(crate) fn build_acp_prompt_for_host(
         memory,
     )
     .map_err(|e| format!("failed to build hosted system prompt: {e}"))?;
+    let settings = ConfigLoader::default_for(&host.config_root)
+        .load()
+        .map_err(|e| format!("failed to load hosted workspace settings: {e}"))?;
+    install_workspace_settings(&host.shell_root, &settings);
     let _scope = WorkspaceRootScope::enter(&host.shell_root);
     runtime::coordinator_mode::apply_coordinator_prompt_if_enabled(&mut prompt);
     apply_cli_prompt_overrides(&mut prompt);

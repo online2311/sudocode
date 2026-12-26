@@ -25,6 +25,9 @@ pub(super) struct Work {
     /// More files changed than `files` holds.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     overflow: bool,
+    /// Model-created `task_spec_ref` from `create_goal` not yet reviewed by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unreviewed_spec: Option<Uuid>,
     /// The latest run of each command, oldest first.
     checks: VecDeque<Check>,
 }
@@ -33,6 +36,8 @@ pub(super) struct Work {
 struct Check {
     /// Digest of the command. The text can hold secrets.
     command: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    powershell: bool,
     spec: Uuid,
     snapshot: Snapshot,
     result: CheckResult,
@@ -60,6 +65,7 @@ enum CheckResult {
 pub struct StartedCheck {
     goal: Uuid,
     command: String,
+    powershell: bool,
     spec: Uuid,
     snapshot: Snapshot,
 }
@@ -183,11 +189,24 @@ impl Work {
         let now = self.capture(fs).map_err(|error| {
             format!("Cannot compare the changed files with a check: {error}. Complete with `unverified` and the reason.")
         })?;
+        let user_approved = self.unreviewed_spec != Some(spec_id);
         let problems: Vec<_> = commands
             .iter()
             .filter_map(|command| {
-                // The user approved the required ones as they are.
-                let hidden = hidden_failure(command).filter(|_| !required.contains(command));
+                let digest = command_digest(command, fs);
+                let ran_in_powershell = self
+                    .checks
+                    .iter()
+                    .find(|check| check.command == digest)
+                    .is_some_and(|check| check.powershell);
+                // Only human-authored or human-accepted required checks authorize PowerShell.
+                let hidden = if required.contains(command) && user_approved {
+                    None
+                } else if ran_in_powershell {
+                    Some("PowerShell can hide a failure, so run checks in `bash` or list them as required checks")
+                } else {
+                    hidden_failure(command)
+                };
                 let problem = match hidden {
                     Some(reason) => format!("does not show that it passed: {reason}"),
                     None => self.problem(command, spec_id, &now, fs, tasks)?,
@@ -310,6 +329,17 @@ impl TaskTurn {
     /// Note the content that a command is about to check. `None` when there is
     /// no change of a goal to check.
     pub fn begin_check(&self, command: &str, fs: &dyn FsBackend) -> Option<StartedCheck> {
+        self.begin_check_for_tool("bash", command, fs)
+    }
+
+    /// Note the content and shell tool (`bash` vs `PowerShell`) that is about to
+    /// run a check.
+    pub fn begin_check_for_tool(
+        &self,
+        tool: &str,
+        command: &str,
+        fs: &dyn FsBackend,
+    ) -> Option<StartedCheck> {
         let goal = self.goal_id()?;
         let state = self.store.read().ok()?;
         let status = state.tasks.goal.as_ref()?.status;
@@ -324,6 +354,7 @@ impl TaskTurn {
         Some(StartedCheck {
             goal,
             command: command_digest(command, fs),
+            powershell: tool == "PowerShell",
             spec,
             snapshot: Snapshot {
                 files: now.digest(),
@@ -345,6 +376,7 @@ impl TaskTurn {
         let StartedCheck {
             goal,
             command,
+            powershell,
             spec,
             snapshot,
         } = started;
@@ -352,6 +384,7 @@ impl TaskTurn {
             work.checks.retain(|check| check.command != command);
             work.checks.push_back(Check {
                 command,
+                powershell,
                 spec,
                 snapshot,
                 result,

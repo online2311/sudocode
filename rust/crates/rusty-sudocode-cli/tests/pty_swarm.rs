@@ -611,3 +611,95 @@ fn board_broadcast_keeps_completed_verifier_evidence_and_killed_members_free_cap
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn killing_a_member_stops_its_background_tasks_without_stopping_siblings() {
+    use serde_json::json;
+    let env = TestEnv::new_mock("swarm-kill-child-bg-tasks");
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_EXPERIMENT_SWARM", "1")],
+    );
+    cli.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
+
+    let alpha_brief = env.tool_batch_prompt(&json!([{
+        "id": "alpha-bg",
+        "name": "bash",
+        "input": {
+            "command": "touch alpha_started; while true; do echo tick >> alpha_ticks; sleep 0.05; done",
+            "run_in_background": true
+        }
+    }]));
+    let beta_brief = env.tool_batch_prompt(&json!([{
+        "id": "beta-bg",
+        "name": "bash",
+        "input": {
+            "command": "touch beta_started; while [ ! -f release_beta ]; do sleep 0.05; done; touch beta_survived",
+            "run_in_background": true
+        }
+    }]));
+
+    let add_alpha = env.tool_batch_prompt(&json!([
+        {"id": "add-a", "name": "swarm", "input": {"action": "add", "name": "alpha", "files": ["a.txt"], "required": false, "brief": alpha_brief}}
+    ]));
+    cli.send(&format!("/swarm {add_alpha}\r")).unwrap();
+    cli.expect("Sub-agent worker alpha: completed").unwrap();
+
+    let add_beta = env.tool_batch_prompt(&json!([
+        {"id": "add-b", "name": "swarm", "input": {"action": "add", "name": "beta", "files": ["b.txt"], "brief": beta_brief}}
+    ]));
+    cli.send(&format!("{add_beta}\r")).unwrap();
+    cli.expect("Sub-agent worker beta: completed").unwrap();
+
+    let wait_file = |name: &str| {
+        let target = env.workspace_root().join(name);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !target.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name} never appeared"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_file("alpha_started");
+    wait_file("beta_started");
+
+    // Wake alpha into generation 2 so `member.agent_id` advances before kill.
+    let wake_alpha = env.tool_batch_prompt(&json!([
+        {"id": "wake-a", "name": "swarm_post_message", "input": {"text": "@alpha PARITY_SCENARIO:single_turn_text ack"}}
+    ]));
+    cli.send(&format!("{wake_alpha}\r")).unwrap();
+    cli.expect("Sub-agent worker alpha: completed").unwrap();
+
+    // Kill alpha after generation 2 parked in `waiting` with generation 1's background task still running.
+    let kill_alpha = env.tool_batch_prompt(&json!([
+        {"id": "kill-a", "name": "swarm", "input": {"action": "kill", "name": "alpha"}}
+    ]));
+    let before = common::turn_status_marker(&cli);
+    cli.send(&format!("{kill_alpha}\r")).unwrap();
+    common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "kill alpha");
+
+    let ticks_path = env.workspace_root().join("alpha_ticks");
+    let ticks_at_kill = std::fs::read(&ticks_path).unwrap_or_default().len();
+
+    // Release beta's background task and verify alpha's background loop stopped ticking.
+    std::fs::write(env.workspace_root().join("release_beta"), "").unwrap();
+    wait_file("beta_survived");
+    std::thread::sleep(Duration::from_millis(300));
+    let ticks_later = std::fs::read(&ticks_path).unwrap_or_default().len();
+
+    assert_eq!(
+        ticks_later, ticks_at_kill,
+        "killed member's background task must stop writing ticks immediately on kill"
+    );
+    assert!(
+        env.workspace_root().join("beta_survived").exists(),
+        "sibling member's background task must continue unaffected"
+    );
+
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}

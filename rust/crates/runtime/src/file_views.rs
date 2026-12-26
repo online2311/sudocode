@@ -26,6 +26,11 @@ pub struct Seen {
 /// `None` when there is nothing to lose or `read_file` could not show it, so
 /// that a refusal always has a way out.
 fn version(fs: &dyn FsBackend, path: &str) -> Option<Version> {
+    if crate::image_input::is_image_path(path) {
+        crate::image_input::read_image(fs, path).ok()?;
+        let bytes = fs.read(path).ok()?;
+        return (!bytes.is_empty()).then(|| Sha256::digest(&bytes).into());
+    }
     let text = read_text(fs, path).ok()?;
     (!text.is_empty()).then(|| Sha256::digest(text.as_bytes()).into())
 }

@@ -148,6 +148,7 @@ pub struct CompactionOutcome {
 
 pub struct SessionEngine {
     collaboration_store: std::sync::Mutex<Option<runtime::session_tasks::TaskStore>>,
+    collaboration_mailbox: std::sync::Arc<runtime::mailbox::Mailbox>,
     interaction_journal:
         std::sync::Mutex<Option<std::sync::Arc<runtime::session_interactions::InteractionJournal>>>,
     agent_directory: std::sync::RwLock<runtime::attention::AgentDirectoryReader>,
@@ -236,9 +237,15 @@ impl SessionEngine {
             session_id: Some(session.handle.id.clone()),
             os_pid: Some(std::process::id()),
         };
+        let collaboration_store = session.runtime.session().task_store().ok();
+        let collaboration_mailbox =
+            session.host.mailbox.clone().unwrap_or_else(|| {
+                crate::peer::attach(&session.host.resolved_agent_name()).mailbox()
+            });
         Ok(Self {
             interaction_journal: std::sync::Mutex::default(),
-            collaboration_store: std::sync::Mutex::default(),
+            collaboration_store: std::sync::Mutex::new(collaboration_store),
+            collaboration_mailbox,
             agent_directory: std::sync::RwLock::new(session.runtime.agent_directory.clone()),
             runtime_observation: session.host.runtime_observation.clone(),
             runtime_identity: std::sync::Arc::new(std::sync::RwLock::new(runtime_identity)),
@@ -615,7 +622,8 @@ impl SessionEngine {
         *self
             .collaboration_store
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            session.runtime.session().task_store().ok();
         self.runtime_identity
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1600,6 +1608,10 @@ impl engine_core::EngineDelegate for SessionEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        self.collaboration_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         session.runtime.api_client().flush_response_captures();
         let path = session.handle.path.clone();
         let saved = session
@@ -1899,18 +1911,8 @@ impl SessionEngine {
         Ok(store)
     }
 
-    fn collaboration_mailbox(&self) -> Result<std::sync::Arc<runtime::mailbox::Mailbox>, String> {
-        let (mailbox, name) = {
-            let session = self
-                .session
-                .try_lock()
-                .map_err(|_| "Session is busy, try again after this turn")?;
-            (
-                session.host.mailbox.clone(),
-                session.host.resolved_agent_name(),
-            )
-        };
-        Ok(mailbox.unwrap_or_else(|| crate::peer::attach(&name).mailbox()))
+    fn collaboration_mailbox(&self) -> std::sync::Arc<runtime::mailbox::Mailbox> {
+        std::sync::Arc::clone(&self.collaboration_mailbox)
     }
 }
 
@@ -1954,7 +1956,7 @@ impl SessionLifecycle for SessionEngine {
     ) -> Result<runtime::collaboration::Reply, String> {
         let store = self.collaboration_tasks()?;
         if let Some(peer) = mode.requested_peer(args) {
-            runtime::collaboration::check_peer(&peer, self.collaboration_mailbox()?.self_id())?;
+            runtime::collaboration::check_peer(&peer, self.collaboration_mailbox().self_id())?;
         }
         let mut result = store.collaborate(mode, args)?;
         if (args == "status" || result.prompt.is_some())
@@ -1983,9 +1985,7 @@ impl SessionLifecycle for SessionEngine {
                 .collaboration()?
                 .is_some_and(|run| run.pending_delivery())
         {
-            let mailbox = self
-                .collaboration_mailbox()
-                .map_err(|error| format!("Delivery pending. {error}. Then use /teamwork retry"))?;
+            let mailbox = self.collaboration_mailbox();
             match store.send_assignment(&mailbox) {
                 Ok(true) => result.message.push_str("\nPeer event sent"),
                 Ok(false) => {}
