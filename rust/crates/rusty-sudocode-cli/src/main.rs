@@ -1900,6 +1900,7 @@ fn run_resume_command(
             })
         }
         SlashCommand::Goal { args } => {
+            cli::args::load_goal_defaults()?;
             let store = session.task_store()?;
             let message = store.slash(args.as_deref().unwrap_or_default())?;
             Ok(ResumeCommandOutcome {

@@ -335,6 +335,7 @@ pub const SETTINGS_SCHEMA: &[FieldSchema] = &[
         EXPERIMENTAL_CHILDREN,
         "Experimental feature flags (off by default)",
     ),
+    FieldSchema::object("goal", GOAL_CHILDREN, "Defaults for session goals"),
     // Everything `scode config set` can write MUST be listed here. An unknown
     // key is a validation ERROR, and one error fails the whole file: a single
     // key the schema does not know takes permissions, hooks and plugin
@@ -388,6 +389,26 @@ pub const THEME_OPTIONS: &[&str] = &["auto", "dark", "light"];
 const EDITOR_MODE_OPTIONS: &[&str] = &["default", "vim", "emacs"];
 
 const TEAMMATE_MODE_OPTIONS: &[&str] = &["tmux", "in-process", "auto"];
+
+const GOAL_CHILDREN: &[FieldSchema] = &[FieldSchema::object(
+    "defaultBudget",
+    GOAL_BUDGET_CHILDREN,
+    "Default budget applied when creating a /goal without explicit limits",
+)];
+
+const GOAL_BUDGET_CHILDREN: &[FieldSchema] = &[
+    FieldSchema::leaf("maxTurns", FieldType::Number, "Maximum turns per goal"),
+    FieldSchema::leaf(
+        "maxTokens",
+        FieldType::Number,
+        "Maximum total tokens per goal",
+    ),
+    FieldSchema::leaf(
+        "maxElapsedMs",
+        FieldType::Number,
+        "Maximum elapsed milliseconds per goal",
+    ),
+];
 
 /// Children of `experimental`. MUST mirror
 /// `runtime::experiments::Experiment::ALL` plus `RETIRED_KEYS` —

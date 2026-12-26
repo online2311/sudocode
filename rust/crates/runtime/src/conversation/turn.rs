@@ -236,6 +236,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         Ok(false)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn begin_turn_input(
         &mut self,
         blocks: Vec<ContentBlock>,
@@ -290,7 +291,13 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         );
         if let Some(text) = reminder {
             blocks.insert(0, ContentBlock::Text { text });
-        } else {
+        }
+        blocks = self.inject_decision_context(blocks);
+        if !self
+            .task_turn
+            .as_ref()
+            .is_some_and(crate::session_tasks::TaskTurn::has_goal_or_collaboration)
+        {
             blocks = self.inject_todo_context(blocks);
         }
 

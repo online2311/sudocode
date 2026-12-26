@@ -1617,6 +1617,10 @@ impl RuntimeObserver for ObserverAdapter {
         let _ = self.tx.send(EngineEvent::Notice { text: text.into() });
     }
 
+    fn on_goal_stopped(&mut self, goal: &runtime::session_tasks::GoalStopped) {
+        let _ = self.tx.send(EngineEvent::GoalStopped(goal.clone()));
+    }
+
     fn redact_assistant_history(&self, blocks: &mut [ContentBlock]) {
         if let Some(turn) = &self.managed_mcp {
             turn.redact_history(blocks);

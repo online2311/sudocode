@@ -840,7 +840,29 @@ pub fn format_compact_summary(summary: &str) -> String {
 #[inline]
 #[must_use]
 pub fn render_todo_continuity_block(session: &Session) -> Option<String> {
-    format_todo_continuity_block(&session.current_todos())
+    let todos = format_todo_continuity_block(&session.current_todos());
+    let decisions = format_decision_continuity_block(&session.current_decisions());
+    match (todos, decisions) {
+        (Some(mut todo), Some(decision)) => {
+            todo.push_str("\n\n");
+            todo.push_str(&decision);
+            Some(todo)
+        }
+        (Some(todo), None) => Some(todo),
+        (None, Some(decision)) => Some(decision),
+        (None, None) => None,
+    }
+}
+
+fn format_decision_continuity_block(
+    decisions: &crate::session_tasks::DecisionLedger,
+) -> Option<String> {
+    let ledger = decisions.render()?;
+    Some(format!(
+        "<system-reminder>\nYour decision ledger survived the compaction above. \
+         Reuse confirmed facts and do not repeat rejected hypotheses without new evidence.\n\
+         {ledger}\n</system-reminder>"
+    ))
 }
 
 pub(crate) fn append_todo_items<'a>(

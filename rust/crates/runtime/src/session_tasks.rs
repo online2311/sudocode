@@ -1,13 +1,15 @@
 //! Session-scoped task state. Short commits share the transcript writer and
 //! native fencing / remote conditional writes with the interaction journal.
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use goal::{Command, Status, TaskSpec, Tasks};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::fs_backend::FsBackend;
@@ -18,6 +20,391 @@ use crate::{Session, Todo, TodoStatus, TodoStore, TurnSummary};
 
 pub(crate) fn storage_path(transcript: &Path) -> PathBuf {
     transcript.with_extension("tasks.json")
+}
+
+static DEFAULT_GOAL_BUDGET: OnceLock<goal::Budget> = OnceLock::new();
+
+/// Install the process-wide default goal budget loaded from `settings.json`
+/// (`goal.defaultBudget`). Explicit `/goal --max-*` or `create_goal.budget`
+/// fields override these defaults.
+pub fn init_default_goal_budget(budget: goal::Budget) {
+    // First call wins, as for the experiment flags loaded beside it.
+    let _ = DEFAULT_GOAL_BUDGET.set(budget);
+}
+
+fn default_goal_budget() -> goal::Budget {
+    DEFAULT_GOAL_BUDGET.get().cloned().unwrap_or_default()
+}
+
+/// Turns with the same failure and no progress before the goal stops.
+const STALL_TURNS: u8 = 4;
+/// Failed calls remembered between turns.
+const MAX_FAILING_CALLS: usize = 64;
+
+/// What the last goal turns showed about progress.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct StallTracker {
+    no_progress_turns: u8,
+    /// Failures of the last turn that failed without progress.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    last_failures: Vec<String>,
+    /// Environment failures of the last turn.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    last_environment: Vec<String>,
+    /// The turn saved a new confirmed or rejected decision.
+    new_finding: bool,
+    completed_todos: usize,
+    /// Calls whose latest run failed, oldest first.
+    #[serde(skip_serializing_if = "VecDeque::is_empty")]
+    failing_calls: VecDeque<String>,
+}
+
+impl StallTracker {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// A resume starts the counts again but keeps the facts they compare with.
+    fn reset_counters(&mut self) {
+        self.no_progress_turns = 0;
+        self.last_failures.clear();
+        self.last_environment.clear();
+    }
+
+    /// The next stalled turns must be told to change their approach.
+    fn needs_nudge(&self) -> bool {
+        (2..STALL_TURNS).contains(&self.no_progress_turns)
+    }
+}
+
+/// One failed call of a turn. Its identity is what the model asked for, not
+/// what came back: two commands that both exit 1 are different attempts.
+struct FailedCall {
+    call: String,
+    tool: String,
+    kind: Option<crate::ToolFailureKind>,
+    detail: String,
+}
+
+impl FailedCall {
+    fn fingerprint(&self) -> String {
+        let kind = self.kind.map_or("error", crate::ToolFailureKind::as_str);
+        format!("{}:{kind}", self.call)
+    }
+}
+
+/// Failures left at the end of a turn, and whether it moved the goal forward.
+struct TurnFacts {
+    failures: Vec<FailedCall>,
+    progress: bool,
+}
+
+/// Tool name and digest of the arguments that decide what the call does. The
+/// digest keeps commands and file contents out of the saved state.
+fn call_identity(tool: &str, input: &str) -> String {
+    let value = serde_json::from_str::<Value>(input).unwrap_or_else(|_| json!(input));
+    // A shell call may reword its description or timeout for the same command.
+    let key = value
+        .get("command")
+        .and_then(Value::as_str)
+        .map_or_else(|| value.to_string(), |command| command.trim().to_owned());
+    let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+    format!("{tool}:{}", &digest[..16])
+}
+
+/// One line that tells a person what went wrong.
+fn failure_detail(output: &str) -> String {
+    let value = serde_json::from_str::<Value>(output).unwrap_or_default();
+    let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+    let line = |text: &str| {
+        text.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| line.chars().take(160).collect::<String>())
+    };
+    if value.is_object() {
+        line(text("stderr"))
+            .or_else(|| line(text("returnCodeInterpretation")))
+            .unwrap_or_default()
+    } else {
+        line(output).unwrap_or_default()
+    }
+}
+
+impl TurnFacts {
+    fn collect(summary: &TurnSummary, failing: &mut VecDeque<String>) -> Self {
+        // Some providers use the same call ids again in every response, so an id
+        // names its calls in order. Results arrive in that order too.
+        let mut inputs: BTreeMap<&str, VecDeque<&str>> = BTreeMap::new();
+        for block in summary.assistant_messages.iter().flat_map(|m| &m.blocks) {
+            if let crate::ContentBlock::ToolUse { id, input, .. } = block {
+                inputs.entry(id).or_default().push_back(input);
+            }
+        }
+        let mut failures: Vec<FailedCall> = Vec::new();
+        let mut progress = false;
+        for message in &summary.tool_results {
+            for block in &message.blocks {
+                let crate::ContentBlock::ToolResult {
+                    tool_use_id,
+                    tool_name,
+                    output,
+                    is_error,
+                } = block
+                else {
+                    continue;
+                };
+                let tool = crate::tool_names::canonicalize_tool_name(tool_name);
+                let input = inputs
+                    .get_mut(tool_use_id.as_str())
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or_default();
+                let call = call_identity(&tool, input);
+                let kind = crate::session_history::tool_failure_kind(message, tool_use_id);
+                let recovered = failing.iter().position(|failed| *failed == call);
+                if *is_error || kind.is_some() {
+                    if recovered.is_none() {
+                        failing.push_back(call.clone());
+                        if failing.len() > MAX_FAILING_CALLS {
+                            failing.pop_front();
+                        }
+                    }
+                    failures.retain(|failure| failure.call != call);
+                    failures.push(FailedCall {
+                        call,
+                        tool,
+                        kind,
+                        detail: failure_detail(output),
+                    });
+                    continue;
+                }
+                progress |= matches!(tool.as_str(), "write_file" | "edit_file");
+                if let Some(index) = recovered {
+                    failing.remove(index);
+                    failures.retain(|failure| failure.call != call);
+                    progress = true;
+                }
+            }
+        }
+        Self { failures, progress }
+    }
+}
+
+/// Why the engine or the model ended a goal's automatic turns. Local stats
+/// record this instead of the reason text, which can quote the task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopCause {
+    NoToolCalls,
+    RepeatedFailure,
+    RepeatedEnvironmentFailure,
+    Turns,
+    Tokens,
+    Time,
+}
+
+impl From<goal::Limit> for StopCause {
+    fn from(limit: goal::Limit) -> Self {
+        match limit {
+            goal::Limit::Turns => Self::Turns,
+            goal::Limit::Tokens => Self::Tokens,
+            goal::Limit::Time => Self::Time,
+        }
+    }
+}
+
+/// A goal whose automatic turns ended with this turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalStopped {
+    pub status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub usage: goal::Usage,
+    #[serde(skip_serializing_if = "goal::Budget::is_empty")]
+    pub budget: goal::Budget,
+}
+
+impl GoalStopped {
+    /// One line for a person.
+    #[must_use]
+    pub fn notice(&self) -> String {
+        let status = json!(self.status);
+        let status = status.as_str().unwrap_or_default().replace('_', " ");
+        match &self.reason {
+            Some(reason) => format!("Goal · {status} · {reason}"),
+            None => format!("Goal · {status}"),
+        }
+    }
+}
+
+pub const MAX_DECISION_ITEMS: usize = 16;
+pub const MAX_DECISION_BYTES: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RejectedHypothesis {
+    pub hypothesis: String,
+    pub evidence: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionLedger {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<RejectedHypothesis>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecisionPatch {
+    pub add_confirmed: Vec<String>,
+    pub add_rejected: Vec<RejectedHypothesis>,
+    pub add_unverified: Vec<String>,
+    pub remove: Vec<String>,
+    pub clear: bool,
+}
+
+fn normalize_decision_text(value: &str, label: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Decision {label} must not be empty"));
+    }
+    if trimmed.len() > MAX_DECISION_BYTES {
+        return Err(format!(
+            "Decision {label} exceeds {MAX_DECISION_BYTES} bytes limit"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+impl DecisionLedger {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.confirmed.is_empty() && self.rejected.is_empty() && self.unverified.is_empty()
+    }
+
+    /// Returns whether the patch adds a confirmed or rejected entry. Open
+    /// questions, removals and rewording find out nothing new.
+    pub fn apply_patch(&mut self, patch: DecisionPatch) -> Result<bool, String> {
+        let mut finding = false;
+        let before = (
+            self.confirmed.clone(),
+            self.rejected.clone(),
+            self.unverified.clone(),
+        );
+        if patch.clear {
+            self.confirmed.clear();
+            self.rejected.clear();
+            self.unverified.clear();
+        }
+        for needle in patch.remove {
+            let needle = needle.trim();
+            if needle.is_empty() {
+                continue;
+            }
+            self.confirmed.retain(|item| !item.starts_with(needle));
+            self.unverified.retain(|item| !item.starts_with(needle));
+            self.rejected
+                .retain(|item| !item.hypothesis.starts_with(needle));
+        }
+        for item in patch.add_confirmed {
+            let item = normalize_decision_text(&item, "confirmed entry")?;
+            if !self.confirmed.iter().any(|existing| existing == &item) {
+                if self.confirmed.len() >= MAX_DECISION_ITEMS {
+                    return Err(format!(
+                        "Decision confirmed list limit reached ({MAX_DECISION_ITEMS} items)"
+                    ));
+                }
+                self.confirmed.push(item);
+                finding = true;
+            }
+        }
+        for item in patch.add_rejected {
+            let hypothesis = normalize_decision_text(&item.hypothesis, "rejected hypothesis")?;
+            let evidence = normalize_decision_text(&item.evidence, "rejected evidence")?;
+            if let Some(existing) = self
+                .rejected
+                .iter_mut()
+                .find(|entry| entry.hypothesis == hypothesis)
+            {
+                existing.evidence = evidence;
+            } else {
+                if self.rejected.len() >= MAX_DECISION_ITEMS {
+                    return Err(format!(
+                        "Decision rejected list limit reached ({MAX_DECISION_ITEMS} items)"
+                    ));
+                }
+                self.rejected.push(RejectedHypothesis {
+                    hypothesis,
+                    evidence,
+                });
+                finding = true;
+            }
+        }
+        for item in patch.add_unverified {
+            let item = normalize_decision_text(&item, "unverified entry")?;
+            if !self.unverified.iter().any(|existing| existing == &item) {
+                if self.unverified.len() >= MAX_DECISION_ITEMS {
+                    return Err(format!(
+                        "Decision unverified list limit reached ({MAX_DECISION_ITEMS} items)"
+                    ));
+                }
+                self.unverified.push(item);
+            }
+        }
+        let changed =
+            before.0 != self.confirmed || before.1 != self.rejected || before.2 != self.unverified;
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(finding)
+    }
+
+    /// The ledger as the model sees it. The revision makes each version's text
+    /// unique, so history shows whether the model has seen this one.
+    #[must_use]
+    pub fn render(&self) -> Option<String> {
+        let lines = self.render_lines()?;
+        Some(format!(
+            "Decision ledger (revision {})\n{lines}",
+            self.revision
+        ))
+    }
+
+    #[must_use]
+    pub fn render_lines(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        if !self.confirmed.is_empty() {
+            out.push_str("Confirmed:\n");
+            for item in &self.confirmed {
+                let _ = writeln!(out, "- {item}");
+            }
+        }
+        if !self.rejected.is_empty() {
+            out.push_str("Rejected hypotheses (do not repeat without new evidence):\n");
+            for entry in &self.rejected {
+                let _ = writeln!(out, "- {} — evidence: {}", entry.hypothesis, entry.evidence);
+            }
+        }
+        if !self.unverified.is_empty() {
+            out.push_str("Unverified:\n");
+            for item in &self.unverified {
+                let _ = writeln!(out, "- {item}");
+            }
+        }
+        Some(out.trim_end().to_owned())
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -52,6 +439,10 @@ struct State {
     version: u32,
     session_id: String,
     tasks: Tasks,
+    #[serde(default, skip_serializing_if = "DecisionLedger::is_empty")]
+    decisions: DecisionLedger,
+    #[serde(default, skip_serializing_if = "StallTracker::is_default")]
+    stall: StallTracker,
     progress: Option<Progress>,
     claim: Option<Claim>,
     outcomes: VecDeque<Outcome>,
@@ -66,6 +457,8 @@ impl State {
                 tasks: Tasks::default(),
                 collaboration: None,
                 teamwork_receipts: Vec::new(),
+                decisions: DecisionLedger::default(),
+                stall: StallTracker::default(),
                 progress: None,
                 claim: None,
                 outcomes: VecDeque::new(),
@@ -104,7 +497,8 @@ impl State {
         json!({"goal":self.tasks.goal, "task": self.tasks.spec(), "proposed": self.tasks.proposal(),
             "plan_revision": self.tasks.plan.as_ref().map(|p|p.revision),
             "approval_revision": self.tasks.plan.as_ref().and_then(|p|p.approval_revision),
-            "todos":self.progress.as_ref().map(|p| &p.items)})
+            "todos":self.progress.as_ref().map(|p| &p.items),
+            "decisions": &self.decisions})
     }
 
     fn approve(&mut self, document: &str, revision: Uuid) -> Result<(), String> {
@@ -116,6 +510,14 @@ impl State {
 
     fn apply(&mut self, command: Command) -> Result<(), String> {
         let previous = self.goal_id();
+        let command = match command {
+            Command::Create(spec, budget) => {
+                Command::Create(spec, budget.merge_over(&default_goal_budget()))
+            }
+            other => other,
+        };
+        let resumes = matches!(command, Command::Resume(_));
+        let clears = matches!(command, Command::Clear);
         self.tasks.apply(command)?;
         if self.tasks.ready()
             && self
@@ -130,7 +532,14 @@ impl State {
                 goal_id: self.goal_id(),
                 ..Progress::default()
             });
+            self.stall = StallTracker::default();
             self.outcomes.clear();
+        } else if resumes {
+            self.stall.reset_counters();
+        }
+        // What was found before the first goal belongs to that goal.
+        if clears || (previous.is_some() && self.goal_id() != previous) {
+            self.decisions = DecisionLedger::default();
         }
         Ok(())
     }
@@ -206,6 +615,25 @@ impl Session {
             }
         }
         TodoStore::open(&self.fs_handle()).list()
+    }
+
+    /// Persistent decision ledger (confirmed / rejected hypotheses / unverified).
+    #[must_use]
+    pub fn current_decisions(&self) -> DecisionLedger {
+        let Some(path) = self.persistence_path() else {
+            return DecisionLedger::default();
+        };
+        let fs = self.fs_handle();
+        let path = storage_path(path);
+        match snapshot::inspect(fs.as_ref(), &path.to_string_lossy())
+            .and_then(|(bytes, _)| State::decode(bytes.as_deref(), &self.session_id))
+        {
+            Ok(state) => state.decisions,
+            Err(error) => {
+                tracing::warn!(%error, "could not load session decisions");
+                DecisionLedger::default()
+            }
+        }
     }
 }
 
@@ -384,6 +812,9 @@ impl TaskStore {
                 goal.usage.elapsed_ms / 1000,
                 spec.markdown()
             );
+            if let Some(budget) = goal.budget.format_limits(&goal.usage) {
+                let _ = write!(result, "\nBudget · {budget}");
+            }
             if let Some(reason) = &goal.reason {
                 let _ = write!(result, "\n{reason}");
             }
@@ -394,6 +825,9 @@ impl TaskStore {
                     proposed.markdown()
                 );
             }
+            if let Some(decisions) = state.decisions.render_lines() {
+                let _ = write!(result, "\n{decisions}");
+            }
             result
         })
     }
@@ -401,12 +835,23 @@ impl TaskStore {
     /// Only one contender may commit a ticket. An interrupted owner never
     /// authorizes another process to repeat work with unknown side effects.
     pub fn continuation(&self) -> Result<Option<crate::turn_input::TurnInput>, String> {
-        Ok(self.claim()?.map(|ticket| crate::turn_input::TurnInput {
+        let Some(ticket) = self.claim()? else {
+            return Ok(None);
+        };
+        let nudge = self.read().is_ok_and(|state| state.stall.needs_nudge());
+        let mut text = String::from(
+            "<system-reminder>Automatic goal continuation. Check the current goal, previous work and new user direction. Make concrete progress on the next unfinished step. Verify existing results before repeating an action. If finished, report evidence and mark complete. If awaiting a decision or background result, yield. After three attempts at the same external blocker, report it with update_goal.</system-reminder>",
+        );
+        if nudge {
+            text.push_str("\n<system-reminder>Stall warning: repeated failures without file changes, newly completed todos, or decision-ledger evidence. Record the rejected hypothesis via TodoWrite(decisions), change your approach, or call update_goal(status=\"blocked\", reason=...). The fourth such turn without progress in between stops this goal as stalled.</system-reminder>");
+        }
+        Ok(Some(crate::turn_input::TurnInput {
             id: u64::MAX,
-            text: "<system-reminder>Automatic goal continuation. Check the current goal, previous work and new user direction. Make concrete progress on the next unfinished step. Verify existing results before repeating an action. If finished, report evidence and mark complete. If awaiting a decision or background result, yield. After three attempts at the same external blocker, report it with update_goal.</system-reminder>".to_owned(),
+            text,
             display: String::new(),
             source: crate::turn_input::InputSource::Goal(ticket),
-            pasted: Vec::new(), attachments: Vec::new(),
+            pasted: Vec::new(),
+            attachments: Vec::new(),
         }))
     }
 
@@ -486,16 +931,24 @@ impl TaskStore {
     }
 }
 
+/// Return value of [`TaskTurn::update_todos_and_decisions`].
+pub type TodosUpdate = (Option<DecisionLedger>, Option<&'static str>);
+
 /// All concurrent tools in a turn use the same goal identity. A replacement in
 /// another context cannot redirect a late tool result to the new task.
 #[derive(Clone, Debug)]
 pub struct TaskTurn {
     pub collaboration: Option<crate::collaboration::Binding>,
     pub store: TaskStore,
+    /// The decision ledger when the turn began.
+    pub decisions: Option<String>,
     bound: Arc<Mutex<Option<(Uuid, Uuid)>>>,
     ticket: Option<Uuid>,
     started_with: Option<Uuid>,
     active: bool,
+    /// The model ended the goal during this turn. `finish` reports it once the
+    /// turn's usage is counted.
+    ended: Arc<AtomicBool>,
 }
 
 impl TaskTurn {
@@ -522,10 +975,12 @@ impl TaskTurn {
         let turn = Self {
             collaboration: collaboration.map(|run| run.bind(store.clone())),
             store,
+            decisions: state.decisions.render(),
             bound: Arc::new(Mutex::new(state.binding())),
             ticket,
             started_with: state.goal_id(),
             active: state.tasks.ready(),
+            ended: Arc::default(),
         };
         let context = state.tasks.spec().filter(|_| state.tasks.ready()).map(|spec| {
             let mut message = format!("<system-reminder>\nCurrent session goal\n{}\n", spec.markdown());
@@ -544,10 +999,8 @@ impl TaskTurn {
             message.push_str("\nRespect new user direction. Keep TodoWrite concise for multi-step work, skip it for a simple step. Verify the outcome before update_goal complete. Propose corrections with update_goal proposed and wait for the user's decision.\n</system-reminder>");
             message
         });
-        Ok((
-            turn,
-            context.or_else(|| collaboration.map(crate::collaboration::Run::reminder)),
-        ))
+        let reminder = context.or_else(|| collaboration.map(crate::collaboration::Run::reminder));
+        Ok((turn, reminder))
     }
 
     fn change<T>(&self, f: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
@@ -569,13 +1022,19 @@ impl TaskTurn {
         if matches!(command, Command::Get) {
             return self.store.command(command);
         }
-        self.change(|state| {
-            if !matches!(command, Command::Create(_)) && !state.tasks.ready() {
+        let (view, status) = self.change(|state| {
+            if !matches!(command, Command::Create(..)) && !state.tasks.ready() {
                 return Err("Only the user can resume a paused or pending goal".into());
             }
             state.apply(command)?;
-            Ok(state.view())
-        })
+            let status = state.tasks.goal.as_ref().map(|g| g.status);
+            Ok((state.view(), status))
+        })?;
+        self.ended.store(
+            status.is_some_and(|status| status != Status::Active),
+            Ordering::Release,
+        );
+        Ok(view)
     }
 
     pub fn draft(
@@ -601,31 +1060,67 @@ impl TaskTurn {
         self.change(|state| state.approve(document, revision))
     }
 
+    #[must_use]
+    pub fn has_goal_or_collaboration(&self) -> bool {
+        self.active || self.collaboration.is_some()
+    }
+
     pub fn todos(&self, items: Vec<Todo>) -> Result<Option<&'static str>, String> {
-        self.change(|state| {
-            let goal_id = state.goal_id();
-            let progress = state.progress.get_or_insert_with(|| Progress {
-                goal_id,
-                ..Progress::default()
-            });
-            for item in &items {
-                if item.status == TodoStatus::Completed
-                    && progress.counted.insert(item.content.clone())
+        self.update_todos_and_decisions(Some(items), None)
+            .map(|(_, nudge)| nudge)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn update_todos_and_decisions(
+        &self,
+        items: Option<Vec<Todo>>,
+        patch: Option<DecisionPatch>,
+    ) -> Result<TodosUpdate, crate::ToolError> {
+        let mut invalid = false;
+        let update = self.change(|state| {
+            let mut nudge = None;
+            if let Some(items) = items {
+                let goal_id = state.goal_id();
+                let progress = state.progress.get_or_insert_with(|| Progress {
+                    goal_id,
+                    ..Progress::default()
+                });
+                for item in &items {
+                    if item.status == TodoStatus::Completed
+                        && progress.counted.insert(item.content.clone())
+                    {
+                        progress.streak += 1;
+                    }
+                }
+                if todo_override() {
+                    let _ = TodoStore::open(&self.store.fs).set(items);
+                } else {
+                    progress.items = items;
+                }
+                if crate::verification_watcher::streak_threshold()
+                    .is_some_and(|n| progress.streak >= n)
                 {
-                    progress.streak += 1;
+                    progress.streak = 0;
+                    nudge = Some(crate::verification_watcher::VERIFICATION_NUDGE_TEXT);
                 }
             }
-            if todo_override() {
-                let _ = TodoStore::open(&self.store.fs).set(items);
+            let decisions = patch
+                .map(|patch| {
+                    state.stall.new_finding |= state
+                        .decisions
+                        .apply_patch(patch)
+                        .inspect_err(|_| invalid = true)?;
+                    Ok::<_, String>(state.decisions.clone())
+                })
+                .transpose()?;
+            Ok((decisions, nudge))
+        });
+        update.map_err(|error| {
+            if invalid {
+                crate::ToolError::invalid_input(error)
             } else {
-                progress.items = items;
+                crate::ToolError::new(error)
             }
-            if crate::verification_watcher::streak_threshold().is_some_and(|n| progress.streak >= n)
-            {
-                progress.streak = 0;
-                return Ok(Some(crate::verification_watcher::VERIFICATION_NUDGE_TEXT));
-            }
-            Ok(None)
         })
     }
 
@@ -638,30 +1133,33 @@ impl TaskTurn {
         })
     }
 
+    /// Count the turn and decide whether automatic turns continue. Returns the
+    /// goal when they stopped with this turn, so the engine can say so.
     pub fn finish(
         &self,
         id: &str,
         summary: Option<&TurnSummary>,
         elapsed_ms: u64,
-    ) -> Result<(), String> {
+    ) -> Result<Option<GoalStopped>, String> {
         let bound = *self.bound.lock().map_err(|_| "Task turn poisoned")?;
         if self.ticket.is_none()
             && (bound.is_none() || (!self.active && self.started_with == bound.map(|(id, _)| id)))
         {
-            return Ok(());
+            return Ok(None);
         }
-        self.store.change(|state| {
+        let ended = self.ended.load(Ordering::Acquire);
+        let stopped = self.store.change(|state| {
             if let Some(ticket) = self.ticket {
                 if state.claim.as_ref().is_none_or(|c| c.ticket != ticket) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 state.claim = None;
             }
             if state.binding() != bound || state.outcomes.iter().any(|o| o.turn == id) {
-                return Ok(());
+                return Ok(None);
             }
             let Some(goal) = state.tasks.goal.as_mut() else {
-                return Ok(());
+                return Ok(None);
             };
             if let Some(summary) = summary {
                 goal.usage.turns = goal.usage.turns.saturating_add(1);
@@ -671,54 +1169,131 @@ impl TaskTurn {
                     .saturating_add(u64::from(summary.turn_usage.total_tokens()));
                 goal.usage.elapsed_ms = goal.usage.elapsed_ms.saturating_add(elapsed_ms);
             }
-            if summary.is_none_or(|s| s.cancelled) {
-                if goal.status == Status::Active {
-                    goal.status = Status::Paused;
-                    goal.reason = Some(
-                        "Turn failed or was interrupted. Use /goal resume to continue.".into(),
-                    );
+            let was_active = goal.status == Status::Active;
+            let finished = summary.filter(|summary| !summary.cancelled);
+            if let Some(summary) = finished {
+                let completed_todos = state.progress.as_ref().map_or(0, |p| {
+                    let done = |todo: &&Todo| todo.status == TodoStatus::Completed;
+                    p.items.iter().filter(done).count()
+                });
+                let mut facts = TurnFacts::collect(summary, &mut state.stall.failing_calls);
+                let new_finding = std::mem::take(&mut state.stall.new_finding);
+                facts.progress |= new_finding || completed_todos > state.stall.completed_todos;
+                state.stall.completed_todos = completed_todos;
+                if was_active {
+                    let idle = self.ticket.is_some() && summary.tool_results.is_empty();
+                    if let Some((status, _, reason)) = judge(goal, &mut state.stall, &facts, idle) {
+                        goal.status = status;
+                        goal.reason = Some(reason);
+                    }
                 }
-                return Ok(());
+            } else if was_active {
+                goal.status = Status::Paused;
+                goal.reason =
+                    Some("Turn failed or was interrupted. Use /goal resume to continue.".into());
             }
-            let Some(summary) = summary else {
-                return Ok(());
-            };
-            if self.ticket.is_some()
-                && summary.tool_results.is_empty()
-                && goal.status == Status::Active
-            {
-                goal.stalled_turns = goal.stalled_turns.saturating_add(1);
-                if goal.stalled_turns >= 3 {
-                    goal.status = Status::Blocked;
-                    goal.reason = Some(
-                        "Three continuations without observable progress. Review and /goal resume."
-                            .into(),
-                    );
+            let stopped =
+                ((was_active || ended) && goal.status != Status::Active).then(|| goal.clone());
+            if let Some(summary) = finished {
+                state.outcomes.push_back(Outcome {
+                    turn: id.into(),
+                    owner: self.store.writer.execution_owner()?,
+                    text: outcome_text(summary),
+                });
+                while state.outcomes.len() > 8 {
+                    state.outcomes.pop_front();
                 }
-            } else {
-                goal.stalled_turns = 0;
             }
-            let text = summary
-                .assistant_messages
-                .last()
-                .into_iter()
-                .flat_map(|m| &m.blocks)
-                .filter_map(|b| match b {
-                    crate::ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .flat_map(str::chars)
-                .take(1024)
-                .collect();
-            state.outcomes.push_back(Outcome {
-                turn: id.into(),
-                owner: self.store.writer.execution_owner()?,
-                text,
-            });
-            while state.outcomes.len() > 8 {
-                state.outcomes.pop_front();
-            }
-            Ok(())
-        })
+            Ok(stopped)
+        })?;
+        Ok(stopped.map(|goal| GoalStopped {
+            status: goal.status,
+            reason: goal.reason,
+            usage: goal.usage,
+            budget: goal.budget,
+        }))
     }
+}
+
+/// The start of the turn's last message, for other contexts of the same goal.
+fn outcome_text(summary: &TurnSummary) -> String {
+    summary
+        .assistant_messages
+        .last()
+        .into_iter()
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| match block {
+            crate::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .flat_map(str::chars)
+        .take(1024)
+        .collect()
+}
+
+/// Decide whether an active goal stops after this turn.
+fn judge(
+    goal: &mut goal::Goal,
+    stall: &mut StallTracker,
+    facts: &TurnFacts,
+    idle: bool,
+) -> Option<(Status, StopCause, String)> {
+    // The same broken environment twice in a row needs a person, not a retry.
+    // Progress in between can be the repair, such as a fix for a command that hangs.
+    let environment = || {
+        facts
+            .failures
+            .iter()
+            .filter(|failure| failure.kind == Some(crate::ToolFailureKind::Environment))
+    };
+    let repeated = environment()
+        .find(|failure| stall.last_environment.contains(&failure.fingerprint()))
+        .map(|failure| (failure.tool.clone(), failure.detail.clone()));
+    stall.last_environment = environment().map(FailedCall::fingerprint).collect();
+    if let Some((tool, detail)) = repeated.filter(|_| !facts.progress) {
+        return Some((
+            Status::Blocked,
+            StopCause::RepeatedEnvironmentFailure,
+            format!(
+                "Repeated environment failure in `{tool}`: {detail}. Fix the environment before /goal resume."
+            ),
+        ));
+    }
+    if idle {
+        goal.stalled_turns = goal.stalled_turns.saturating_add(1);
+        if goal.stalled_turns >= 3 {
+            return Some((
+                Status::Stalled,
+                StopCause::NoToolCalls,
+                "Three continuations without observable progress. Review and /goal resume.".into(),
+            ));
+        }
+    } else {
+        goal.stalled_turns = 0;
+    }
+    if facts.progress {
+        stall.no_progress_turns = 0;
+        stall.last_failures.clear();
+    } else if !facts.failures.is_empty() {
+        let failures: Vec<_> = facts.failures.iter().map(FailedCall::fingerprint).collect();
+        let repeats = failures
+            .iter()
+            .any(|failure| stall.last_failures.contains(failure));
+        stall.no_progress_turns = if repeats {
+            stall.no_progress_turns.saturating_add(1)
+        } else {
+            1
+        };
+        stall.last_failures = failures;
+        if stall.no_progress_turns >= STALL_TURNS {
+            return Some((
+                Status::Stalled,
+                StopCause::RepeatedFailure,
+                "Four turns with repeated failures and no observable progress. Review and /goal resume."
+                    .into(),
+            ));
+        }
+    }
+    let (limit, reason) = goal.budget.exceeded(&goal.usage)?;
+    Some((Status::BudgetExhausted, limit.into(), reason))
 }

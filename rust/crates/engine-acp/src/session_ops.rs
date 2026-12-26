@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_client_protocol_schema::{
-    ContentBlock as AcpContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
-    ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    ContentBlock as AcpContentBlock, ContentChunk, SessionInfoUpdate, SessionNotification,
+    SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use commands::acp_slash_commands;
 use engine_core::engine_events::{
@@ -142,6 +143,11 @@ pub(crate) fn engine_event_to_session_update(
             None,
         ),
         EngineEvent::Subagent(event) if subagent_events => subagent_update(event),
+        EngineEvent::GoalStopped(goal) => {
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(sudocode_meta(
+                Map::from_iter([("goal".into(), json!(goal))]),
+            )))
+        }
         // Usage/ModelResolved/PromptCache/AutoCompaction/ToolProgress/HookProgress/
         // State/TurnStarted/Notice/etc. have no ACP session/update equivalent:
         // usage rides the prompt response `_meta`, the rest are REPL-only.

@@ -463,6 +463,9 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                     | EngineEvent::TurnFailed { message, .. }
                     | EngineEvent::PromptRejected { message } => return Err(message.into()),
                     EngineEvent::Notice { text } if options.verbose => eprintln!("{text}"),
+                    EngineEvent::GoalStopped(goal) if options.verbose => {
+                        eprintln!("{}", goal.notice());
+                    }
                     _ => {}
                 }
             }

@@ -1427,7 +1427,19 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "create_goal",
             description: "Start the single session goal only on explicit user request.",
-            input_schema: task_spec_schema(true),
+            input_schema: {
+                let mut schema = task_spec_schema(true);
+                schema["properties"]["budget"] = json!({
+                    "type": "object",
+                    "properties": {
+                        "max_turns": { "type": "integer", "minimum": 1 },
+                        "max_tokens": { "type": "integer", "minimum": 1 },
+                        "max_elapsed_ms": { "type": "integer", "minimum": 1 }
+                    },
+                    "additionalProperties": false
+                });
+                schema
+            },
             required_permission: PermissionMode::WorkspaceWrite,
         },
         ToolSpec {
@@ -1503,6 +1515,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "Create and update a task list for the current session. The list is rendered to the user as your working plan.\n\n",
                 "- Each todo has `content`, `status` (\"pending\" | \"in_progress\" | \"completed\"), and `activeForm` (present-tense label shown while in progress).\n",
                 "- Send the full list each call; it replaces the previous one.\n",
+                "- `decisions` adds to a saved ledger of findings (16 per list, 512 bytes each). Send it alone or with `todos`.\n",
                 "- Keep one item `in_progress` at a time and mark it `completed` when done.\n",
                 "- Keep each item to one short line naming the work; put details, evidence and status in your messages, not in the list."
             ),
@@ -1525,9 +1538,30 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                             "required": ["content", "status", "activeForm"],
                             "additionalProperties": false
                         }
+                    },
+                    "decisions": {
+                        "type": "object",
+                        "properties": {
+                            "add_confirmed": { "type": "array", "items": { "type": "string" } },
+                            "add_rejected": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "hypothesis": { "type": "string" },
+                                        "evidence": { "type": "string" }
+                                    },
+                                    "required": ["hypothesis", "evidence"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            "add_unverified": { "type": "array", "items": { "type": "string" } },
+                            "remove": { "type": "array", "items": { "type": "string" } },
+                            "clear": { "type": "boolean" }
+                        },
+                        "additionalProperties": false
                     }
                 },
-                "required": ["todos"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::WorkspaceWrite,
@@ -2001,7 +2035,7 @@ fn execute_tool_with_enforcer(
             tip.validate().map_err(ToolError::invalid_input)?;
             Ok(json!({"tip": tip}).to_string())
         }
-        "TodoWrite" => run_todo_write(tool_input(input)?, fs, task_turn),
+        "TodoWrite" => return run_todo_write(tool_input(input)?, fs, task_turn),
         // The pid.* family — agent process control.
         "pid_kill" => call.kill_pid(tool_input(&normalize_pid_input(input))?),
         "pid_status" => call.pid_status(),
@@ -2071,28 +2105,50 @@ fn run_todo_write(
     input: TodoWriteInput,
     fs: &Arc<dyn FsBackend>,
     turn: Option<&runtime::session_tasks::TaskTurn>,
-) -> Result<String, String> {
+) -> Result<String, ToolError> {
     use runtime::todo_store::TodoStatus;
 
-    let todos: Vec<runtime::Todo> = input.todos.into_iter().map(Into::into).collect();
+    if input.todos.is_none() && input.decisions.is_none() {
+        return Err(ToolError::invalid_input(
+            "TodoWrite requires at least one of `todos` or `decisions`",
+        ));
+    }
+    let todos: Option<Vec<runtime::Todo>> = input
+        .todos
+        .map(|items| items.into_iter().map(Into::into).collect());
 
-    let verification_streak_nudge = if let Some(turn) = turn {
-        turn.todos(todos.clone())?
+    let (decisions, verification_streak_nudge) = if let Some(turn) = turn {
+        turn.update_todos_and_decisions(todos.clone(), input.decisions)?
     } else {
+        if input.decisions.is_some() {
+            return Err(ToolError::policy_denied(
+                "The decision ledger requires a persistent session",
+            ));
+        }
+        let todos = todos.clone().unwrap_or_default();
         // Ephemeral executors retain their existing workspace store.
         for todo in &todos {
             if todo.status == TodoStatus::Completed {
                 let _ = runtime::verification_watcher::record_completion_by_id(&todo.content);
             }
         }
-        let _ = TodoStore::open(fs).set(todos.clone());
-        runtime::verification_watcher::should_nudge_and_consume()
+        let _ = TodoStore::open(fs).set(todos);
+        (
+            None,
+            runtime::verification_watcher::should_nudge_and_consume(),
+        )
     };
-    let mut result = json!({ "todos": todos });
-    if let Some(nudge) = verification_streak_nudge {
-        result["verificationStreakNudge"] = json!(nudge);
+    let mut result = serde_json::Map::new();
+    if let Some(todos) = todos {
+        result.insert("todos".into(), json!(todos));
     }
-    to_pretty_json(result)
+    if let Some(ledger) = decisions {
+        result.insert("decisions".into(), json!(ledger));
+    }
+    if let Some(nudge) = verification_streak_nudge {
+        result.insert("verificationStreakNudge".into(), json!(nudge));
+    }
+    to_pretty_json(Value::Object(result)).map_err(ToolError::new)
 }
 
 /// The todo list a successful `TodoWrite` result carries, if it is one.
@@ -4180,7 +4236,8 @@ struct PowerShellInput {
 
 #[derive(Debug, Deserialize)]
 struct TodoWriteInput {
-    todos: Vec<TodoInput>,
+    todos: Option<Vec<TodoInput>>,
+    decisions: Option<runtime::session_tasks::DecisionPatch>,
 }
 
 #[derive(Debug, Deserialize)]

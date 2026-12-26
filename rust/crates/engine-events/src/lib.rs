@@ -42,6 +42,7 @@ pub use runtime::compaction_scope::{CompactionDetail, CompactionPhase};
 pub use runtime::session_interactions::{
     Interaction, InteractionReply, InteractionRequest, InteractionSnapshot, InteractionStatus,
 };
+pub use runtime::session_tasks::GoalStopped;
 pub use runtime::turn_input::{
     InputDelivery, InputEcho, InputSource, InputView, InteractionReceipt, TurnInput,
 };
@@ -470,6 +471,9 @@ pub enum EngineEvent {
     Notice {
         text: String,
     },
+    /// The turn that just ran ended the session's goal, so no automatic turn
+    /// follows.
+    GoalStopped(GoalStopped),
 }
 
 /// Control of durable requests; approval never changes the session's policy.

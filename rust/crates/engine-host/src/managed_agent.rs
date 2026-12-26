@@ -196,6 +196,7 @@ pub fn prepare_managed_agent(
         .load()
         .map_err(|error| format!("co-host: load runtime settings: {error}"))?;
     runtime::experiments::init_config_flags(settings.experiments().clone());
+    runtime::session_tasks::init_default_goal_budget(settings.goal_default_budget().clone());
     let (session, lease) =
         crate::managed_session::prepare_session(ctx, resume_id, &config.model, abort.clone())?;
     Ok(PreparedManagedAgent {

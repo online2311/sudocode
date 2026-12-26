@@ -2100,7 +2100,7 @@ fn goal_without_progress_stops_after_three_automatic_turns() {
     cli.send("/goal GOAL_STALLED\r").unwrap();
     cli.expect("PREFIX_REPLY_3").unwrap();
     cli.send("/goal\r").unwrap();
-    cli.expect("Goal · blocked · 3 turns").unwrap();
+    cli.expect("Goal · stalled · 3 turns").unwrap();
     cli.send("/goal clear\r").unwrap();
     cli.expect("No goal.").unwrap();
     exit(&mut cli);

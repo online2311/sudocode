@@ -158,10 +158,17 @@ const TODO_WRITE_TOOL: &str = "TodoWrite";
 /// by its marker.
 fn shows_todo_list(block: &ContentBlock) -> bool {
     match block {
-        ContentBlock::ToolUse { name, .. }
+        // A call can also save only decisions, and a refused call shows no list.
+        ContentBlock::ToolResult { is_error: true, .. } => false,
+        ContentBlock::ToolUse { name, input, .. }
         | ContentBlock::ToolResult {
-            tool_name: name, ..
-        } => crate::tool_names::canonicalize_tool_name(name) == TODO_WRITE_TOOL,
+            tool_name: name,
+            output: input,
+            ..
+        } => {
+            crate::tool_names::canonicalize_tool_name(name) == TODO_WRITE_TOOL
+                && (input.contains(r#""todos""#) || !input.contains(r#""decisions""#))
+        }
         ContentBlock::Text { text } => {
             text.starts_with(crate::compact::TODO_TURN_REMINDER_PREFIX)
                 || text.contains(crate::compact::TODO_CONTINUITY_MARKER)
@@ -606,6 +613,9 @@ pub trait RuntimeObserver {
     }
     /// Non-fatal runtime maintenance notices, forwarded through the engine seam.
     fn on_notice(&mut self, _text: &str) {}
+
+    /// This turn ended the session's goal.
+    fn on_goal_stopped(&mut self, _goal: &crate::session_tasks::GoalStopped) {}
 
     /// Context maintenance lifecycle, including failures before a model request.
     fn on_compaction(&mut self, _event: &CompactionProgress) {}
@@ -1937,13 +1947,35 @@ where
                 compactions == self.compaction_count() && at <= messages.len()
             })
             .map_or(0, |(_, at)| at);
+        self.quiet_turns(from, shows_todo_list)
+            .is_some_and(|turns| turns >= TODO_REMINDER_QUIET_TURNS)
+    }
+
+    /// Put the decision ledger in front of the model when it changed, or when
+    /// the model has not seen it for [`TODO_REMINDER_QUIET_TURNS`] turns.
+    fn inject_decision_context(&self, mut blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
+        let ledger = self.task_turn.as_ref().and_then(|t| t.decisions.as_ref());
+        if let Some(ledger) = ledger {
+            let shown = |block: &ContentBlock| matches!(block, ContentBlock::Text { text } if text.contains(ledger));
+            if self.quiet_turns(0, shown).is_some() {
+                let text = format!("<system-reminder>\n{ledger}\n</system-reminder>");
+                blocks.insert(0, ContentBlock::Text { text });
+            }
+        }
+        blocks
+    }
+
+    /// How many of the latest turns, up to [`TODO_REMINDER_QUIET_TURNS`], went
+    /// by without a block that `shows` accepts. `None` when one of them has it.
+    fn quiet_turns(&self, from: usize, shows: impl Fn(&ContentBlock) -> bool) -> Option<usize> {
+        let messages = &self.session.messages;
         let mut quiet_turns = 0;
         // Walking backwards, a turn is open from its closing reply until the
         // previous turn's closing reply shows it was complete.
         let mut in_turn = false;
         for message in messages[from..].iter().rev() {
-            if message.blocks.iter().any(shows_todo_list) {
-                return false;
+            if message.blocks.iter().any(&shows) {
+                return None;
             }
             let ends_turn = message.role == MessageRole::Assistant
                 && !message
@@ -1954,14 +1986,14 @@ where
                 if in_turn {
                     quiet_turns += 1;
                     if quiet_turns >= TODO_REMINDER_QUIET_TURNS {
-                        return true;
+                        return Some(quiet_turns);
                     }
                 }
                 in_turn = true;
             }
         }
         // The oldest turn scanned runs back to where the scan started.
-        in_turn && quiet_turns + 1 >= TODO_REMINDER_QUIET_TURNS
+        Some(quiet_turns + usize::from(in_turn))
     }
 
     /// How many times this session's history has been compacted.
@@ -2320,7 +2352,7 @@ where
         &mut self,
         blocks: Vec<ContentBlock>,
         prompter: Option<&mut dyn PermissionPrompter>,
-        observer: Option<&mut dyn RuntimeObserver>,
+        mut observer: Option<&mut dyn RuntimeObserver>,
     ) -> Result<TurnSummary, RuntimeError> {
         if self.session_source_stale {
             self.refresh_compaction_source().map_err(|error| {
@@ -2354,7 +2386,7 @@ where
         let turn = self.run_turn_with_blocks_inner(
             blocks,
             prompter,
-            observer,
+            runtime_observer_mut(&mut observer),
             turn_id.clone(),
             &mut input_reconciled,
             &mut interview,
@@ -2401,12 +2433,16 @@ where
                 .map_err(RuntimeError::new)?;
         }
         if let Some(turn) = task_turn {
-            turn.finish(
-                &turn_id,
-                summary.as_ref().ok().filter(|_| !input_reconciled),
-                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            )
-            .map_err(RuntimeError::new)?;
+            let stopped = turn
+                .finish(
+                    &turn_id,
+                    summary.as_ref().ok().filter(|_| !input_reconciled),
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                )
+                .map_err(RuntimeError::new)?;
+            if let (Some(goal), Some(observer)) = (stopped, observer) {
+                observer.on_goal_stopped(&goal);
+            }
         }
         summary
     }

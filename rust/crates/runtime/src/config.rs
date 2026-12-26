@@ -206,6 +206,8 @@ pub struct RuntimeFeatureConfig {
     /// `experimental` section: feature-flag key -> enabled. Keys are
     /// validated against `crate::experiments::Experiment` at parse time.
     experiments: BTreeMap<String, bool>,
+    /// `goal.defaultBudget` section: optional default caps for new goals.
+    goal_default_budget: goal::Budget,
 }
 
 /// Ordered chain of fallback model identifiers used when the primary
@@ -1047,6 +1049,7 @@ impl ConfigLoader {
                 merged.get("responseRecording"),
             )?,
             experiments: parse_optional_experiments(&merged_value)?,
+            goal_default_budget: parse_optional_goal_default_budget(&merged_value)?,
         };
 
         Ok(RuntimeConfig {
@@ -1189,6 +1192,12 @@ impl RuntimeConfig {
     #[must_use]
     pub fn experiments(&self) -> &BTreeMap<String, bool> {
         &self.feature_config.experiments
+    }
+
+    /// Optional default budget from `goal.defaultBudget`.
+    #[must_use]
+    pub fn goal_default_budget(&self) -> &goal::Budget {
+        &self.feature_config.goal_default_budget
     }
 
     #[must_use]
@@ -1782,6 +1791,45 @@ fn parse_optional_model(root: &JsonValue) -> Option<String> {
         .and_then(|object| object.get("model"))
         .and_then(JsonValue::as_str)
         .map(ToOwned::to_owned)
+}
+
+fn parse_optional_goal_default_budget(root: &JsonValue) -> Result<goal::Budget, ConfigError> {
+    let Some(goal_section) = root.as_object().and_then(|object| object.get("goal")) else {
+        return Ok(goal::Budget::default());
+    };
+    let Some(goal_obj) = goal_section.as_object() else {
+        return Err(ConfigError::Parse(String::from(
+            "settings `goal` must be an object",
+        )));
+    };
+    let Some(budget_val) = goal_obj.get("defaultBudget") else {
+        return Ok(goal::Budget::default());
+    };
+    let Some(budget_obj) = budget_val.as_object() else {
+        return Err(ConfigError::Parse(String::from(
+            "settings `goal.defaultBudget` must be an object",
+        )));
+    };
+    let mut budget = goal::Budget::default();
+    for (key, value) in budget_obj {
+        let Some(num) = value.as_i64().filter(|&n| n > 0) else {
+            return Err(ConfigError::Parse(format!(
+                "settings `goal.defaultBudget.{key}` must be a positive integer"
+            )));
+        };
+        let num = u64::try_from(num).expect("positive i64 fits in u64");
+        match key.as_str() {
+            "maxTurns" => budget.max_turns = Some(num),
+            "maxTokens" => budget.max_tokens = Some(num),
+            "maxElapsedMs" => budget.max_elapsed_ms = Some(num),
+            other => {
+                return Err(ConfigError::Parse(format!(
+                    "unknown key `goal.defaultBudget.{other}`"
+                )));
+            }
+        }
+    }
+    Ok(budget)
 }
 
 /// Parse `thinking` from settings. Default is `true` (enabled).

@@ -880,12 +880,24 @@ OpenAI-compatible streams finish at `[DONE]` (Chat Completions) or a terminal
 `response.*` event (Responses). A completed SSE message does not wait for the
 HTTP connection to close; usage frames before its terminal event are retained.
 
-### Tool failures
+### Tool failures and goal outcomes
 
 A failed tool call has `_meta.sudocode.failureKind` on its `tool_call_update`:
 `invalid_input`, `policy_denied`, `execution_failure` or `environment`. A shell
 command can fail with this field while its call status remains `completed`,
 because the tool itself ran. Sub-agent tool updates use the same field.
+
+When a turn ends the session's goal, scode sends a `session_info_update` with
+`_meta.sudocode.goal`:
+
+```json
+{"status": "budget_exhausted", "reason": "Turn budget exhausted (20/20). Use /goal resume to extend.",
+ "usage": {"turns": 20, "tokens": 412000, "elapsed_ms": 900000}, "budget": {"max_turns": 20}}
+```
+
+`status` is `complete`, `blocked`, `stalled`, `budget_exhausted` or `paused`.
+`reason` and `budget` are absent when there is nothing to report. No automatic turn
+follows until the goal is resumed.
 
 ### Slash commands
 

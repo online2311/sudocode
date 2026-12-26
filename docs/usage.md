@@ -178,6 +178,8 @@ prompt does not opt the session into automatic continuation.
 | `/goal edit <objective>` | Correct the objective and invalidate the old implementation approval. |
 | `/goal accept` or `/goal reject` | Decide whether to apply a proposed task correction. |
 | `/goal pause` or `/goal resume` | Stop or restart automatic turns. Use Ctrl+C to cancel work in progress. |
+| `/goal --max-turns 20 --max-tokens 500000 --max-time 30m <objective>` | Start a goal with a budget. Each limit is optional. |
+| `/goal resume --max-turns +10` | Extend a limit. Without `+`, the number replaces the limit. |
 | `/goal complete` or `/goal clear` | Retain the finished goal or remove the current task and its progress. |
 
 The task definition answers four different questions. **Objective** names
@@ -194,6 +196,46 @@ correction independently through `update_goal` with `proposed`. Automatic turns
 wait for a decision. A plan alone never enables automatic continuation.
 Use `TodoWrite` for visible multi-step progress. A single step can skip it.
 
+### Budgets and early stops
+
+A goal stops by itself when more automatic turns are unlikely to help. The
+terminal shows the reason once, and `/goal` shows it again later.
+
+| Status | When a goal gets it |
+| --- | --- |
+| `budget_exhausted` | A turn, token or time limit is reached. |
+| `stalled` | Three automatic turns in a row call no tools, or four turns repeat a failed call without progress in between. |
+| `blocked` | The same call fails in two turns in a row because of its environment, without progress, or the model reports a blocker. |
+| `paused` | You pause it, or a turn fails or is interrupted. |
+
+Limits are checked after each turn, so the last turn can go past a token or
+time limit. Progress is a successful `write_file` or `edit_file`, a newly
+completed todo, a new confirmed or rejected entry in the decision ledger, or
+success of a call that failed before. Files that a shell command changes do not
+count. A different failing command starts the count again. The model gets a
+warning before the goal stalls. `/goal resume` moves a reached limit by the amount that the goal started
+with. For example, `--max-turns 20` becomes 40, then 60. A new limit must be
+higher than what the goal has already used. `--max-time` accepts `ms`, `s`, `m`
+and `h`, and plain numbers are seconds.
+
+Set default limits for new goals in `settings.json`. Goals have no limits
+unless you set them here or in the command.
+
+```json
+{"goal": {"defaultBudget": {"maxTurns": 50, "maxTokens": 2000000, "maxElapsedMs": 3600000}}}
+```
+
+### Decision ledger
+
+The model can save confirmed facts, rejected hypotheses with their evidence and
+open questions through the `decisions` field of `TodoWrite`. The ledger is part
+of the session's task state. It survives compaction and resume, so the model does
+not test a rejected idea again. Each list holds up to 16 entries of 512 bytes.
+The engine sends the ledger with a user turn when it changed or when the model
+has not seen it for ten turns. It never changes the cached system prefix. The
+first goal of a session keeps the entries saved before it. A later goal starts
+with an empty ledger, and `/goal clear` also empties it.
+
 ### How automatic turns are admitted
 
 The engine drains controls and real inputs before considering internal goal
@@ -201,8 +243,7 @@ work. Human guidance, peer messages, answered questions and background results
 keep their original delivery semantics. An internal continuation carries a
 ticket through the prompt path. It has no editable queue entry or user echo.
 Pending interactions and active background tasks delay continuation. An
-interrupted or failed goal turn pauses the goal. Three consecutive automatic
-turns with no tool results block it for review. Check the reason with `/goal`.
+interrupted or failed goal turn pauses the goal.
 
 The engine injects the current task at the turn boundary. Its variable text
 stays outside the cached system prefix. The model can read the same facts with

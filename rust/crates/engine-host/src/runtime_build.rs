@@ -565,6 +565,7 @@ pub fn build_runtime_plugin_state_with_loader(
     // below is one consumer). First call wins; ACP session rebuilds
     // against the same config are no-ops.
     runtime::experiments::init_config_flags(runtime_config.experiments().clone());
+    runtime::session_tasks::init_default_goal_budget(runtime_config.goal_default_budget().clone());
     let plugin_manager = build_plugin_manager(cwd, loader, runtime_config);
     let plugin_registry_report = plugin_manager.plugin_registry_report()?;
     let plugin_load_outcome = plugin_registry_report.load_outcome();
@@ -670,6 +671,7 @@ pub fn build_runtime_for_host(
     let loader = ConfigLoader::default_for(&host.config_root);
     let file_config = loader.load()?;
     runtime::experiments::init_config_flags(file_config.experiments().clone());
+    runtime::session_tasks::init_default_goal_budget(file_config.goal_default_budget().clone());
     session.activate_persistence()?;
     let runtime_plugin_state = build_runtime_plugin_state_with_loader(
         &host.config_root,

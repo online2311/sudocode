@@ -144,7 +144,7 @@ const ACP_SLASH_COMMANDS: &[AcpSlashCommandSpec] = &[
         name: "goal",
         description: "Show or manage the session goal",
         input_hint: Some(
-            "[objective | edit <objective> | pause | resume | accept | reject | complete | clear]",
+            "[[--max-turns N] [--max-tokens N] [--max-time 30m] objective | edit <objective> | pause | resume | accept | reject | complete | clear]",
         ),
         holds_cwd_lease: false,
     },
@@ -267,7 +267,7 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         name: "goal",
         aliases: &[],
         summary: "Show or manage the session goal",
-        argument_hint: Some("[objective | edit <objective> | pause | resume | accept | reject | complete | clear]"),
+        argument_hint: Some("[[--max-turns N] [--max-tokens N] [--max-time 30m] objective | edit <objective> | pause | resume | accept | reject | complete | clear]"),
         resume_supported: true,
     },
     SlashCommandSpec {

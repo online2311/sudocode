@@ -560,6 +560,9 @@ impl EngineEventRenderer {
                 RenderOutcome::Continue
             }
             EngineEvent::InputDeferred(_) | EngineEvent::InteractionDeliveryReturned(_) => RenderOutcome::Continue,
+            EngineEvent::GoalStopped(goal) => {
+                self.render(EngineEvent::Notice { text: goal.notice() })
+            }
             EngineEvent::Notice { text } => {
                 if !text.is_empty() {
                     self.write_block(&text, OutputBlock::Notice);
