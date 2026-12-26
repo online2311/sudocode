@@ -233,11 +233,9 @@ impl SessionEngine {
             session_id: Some(session.handle.id.clone()),
             os_pid: Some(std::process::id()),
         };
-        let collaboration_store =
-            std::sync::Mutex::new(session.runtime.session().task_store().ok());
         Ok(Self {
             interaction_journal: std::sync::Mutex::default(),
-            collaboration_store,
+            collaboration_store: std::sync::Mutex::default(),
             agent_directory: std::sync::RwLock::new(session.runtime.agent_directory.clone()),
             runtime_observation: session.host.runtime_observation.clone(),
             runtime_identity: std::sync::Arc::new(std::sync::RwLock::new(runtime_identity)),
@@ -613,8 +611,7 @@ impl SessionEngine {
         *self
             .collaboration_store
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            session.runtime.session().task_store().ok();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.runtime_identity
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1298,6 +1295,15 @@ impl engine_core::EngineDelegate for SessionEngine {
             .session_mut()
             .repair_orphan_tool_uses()
             .map_err(|error| runtime::RuntimeError::new(error.to_string()))?;
+        {
+            let mut cached = self
+                .collaboration_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cached.is_none() {
+                *cached = session.runtime.session().task_store().ok();
+            }
+        }
 
         // Pre-send auto-compaction, budgeted the way the API preflight is
         // (context window minus max output, the fixed per-request overhead, and
