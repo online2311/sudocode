@@ -445,10 +445,14 @@ fn return_work(
     let name = field(input, "name")?;
     let reason = field(input, "reason")?;
     let scope = parse_rel_paths(input, "scope")?;
-    binding.check_return(name, reason, &scope)?;
+    let opening = if binding.check_return(name, reason, &scope)? {
+        "Your earlier attempt was interrupted. Its files may be incomplete."
+    } else {
+        "Your earlier result needs a correction."
+    };
     let mut member = binding.assignment(name)?;
     member.brief = format!(
-        "Your earlier result needs a correction.\nReason: {reason}\nFiles may have changed since. Read them again first.\nModify only these files: {}\nOriginal assignment: {}",
+        "{opening}\nReason: {reason}\nFiles may have changed since. Read them again first.\nModify only these files: {}\nOriginal assignment: {}",
         scope.join(", "),
         member.brief
     );

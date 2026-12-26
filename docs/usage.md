@@ -1223,6 +1223,16 @@ Use `/teamwork status` or `/swarm status` to inspect the phase and members.
 If a coordinator turn ends with work outstanding, use `/teamwork resume` or
 `/swarm resume` to continue a running assignment. `/teamwork stop` and
 `/swarm stop` end the run and request cancellation of working members.
+
+If `scode` was killed while members were working, reopen the session and use the
+same `resume` command. Those members become `failed` with the reason
+`interrupted`, and nothing runs again by itself. The coordinator inspects their
+files first, since an edit may be incomplete and a command that they started may
+still be running. It then returns an interrupted worker. An interrupted Teamwork
+check runs again under the same name with a revised brief, or is retired once the
+work was revised. In Swarm, the coordinator retires the check and adds one with a
+new name. `resume` is refused while the earlier process may still be alive.
+
 Start a new assignment after stopping. Existing file edits remain in place.
 
 After disabling an experiment, reopen the session with `scode --resume latest`.

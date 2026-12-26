@@ -4,41 +4,19 @@
 #[path = "support/capture_server.rs"]
 mod capture_server;
 mod common;
+#[path = "support/team.rs"]
+mod team;
 
 use capture_server::CaptureServer;
 use common::TestEnv;
 use pty_expect::PtySession;
 use serde_json::{json, Value};
-use std::path::Path;
 use std::time::Duration;
+use team::{exit, sh, wait_for, Team};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
-const APPROVE: &str = "PARITY_SCENARIO:single_turn_text REVIEW_VERDICT_APPROVED";
 const NOTICE: &str = "The workspace changed since your last turn.";
 const COMMIT: &str = "git -c user.name=Fixture -c user.email=test@example.org -c commit.gpgsign=false commit -q -m change";
-
-/// Run a shell script in the workspace.
-fn sh(dir: &Path, script: &str) {
-    let output = std::process::Command::new("sh")
-        .current_dir(dir)
-        .args(["-ec", script])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{script}: {output:?}");
-}
-
-fn wait_for(path: &Path) {
-    let deadline = std::time::Instant::now() + TIMEOUT;
-    while !path.exists() {
-        assert!(std::time::Instant::now() < deadline, "{}", path.display());
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn exit(mut cli: PtySession) {
-    cli.send("/exit\r").unwrap();
-    assert_eq!(cli.expect_eof().unwrap(), 0);
-}
 
 /// The request whose newest user message carries `prompt`.
 fn request(capture: &CaptureServer, prompt: &str) -> (Value, String) {
@@ -148,103 +126,34 @@ fn a_session_hears_about_a_branch_switch_until_a_turn_succeeds() {
     exit(cli);
 }
 
-struct Team {
-    env: TestEnv,
-    cli: PtySession,
-    tool: &'static str,
-    calls: usize,
-}
-
-impl Team {
-    /// A run whose one worker delivered `work.txt`.
-    fn new(tool: &'static str) -> Self {
-        let env = TestEnv::new_mock(&format!("workspace-{tool}"));
-        sh(
-            env.workspace_root(),
-            &format!("git init -q -b main; echo base > base.txt; git add base.txt; {COMMIT}"),
-        );
-        let mut cli = env.spawn_with_env(
-            &["--permission-mode", "danger-full-access"],
-            &[
-                ("SUDOCODE_EXPERIMENT_TEAMWORK", "1"),
-                ("SUDOCODE_EXPERIMENT_SWARM", "1"),
-            ],
-        );
-        cli.set_default_timeout(TIMEOUT);
-        common::expect_input_line_cleared(&cli, TIMEOUT, "ready");
-        let lead = if tool == "teamwork" {
-            "/teamwork [skip-interview] "
-        } else {
-            "/swarm "
-        };
-        let before = common::turn_status_marker(&cli);
-        cli.send(&format!("{lead}PARITY_SCENARIO:single_turn_text start\r"))
-            .unwrap();
-        common::expect_turn_complete_after(&cli, &before, TIMEOUT, "start");
-        let mut team = Self {
-            env,
-            cli,
-            tool,
-            calls: 0,
-        };
-        let work = team.env.tool_batch_prompt(&json!([
-            {"id": "w", "name": "write_file", "input": {"path": "work.txt", "content": "work"}}
-        ]));
-        team.add("builder", "worker", &work, "completed");
-        team
-    }
-
-    fn call(&mut self, input: &Value, expected: &str) {
-        self.calls += 1;
-        let id = format!("call-{}", self.calls);
-        let prompt = self
-            .env
-            .tool_batch_prompt(&json!([{"id": id, "name": self.tool, "input": input}]));
-        self.cli.send(&format!("{prompt}\r")).unwrap();
-        if let Err(error) = self.cli.expect(expected) {
-            panic!(
-                "{input}: {error:?} {}",
-                self.cli.render(common::screen_contents)
-            );
-        }
-    }
-
-    fn add(&mut self, name: &str, role: &str, brief: &str, state: &str) {
-        let input = json!({"action": "add", "name": name, "role": role, "brief": brief});
-        self.call(&input, &format!("Sub-agent {role} {name}: {state}"));
-    }
-
-    /// Review where the mode needs it, then run `command` as the check.
-    fn check(&mut self, suffix: &str, command: &str) {
-        if self.tool == "teamwork" {
-            self.add(&format!("review{suffix}"), "reviewer", APPROVE, "completed");
-        }
-        let brief = self.env.tool_batch_prompt(
-            &json!([{"id": "v", "name": "bash", "input": {"command": command}}]),
-        );
-        self.add(&format!("verify{suffix}"), "verifier", &brief, "completed");
-    }
-
-    fn finish(&mut self, expected: &str) {
-        self.call(&json!({"action": "finish"}), expected);
-    }
-
-    fn sh(&self, script: &str) {
-        sh(self.env.workspace_root(), script);
-    }
+/// A run in a repository whose one worker delivered `work.txt`.
+fn committed_team(tool: &'static str) -> Team {
+    let env = TestEnv::new_mock(&format!("workspace-{tool}"));
+    sh(
+        env.workspace_root(),
+        &format!("git init -q -b main; echo base > base.txt; git add base.txt; {COMMIT}"),
+    );
+    let mut team = Team::start(env, tool, "PARITY_SCENARIO:single_turn_text start");
+    let work = team.env.tool_batch_prompt(&json!([
+        {"id": "w", "name": "write_file", "input": {"path": "work.txt", "content": "work"}}
+    ]));
+    team.add("builder", "worker", &work, "completed");
+    team
 }
 
 fn verdict_follows_the_commit(tool: &'static str) {
-    let mut team = Team::new(tool);
+    let mut team = committed_team(tool);
+    let root = team.env.workspace_root().to_path_buf();
     team.check("-1", "grep -q work work.txt");
     // Other code under the same deliverable needs a new check.
-    team.sh(&format!(
-        "echo other > base.txt; git add base.txt; {COMMIT}"
-    ));
+    sh(
+        &root,
+        &format!("echo other > base.txt; git add base.txt; {COMMIT}"),
+    );
     team.finish("HEAD moved from");
     team.check("-2", "grep -q work work.txt");
     // Committing what was checked changes nothing that the check ran on.
-    team.sh(&format!("git add work.txt; {COMMIT}"));
+    sh(&root, &format!("git add work.txt; {COMMIT}"));
     team.finish(&format!("/{tool} Verified"));
     exit(team.cli);
 }
@@ -262,7 +171,7 @@ fn a_swarm_verdict_follows_the_commit() {
 /// The snapshot dates from the start of the check, not from its end.
 #[test]
 fn a_switch_during_a_check_fails_it() {
-    let mut team = Team::new("swarm");
+    let mut team = committed_team("swarm");
     let root = team.env.workspace_root().to_path_buf();
     let brief = team
         .env
@@ -276,9 +185,10 @@ fn a_switch_during_a_check_fails_it() {
         }}]));
     team.cli.send(&format!("{add}\r")).unwrap();
     wait_for(&root.join("started"));
-    team.sh(&format!(
-        "echo other > base.txt; git add base.txt; {COMMIT}; touch release"
-    ));
+    sh(
+        &root,
+        &format!("echo other > base.txt; git add base.txt; {COMMIT}; touch release"),
+    );
     team.cli
         .expect("Sub-agent verifier verify: failed")
         .unwrap();
