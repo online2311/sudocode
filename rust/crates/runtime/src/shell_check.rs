@@ -16,9 +16,14 @@ const FILTERS: &[&str] = &["egrep", "fgrep", "grep", "rg"];
 
 const SHELLS: &[&str] = &["bash", "dash", "sh", "zsh"];
 
+/// Their failure means that something is absent or different, so `!` can check that.
+const SEARCHES: &[&str] = &["[", "cmp", "diff", "pgrep", "test", "type", "which"];
+
 type Hidden = Option<&'static str>;
 const REPLACED: Hidden = Some("a later command replaces its exit code, so join them with `&&`");
 const UNCLEAR: Hidden = Some("its exit code is unclear");
+const TRAPPED: Hidden = Some("its `trap` can replace the exit code");
+const NEGATED: Hidden = Some("`!` makes a failed command succeed");
 const PIPED: Hidden = Some(
     "the end of the pipe replaces its exit code, unless `grep -q` or `jq -e` there is the check",
 );
@@ -131,6 +136,8 @@ impl<'a> Shell<'a> {
                 && self.substitutions_are_quiet(**node)
             {
                 self.set(&self.words(**node));
+            } else if self.traps_exit(**node) {
+                return TRAPPED;
             } else if !self.quiet(**node) {
                 if !self.stops_at(**node) {
                     return REPLACED;
@@ -191,7 +198,13 @@ impl<'a> Shell<'a> {
                     REPLACED
                 }
             }
-            "negated_command" => self.unstopped().judge(node.named_child(0)?),
+            "negated_command" => {
+                let inner = node.named_child(0)?;
+                if !self.searches(inner) {
+                    return NEGATED;
+                }
+                self.unstopped().judge(inner)
+            }
             "subshell" | "compound_statement" => self.group(node),
             "redirected_statement" => {
                 let body = node.named_child(0)?;
@@ -257,9 +270,17 @@ impl<'a> Shell<'a> {
             .iter()
             .map(|word| unquote(&self.source[word.byte_range()]))
             .collect();
-        // `bash -c 'a; b'`, also behind a command such as `timeout 60`.
-        if let Some(at) = shell_index(&words) {
-            if let Some(result) = self.shell_c(&words[at + 1..], &word_nodes[at + 1..]) {
+        if self.traps_exit(node) {
+            return TRAPPED;
+        }
+        // `bash -c 'a; b'`, also behind a command such as `timeout 60` or `sudo`.
+        // The arguments of `echo` and `grep` are text.
+        let text = |name| QUIET.contains(&name) || FILTERS.contains(&name);
+        if !self.name(node).is_some_and(text) {
+            let script = (0..words.len())
+                .filter(|at| SHELLS.contains(&base(words[*at])))
+                .find_map(|at| self.shell_c(&words[at + 1..], &word_nodes[at + 1..]));
+            if let Some(result) = script {
                 return result;
             }
         }
@@ -328,6 +349,7 @@ impl<'a> Shell<'a> {
         match node.kind() {
             "command" => {
                 self.name(node).is_some_and(|name| QUIET.contains(&name))
+                    && !self.traps_exit(node)
                     && self.substitutions_are_quiet(node)
             }
             "variable_assignment"
@@ -400,6 +422,39 @@ impl<'a> Shell<'a> {
             "redirected_statement" => node.named_child(0).is_some_and(|body| self.stops_at(body)),
             "command" | "pipeline" | "subshell" | "test_command" => self.stops,
             _ => false,
+        }
+    }
+
+    /// Whether this is a `trap` whose action can end the script with success.
+    fn traps_exit(self, node: Node<'_>) -> bool {
+        if self.name(node) != Some("trap") {
+            return false;
+        }
+        let words = self.words(node);
+        let action = words.get(1).copied().unwrap_or_default();
+        let mut tokens = action.split(|ch: char| ch.is_whitespace() || ";&|(){}".contains(ch));
+        while let Some(token) = tokens.next() {
+            let fails = |code: &str| code.parse().is_ok_and(|code: u8| code != 0);
+            if token == "exec" || (token == "exit" && !tokens.next().is_some_and(fails)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether this is a test or a search, whose failure is a result by itself.
+    fn searches(self, node: Node<'_>) -> bool {
+        match node.kind() {
+            "test_command" => true,
+            "redirected_statement" => node.named_child(0).is_some_and(|body| self.searches(body)),
+            "pipeline" => stages(node).split_last().is_some_and(|(last, earlier)| {
+                self.searches(*last) && earlier.iter().all(|stage| self.quiet(*stage))
+            }),
+            _ => match self.words(node)[..] {
+                ["git", "diff" | "grep", ..] | ["command", "-v", ..] | ["kill", "-0", ..] => true,
+                [name, ..] => SEARCHES.contains(&base(name)) || FILTERS.contains(&base(name)),
+                [] => false,
+            },
         }
     }
 
@@ -535,86 +590,6 @@ fn unquote_script<'a>(source: &'a str, node: Node<'_>) -> Option<std::borrow::Co
         return Some(std::borrow::Cow::Owned(out));
     }
     Some(std::borrow::Cow::Borrowed(raw))
-}
-
-fn shell_index(words: &[&str]) -> Option<usize> {
-    let mut i = 0;
-    while i < words.len() {
-        let cmd = base(words[i]);
-        if SHELLS.contains(&cmd) {
-            return Some(i);
-        }
-        match cmd {
-            "env" => {
-                i += 1;
-                while let Some(&word) = words.get(i) {
-                    if matches!(word, "-" | "--") {
-                        i += 1;
-                        if word == "--" {
-                            while words.get(i).is_some_and(|w| w.contains('=')) {
-                                i += 1;
-                            }
-                            break;
-                        }
-                    } else if matches!(
-                        word,
-                        "-u" | "--unset"
-                            | "-C"
-                            | "--chdir"
-                            | "-S"
-                            | "--split-string"
-                            | "-a"
-                            | "--argv0"
-                    ) {
-                        i += 2;
-                    } else if word.starts_with('-') || word.contains('=') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            "timeout" => {
-                i += 1;
-                while let Some(&word) = words.get(i) {
-                    if word == "--" {
-                        i += 1;
-                        break;
-                    } else if matches!(word, "-k" | "--kill-after" | "-s" | "--signal") {
-                        i += 2;
-                    } else if word.starts_with('-') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                i += 1;
-            }
-            "nice" | "nohup" | "stdbuf" | "time" => {
-                let with_arg: &[&str] = match cmd {
-                    "nice" => &["-n", "--adjustment"],
-                    "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
-                    "time" => &["-f", "-o"],
-                    _ => &[],
-                };
-                i += 1;
-                while let Some(&word) = words.get(i) {
-                    if word == "--" {
-                        i += 1;
-                        break;
-                    } else if with_arg.contains(&word) {
-                        i += 2;
-                    } else if word.starts_with('-') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            _ => return None,
-        }
-    }
-    None
 }
 
 fn base(name: &str) -> &str {

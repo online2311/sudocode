@@ -215,8 +215,9 @@ of shell commands:
 The exit code has to speak for the check. `cargo test; echo done` and
 `cargo test | tail` report success after a failed test, so they do not count
 unless they are required checks. The same goes for a check inside a loop, an `if`
-or a function, and for anything else whose exit code is unclear. If a match is the
-check, use `grep -q`. The rules read the command as Bash. Use `&&`, or run the
+or a function, for `! cargo test`, and for anything else whose exit code is
+unclear. If a match is the check, use `grep -q`; `! grep -q` checks that there is
+none. The rules read the command as Bash. Use `&&`, or run the
 check by itself. A leading `cd` to the workspace makes no difference. When the
 model starts a goal itself, its required checks have to meet these rules too.
 

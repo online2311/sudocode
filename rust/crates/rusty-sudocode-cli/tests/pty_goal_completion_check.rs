@@ -497,6 +497,14 @@ fn a_check_must_not_hide_a_failure() {
         "basename \"a$(test -f none)\"",
         "set -- -e; test -f none; echo done",
         "bash -c -O extglob 'test -f none; echo done'",
+        "trap 'exit 0' EXIT; test -f none",
+        "trap 'rm -f tmp; exit' EXIT && test -f none",
+        "! cat none",
+        "! command cat none",
+        "! cat none | grep -q x | cat",
+        "find . -maxdepth 0 -exec sh -c 'test -f none; echo done' \\;",
+        "command env -i sh -c 'test -f none; echo done'",
+        "echo a | xargs sh -c 'test -f none; echo done'",
     ];
     let shown = [
         "mkdir -p d; test -d d",
@@ -513,6 +521,11 @@ fn a_check_must_not_hide_a_failure() {
         "bash -euo pipefail -c 'test -f a.txt | tail -1'",
         "while ! [ -f a.txt ]; do sleep 0.05; done; test -f a.txt",
         "grep -F -e sh -c -e '(' -e one a.txt",
+        "trap 'rm -f tmp' EXIT; trap 'exit 1' INT; test -f a.txt",
+        "! grep -q two a.txt",
+        "! command -v no-such-program",
+        "! [ -f none ] && ! test -f none",
+        "command sh -c 'test -f a.txt'",
     ];
     let mut steps = vec![write("a.txt", "one")];
     steps.extend(hidden.iter().chain(&shown).map(|command| bash(command)));
