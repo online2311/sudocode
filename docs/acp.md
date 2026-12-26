@@ -164,6 +164,9 @@ Every request includes `sessionId` and an `action`:
 `steer` allows delivery at the next model boundary within the active turn.
 `queue` waits for the current turn to end. These actions do not interrupt a
 running tool to inject text. Idle input starts a new turn automatically.
+Standalone human commands (`/grill-me`, `/teamwork`, and `/swarm` when enabled)
+always wait for a turn boundary — they are never steered or flushed into an
+active turn and never batched with neighboring inputs.
 Background and sub-agent notifications on this path follow the `steer` rule:
 one that arrives while a turn is running is delivered at that turn's next
 model boundary, and otherwise it is queued and starts the next turn, as in
@@ -912,6 +915,8 @@ no `usage`. The ACP agent implements a fixed subset of the REPL commands:
 | `/status` | Model, usage, git and config status for this session. |
 | `/cost` | Cumulative token usage for this session. |
 | `/model [<model-id>]` | Show the current model, or switch this session to another model. |
+| `/effort [auto\|low\|medium\|high\|xhigh\|max]` | Show or change reasoning effort for this session. |
+| `/goal [[--max-turns N] [--max-tokens N] [--max-time 30m] objective \| edit <objective> \| pause \| resume [--max-turns [+]N] [--max-tokens [+]N] [--max-time [+]30m] \| accept \| reject \| complete \| clear]` | Show or manage the session goal, including turn, token and elapsed-time budgets and budget extensions on `resume`. |
 | `/compact` | Summarise older messages to free context under the strict compaction contract below. A successful replacement meets both the history-reduction target and the next-request budget, is persisted immediately, and archives the original transcript. An unchanged achieved target or safe history with nothing summarizable can skip. The reply reports the outcome, method, estimated history before / after and target; the structured report also includes request attempts. Failure preserves message history and returns an error; known maintenance usage is still recorded. |
 | `/config [section]` | Show the effective configuration (read-only; `/config set` is REPL-only). |
 | `/diff` | Staged and unstaged git changes in the session directory. |
@@ -920,10 +925,25 @@ no `usage`. The ACP agent implements a fixed subset of the REPL commands:
 Any other `/command` is answered with a one-line text hint naming the command
 and listing this table.
 
-`/grill-me [task]` is the exception. With `experimental.grillMe` enabled it is
-advertised with this table and runs as a model turn that asks the user
-[interview questions](usage.md#interview-mode-experimental). It reports `usage`
-like any prompt.
+Three experimental commands join this table when enabled in `settings.json` or
+`SUDOCODE_EXPERIMENT_*`:
+
+- `/grill-me [task]` (`experimental.grillMe`): advertised in
+  `available_commands_update` and runs as a model turn that asks the user
+  [interview questions](usage.md#interview-mode-experimental), reporting `usage`
+  like any prompt.
+- `/teamwork …` (`experimental.teamwork`) and `/swarm …`
+  (`experimental.swarm`): advertised in `available_commands_update`, and
+  non-hosted `initialize` negotiates `_meta.sudocode.teamwork: {"version": 1}`
+  and `_meta.sudocode.swarm: {"version": 1}` when requested under
+  `clientCapabilities._meta.sudocode` (see
+  [Teamwork and Swarm](usage.md#teamwork-and-swarm-in-the-repl-experimental)).
+  Dispatching (`/teamwork [skip-interview] <task>`, `/teamwork approve [N]`,
+  `/swarm <task>`) and `resume` run coordinator model turns and report `usage`;
+  spec previews and management subcommands (`status`, `stop`, `abandon`,
+  `/swarm board [since [limit]]`, `/teamwork spec <JSON>`) return 0-usage status
+  replies. Peer delegation (`--peer`) is rejected in ACP with
+  `Peer offers require an interactive mailbox receiver`.
 
 **Discovery.** Right after a successful `session/new` or `session/load`
 response, the agent sends one `session/update` notification advertising the
