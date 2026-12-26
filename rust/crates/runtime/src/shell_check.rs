@@ -126,8 +126,11 @@ impl<'a> Shell<'a> {
         let statements: Vec<_> = nodes.iter().filter(|node| node.is_named()).collect();
         let (last, earlier) = statements.split_last()?;
         for node in earlier {
-            if self.name(**node) == Some("set") && !self.grouped {
-                self.set(self.words(**node));
+            if self.name(**node) == Some("set")
+                && !self.grouped
+                && self.substitutions_are_quiet(**node)
+            {
+                self.set(&self.words(**node));
             } else if !self.quiet(**node) {
                 if !self.stops_at(**node) {
                     return REPLACED;
@@ -148,15 +151,32 @@ impl<'a> Shell<'a> {
         shell.block(&children(node))
     }
 
-    fn set(&mut self, options: Vec<&str>) {
+    fn set(&mut self, options: &[&str]) {
+        let options = options.strip_prefix(&["set"]).unwrap_or(options);
+        let end = options
+            .iter()
+            .position(|option| matches!(*option, "--" | "-"))
+            .unwrap_or(options.len());
+        let options = &options[..end];
         // `set +e` turns an option off again.
         if options.iter().any(|option| option.starts_with('+')) {
             (self.stops, self.pipefail) = (false, false);
             return;
         }
-        for option in options {
-            self.pipefail |= option == "pipefail";
-            self.stops |= option == "errexit" || is_short(option, 'e');
+        let mut iter = options.iter().copied();
+        while let Some(option) = iter.next() {
+            if !option.starts_with('-') {
+                break;
+            }
+            if is_short(option, 'e') {
+                self.stops = true;
+            }
+            if is_short(option, 'o') {
+                if let Some(name) = iter.next() {
+                    self.pipefail |= name == "pipefail";
+                    self.stops |= name == "errexit";
+                }
+            }
         }
     }
 
@@ -164,7 +184,13 @@ impl<'a> Shell<'a> {
     fn judge(self, node: Node<'_>) -> Hidden {
         match node.kind() {
             "command" => self.command(node),
-            "test_command" => None,
+            "test_command" => {
+                if self.substitutions_are_quiet(node) {
+                    None
+                } else {
+                    REPLACED
+                }
+            }
             "negated_command" => self.unstopped().judge(node.named_child(0)?),
             "subshell" | "compound_statement" => self.group(node),
             "redirected_statement" => {
@@ -175,6 +201,13 @@ impl<'a> Shell<'a> {
                         .any(|part| part.kind() == "heredoc_redirect");
                 if script || continues(node) {
                     return UNCLEAR;
+                }
+                if !named(node)
+                    .iter()
+                    .skip(1)
+                    .all(|part| self.substitutions_are_quiet(*part))
+                {
+                    return REPLACED;
                 }
                 self.judge(body)
             }
@@ -196,7 +229,7 @@ impl<'a> Shell<'a> {
                 if self.pipefail {
                     return stages.iter().find_map(|stage| self.judge(*stage));
                 }
-                if earlier.iter().all(|stage| self.quiet(*stage)) || !self.shows(*last) {
+                if earlier.iter().all(|stage| self.quiet(*stage)) || self.is_pipe_check(*last) {
                     return self.judge(*last);
                 }
                 PIPED
@@ -207,6 +240,7 @@ impl<'a> Shell<'a> {
                 _ if self.quiet(node) => None,
                 _ => UNCLEAR,
             },
+            "while_statement" => UNCLEAR,
             // Loops, conditions and functions can skip a check or drop its result.
             _ if self.quiet(node) => None,
             _ => UNCLEAR,
@@ -214,17 +248,19 @@ impl<'a> Shell<'a> {
     }
 
     fn command(self, node: Node<'_>) -> Hidden {
-        let words = self.words(node);
+        // `echo "$(a)"` or `basename "$(a)"` uses the output of `a` and drops its exit code.
+        if !self.substitutions_are_quiet(node) {
+            return REPLACED;
+        }
+        let word_nodes = command_word_nodes(node);
+        let words: Vec<_> = word_nodes
+            .iter()
+            .map(|word| unquote(&self.source[word.byte_range()]))
+            .collect();
         // `bash -c 'a; b'`, also behind a command such as `timeout 60`.
-        if let Some(at) = words.iter().position(|word| SHELLS.contains(&base(word))) {
-            let options = &words[at + 1..];
-            if let Some(flag) = options.iter().position(|word| is_short(word, 'c')) {
-                let mut inner = Shell::default();
-                inner.set(options[..=flag].to_vec());
-                let script = options[flag + 1..]
-                    .iter()
-                    .find(|word| !word.starts_with('-'));
-                return inner.script(script?);
+        if let Some(at) = shell_index(&words) {
+            if let Some(result) = self.shell_c(&words[at + 1..], &word_nodes[at + 1..]) {
+                return result;
             }
         }
         // Another `exit` can repeat the exit code of a command that shows text.
@@ -233,9 +269,58 @@ impl<'a> Shell<'a> {
         {
             return UNCLEAR;
         }
-        // `echo "$(a)"` shows the result of `a` and drops its exit code.
-        let drops = self.name(node).is_some_and(|name| QUIET.contains(&name)) && !self.quiet(node);
-        drops.then_some(REPLACED).flatten()
+        None
+    }
+
+    fn shell_c(self, args: &[&'a str], arg_nodes: &[Node<'_>]) -> Option<Hidden> {
+        let mut set_opts = Vec::new();
+        let mut has_c = false;
+        let mut script_idx = None;
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i];
+            if arg == "--" {
+                if has_c && i + 1 < args.len() {
+                    script_idx = Some(i + 1);
+                }
+                break;
+            }
+            if arg == "-" || (!arg.starts_with('-') && !arg.starts_with('+')) {
+                if has_c {
+                    script_idx = Some(i);
+                }
+                break;
+            }
+            if is_short(arg, 'c') {
+                has_c = true;
+            }
+            let takes_opt = is_short(arg, 'o') || is_plus(arg, 'o');
+            let takes_shopt = is_short(arg, 'O')
+                || is_plus(arg, 'O')
+                || matches!(arg, "--rcfile" | "--init-file");
+            let plus_set = arg.starts_with('+') && arg != "+O";
+            if plus_set || is_short(arg, 'e') || takes_opt {
+                set_opts.push(arg);
+                if takes_opt {
+                    if let Some(&name) = args.get(i + 1) {
+                        set_opts.push(name);
+                    }
+                }
+            }
+            i += 1 + usize::from(takes_opt) + usize::from(takes_shopt);
+        }
+        if !has_c {
+            return None;
+        }
+        let Some(idx) = script_idx else {
+            return Some(UNCLEAR);
+        };
+        let Some(script) = unquote_script(self.source, arg_nodes[idx]) else {
+            return Some(UNCLEAR);
+        };
+        let mut inner = Shell::default();
+        inner.set(&set_opts);
+        Some(inner.script(&script))
     }
 
     /// Whether nothing in this statement is a check.
@@ -250,7 +335,9 @@ impl<'a> Shell<'a> {
             | "declaration_command"
             | "unset_command" => self.substitutions_are_quiet(node),
             "redirected_statement" => {
-                !continues(node) && node.named_child(0).is_some_and(|body| self.quiet(body))
+                !continues(node)
+                    && self.substitutions_are_quiet(node)
+                    && node.named_child(0).is_some_and(|body| self.quiet(body))
             }
             "list"
             | "pipeline"
@@ -259,10 +346,29 @@ impl<'a> Shell<'a> {
             | "do_group"
             | "command_substitution"
             | "process_substitution" => named(node).iter().all(|child| self.quiet(*child)),
-            // The condition of `while` and `until` is what the loop waits for.
-            "while_statement" => node
-                .child_by_field_name("body")
-                .is_some_and(|body| self.quiet(body)),
+            // `until` waits for its condition to succeed; `while` exits 0 only when
+            // its condition fails, so only a quiet or negated test condition is quiet.
+            "while_statement" => {
+                let kind = children(node).first().map(Node::kind);
+                let parts = named(node);
+                let [condition, body] = parts.as_slice() else {
+                    return false;
+                };
+                body.kind() == "do_group"
+                    && self.quiet(*body)
+                    && self.substitutions_are_quiet(node)
+                    && match kind {
+                        Some("until") => self.judge(*condition).is_none(),
+                        Some("while") => {
+                            self.quiet(*condition)
+                                || (condition.kind() == "negated_command"
+                                    && condition.named_child(0).is_some_and(|inner| {
+                                        inner.kind() == "test_command" || self.quiet(inner)
+                                    }))
+                        }
+                        _ => false,
+                    }
+            }
             _ => false,
         }
     }
@@ -315,6 +421,32 @@ impl<'a> Shell<'a> {
         }
     }
 
+    /// Whether this stage at the end of a pipe checks the piped output with its
+    /// exit code (`grep -q` or `jq -e`).
+    fn is_pipe_check(self, node: Node<'_>) -> bool {
+        if node.kind() == "redirected_statement" {
+            return node
+                .named_child(0)
+                .is_some_and(|body| self.is_pipe_check(body));
+        }
+        if node.kind() != "command" {
+            return false;
+        }
+        let words = self.words(node);
+        let has = |flag: char, long: &[&str]| {
+            words
+                .iter()
+                .skip(1)
+                .take_while(|word| **word != "--")
+                .any(|word| is_short(word, flag) || long.contains(word))
+        };
+        match self.name(node) {
+            Some(name) if FILTERS.contains(&name) => has('q', &["--quiet", "--silent"]),
+            Some("jq") => has('e', &["--exit-status"]),
+            _ => false,
+        }
+    }
+
     /// Whether this only shows text, some of it from the pipe that it reads.
     fn shows(self, node: Node<'_>) -> bool {
         let words = self.words(node);
@@ -336,17 +468,153 @@ impl<'a> Shell<'a> {
         (node.kind() == "command")
             .then(|| node.child_by_field_name("name"))
             .flatten()
-            .map(|name| base(self.source[name.byte_range()].trim_matches(['"', '\''])))
+            .map(|name| base(unquote(&self.source[name.byte_range()])))
     }
 
-    /// The command name and its arguments, without their quotes.
+    /// The command name and its arguments, without their outer quotes.
     fn words(self, node: Node<'_>) -> Vec<&'a str> {
-        named(node)
+        command_word_nodes(node)
             .into_iter()
-            .filter(|word| word.kind() != "variable_assignment")
-            .map(|word| self.source[word.byte_range()].trim_matches(['"', '\'']))
+            .map(|word| unquote(&self.source[word.byte_range()]))
             .collect()
     }
+}
+
+fn command_word_nodes(node: Node<'_>) -> Vec<Node<'_>> {
+    named(node)
+        .into_iter()
+        .filter(|word| word.kind() != "variable_assignment" && !word.kind().ends_with("_redirect"))
+        .collect()
+}
+
+fn unquote(raw: &str) -> &str {
+    if raw.len() >= 2
+        && ((raw.starts_with('\'') && raw.ends_with('\''))
+            || (raw.starts_with('"') && raw.ends_with('"')))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    }
+}
+
+fn unquote_script<'a>(source: &'a str, node: Node<'_>) -> Option<std::borrow::Cow<'a, str>> {
+    if !matches!(node.kind(), "raw_string" | "string" | "word" | "number")
+        || named(node)
+            .iter()
+            .any(|child| matches!(child.kind(), "simple_expansion" | "expansion"))
+    {
+        return None;
+    }
+    let raw = &source[node.byte_range()];
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        return Some(std::borrow::Cow::Borrowed(&raw[1..raw.len() - 1]));
+    }
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        if !inner.contains('\\') {
+            return Some(std::borrow::Cow::Borrowed(inner));
+        }
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some(escaped @ ('"' | '\\' | '$' | '`')) => out.push(escaped),
+                    Some('\n') => {}
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(std::borrow::Cow::Owned(out));
+    }
+    Some(std::borrow::Cow::Borrowed(raw))
+}
+
+fn shell_index(words: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    while i < words.len() {
+        let cmd = base(words[i]);
+        if SHELLS.contains(&cmd) {
+            return Some(i);
+        }
+        match cmd {
+            "env" => {
+                i += 1;
+                while let Some(&word) = words.get(i) {
+                    if matches!(word, "-" | "--") {
+                        i += 1;
+                        if word == "--" {
+                            while words.get(i).is_some_and(|w| w.contains('=')) {
+                                i += 1;
+                            }
+                            break;
+                        }
+                    } else if matches!(
+                        word,
+                        "-u" | "--unset"
+                            | "-C"
+                            | "--chdir"
+                            | "-S"
+                            | "--split-string"
+                            | "-a"
+                            | "--argv0"
+                    ) {
+                        i += 2;
+                    } else if word.starts_with('-') || word.contains('=') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "timeout" => {
+                i += 1;
+                while let Some(&word) = words.get(i) {
+                    if word == "--" {
+                        i += 1;
+                        break;
+                    } else if matches!(word, "-k" | "--kill-after" | "-s" | "--signal") {
+                        i += 2;
+                    } else if word.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            "nice" | "nohup" | "stdbuf" | "time" => {
+                let with_arg: &[&str] = match cmd {
+                    "nice" => &["-n", "--adjustment"],
+                    "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
+                    "time" => &["-f", "-o"],
+                    _ => &[],
+                };
+                i += 1;
+                while let Some(&word) = words.get(i) {
+                    if word == "--" {
+                        i += 1;
+                        break;
+                    } else if with_arg.contains(&word) {
+                        i += 2;
+                    } else if word.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn base(name: &str) -> &str {
@@ -355,4 +623,8 @@ fn base(name: &str) -> &str {
 
 fn is_short(option: &str, flag: char) -> bool {
     option.starts_with('-') && !option.starts_with("--") && option.contains(flag)
+}
+
+fn is_plus(option: &str, flag: char) -> bool {
+    option.starts_with('+') && option.contains(flag)
 }

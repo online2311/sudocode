@@ -491,6 +491,12 @@ fn a_check_must_not_hide_a_failure() {
         "for f in none a.txt; do test -f $f; done",
         heredoc,
         "set -e; test -f none && echo ok; echo done",
+        "test -f none | xargs echo",
+        "while test -f none; do :; done",
+        "[ -z \"$(test -f none)\" ]",
+        "basename \"a$(test -f none)\"",
+        "set -- -e; test -f none; echo done",
+        "bash -c -O extglob 'test -f none; echo done'",
     ];
     let shown = [
         "mkdir -p d; test -d d",
@@ -502,6 +508,11 @@ fn a_check_must_not_hide_a_failure() {
         "test -f a.txt || exit 1; echo done",
         "echo checking; test -f a.txt",
         "(cd . && test -f a.txt)",
+        "bash -c 'test -f \"a.txt\"'",
+        "bash -c \"test -f \\\"a.txt\\\"\"",
+        "bash -euo pipefail -c 'test -f a.txt | tail -1'",
+        "while ! [ -f a.txt ]; do sleep 0.05; done; test -f a.txt",
+        "grep -F -e sh -c -e '(' -e one a.txt",
     ];
     let mut steps = vec![write("a.txt", "one")];
     steps.extend(hidden.iter().chain(&shown).map(|command| bash(command)));
