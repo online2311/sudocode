@@ -937,7 +937,7 @@ fn format_hook_feedback(feedback: &str) -> String {
 }
 
 #[cfg(test)]
-pub(crate) fn format_tool_result(name: &str, input: &str, output: &str, is_error: bool) -> String {
+fn format_tool_result(name: &str, input: &str, output: &str, is_error: bool) -> String {
     format_tool_result_with_kind(name, input, output, is_error, None)
 }
 
@@ -4089,15 +4089,5 @@ mod tests {
         ));
         assert!(plain.contains("Bash(false)"), "{plain}");
         assert!(plain.contains("exit code 1"), "{plain}");
-
-        // A hook can fail a call whose command had already ended.
-        let plain = strip_ansi(&format_tool_result(
-            "bash",
-            r#"{"command":"false"}"#,
-            "{\"stdout\":\"\",\"returnCodeInterpretation\":\"exit_code:1\"}\n\n\
-             Hook feedback (error):\ndenied",
-            true,
-        ));
-        assert!(plain.contains("│ exit 1"), "{plain}");
     }
 }

@@ -714,32 +714,49 @@ fn monitor_card_shows_the_watch_not_the_model_instruction() {
 /// ordinary command and description would push it off the screen.
 #[test]
 fn shell_cards_show_the_outcome_of_a_long_command() {
-    let (env, _release) = task_env("shell-card-outcome");
-    if env.is_live() {
-        return;
+    for hook_denied in [false, true] {
+        let (env, _release) = task_env("shell-card-outcome");
+        if env.is_live() {
+            return;
+        }
+        if hook_denied {
+            let config = env.workspace_root().join(".nexus/sudocode");
+            fs::create_dir_all(&config).unwrap();
+            fs::write(
+                config.join("settings.json"),
+                r#"{"hooks":{"PostToolUse":["exit 2"]}}"#,
+            )
+            .unwrap();
+        }
+        let long = "a command long enough to fill the whole title";
+        let description = "Check that the outcome stays visible";
+        let session = start(
+            &env,
+            &[
+                json!({
+                    "id": "failing",
+                    "name": "Bash",
+                    "input": {
+                        "command": format!("echo '{long}'; exit 7"),
+                        "description": description,
+                    },
+                }),
+                shell("background", &format!("echo '{long}'"), description),
+            ],
+        );
+        let view = screen(&session, "│ backgrounded (");
+        assert!(
+            view.contains("│ exit 7"),
+            "card is missing its exit (hook_denied={hook_denied}):\n{view}"
+        );
+        if hook_denied {
+            assert!(
+                view.contains("[denied]"),
+                "hook denial missing from card:\n{view}"
+            );
+        }
+        close_after_unread(session);
     }
-    let long = "a command long enough to fill the whole title";
-    let description = "Check that the outcome stays visible";
-    let session = start(
-        &env,
-        &[
-            json!({
-                "id": "failing",
-                "name": "Bash",
-                "input": {
-                    "command": format!("echo '{long}'; exit 7"),
-                    "description": description,
-                },
-            }),
-            shell("background", &format!("echo '{long}'"), description),
-        ],
-    );
-    let view = screen(&session, "│ backgrounded (");
-    assert!(
-        view.contains("│ exit 7"),
-        "card is missing its exit:\n{view}"
-    );
-    close_after_unread(session);
 }
 
 /// An unread failure is red on the status row at the turn ends around it, not
