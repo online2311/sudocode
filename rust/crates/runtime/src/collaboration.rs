@@ -1620,7 +1620,16 @@ impl Binding {
             }
             if tool == "swarm_post_message" {
                 let text = field(input, "text")?;
-                if let Some(p) = run.posts.iter().find(|p| p.actor == actor && p.key == key) {
+                // Some providers number the calls of each response from zero, so
+                // a used key with other text is a new post. So is one that
+                // repeats after somebody answered.
+                let replayed = run
+                    .posts
+                    .iter()
+                    .rev()
+                    .take_while(|p| p.actor == actor)
+                    .find(|p| p.key == key && p.text == text);
+                if let Some(p) = replayed {
                     return Ok(json!({"seq":p.seq}).to_string());
                 }
                 if text.len() > 4096 || run.posts.len() >= 256 {

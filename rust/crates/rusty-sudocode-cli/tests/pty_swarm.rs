@@ -240,13 +240,20 @@ fn calls_while_working_resume_once_after_a_partial_read() {
     let before = common::turn_status_marker(&cli);
     cli.send(&format!("/swarm {start}\r")).unwrap();
     common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "launch");
-    for id in ["one", "two", "two", "three"] {
+    // A repeated call posts once. Another call that reuses the id still posts,
+    // as some providers number the calls of each response from zero.
+    for (id, text) in [
+        ("one", "one"),
+        ("two", "two"),
+        ("two", "two"),
+        ("two", "three"),
+    ] {
         let post = env.tool_batch_prompt(&json!([{
-            "id":id,"name":"swarm_post_message","input":{"text":format!("@owner {id}")}
+            "id":id,"name":"swarm_post_message","input":{"text":format!("@owner {text}")}
         }]));
         let before = common::turn_status_marker(&cli);
         cli.send(&format!("{post}\r")).unwrap();
-        common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), id);
+        common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), text);
     }
     cli.send("/swarm board\r").unwrap();
     cli.expect("called by #3").unwrap();
