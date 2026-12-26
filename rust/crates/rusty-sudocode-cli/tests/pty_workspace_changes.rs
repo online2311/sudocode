@@ -246,3 +246,135 @@ fn scoped_reviewer_verdict_invalidates_when_head_moves() {
     team.finish("/teamwork Verified");
     exit(team.cli);
 }
+
+fn git_dubious_crlf_shim_path(config_home: &std::path::Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let real_git = std::env::split_paths(&orig_path)
+            .map(|dir| dir.join("git"))
+            .find(|candidate| candidate.is_file())
+            .expect("locate real git binary on PATH");
+        let shim_dir = config_home.join("git-shim-bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let shim = shim_dir.join("git");
+        // Simulate dubious-ownership check (requires HOME/.gitconfig safe.directory)
+        // and Windows CRLF output on non-NUL-delimited workspace_mark queries.
+        let script = format!(
+            "#!/bin/sh\nexport GIT_TEST_ASSUME_DIFFERENT_OWNER=1\nif [ \"${{GIT_NO_LAZY_FETCH:-}}\" = \"1\" ]; then\n  case \"$*\" in\n    *-z*) exec '{}' \"$@\" ;;\n    *)\n      tmp=$(mktemp)\n      '{}' \"$@\" >\"$tmp\"\n      rc=$?\n      sed 's/$/\\r/' \"$tmp\"\n      rm -f \"$tmp\"\n      exit $rc\n      ;;\n  esac\nfi\nexec '{}' \"$@\"\n",
+            real_git.display(),
+            real_git.display(),
+            real_git.display(),
+        );
+        std::fs::write(&shim, script).unwrap();
+        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms).unwrap();
+        format!("{}:{orig_path}", shim_dir.display())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config_home;
+        std::env::var("PATH").unwrap_or_default()
+    }
+}
+
+#[test]
+fn orphan_branch_transition_and_home_safe_directory_are_honored() {
+    let env = TestEnv::new_mock("workspace-orphan-and-safe-dir");
+    let repository = env.workspace_root();
+    sh(
+        repository,
+        &format!("git init -q -b main; echo base > base.txt; git add base.txt; {COMMIT}"),
+    );
+    std::fs::write(
+        env.config_home().join(".gitconfig"),
+        "[safe]\n\tdirectory = *\n",
+    )
+    .unwrap();
+    let path_env = git_dubious_crlf_shim_path(env.config_home());
+
+    let capture = CaptureServer::new(Box::new(|_, _| json!({"type": "text", "text": "DONE"})));
+    capture.configure_env(env.config_home());
+
+    let backend = env.backend_args();
+    let mut all: Vec<_> = backend.iter().map(String::as_str).collect();
+    all.extend(["--permission-mode", "danger-full-access"]);
+    let mut cli = common::spawn_scode_in_dir_with_env(
+        repository,
+        &all,
+        TIMEOUT,
+        &[
+            ("PATH", std::path::Path::new(&path_env)),
+            ("HOME", env.config_home()),
+            ("USERPROFILE", env.config_home()),
+            ("SUDO_CODE_CONFIG_HOME", env.config_home()),
+        ],
+    )
+    .unwrap();
+    common::expect_input_line_cleared(&cli, TIMEOUT, "ready");
+
+    let send = |cli: &mut PtySession, prompt: &str| {
+        let before = common::turn_status_marker(cli);
+        cli.send(&format!("{prompt}\r")).unwrap();
+        common::expect_turn_complete_after(cli, &before, TIMEOUT, prompt);
+        request(&capture, prompt).1
+    };
+    let tasks_state = || -> Value {
+        let path = common::find_session_transcript(&repository.join(".scode/sessions"))
+            .unwrap()
+            .with_extension("tasks.json");
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+
+    // 1. Initial turn on `main` records `workspace` mark (proving $HOME/.gitconfig
+    //    safe.directory was honored and CRLF trimmed) without emitting a notice.
+    let msg1 = send(&mut cli, "TURN_MAIN_1");
+    assert!(!msg1.contains(NOTICE), "{msg1}");
+    assert_eq!(tasks_state()["workspace"]["branch"], json!("main"));
+
+    // 2. Switch to an unborn orphan branch and clear the index.
+    sh(
+        repository,
+        "git checkout -q --orphan orphan_branch && git rm -rf -q --cached .",
+    );
+    let msg2 = send(&mut cli, "TURN_ORPHAN");
+    assert!(
+        msg2.contains(NOTICE),
+        "leaving committed branch for orphan branch should notify: {msg2}"
+    );
+    assert!(
+        tasks_state()["workspace"].is_null(),
+        "orphan turn must clear stale state.workspace: {}",
+        tasks_state()
+    );
+
+    // 3. Switch back to `main` (same commit as TURN_MAIN_1) — must detect the
+    //    transition back rather than silently comparing stale Some(main) == Some(main).
+    sh(repository, "git checkout -q -f main");
+    let msg3 = send(&mut cli, "TURN_BACK_ON_MAIN");
+    assert!(
+        msg3.contains(NOTICE),
+        "switching back from orphan branch to main must not suppress notice: {msg3}"
+    );
+    assert_eq!(tasks_state()["workspace"]["branch"], json!("main"));
+
+    // 4. Subsequent turn on `main` is quiet, and switching to a second branch
+    //    computes changed files cleanly despite CRLF `--show-prefix`.
+    let msg4 = send(&mut cli, "TURN_STEADY_MAIN");
+    assert!(!msg4.contains(NOTICE), "{msg4}");
+
+    sh(
+        repository,
+        &format!("git checkout -q -b second; echo next > base.txt; git add base.txt; {COMMIT}"),
+    );
+    let msg5 = send(&mut cli, "TURN_SECOND_BRANCH");
+    assert!(msg5.contains(NOTICE), "{msg5}");
+    assert!(
+        msg5.contains("Files that differ (1)") && msg5.contains("base.txt"),
+        "CRLF rev-parse output must still list changed files: {msg5}"
+    );
+    exit(cli);
+}

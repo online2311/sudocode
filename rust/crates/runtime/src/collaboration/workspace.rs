@@ -23,15 +23,17 @@ pub(super) fn identity(fs: &dyn FsBackend) -> Result<String, String> {
 
 fn git_identity(root: &Path) -> Result<String, String> {
     let git = |args: &[&str]| -> Result<String, String> {
-        let output = crate::workspace_mark::git(root)
-            .args(args)
-            .output()
-            .map_err(|_| GIT_ERROR)?;
+        let mut command = crate::workspace_mark::git(root);
+        command.args(args);
+        let output = crate::workspace_mark::git_output(&mut command).ok_or(GIT_ERROR)?;
         if args[0] == "config" && output.status.code() == Some(1) {
             return Ok(String::new()); // No configured origin.
         }
         let line = String::from_utf8(output.stdout).map_err(|_| GIT_ERROR)?;
-        let line = line.strip_suffix('\n').ok_or(GIT_ERROR)?;
+        let line = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .ok_or(GIT_ERROR)?;
         if !output.status.success() || line.chars().any(char::is_control) {
             return Err(GIT_ERROR.into());
         }

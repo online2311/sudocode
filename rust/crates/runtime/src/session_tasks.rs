@@ -465,6 +465,11 @@ struct State {
     /// Where the last successful turn left the workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<Mark>,
+    /// True after a committed workspace transitioned to an uncommitted state
+    /// (such as an unborn orphan branch), so switching back to the prior commit
+    /// still reports a workspace change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    workspace_cleared: bool,
 }
 
 impl State {
@@ -483,6 +488,7 @@ impl State {
                 claim: None,
                 outcomes: VecDeque::new(),
                 workspace: None,
+                workspace_cleared: false,
             });
         };
         let state: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -1056,13 +1062,14 @@ impl TaskTurn {
             message
         });
         let context = context.or_else(|| collaboration.map(crate::collaboration::Run::reminder));
-        let moved = state
-            .workspace
-            .as_ref()
-            .zip(workspace.as_ref())
-            .filter(|(before, now)| before != now)
-            .zip(root.as_deref())
-            .map(|((before, now), root)| before.notice(now, root));
+        let moved = match (state.workspace.as_ref(), workspace.as_ref()) {
+            (Some(before), Some(now)) if before != now => {
+                root.as_deref().map(|root| before.notice(now, root))
+            }
+            (Some(before), None) => Some(before.left_notice()),
+            (None, Some(now)) if state.workspace_cleared => Some(now.entered_notice()),
+            _ => None,
+        };
         let reminders: Vec<_> = moved.into_iter().chain(context).collect();
         Ok((turn, (!reminders.is_empty()).then(|| reminders.join("\n"))))
     }
@@ -1070,17 +1077,31 @@ impl TaskTurn {
     /// Remember where a successful turn left the workspace. The turn's own
     /// commits are not news to the model.
     fn record_workspace(&self, summary: &TurnSummary) -> Result<(), String> {
-        let workspace = if summary.tool_results.is_empty() {
-            self.workspace.clone()
-        } else {
+        let used_tools = !summary.tool_results.is_empty();
+        let workspace = if used_tools {
             let root = self.store.fs.host_workspace_root();
             root.as_deref().and_then(Mark::capture)
+        } else {
+            self.workspace.clone()
         };
-        if workspace.is_none() || self.store.read()?.workspace == workspace {
+        let current = self.store.read()?;
+        if workspace.is_none() {
+            if used_tools || current.workspace.is_none() {
+                return Ok(());
+            }
+            return self.store.change(|state| {
+                if state.workspace.take().is_some() {
+                    state.workspace_cleared = true;
+                }
+                Ok(())
+            });
+        }
+        if current.workspace == workspace && !current.workspace_cleared {
             return Ok(());
         }
         self.store.change(|state| {
             state.workspace = workspace;
+            state.workspace_cleared = false;
             Ok(())
         })
     }
