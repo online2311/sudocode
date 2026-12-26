@@ -1,5 +1,4 @@
 //! A run whose process was killed continues, but never repeats work by itself.
-#![cfg(unix)]
 mod common;
 #[path = "support/team.rs"]
 mod team;
@@ -10,6 +9,14 @@ use team::{exit, spawn, wait_for, Team, APPROVE};
 
 const GUIDANCE: &str = "The process of the members marked interrupted ended.";
 
+struct ReleaseOnDrop(std::path::PathBuf);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.join("release"), "");
+    }
+}
+
 fn block(marker: &str) -> String {
     format!("touch {marker}; until [ -e release ]; do sleep 0.05; done")
 }
@@ -18,6 +25,7 @@ fn continues_after_a_crash(tool: &'static str) {
     let env = TestEnv::new_mock(&format!("interrupted-{tool}"));
     let root = env.workspace_root().to_path_buf();
     let mut team = Team::start(env, tool, "PARITY_SCENARIO:single_turn_text start");
+    let _release = ReleaseOnDrop(root.clone());
     let work = team.env.tool_batch_prompt(&json!([
         {"id": "half", "name": "write_file", "input": {"path": "part.txt", "content": "half"}},
         {"id": "wait", "name": "bash", "input": {"command": block("working")}}
@@ -108,6 +116,7 @@ fn a_live_run_cannot_be_taken_over() {
     )
     .unwrap();
     let mut team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    let _release = ReleaseOnDrop(root.clone());
     let brief = team.runs(&block("working"));
     team.submit(&json!({"action": "add", "name": "builder", "brief": brief}));
     wait_for(&root.join("working"));

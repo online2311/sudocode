@@ -33,7 +33,7 @@ pub fn spawn(env: &TestEnv, args: &[&str]) -> PtySession {
 
 /// Run a shell script in `dir`.
 pub fn sh(dir: &Path, script: &str) {
-    let output = std::process::Command::new("sh")
+    let output = std::process::Command::new(common::resolve_sh())
         .current_dir(dir)
         .args(["-ec", script])
         .output()

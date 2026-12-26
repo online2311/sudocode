@@ -1,6 +1,5 @@
 //! Members judge the work by the task that the user approved, not only by the
 //! coordinator's brief.
-#![cfg(unix)]
 mod common;
 #[path = "support/team.rs"]
 mod team;
@@ -133,8 +132,13 @@ fn a_check_that_hides_its_exit_code_is_no_evidence() {
     }
 
     // A shell that is not installed is not offered.
+    let shells = if cfg!(windows) {
+        ["pwsh.exe", "powershell.exe"]
+    } else {
+        ["pwsh", "powershell"]
+    };
     let installed = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .any(|dir| dir.join("pwsh").is_file() || dir.join("powershell").is_file());
+        .any(|dir| shells.iter().any(|shell| dir.join(shell).is_file()));
     let tools = bodies
         .iter()
         .find(|body| body.contains("Run the required foreground checks"))

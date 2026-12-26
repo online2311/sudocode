@@ -1,6 +1,5 @@
 //! The model completes a goal that changed files only with a check that the
 //! engine saw pass on the final files, or by saying that nothing verified it.
-#![cfg(unix)]
 #[path = "support/capture_server.rs"]
 mod capture_server;
 mod common;
@@ -72,11 +71,11 @@ impl Session {
             queue.pop_front().unwrap_or_else(|| text("NO_MORE_STEPS"))
         }));
         capture.configure_env(env.config_home());
-        let mut cli = env.spawn_with_env(
+        let cli = env.spawn_with_env(
             &["--permission-mode", "danger-full-access"],
             &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
         );
-        cli.expect("❯").unwrap();
+        common::expect_input_line_cleared(&cli, common::DEFAULT_TIMEOUT, "ready");
         Self { env, capture, cli }
     }
 
@@ -115,6 +114,7 @@ impl Session {
     }
 
     fn exit(mut self) {
+        common::expect_input_line_cleared(&self.cli, common::DEFAULT_TIMEOUT, "before exit");
         self.cli.send("/exit\r").unwrap();
         assert_eq!(self.cli.expect_eof().unwrap(), 0);
     }
@@ -216,7 +216,7 @@ fn a_commit_of_other_files_needs_a_new_check() {
         ],
         Vec::new(),
     );
-    let init = std::process::Command::new("sh")
+    let init = std::process::Command::new(common::resolve_sh())
         .current_dir(session.env.workspace_root())
         .args([
             "-ec",
@@ -394,6 +394,7 @@ fn edits_after_completion_count_when_the_goal_resumes() {
 }
 
 /// The shell can show the workspace under the name of a link to it.
+#[cfg(unix)]
 #[test]
 fn an_edit_through_a_link_to_the_workspace_needs_a_check() {
     let link = format!("workspace-link-{}", std::process::id());
@@ -471,6 +472,11 @@ fn required_checks_are_read_from_markdown() {
 /// Exit code 0 of the whole line must mean that the check passed.
 #[test]
 fn a_check_must_not_hide_a_failure() {
+    let heredoc = if cfg!(unix) {
+        "python3 - <<'X' | tail -1\nraise SystemExit(1)\nX"
+    } else {
+        "sh - <<'X' | tail -1\nexit 1\nX"
+    };
     let hidden = [
         "test -f none; echo done",
         "test -f none | tail -1",
@@ -483,14 +489,14 @@ fn a_check_must_not_hide_a_failure() {
         "(test -f none; echo done)",
         "bash -lc 'test -f none; echo done'",
         "for f in none a.txt; do test -f $f; done",
-        "python3 - <<'X' | tail -1\nraise SystemExit(1)\nX",
+        heredoc,
         "set -e; test -f none && echo ok; echo done",
     ];
     let shown = [
         "mkdir -p d; test -d d",
         "test -f a.txt && echo ok",
         "echo a | grep -q a",
-        "set -o pipefail; test -f a.txt | tail -1",
+        "bash -lc 'set -o pipefail; test -f a.txt | tail -1'",
         "set -e; test -f a.txt; echo done",
         "test -f none || test -f a.txt",
         "test -f a.txt || exit 1; echo done",
