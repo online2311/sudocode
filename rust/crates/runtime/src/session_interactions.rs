@@ -716,14 +716,7 @@ impl InteractionJournal {
             }
             let now = now_ms();
             if request.is_plan() {
-                for previous in &mut journal.records {
-                    if previous.request.is_plan() && !previous.status.is_closed() {
-                        // Preserve the request, any human answer, and its
-                        // revision for audit and stale queue reconciliation.
-                        previous.status = InteractionStatus::Superseded;
-                        previous.updated_at_ms = now;
-                    }
-                }
+                supersede_plans(journal, now);
                 retain_receipts(journal);
             }
             if journal
@@ -750,6 +743,34 @@ impl InteractionJournal {
             journal.records.push(record.clone());
             retain_receipts(journal);
             Ok(record)
+        })
+    }
+
+    /// The plan gate follows the latest recorded review. One approved inside
+    /// its own turn needs no delivery, so it is recorded complete in one write.
+    pub fn record_plan_approval(
+        &self,
+        source: String,
+        request: InteractionRequest,
+        reply: InteractionReply,
+    ) -> Result<(), String> {
+        self.change(move |journal| {
+            let now = now_ms();
+            supersede_plans(journal, now);
+            journal.records.push(Interaction {
+                id: uuid::Uuid::new_v4().to_string(),
+                source,
+                revision: 1,
+                created_at_ms: now,
+                updated_at_ms: now,
+                request,
+                origin: InteractionOrigin::Conversation,
+                status: InteractionStatus::Delivered,
+                reply: Some(reply),
+                execution: None,
+            });
+            retain_receipts(journal);
+            validate_journal(journal, &journal.session_id)
         })
     }
 
@@ -871,6 +892,7 @@ impl InteractionJournal {
         let crate::QuestionPresentation::PlanReview {
             plan_file,
             revision,
+            ..
         } = &request.presentation
         else {
             return Ok(());
@@ -1022,6 +1044,17 @@ fn permission_record(
                 && matches!(record.request, InteractionRequest::Permission(_))
         })
         .ok_or_else(|| "operation does not have an undelivered approval in this session".into())
+}
+
+fn supersede_plans(journal: &mut Journal, now: u64) {
+    for previous in &mut journal.records {
+        if previous.request.is_plan() && !previous.status.is_closed() {
+            // Preserve the request, any human answer, and its revision for
+            // audit and stale queue reconciliation.
+            previous.status = InteractionStatus::Superseded;
+            previous.updated_at_ms = now;
+        }
+    }
 }
 
 fn retain_receipts(journal: &mut Journal) {

@@ -759,6 +759,27 @@ impl SessionInteractions {
         self.submit(source, InteractionRequest::Question(request.clone()), sink)
     }
 
+    pub(crate) fn record_plan_approval(
+        &self,
+        source: &str,
+        request: &QuestionPromptRequest,
+        answers: &[runtime::QuestionPromptAnswer],
+        sink: &EventSink,
+    ) -> Result<(), String> {
+        let Some(journal) = self.journal()? else {
+            return Ok(());
+        };
+        journal.record_plan_approval(
+            source.to_owned(),
+            InteractionRequest::Question(request.clone()),
+            InteractionReply::Answers {
+                answers: answers.to_vec(),
+            },
+        )?;
+        let _ = sink.send(EngineEvent::Interactions(journal.snapshot()?));
+        Ok(())
+    }
+
     pub(crate) fn submit(
         &self,
         source: &str,

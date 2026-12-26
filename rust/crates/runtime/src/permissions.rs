@@ -616,6 +616,17 @@ pub trait QuestionPrompter: Send {
         Ok(None)
     }
 
+    /// Tell a host that keeps session-owned interactions about a plan approved
+    /// in a blocking review, so an older undecided review stops gating writes.
+    fn record_plan_approval(
+        &mut self,
+        _source: &str,
+        _request: &QuestionPromptRequest,
+        _answers: &[QuestionPromptAnswer],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     fn cancel_pending(&mut self) {}
     fn ask(&mut self, request: &QuestionPromptRequest)
         -> Result<Vec<QuestionPromptAnswer>, String>;

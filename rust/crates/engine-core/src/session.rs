@@ -1928,6 +1928,17 @@ impl QuestionPrompter for QuestionAdapter {
             .submit_question(source, request, &self.tx)
     }
 
+    fn record_plan_approval(
+        &mut self,
+        source: &str,
+        request: &QuestionPromptRequest,
+        answers: &[QuestionPromptAnswer],
+    ) -> Result<(), String> {
+        self.tx
+            .interactions
+            .record_plan_approval(source, request, answers, &self.tx)
+    }
+
     fn ask(
         &mut self,
         request: &QuestionPromptRequest,
