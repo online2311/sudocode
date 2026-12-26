@@ -102,7 +102,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             self.commit_turn_inputs(&mut observer, &mut prompter)
                 .await?;
             if interview.is_none() {
-                self.dispatch_swarm_wakes(&mut observer, &mut prompter)
+                self.dispatch_ready_members(&mut observer, &mut prompter)
                     .await?;
             }
             self.api_client

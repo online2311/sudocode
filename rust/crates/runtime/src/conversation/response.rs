@@ -41,10 +41,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         }
     }
 
-    // Member completions enter the normal inbox. Resume pending recipients
-    // under the newly admitted turn's permissions, model and completion journal.
+    // Member completions enter the normal inbox. Start queued members and resume
+    // pending recipients under the newly admitted turn's permissions, model and
+    // completion journal.
     #[allow(clippy::await_holding_lock)]
-    pub(super) async fn dispatch_swarm_wakes(
+    pub(super) async fn dispatch_ready_members(
         &mut self,
         observer: &mut Option<&mut dyn RuntimeObserver>,
         prompter: &mut Option<&mut dyn PermissionPrompter>,
@@ -53,13 +54,13 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             .task_turn
             .as_ref()
             .and_then(|turn| turn.collaboration.as_ref())
-            .filter(|binding| binding.mode == crate::collaboration::Mode::Swarm)
         else {
             return Ok(());
         };
         let Ok(ready) = binding.ready_members() else {
             return Ok(());
         };
+        let tool = binding.mode.tool();
         if ready.is_empty() {
             return Ok(());
         }
@@ -75,8 +76,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             let mut parent = ConversationMessage::assistant(Vec::new());
             parent.model = Some(self.running_model().to_owned());
             scheduler.enqueue(
-                format!("swarm-wake-{}", uuid::Uuid::new_v4()),
-                "swarm".into(),
+                format!("{tool}-wake-{}", uuid::Uuid::new_v4()),
+                tool.into(),
                 serde_json::json!({"action":"wake", "name":name}).to_string(),
                 Some(parent),
             )?;

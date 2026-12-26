@@ -2,6 +2,7 @@
 //! including goal admission, member reservations and board sequence allocation.
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::experiments::{is_enabled, Experiment};
+use crate::run_ledger::{record_collaboration, CollaborationKind};
 use crate::session_tasks::TaskStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -66,6 +67,19 @@ enum Phase {
     Verified,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+/// How a member's upstream members stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DepState<'a> {
+    Satisfied,
+    Pending,
+    /// This required upstream member did not finish.
+    Blocked(&'a str),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Member {
     /// Deliverables the coordinator declared. These must exist.
@@ -86,11 +100,98 @@ struct Member {
     generation: u32,
     checkpoint: Option<String>,
     evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<String>,
+    #[serde(default = "default_true")]
+    required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_scope: Option<Vec<String>>,
+    /// Why the member was returned, could not start, or lacks an environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+/// What the coordinator asked a new member to do.
+#[derive(Debug, Clone)]
+pub struct NewMember {
+    pub name: String,
+    pub role: String,
+    pub brief: String,
+    pub files: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub required: bool,
+}
+
+impl NewMember {
+    #[must_use]
+    pub fn title(&self) -> String {
+        format!("{} {}", self.role, self.name)
+    }
 }
 
 impl Member {
+    fn new(spec: &NewMember, revision: u64, read: u64) -> Self {
+        Self {
+            files: spec.files.clone(),
+            written: Vec::new(),
+            artifacts: None,
+            brief: spec.brief.clone(),
+            agent_id: String::new(),
+            role: spec.role.clone(),
+            status: "queued".into(),
+            revision,
+            read,
+            staged_read: None,
+            pending: None,
+            any_post: false,
+            generation: 0,
+            checkpoint: None,
+            evidence: None,
+            depends_on: spec.depends_on.clone(),
+            required: spec.required,
+            return_scope: None,
+            reason: None,
+        }
+    }
+
+    fn assignment(&self, name: &str) -> NewMember {
+        NewMember {
+            name: name.to_owned(),
+            role: self.role.clone(),
+            brief: self.brief.clone(),
+            files: self.files.clone(),
+            depends_on: self.depends_on.clone(),
+            required: self.required,
+        }
+    }
+
+    /// Hand the assignment to a new agent. Earlier evidence no longer counts.
+    fn start(&mut self, pid: &str, revision: u64) {
+        self.agent_id = pid.into();
+        self.status = "working".into();
+        self.revision = revision;
+        self.generation = self.generation.saturating_add(1);
+        self.artifacts = None;
+        self.staged_read = None;
+        self.evidence = None;
+        self.return_scope = None;
+        self.reason = None;
+    }
+
+    /// The files that this member may be changing. A returned worker keeps only
+    /// the files it was asked to correct.
     fn paths(&self) -> impl Iterator<Item = &String> + Clone {
-        self.files.iter().chain(&self.written)
+        let (scope, owned) = match &self.return_scope {
+            Some(scope) => (scope.as_slice(), None),
+            None => (&[][..], Some(self.files.iter().chain(&self.written))),
+        };
+        scope.iter().chain(owned.into_iter().flatten())
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.files.is_empty()
+            || other.files.is_empty()
+            || self.files.iter().any(|file| other.files.contains(file))
     }
 }
 
@@ -107,6 +208,9 @@ pub fn artifact_path(path: &std::path::Path) -> Option<String> {
         .collect::<Option<Vec<_>>>()?;
     (!parts.is_empty()).then(|| parts.join("/"))
 }
+
+/// In the order that ready members start: a check must see the finished work.
+const ROLES: [&str; 3] = ["worker", "reviewer", "verifier"];
 
 /// Reviews and checks run alone. Workers may overlap on separate files.
 fn admits<'a>(
@@ -233,6 +337,16 @@ fn valid_name(name: &str) -> bool {
         && !matches!(name, "all" | "coordinator")
 }
 
+fn check_assignment(name: &str, role: &str, brief: &str) -> Result<(), String> {
+    if !valid_name(name) || !ROLES.contains(&role) {
+        return Err("Expected a unique member name and worker, reviewer or verifier role".into());
+    }
+    if brief.len() > 16_384 {
+        return Err("Brief exceeds 16384 bytes".into());
+    }
+    Ok(())
+}
+
 impl TaskStore {
     pub fn collaborate(&self, mode: Mode, args: &str) -> Result<Reply, String> {
         let args = args.trim();
@@ -309,6 +423,13 @@ impl Run {
         self.request = request;
         self.phase = Phase::Interview;
         self.revision += 1;
+        // Verdicts judged the earlier spec, and a member that never started
+        // still has a brief written for it.
+        self.members
+            .retain(|_, m| m.generation > 0 || !matches!(m.status.as_str(), "queued" | "blocked"));
+        for member in self.members.values_mut() {
+            member.evidence = None;
+        }
         Ok(())
     }
 
@@ -345,8 +466,12 @@ impl Run {
         match args {
             "stop" if self.active() => {
                 self.phase = Phase::Stopped;
-                for member in self.members.values_mut().filter(|m| m.status == "working") {
-                    cancel.push(member.agent_id.clone());
+                for member in self.members.values_mut() {
+                    match member.status.as_str() {
+                        "working" => cancel.push(member.agent_id.clone()),
+                        "queued" | "blocked" => {}
+                        _ => continue,
+                    }
                     member.status = "stopped".into();
                 }
             }
@@ -438,15 +563,178 @@ impl Run {
     }
 
     // A revised brief for the same named duty is an explicit retry. Identical
-    // requests remain idempotent. Never retire another check by role alone.
+    // requests remain idempotent. An environment_blocked check may retry with
+    // the same brief once the environment is repaired. Never retire another
+    // check by role alone.
     fn retry_check(&self, member: &Member, role: &str, brief: &str) -> bool {
-        self.mode == Mode::Teamwork
-            && matches!(role, "reviewer" | "verifier")
+        matches!(role, "reviewer" | "verifier")
             && member.role == role
-            && member.revision == self.revision
-            && member.brief != brief
-            && matches!(member.status.as_str(), "delivered" | "failed")
-            && member.evidence.is_none()
+            && (member.status == "environment_blocked"
+                || (self.mode == Mode::Teamwork
+                    && member.revision == self.revision
+                    && member.brief != brief
+                    && matches!(member.status.as_str(), "delivered" | "failed")
+                    && member.evidence.is_none()))
+    }
+
+    fn dep_state(&self, member: &Member) -> DepState<'_> {
+        let mut state = DepState::Satisfied;
+        for dep in &member.depends_on {
+            let Some((name, upstream)) = self.members.get_key_value(dep) else {
+                continue;
+            };
+            match upstream.status.as_str() {
+                "delivered" | "waiting" => {}
+                "failed" | "blocked" | "killed" | "environment_blocked" => {
+                    if upstream.required {
+                        return DepState::Blocked(name);
+                    }
+                }
+                _ => state = DepState::Pending,
+            }
+        }
+        state
+    }
+
+    fn downstream_closure(&self, root: &str) -> std::collections::BTreeSet<String> {
+        let mut closure = std::collections::BTreeSet::new();
+        let mut queue = std::collections::VecDeque::from([root.to_owned()]);
+        while let Some(current) = queue.pop_front() {
+            for (name, member) in &self.members {
+                if member.depends_on.iter().any(|dep| dep == &current)
+                    && closure.insert(name.clone())
+                {
+                    queue.push_back(name.clone());
+                }
+            }
+        }
+        closure
+    }
+
+    fn invalidate_checks_for_file(&mut self, path: &str) {
+        for member in self.members.values_mut() {
+            if member.role == "worker" {
+                continue;
+            }
+            if member.files.is_empty() || member.files.iter().any(|f| f == path) {
+                member.evidence = None;
+            }
+        }
+    }
+
+    fn invalidate_checks_for_scope(&mut self, target_worker: &str, scope: &[String]) {
+        let downstream = self.downstream_closure(target_worker);
+        for (name, member) in &mut self.members {
+            if member.role == "worker" {
+                continue;
+            }
+            let overlaps = member.files.is_empty()
+                || member
+                    .files
+                    .iter()
+                    .any(|file| scope.iter().any(|allowed| allowed == file));
+            if overlaps || downstream.contains(name) {
+                member.evidence = None;
+            }
+        }
+    }
+
+    /// Block members whose required upstream did not finish, and queue them
+    /// again once that upstream is retried or returned.
+    fn settle_blocks(&mut self) {
+        loop {
+            let changed: Vec<String> = self
+                .members
+                .iter()
+                .filter(|(_, m)| match m.status.as_str() {
+                    "queued" => matches!(self.dep_state(m), DepState::Blocked(_)),
+                    "blocked" => !matches!(self.dep_state(m), DepState::Blocked(_)),
+                    _ => false,
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            if changed.is_empty() {
+                return;
+            }
+            for name in changed {
+                if let Some(member) = self.members.get_mut(&name) {
+                    member.status = if member.status == "queued" {
+                        "blocked"
+                    } else {
+                        "queued"
+                    }
+                    .into();
+                }
+            }
+        }
+    }
+
+    fn blocked_by(&self, member: &Member) -> Option<String> {
+        match self.dep_state(member) {
+            DepState::Blocked(name) if member.status == "blocked" => {
+                Some(format!("blocked by {name} ({})", self.members[name].status))
+            }
+            _ => None,
+        }
+    }
+
+    fn can_start(&self, member: &Member) -> Result<(), String> {
+        if member.status != "queued" || self.dep_state(member) != DepState::Satisfied {
+            return Err("Member is not ready to start".into());
+        }
+        self.permits(&member.role)?;
+        self.admits(&member.role, &member.paths())
+    }
+
+    fn admits<'a>(
+        &'a self,
+        role: &str,
+        paths: &(impl Iterator<Item = &'a String> + Clone),
+    ) -> Result<(), String> {
+        let working = self.members.values().filter(|m| m.status == "working");
+        admits(working, role, paths)
+    }
+
+    fn check_return(&self, name: &str, scope: &[String]) -> Result<(), String> {
+        let blocked = self
+            .members
+            .iter()
+            .find(|(_, m)| m.status == "environment_blocked");
+        if let Some((check, _)) = blocked {
+            return Err(format!(
+                "Resolve the environment_blocked check {check} before returning work to a worker. Repair the environment and add the check again, or kill it if the work itself is at fault."
+            ));
+        }
+        let member = self.members.get(name).ok_or("Unknown member")?;
+        if member.role != "worker"
+            || !matches!(member.status.as_str(), "delivered" | "waiting" | "failed")
+        {
+            return Err("Only a finished worker can receive a targeted return".into());
+        }
+        self.admits("worker", &scope.iter())
+    }
+
+    fn permits(&self, role: &str) -> Result<(), String> {
+        if self.remote.as_ref().is_some_and(|r| !r.permits(role)) {
+            return Err(
+                "Wait for the assigned peer and confirm the result before independent review"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn check_capacity(&self, role: &str) -> Result<(), String> {
+        if self.mode == Mode::Teamwork {
+            // Keep both independent acceptance roles available even after
+            // a full set of workers. Retries reuse their original slot.
+            if self.members.values().filter(|m| m.role == role).count() >= 32 {
+                return Err(format!("Teamwork {role} capacity reached"));
+            }
+        } else if self.members.len() >= 32 {
+            return Err("Member name reserved or run capacity reached".into());
+        }
+        Ok(())
     }
 
     fn finish(&mut self, observed: &Artifacts) -> Result<(), String> {
@@ -457,28 +745,84 @@ impl Run {
                 .values()
                 .any(|m| m.role == "worker" && delivered(m));
         if !has_work
-            || self
-                .members
-                .values()
-                .any(|m| m.status != "killed" && (!delivered(m) || m.pending.is_some()))
+            || self.members.values().any(|m| {
+                m.status != "killed"
+                    && (matches!(
+                        m.status.as_str(),
+                        "working" | "queued" | "environment_blocked"
+                    ) || (m.pending.is_some() && (m.required || m.status == "waiting"))
+                        || (m.required && !delivered(m)))
+            })
         {
             return Err(
                 "Unverified work. Resolve outstanding assignments before finishing.".into(),
             );
         }
-        for role in ["reviewer", "verifier"] {
-            if role == "reviewer" && self.mode == Mode::Swarm {
-                continue;
-            }
-            let mut checks = self
+        if self.mode == Mode::Teamwork {
+            let reviewers: Vec<&Member> = self
                 .members
                 .values()
-                .filter(|m| m.role == role && m.revision == self.revision && m.status != "killed");
-            if !checks.clone().any(delivered)
-                || checks.any(|m| m.evidence.is_none() || m.artifacts.as_ref() != Some(observed))
-            {
-                return Err(format!("Missing or failed {role} evidence for revision {}. Address findings and recheck.", self.revision));
+                .filter(|m| m.role == "reviewer" && m.status != "killed")
+                .collect();
+            let has_unresolved = reviewers
+                .iter()
+                .any(|m| m.revision == self.revision && m.evidence.is_none());
+            if has_unresolved {
+                return Err(format!(
+                    "Missing or failed reviewer evidence for revision {}. Address findings and recheck.",
+                    self.revision
+                ));
             }
+            let full_reviewer_valid = reviewers.iter().any(|m| {
+                delivered(m)
+                    && m.files.is_empty()
+                    && m.evidence.is_some()
+                    && m.artifacts.as_ref() == Some(observed)
+            });
+            let reviewed = |path: &str, digest: &Option<String>| {
+                reviewers.iter().any(|m| {
+                    delivered(m)
+                        && m.evidence.is_some()
+                        && m.files.iter().any(|file| file == path)
+                        && m.artifacts.as_ref().and_then(|a| a.digests().get(path)) == Some(digest)
+                })
+            };
+            // An absent path that no file tool touched and no check saw was only
+            // planned. Otherwise its absence is a deletion to review.
+            let only_planned = |path: &str| {
+                !self.members.values().any(|m| {
+                    let seen = m.artifacts.as_ref().and_then(|a| a.digests().get(path));
+                    seen.is_some_and(Option::is_some) || m.written.iter().any(|w| w == path)
+                })
+            };
+            let files = observed.digests();
+            let scoped_review_valid = files.iter().any(|(path, digest)| reviewed(path, digest))
+                && files.iter().all(|(path, digest)| {
+                    reviewed(path, digest) || (digest.is_none() && only_planned(path))
+                });
+            if !full_reviewer_valid && !scoped_review_valid {
+                return Err(format!(
+                    "Missing or failed reviewer evidence for revision {}. Address findings and recheck.",
+                    self.revision
+                ));
+            }
+        }
+        let verifiers: Vec<&Member> = self
+            .members
+            .values()
+            .filter(|m| m.role == "verifier" && m.status != "killed")
+            .collect();
+        let has_current_verifier_failure = verifiers
+            .iter()
+            .any(|m| m.revision == self.revision && (!delivered(m) || m.evidence.is_none()));
+        let has_assembly_verifier = verifiers.iter().any(|m| {
+            delivered(m) && m.evidence.is_some() && m.artifacts.as_ref() == Some(observed)
+        });
+        if has_current_verifier_failure || !has_assembly_verifier {
+            return Err(format!(
+                "Missing or failed verifier evidence for revision {}. Address findings and recheck.",
+                self.revision
+            ));
         }
         self.phase = Phase::Verified;
         Ok(())
@@ -560,12 +904,20 @@ impl Run {
                 }
             }
             if m.role != "worker" && matches!(m.status.as_str(), "delivered" | "waiting") {
-                let result = if m.revision == self.revision {
-                    m.evidence.as_deref().unwrap_or("missing or failed")
-                } else {
-                    "outdated"
+                // Only a review of named files outlives the revision it saw.
+                let scoped = m.role == "reviewer" && !m.files.is_empty();
+                let result = match &m.evidence {
+                    Some(evidence) if scoped || m.revision == self.revision => evidence,
+                    None if m.revision == self.revision => "missing or failed",
+                    _ => "outdated",
                 };
                 let _ = write!(s, " · evidence {result}");
+            }
+            if let Some(reason) = self.blocked_by(m).as_ref().or(m.reason.as_ref()) {
+                let _ = write!(s, " · {reason}");
+            }
+            if !m.depends_on.is_empty() {
+                let _ = write!(s, " · depends_on {}", m.depends_on.join(","));
             }
             let paths = m.paths().map(String::as_str).collect::<Vec<_>>();
             if !paths.is_empty() {
@@ -601,8 +953,14 @@ impl Binding {
             if run.owner.as_ref() != Some(&self.store.collaboration_owner()?) {
                 return Err("Resume this collaboration to claim its execution".into());
             }
-            f(run)
+            let result = f(run)?;
+            run.settle_blocks();
+            Ok(result)
         })
+    }
+
+    fn record(&self, kind: CollaborationKind, role: Option<&str>) {
+        record_collaboration(self.store.sid(), self.id, self.mode, kind, role);
     }
     pub fn required_checks(&self) -> Result<Vec<String>, String> {
         self.update(|run| {
@@ -624,6 +982,163 @@ impl Binding {
         }
         self.update(|_| Ok(()))
     }
+    /// Add a member to the run. It starts once its upstream members are done and
+    /// no active member conflicts with it.
+    pub fn enqueue(&self, spec: &NewMember) -> Result<(), String> {
+        check_assignment(&spec.name, &spec.role, &spec.brief)?;
+        if !spec.required && spec.role != "worker" {
+            return Err("Expected required to stay true for a reviewer or verifier".into());
+        }
+        self.update(|run| {
+            // Only existing members qualify, so dependencies cannot form a cycle.
+            if let Some(dep) = spec
+                .depends_on
+                .iter()
+                .find(|dep| !run.members.contains_key(*dep))
+            {
+                return Err(format!("Unknown dependency: {dep}"));
+            }
+            if run.members.contains_key(&spec.name) {
+                return Err("Member name already reserved".into());
+            }
+            run.permits(&spec.role)?;
+            run.check_capacity(&spec.role)?;
+            let member = Member::new(spec, run.revision, run.posts.len() as u64);
+            run.members.insert(spec.name.clone(), member);
+            Ok(())
+        })
+    }
+
+    pub fn activate_queued(&self, name: &str, pid: &str) -> Result<(), String> {
+        self.update(|run| {
+            let member = run.members.get(name).ok_or("Unknown member")?;
+            run.can_start(member)?;
+            if member.role == "worker" {
+                run.revision += 1;
+            }
+            let revision = run.revision;
+            if let Some(member) = run.members.get_mut(name) {
+                member.start(pid, revision);
+            }
+            Ok(())
+        })
+    }
+
+    #[must_use]
+    pub fn is_queued(&self, name: &str) -> bool {
+        self.update(|run| Ok(run.members.get(name).is_some_and(|m| m.status == "queued")))
+            .unwrap_or(false)
+    }
+
+    /// Forget a member that never started.
+    pub fn withdraw(&self, name: &str) -> Result<(), String> {
+        self.update(|run| {
+            run.members
+                .retain(|other, m| other != name || m.status != "queued");
+            Ok(())
+        })
+    }
+
+    /// Record that a member could not start although its turn had come, so that
+    /// nothing waits for it. Work that began meanwhile only keeps it in the queue.
+    pub fn fail_queued(&self, name: &str, reason: &str) -> Result<(), String> {
+        self.update(|run| {
+            let ready = run
+                .members
+                .get(name)
+                .is_some_and(|m| run.can_start(m).is_ok());
+            if let Some(member) = run.members.get_mut(name).filter(|_| ready) {
+                member.status = "failed".into();
+                member.reason = Some(reason.chars().take(200).collect());
+            }
+            Ok(())
+        })
+    }
+
+    /// One member's current state, for the reply to the coordinator.
+    pub fn describe(&self, name: &str) -> Result<Value, String> {
+        self.update(|run| {
+            let member = run.members.get(name).ok_or("Unknown member")?;
+            let mut view = json!({"member":name,"status":member.status});
+            if !member.agent_id.is_empty() {
+                view["agentId"] = json!(member.agent_id);
+            }
+            if !member.depends_on.is_empty() {
+                view["depends_on"] = json!(member.depends_on);
+            }
+            if let Some(reason) = run.blocked_by(member).or_else(|| member.reason.clone()) {
+                view["reason"] = json!(reason);
+            }
+            Ok(view)
+        })
+    }
+
+    /// Members that cannot start because of this agent's result.
+    pub fn blocked_dependents(&self, pid: &str) -> Result<Vec<String>, String> {
+        self.update(|run| {
+            let Some((root, _)) = run.members.iter().find(|(_, m)| {
+                m.agent_id == pid && !matches!(m.status.as_str(), "delivered" | "waiting")
+            }) else {
+                return Ok(Vec::new());
+            };
+            Ok(run
+                .downstream_closure(root)
+                .into_iter()
+                .filter(|name| run.members[name].status == "blocked")
+                .collect())
+        })
+    }
+
+    /// Check a targeted return before an agent is prepared for it.
+    pub fn check_return(&self, name: &str, reason: &str, scope: &[String]) -> Result<(), String> {
+        if reason.len() > 4096 {
+            return Err("Expected a reason of at most 4096 bytes".into());
+        }
+        if scope.is_empty() {
+            return Err("Expected at least one relative path in scope".into());
+        }
+        self.update(|run| run.check_return(name, scope))
+    }
+
+    pub fn prepare_return(
+        &self,
+        name: &str,
+        reason: &str,
+        scope: &[String],
+        pid: &str,
+    ) -> Result<(), String> {
+        self.update(|run| {
+            run.check_return(name, scope)?;
+            run.invalidate_checks_for_scope(name, scope);
+            run.revision += 1;
+            let revision = run.revision;
+            let member = run.members.get_mut(name).ok_or("Unknown member")?;
+            member.start(pid, revision);
+            member.return_scope = Some(scope.to_vec());
+            member.reason = Some(format!("returned: {reason}"));
+            Ok(())
+        })?;
+        self.record(CollaborationKind::Return, Some("worker"));
+        Ok(())
+    }
+
+    pub fn member_environment_blocked(&self, pid: &str, detail: &str) -> Result<(), String> {
+        let role = self.update(|run| {
+            let member = run
+                .members
+                .values_mut()
+                .find(|m| m.agent_id == pid && m.status == "working")
+                .ok_or("Stale verification generation")?;
+            member.status = "environment_blocked".into();
+            member.reason = Some(detail.to_owned());
+            Ok(member.role.clone())
+        })?;
+        self.record(CollaborationKind::EnvironmentBlocked, Some(&role));
+        Ok(())
+    }
+
+    /// Restart a member that already ran: wake a waiting one, or retry a check
+    /// that did not pass. Returns the checkpoint to continue from, if any.
     pub fn reserve(
         &self,
         name: &str,
@@ -633,28 +1148,13 @@ impl Binding {
         files: &[String],
         wake: bool,
     ) -> Result<Option<String>, String> {
-        if !valid_name(name) || !matches!(role, "worker" | "reviewer" | "verifier") {
-            return Err(
-                "Expected a unique member name and worker, reviewer or verifier role".into(),
-            );
-        }
+        check_assignment(name, role, brief)?;
         self.update(|run| {
-            if run.remote.as_ref().is_some_and(|r| !r.permits(role)) {
-                return Err(
-                    "Wait for the assigned peer and confirm the result before independent review"
-                        .into(),
-                );
-            }
+            run.permits(role)?;
+            let previous = run.members.get(name).ok_or("Unknown member")?;
+            let mut member = previous.clone();
             let mut checkpoint = None;
-            let mut assignment = brief.to_owned();
-            if brief.len() > 16_384 {
-                return Err("Brief exceeds 16384 bytes".into());
-            }
-            let mut read = run.posts.len() as u64;
-            let mut files = files.to_vec();
-            let mut written = Vec::new();
             if wake {
-                let member = run.members.get(name).ok_or("Unknown member")?;
                 if member.status != "waiting" || member.role != role || member.pending.is_none() {
                     return Err("Member has no pending wake".into());
                 }
@@ -667,55 +1167,30 @@ impl Binding {
                 if member.generation >= 64 {
                     return Err("Member wake budget exhausted".into());
                 }
-                read = member.read;
-                assignment.clone_from(&member.brief);
-                files.clone_from(&member.files);
-                written.clone_from(&member.written);
-            } else if let Some(previous) = run.members.get(name) {
-                if !run.retry_check(previous, role, brief) || previous.files != files {
+            } else {
+                // The environment may be repaired without a change to the check.
+                let same_check =
+                    previous.status == "environment_blocked" || previous.files == files;
+                if !run.retry_check(previous, role, brief) || !same_check {
                     return Err("Member name reserved; retry only the same failed check and files on this revision".into());
                 }
                 if run.prior_checks.len() >= 64 {
                     return Err("Teamwork check retry budget exhausted".into());
                 }
-                run.prior_checks.push((name.to_owned(), previous.clone()));
-            } else if run.mode == Mode::Teamwork {
-                // Keep both independent acceptance roles available even after
-                // a full set of workers. Retries reuse their original slot.
-                if run.members.values().filter(|m| m.role == role).count() >= 32 {
-                    return Err(format!("Teamwork {role} capacity reached"));
-                }
-            } else if run.members.len() >= 32 {
-                return Err("Member name reserved or run capacity reached".into());
+                brief.clone_into(&mut member.brief);
+                member.checkpoint = None;
+                member.written = Vec::new();
+                member.read = run.posts.len() as u64;
             }
-            let working = run.members.values().filter(|m| m.status == "working");
-            admits(working, role, &files.iter().chain(&written))?;
+            run.admits(role, &member.paths())?;
+            if !wake {
+                run.prior_checks.push((name.to_owned(), previous.clone()));
+            }
             if role == "worker" {
                 run.revision += 1;
             }
-            run.members.insert(
-                name.into(),
-                Member {
-                    files,
-                    written,
-                    artifacts: None,
-                    brief: assignment,
-                    agent_id: pid.into(),
-                    role: role.into(),
-                    status: "working".into(),
-                    revision: run.revision,
-                    read,
-                    staged_read: None,
-                    pending: run.members.get(name).and_then(|m| m.pending),
-                    any_post: run.members.get(name).is_some_and(|m| m.any_post),
-                    generation: run
-                        .members
-                        .get(name)
-                        .map_or(1, |m| m.generation.saturating_add(1)),
-                    checkpoint: checkpoint.clone(),
-                    evidence: None,
-                },
-            );
+            member.start(pid, run.revision);
+            run.members.insert(name.into(), member);
             Ok(checkpoint)
         })
     }
@@ -725,12 +1200,13 @@ impl Binding {
         checkpoint: Option<String>,
         evidence: Option<String>,
     ) -> Result<(), String> {
-        self.update(|run| {
+        let failed_check = self.update(|run| {
             let (name, m) = run
                 .members
                 .iter_mut()
                 .find(|(_, m)| m.agent_id == pid && m.status == "working")
                 .ok_or("Stale member generation")?;
+            let role = m.role.clone();
             m.status = if checkpoint.is_none() {
                 "failed"
             } else if run.mode == Mode::Swarm {
@@ -739,6 +1215,8 @@ impl Binding {
                 "delivered"
             }
             .into();
+            m.return_scope = None;
+            m.reason = None;
             if let Some(saved) = checkpoint {
                 m.checkpoint = Some(saved);
                 if let Some(read) = m.staged_read.take() {
@@ -752,9 +1230,23 @@ impl Binding {
             } else {
                 m.staged_read = None;
             }
+            let failed = role != "worker" && evidence.is_none();
             m.evidence = evidence;
-            Ok(())
-        })
+            // New findings outweigh an earlier approval of the same files.
+            if role == "reviewer" && failed && m.checkpoint.is_some() {
+                let findings = m.clone();
+                for other in run.members.values_mut() {
+                    if other.role == "reviewer" && other.overlaps(&findings) {
+                        other.evidence = None;
+                    }
+                }
+            }
+            Ok(failed.then_some(role))
+        })?;
+        if let Some(role) = failed_check {
+            self.record(CollaborationKind::CheckFailed, Some(&role));
+        }
+        Ok(())
     }
     pub fn existing_assignment(
         &self,
@@ -772,8 +1264,9 @@ impl Binding {
             None => Ok(None),
         })
     }
-    /// Members that can all be woken now. Launching one that `reserve` would
-    /// refuse leaves a failed job behind, so conflicting calls stay pending.
+    /// Queued members that can all start now, and waiting ones that can all be
+    /// woken. Launching one that would be refused leaves a failed job behind, so
+    /// conflicting members stay as they are. Checks come after the work.
     pub fn ready_members(&self) -> Result<Vec<String>, String> {
         self.update(|run| {
             let mut active = run
@@ -782,10 +1275,12 @@ impl Binding {
                 .filter(|m| m.status == "working")
                 .collect::<Vec<_>>();
             let mut ready = Vec::new();
-            for (name, m) in &run.members {
-                if m.status == "waiting"
-                    && m.pending.is_some()
-                    && m.generation < 64
+            let in_order = ROLES
+                .iter()
+                .flat_map(|role| run.members.iter().filter(move |(_, m)| m.role == *role));
+            for (name, m) in in_order {
+                let wakes = m.status == "waiting" && m.pending.is_some() && m.generation < 64;
+                if (wakes || run.can_start(m).is_ok())
                     && admits(active.iter().copied(), &m.role, &m.paths()).is_ok()
                 {
                     active.push(m);
@@ -795,11 +1290,11 @@ impl Binding {
             Ok(ready)
         })
     }
-    pub fn member_role(&self, name: &str) -> Result<String, String> {
+    pub fn assignment(&self, name: &str) -> Result<NewMember, String> {
         self.update(|run| {
             run.members
                 .get(name)
-                .map(|m| m.role.clone())
+                .map(|m| m.assignment(name))
                 .ok_or_else(|| "Unknown member".into())
         })
     }
@@ -823,7 +1318,7 @@ impl Binding {
         } else {
             None
         };
-        self.update(|run| {
+        let output = self.update(|run| {
             match action {
                 "status" => {}
                 "title" => run.title = field(input, "title")?.chars().take(80).collect(),
@@ -851,7 +1346,11 @@ impl Binding {
             }
             // A peer writes parts of this report.
             Ok(neutralize_untrusted_markup(&run.status()))
-        })
+        })?;
+        if action == "finish" {
+            self.record(CollaborationKind::Verified, None);
+        }
+        Ok(output)
     }
     pub fn board(
         &self,

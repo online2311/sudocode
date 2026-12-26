@@ -43,7 +43,9 @@ pub(super) type Deliverables = BTreeMap<String, bool>;
 impl Run {
     /// A declared file must exist. A path that file tools only targeted may have
     /// been renamed or deleted since, or never created by a failed edit. A killed
-    /// member's edits remain in the workspace, so they stay under review.
+    /// member's edits remain in the workspace, so they stay under review. A member
+    /// that has not started, or that the run can finish without, may own a file
+    /// that was never created.
     pub(super) fn deliverables(&self) -> Deliverables {
         let mut paths = Deliverables::new();
         for member in self.members.values() {
@@ -51,7 +53,13 @@ impl Run {
                 paths.entry(path.clone()).or_insert(true);
             }
             if member.status != "killed" {
-                paths.extend(member.files.iter().map(|path| (path.clone(), false)));
+                let may_be_absent = member.generation == 0 || !member.required;
+                for path in &member.files {
+                    paths
+                        .entry(path.clone())
+                        .and_modify(|absent| *absent &= may_be_absent)
+                        .or_insert(may_be_absent);
+                }
             }
         }
         paths
@@ -123,6 +131,12 @@ impl Artifacts {
         Ok(Artifacts { revision, files })
     }
 
+    /// Read-only view of all captured digests (`None` records a removed path).
+    #[must_use]
+    pub fn digests(&self) -> &BTreeMap<String, Option<String>> {
+        &self.files
+    }
+
     /// Digests of the files that exist. A removed file cannot be delivered.
     pub(super) fn into_files(self) -> BTreeMap<String, String> {
         self.files
@@ -169,6 +183,8 @@ impl Binding {
                 if !member.written.iter().any(|written| written == path) {
                     member.written.push(path.to_owned());
                 }
+                let path = path.to_owned();
+                run.invalidate_checks_for_file(&path);
             }
             Ok(())
         })
@@ -190,6 +206,11 @@ impl Binding {
                 .values_mut()
                 .find(|m| m.agent_id == pid && m.status == "working" && m.role == "worker")
                 .ok_or("Only an active worker may claim a write")?;
+            if let Some(scope) = &member.return_scope {
+                if !scope.iter().any(|allowed| allowed == path) {
+                    return Err(format!("Write outside targeted return scope: {path}"));
+                }
+            }
             if member.written.iter().any(|p| p == path) {
                 return Ok(false);
             }

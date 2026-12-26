@@ -1975,7 +1975,7 @@ fn execute_tool_with_enforcer(
         || maybe_enforce_permission_check(enforcer, name, input).map_err(ToolError::policy_denied);
     match name {
         name if is_collaboration_tool(name) => {
-            return collaboration::dispatch(name, input, ctx, fs).map_err(ToolError::new);
+            return collaboration::dispatch(name, input, ctx, fs);
         }
         "bash" => return call.run_bash(),
         "Monitor" => return call.run_monitor(),
@@ -8101,19 +8101,12 @@ impl ToolExecutor for SubagentToolExecutor {
             ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
         })?;
         if let Some(member) = &self.collaboration {
-            member.binding.actor(&member.pid).map_err(ToolError::new)?;
+            member
+                .binding
+                .actor(&member.pid)
+                .map_err(ToolError::policy_denied)?;
             if is_collaboration_tool(tool_name) {
-                return member
-                    .binding
-                    .board(
-                        Some(&member.pid),
-                        tool_name,
-                        &value,
-                        ctx.tool_use_id
-                            .as_deref()
-                            .ok_or_else(|| ToolError::new("Missing board call id"))?,
-                    )
-                    .map_err(ToolError::new);
+                return member.board(tool_name, &value, ctx);
             }
         }
         if canonicalize_tool_name(tool_name) == "AskUserQuestion" {
@@ -8135,8 +8128,7 @@ impl ToolExecutor for SubagentToolExecutor {
                     ctx.tool_use_id.as_deref(),
                     &value,
                     self.fs.as_ref(),
-                )
-                .map_err(ToolError::new)?
+                )?
                 .map(|started| (member.clone(), started)),
             None => None,
         };
@@ -8166,7 +8158,7 @@ impl ToolExecutor for SubagentToolExecutor {
                 &fs,
             );
             if let Some((member, started)) = &collaboration {
-                let recorded = member.finish(started, output.as_deref().ok(), fs.as_ref());
+                let recorded = member.finish(started, output.as_deref(), fs.as_ref());
                 if output.is_ok() {
                     recorded.map_err(ToolError::new)?;
                 }

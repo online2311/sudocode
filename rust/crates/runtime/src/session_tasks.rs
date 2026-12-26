@@ -783,6 +783,10 @@ impl TaskStore {
         })
     }
 
+    pub(crate) fn sid(&self) -> &str {
+        &self.sid
+    }
+
     pub(crate) fn update_run<T>(
         &self,
         f: impl FnOnce(&mut Option<crate::collaboration::Run>) -> Result<T, String>,

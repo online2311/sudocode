@@ -1135,16 +1135,35 @@ assignment awaiting approval.
 
 ### Teamwork
 
-Enter `/teamwork Fix the inventory count after an order is cancelled`.
-Review the displayed assignment and enter `/teamwork approve` to dispatch it.
-To edit an idle local assignment, enter a patch such as
+Enter `/teamwork Fix the inventory count after an order is cancelled`. Review
+the displayed assignment and enter `/teamwork approve` to dispatch it. To edit
+an idle local assignment, enter a patch such as
 `/teamwork spec {"how_to_verify":"cargo test --locked"}`. Review the revised
 spec and approve the displayed version, for example `/teamwork approve 2`.
-Earlier approvals and verification results no longer apply. Until you approve
-an assignment or accept an offer, other prompts run as ordinary turns. A leading
-`[skip-interview]` skips this initial review. Tool permissions still apply.
-The coordinator delegates implementation and requests independent review and
-verification before finishing.
+Earlier approvals and verification results no longer apply, and members that
+have not started are removed. Until you approve an assignment or accept an
+offer, other prompts run as ordinary turns. A leading `[skip-interview]` skips
+this initial review. Tool permissions still apply. The coordinator delegates
+implementation and requests independent review and verification before
+finishing.
+
+The coordinator can add members before their turn comes. A member stays `queued`
+until the members in its `depends_on` list finish and no active member owns the
+same files. A check that reports problems has also finished. Reviews and checks
+also wait for active work to end. The next coordinator turn then starts the
+member with the session's current permissions and model. A finished member
+starts such a turn in the REPL. If a required member fails or is retired, its
+dependents become `blocked`, and `/teamwork status` names the cause. They wait
+again when that member is returned or its check is retried. A worker added with
+`required: false` can fail without holding up its dependents or the finish.
+
+To correct one result, the coordinator returns it to its worker with a reason
+and a list of files. The worker cannot use file tools outside that list. Reviews
+of other files remain valid. When a required check cannot run, for example
+because a command is missing, it becomes `environment_blocked`. The coordinator
+cannot return work to a worker until you repair the environment and the check
+runs again. If the work itself is at fault, such as a test that never ends, ask
+the coordinator to retire the check first. Swarm members follow the same rules.
 
 To send an assignment to a configured peer, use `/teamwork --peer author
 Check the inventory fix` and approve it. Both sessions need Teamwork enabled.
