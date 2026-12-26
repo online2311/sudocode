@@ -378,6 +378,9 @@ fn board(
     Ok(receipt.to_string())
 }
 
+/// How long a kill waits for the agent to end. Most end at once.
+const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn coordinate(
     binding: &Binding,
     input: &Value,
@@ -391,10 +394,17 @@ fn coordinate(
         "return" => return_work(binding, input, ctx, fs),
         "kill" => {
             let id = binding.manage(action, input, fs.as_ref())?;
-            if !id.is_empty() {
-                let _ = super::abort_registered_agent(&id);
+            let mut note = "";
+            if !super::abort_registered_agent(&id) {
+                binding.member_stopped(&id)?;
+            } else if super::global_agent_registry()
+                .await_agent(&id, Some(KILL_WAIT))
+                .is_err()
+            {
+                note =
+                    ". Its last command has not ended yet, so its files stay reserved until then";
             }
-            Ok(format!("Retired member {}", field(input, "name")?))
+            Ok(format!("Retired member {}{note}", field(input, "name")?))
         }
         _ => binding.manage(action, input, fs.as_ref()),
     }
@@ -625,6 +635,7 @@ pub(super) fn complete(job: &AgentJob, outcome: Result<String, String>) -> Resul
         return outcome;
     };
     let mut outcome = settle(job, a, outcome);
+    let _ = a.binding.member_stopped(&a.pid);
     let blocked = a.binding.blocked_dependents(&a.pid).unwrap_or_default();
     if !blocked.is_empty() {
         outcome = with_note(
