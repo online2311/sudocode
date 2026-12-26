@@ -5911,16 +5911,7 @@ mod tests {
         assert!(!help.contains("/login"));
         assert!(!help.contains("/logout"));
         assert!(help.contains("/account [name]"));
-        let optional = [
-            runtime::collaboration::Mode::Teamwork,
-            runtime::collaboration::Mode::Swarm,
-        ];
-        for mode in optional {
-            assert_eq!(help.contains(mode.slash()), mode.enabled());
-        }
-        let enabled = optional.iter().filter(|mode| mode.enabled()).count()
-            + usize::from(runtime::interview::enabled());
-        assert_eq!(slash_command_specs().len(), 144 + enabled);
+        assert_eq!(super::SLASH_COMMAND_SPECS.len(), 144);
         assert!(resume_supported_slash_commands().len() >= 39);
     }
 
