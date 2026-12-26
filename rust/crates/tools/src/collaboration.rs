@@ -284,7 +284,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
         for (name, description, schema) in [
             (
                 "swarm_post_message",
-                "Post a message. Mention @name to request action.",
+                "Post a message. Mention @name to request action. `unmatched` in the result lists mentions that reach no worker.",
                 json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
             ),
             (
@@ -359,8 +359,17 @@ fn board(
         match wake(binding, &name, &wake_context, fs) {
             Ok(result) => {
                 let worker: Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
-                receipt["status"] = json!("running");
-                wakes.push(json!({"name":name,"pid":worker["agentId"]}));
+                // Another call can start or claim the member first.
+                if worker["status"] == "running" {
+                    receipt["status"] = json!("running");
+                }
+                let mut entry = json!({"name":name,"status":worker["status"]});
+                for (key, value) in [("pid", &worker["agentId"]), ("reason", &worker["reason"])] {
+                    if !value.is_null() {
+                        entry[key] = value.clone();
+                    }
+                }
+                wakes.push(entry);
             }
             Err(error) => wakes.push(json!({"name":name,"error":error})),
         }
