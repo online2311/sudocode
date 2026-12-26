@@ -412,7 +412,7 @@ fn wake(
         return start_queued(binding, &member, ctx, fs)
             .inspect_err(|error| drop(binding.fail_queued(name, error)));
     }
-    member.brief = "Read the board with swarm_read_board and handle pending mentions.".into();
+    member.brief = "Read the board with swarm_read_board and handle pending mentions. Files may have changed since your last turn, so read them again before you rely on them.".into();
     start(binding, &member, &member.title(), ctx, fs, |pid| {
         binding.reserve(name, &member.role, pid, &member.brief, &[], true)
     })
@@ -430,7 +430,7 @@ fn return_work(
     binding.check_return(name, reason, &scope)?;
     let mut member = binding.assignment(name)?;
     member.brief = format!(
-        "Your earlier result needs a correction.\nReason: {reason}\nModify only these files: {}\nOriginal assignment: {}",
+        "Your earlier result needs a correction.\nReason: {reason}\nFiles may have changed since. Read them again first.\nModify only these files: {}\nOriginal assignment: {}",
         scope.join(", "),
         member.brief
     );

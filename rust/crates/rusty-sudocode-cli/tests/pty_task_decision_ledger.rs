@@ -199,8 +199,10 @@ fn an_unchanged_ledger_is_sent_once_and_a_first_goal_keeps_it() {
     let mut cli = env.spawn(&["--permission-mode", "workspace-write"]);
     cli.expect("❯").unwrap();
     for n in 2..=5 {
+        let before = common::turn_status_marker(&cli);
         cli.send("go on\r").unwrap();
         cli.expect(&format!("REPLY_{n}")).unwrap();
+        common::expect_turn_complete_after(&cli, &before, env.timeout(), "ledger turn");
     }
     let shown = |body: &Value| {
         let messages = body["messages"].to_string();

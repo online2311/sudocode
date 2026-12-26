@@ -115,6 +115,7 @@ fn turn(env: &TestEnv, session: &mut PtySession, prompt: &str) -> String {
 /// `vault_list` and return what the model received back.
 fn write_then_list(env: &TestEnv, session: &mut PtySession, path: &Path, content: &str) -> String {
     let write = env.tool_batch_prompt(&json!([
+        {"id": "look", "name": "read_file", "input": {"path": path}},
         {"id": "plant", "name": "write_file", "input": {"path": path, "content": content}}
     ]));
     turn(env, session, &write);

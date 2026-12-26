@@ -88,6 +88,7 @@ fn dag_depends_on_auto_runs_and_scoped_return_preserves_unit_review() {
     // Out-of-scope write to src/a.rs is refused; in-scope edit succeeds.
     let rework = env.tool_batch_prompt(&json!([
         {"id": "bad-scope", "name": "write_file", "input": {"path": "src/a.rs", "content": "pub fn broken() {}\n"}},
+        {"id": "look", "name": "read_file", "input": {"path": "docs/a.md"}},
         {"id": "ok-scope", "name": "write_file", "input": {"path": "docs/a.md", "content": "updated doc\n"}}
     ]));
     call(

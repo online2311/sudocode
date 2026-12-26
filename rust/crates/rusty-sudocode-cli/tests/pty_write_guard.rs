@@ -1,0 +1,255 @@
+//! `write_file` must not replace content that the agent has not seen: a person,
+//! another process or another team member may have changed it.
+#[path = "support/capture_server.rs"]
+mod capture_server;
+mod common;
+
+use capture_server::CaptureServer;
+use common::TestEnv;
+use pty_expect::PtySession;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+fn start(env: &TestEnv, args: &[&str]) -> PtySession {
+    let mut all = vec!["--permission-mode", "danger-full-access"];
+    all.extend(args);
+    let mut cli = env.spawn_with_env(
+        &all,
+        &[
+            ("SUDOCODE_EXPERIMENT_TEAMWORK", "1"),
+            ("SUDOCODE_EXPERIMENT_SWARM", "1"),
+        ],
+    );
+    cli.set_default_timeout(TIMEOUT);
+    common::expect_input_line_cleared(&cli, TIMEOUT, "ready");
+    cli
+}
+
+fn exit(mut cli: PtySession) {
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+/// Run the calls in one turn and return the request that carries their results.
+fn turn(env: &TestEnv, cli: &mut PtySession, prefix: &str, calls: &Value) -> String {
+    let before = common::turn_status_marker(cli);
+    let prompt = env.tool_batch_prompt(calls);
+    cli.send(&format!("{prefix}{prompt}\r")).unwrap();
+    common::expect_turn_complete_after(cli, &before, TIMEOUT, &calls.to_string());
+    env.captured_message_bodies().pop().unwrap()
+}
+
+fn write(id: &str, path: &str, content: &str) -> Value {
+    json!({"id": id, "name": "write_file", "input": {"path": path, "content": content}})
+}
+
+fn read(id: &str, path: &str) -> Value {
+    json!({"id": id, "name": "read_file", "input": {"path": path}})
+}
+
+const CHANGED: &str = "has changed since you last read it";
+const UNREAD: &str = "already exists and you have not read it";
+
+#[test]
+fn a_write_never_replaces_unseen_content() {
+    let env = TestEnv::new_mock("write-guard");
+    let file = |name: &str| env.workspace_root().join(name);
+    let text = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+    std::fs::write(file("old.txt"), "by a person").unwrap();
+    std::fs::write(file("empty.txt"), "").unwrap();
+    std::fs::write(file("blob.bin"), b"a\0b").unwrap();
+    let mut cli = start(&env, &[]);
+
+    // New, empty and unreadable files need no read. Neither does the model's own work.
+    let body = turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([
+            write("new", "new.txt", "one"),
+            write("again", "new.txt", "two"),
+            write("empty", "empty.txt", "filled"),
+            write("blob", "blob.bin", "text"),
+            write("unread", "old.txt", "lost")
+        ]),
+    );
+    assert_eq!(body.matches(UNREAD).count(), 1, "{body}");
+    assert_eq!(text("new.txt"), "two");
+    assert_eq!(text("empty.txt"), "filled");
+    assert_eq!(text("blob.bin"), "text");
+    assert_eq!(text("old.txt"), "by a person");
+
+    turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([
+            read("seen", "old.txt"),
+            write("replace", "old.txt", "by the model")
+        ]),
+    );
+    assert_eq!(text("old.txt"), "by the model");
+
+    // An edit still applies, but does not show the model the other changes.
+    std::fs::write(file("new.txt"), "two, and a note").unwrap();
+    let body = turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([
+            {"id": "edit", "name": "edit_file", "input": {"path": "new.txt", "old_string": "two", "new_string": "three"}},
+            write("stale", "new.txt", "lost")
+        ]),
+    );
+    assert_eq!(body.matches(CHANGED).count(), 1, "{body}");
+    assert_eq!(text("new.txt"), "three, and a note");
+    exit(cli);
+
+    // The process that resumes has seen nothing yet.
+    let mut cli = start(&env, &["--resume", "latest"]);
+    turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([write("resumed", "old.txt", "lost")]),
+    );
+    assert_eq!(text("old.txt"), "by the model");
+    turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([
+            read("reread", "old.txt"),
+            write("then", "old.txt", "after a read")
+        ]),
+    );
+    assert_eq!(text("old.txt"), "after a read");
+    exit(cli);
+}
+
+#[test]
+fn a_refused_write_keeps_the_review_of_the_file() {
+    let env = TestEnv::new_mock("write-guard-team");
+    let mut cli = start(&env, &[]);
+    let team = |cli: &mut PtySession, prefix: &str, id: &str, input: Value, expected: &str| {
+        let prompt =
+            env.tool_batch_prompt(&json!([{"id": id, "name": "teamwork", "input": input}]));
+        cli.send(&format!("{prefix}{prompt}\r")).unwrap();
+        if let Err(error) = cli.expect(expected) {
+            panic!("{id}: {error:?} {}", cli.render(common::screen_contents));
+        }
+    };
+    let work = env.tool_batch_prompt(&json!([write("w", "a.txt", "first")]));
+    team(
+        &mut cli,
+        "/teamwork [skip-interview] ",
+        "one",
+        json!({"action": "add", "name": "one", "files": ["a.txt"], "brief": work}),
+        "Sub-agent worker one: completed",
+    );
+    team(
+        &mut cli,
+        "",
+        "review",
+        json!({"action": "add", "name": "review", "role": "reviewer", "files": ["a.txt"],
+            "brief": "PARITY_SCENARIO:single_turn_text REVIEW_VERDICT_APPROVED"}),
+        "Sub-agent reviewer review: completed",
+    );
+    let blind = env.tool_batch_prompt(&json!([write("b", "a.txt", "lost")]));
+    team(
+        &mut cli,
+        "",
+        "two",
+        json!({"action": "add", "name": "two", "brief": blind}),
+        "Sub-agent worker two: completed",
+    );
+    let members = || {
+        let path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
+            .unwrap()
+            .with_extension("tasks.json");
+        let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        state["collaboration"]["members"].clone()
+    };
+    let file = env.workspace_root().join("a.txt");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+    let state = members();
+    assert_eq!(state["two"]["written"], json!([]), "{state:#}");
+    assert!(state["review"]["evidence"].is_string(), "{state:#}");
+
+    // A returned worker starts without a view of its earlier result.
+    let redo = env.tool_batch_prompt(&json!([
+        write("blind", "a.txt", "lost"),
+        read("look", "a.txt"),
+        write("fixed", "a.txt", "second")
+    ]));
+    team(
+        &mut cli,
+        "",
+        "back",
+        json!({"action": "return", "name": "one", "reason": redo, "scope": ["a.txt"]}),
+        "Sub-agent return worker one: completed",
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+    assert!(members()["review"]["evidence"].is_null());
+    exit(cli);
+}
+
+/// A woken member still remembers the file as it was before the others worked.
+#[test]
+fn a_woken_swarm_member_reads_before_it_replaces_a_file() {
+    let env = TestEnv::new_mock("write-guard-swarm");
+    let tool = |id: &str, name: &str, input: &Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
+    let capture = CaptureServer::new(Box::new(move |request, _| {
+        let messages = request["messages"].to_string();
+        let results = messages.matches("\"tool_result\"").count();
+        let coordinates = request["tools"].to_string().contains("\"swarm\"");
+        if messages.contains("OWNER_BRIEF") && !coordinates {
+            let woken = messages.contains("Files may have changed since your last turn");
+            return match (woken, results) {
+                (false, 0) => tool(
+                    "first",
+                    "write_file",
+                    &json!({"path": "a.txt", "content": "draft"}),
+                ),
+                (true, 1) => tool(
+                    "stale",
+                    "write_file",
+                    &json!({"path": "a.txt", "content": "lost"}),
+                ),
+                _ => json!({"type": "text", "text": "OWNER_DONE"}),
+            };
+        }
+        if messages.contains("CALL_THE_OWNER") && !messages.contains("post-call") {
+            return tool(
+                "post-call",
+                "swarm_post_message",
+                &json!({"text": "@owner continue"}),
+            );
+        }
+        if results == 0 {
+            return tool(
+                "add",
+                "swarm",
+                &json!({"action": "add", "name": "owner", "brief": "OWNER_BRIEF"}),
+            );
+        }
+        json!({"type": "text", "text": "COORDINATOR_DONE"})
+    }));
+    capture.configure_env(env.config_home());
+    let mut cli = start(&env, &[]);
+    cli.send("/swarm COORDINATOR_TASK\r").unwrap();
+    cli.expect("Sub-agent worker owner: completed").unwrap();
+    let file = env.workspace_root().join("a.txt");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "draft");
+    std::fs::write(&file, "by a person").unwrap();
+    cli.send("CALL_THE_OWNER\r").unwrap();
+    cli.expect("Sub-agent worker owner: completed").unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "by a person");
+    assert!(capture
+        .bodies()
+        .iter()
+        .any(|body| body.to_string().contains(UNREAD)));
+    exit(cli);
+}

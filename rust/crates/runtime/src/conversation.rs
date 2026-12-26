@@ -936,6 +936,8 @@ pub struct ToolDispatchContext {
     /// Keep this cold state shared: ordinary model calls must not carry its
     /// strings inline through every scheduler context and async frame.
     pub external_a2a: Option<Arc<crate::external_a2a::ExternalA2aCall>>,
+    /// What this agent last saw of each file. `None` outside a turn loop.
+    pub file_views: Option<crate::FileViews>,
     /// The parent session's active permission mode. A spawned sub-agent runs
     /// under this mode rather than an unconditional full-access policy, so a
     /// read-only session spawns read-only workers and a workspace-write
@@ -1542,6 +1544,7 @@ pub struct ConversationRuntime<C, T> {
     session_tracer: Option<SessionTracer>,
     /// File operation tracker for the current turn.
     file_tracker: crate::file_tracker::TurnFileTracker,
+    file_views: crate::FileViews,
     /// Current turn ID for file tracking.
     current_turn_id: Option<String>,
     /// User request intent for the current turn.
@@ -1625,6 +1628,7 @@ where
             hook_progress_reporter: None,
             session_tracer: None,
             file_tracker: crate::file_tracker::TurnFileTracker::new(workspace_root),
+            file_views: crate::FileViews::default(),
             current_turn_id: None,
             user_request_intent: None,
             trace_id: None,

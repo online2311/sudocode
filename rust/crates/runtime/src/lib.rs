@@ -32,6 +32,7 @@ mod file_intent;
 mod file_ops;
 mod file_redirect;
 mod file_tracker;
+mod file_views;
 pub mod fs_backend;
 mod git_context;
 pub mod green_contract;
@@ -170,6 +171,7 @@ pub use file_ops::{
 };
 pub use file_redirect::{get_drafts_dir, is_in_drafts, redirect_to_drafts, DRAFTS_DIR_NAME};
 pub use file_tracker::{CleanupResult, CleanupStrategy, FileOp, TurnFileTracker};
+pub use file_views::FileViews;
 pub use fs_backend::ManagedRoot;
 pub use fs_backend::{
     host_fs, host_fs_arc, vfs_path_for_host_path, FsBackend, FsDirEntry, FsMetadata,

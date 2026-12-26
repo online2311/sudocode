@@ -1570,6 +1570,15 @@ without modifying the file. Include more surrounding context to select one
 occurrence, or set `replace_all: true` to replace every non-overlapping match.
 Use `write_file` to create a file or replace its full contents.
 
+`write_file` refuses to replace a file that the agent has not read, or that
+changed since the agent last read or wrote it, for example because you edited it
+or switched branches. The agent then reads the file and writes again. Each agent
+has its own record: a subagent or a returned team member must read the current
+file first, and so must a session that you resume. Reading any part of the file
+counts as reading it. `edit_file` is not refused, because `old_string` must match
+the current content. Empty files and files that `read_file` cannot show, such as
+binary files, are not protected.
+
 ## Images and browser screenshots
 
 The CLI accepts PNG, JPEG, GIF, and WebP references in a user prompt:

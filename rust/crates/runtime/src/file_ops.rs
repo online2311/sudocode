@@ -194,21 +194,10 @@ pub struct GrepSearchOutput {
     pub applied_offset: Option<usize>,
 }
 
-/// Reads a text file and returns a line-windowed payload.
-///
-/// The `fs` backend determines where the bytes come from — `StdFsBackend`
-/// for standalone CLI, `KernelFsBackend` for in-process nexusd, or
-/// `NexusVfsClient` for gRPC.
-pub fn read_file(
-    fs: &dyn FsBackend,
-    path: &str,
-    offset: Option<usize>,
-    limit: Option<usize>,
-) -> io::Result<ReadFileOutput> {
-    let abs_str = fs.normalize(path)?;
-
+/// The whole text of a file that `read_file` can show. `path` is normalized.
+pub(crate) fn read_text(fs: &dyn FsBackend, path: &str) -> io::Result<String> {
     // Size check via stat (works for both local and remote backends).
-    if let Ok(meta) = fs.stat(&abs_str) {
+    if let Ok(meta) = fs.stat(path) {
         if meta.len > MAX_READ_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -220,7 +209,7 @@ pub fn read_file(
         }
     }
 
-    let bytes = fs.read(&abs_str)?;
+    let bytes = fs.read(path)?;
     if bytes.len() as u64 > MAX_READ_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -238,8 +227,24 @@ pub fn read_file(
         ));
     }
 
-    let content = String::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not valid UTF-8"))?;
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not valid UTF-8"))
+}
+
+/// Reads a text file and returns a line-windowed payload.
+///
+/// The `fs` backend determines where the bytes come from — `StdFsBackend`
+/// for standalone CLI, `KernelFsBackend` for in-process nexusd, or
+/// `NexusVfsClient` for gRPC.
+pub fn read_file(
+    fs: &dyn FsBackend,
+    path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> io::Result<ReadFileOutput> {
+    let abs_str = fs.normalize(path)?;
+
+    let content = read_text(fs, &abs_str)?;
 
     let lines: Vec<&str> = content.lines().collect();
     let start_index = offset.unwrap_or(0).min(lines.len());

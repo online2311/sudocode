@@ -1192,7 +1192,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write_file",
-            description: "Write a text file in the workspace.",
+            description: "Write a text file in the workspace. Read an existing file before you replace it.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1949,8 +1949,7 @@ fn execute_tool_with_enforcer(
     // thread and has to take the parent's filesystem with it.
     fs: &Arc<dyn FsBackend>,
 ) -> Result<String, ToolError> {
-    let name = canonicalize_tool_name(name);
-    let name = name.as_str();
+    let name = &*canonicalize_tool_name(name);
     enforce_finite_task_mode(name, input).map_err(ToolError::policy_denied)?;
     // Coordinator hard tool-gate — belt-and-suspenders against a
     // non-compliant model that hallucinates a forbidden tool name
@@ -1971,6 +1970,7 @@ fn execute_tool_with_enforcer(
         fs,
     };
     let task_turn = ctx.and_then(|ctx| ctx.task_turn.as_ref());
+    let file_views = ctx.and_then(|ctx| ctx.file_views.as_ref());
     let permit =
         || maybe_enforce_permission_check(enforcer, name, input).map_err(ToolError::policy_denied);
     match name {
@@ -1981,7 +1981,7 @@ fn execute_tool_with_enforcer(
         "Monitor" => return call.run_monitor(),
         "read_file" => {
             permit()?;
-            run_read_file(tool_input(input)?, fs)
+            run_read_file(tool_input(input)?, file_views, fs)
         }
         "read_tool_output" => {
             permit()?;
@@ -1989,11 +1989,11 @@ fn execute_tool_with_enforcer(
         }
         "write_file" => {
             permit()?;
-            run_write_file(tool_input(input)?, fs)
+            return run_write_file(tool_input(input)?, file_views, fs);
         }
         "edit_file" => {
             permit()?;
-            run_edit_file(tool_input(input)?, fs)
+            run_edit_file(tool_input(input)?, file_views, fs)
         }
         "glob_search" => {
             permit()?;
@@ -3626,13 +3626,22 @@ fn branch_divergence_output(
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_read_file(input: ReadFileInput, fs: &dyn FsBackend) -> Result<String, String> {
+fn run_read_file(
+    input: ReadFileInput,
+    views: Option<&runtime::FileViews>,
+    fs: &dyn FsBackend,
+) -> Result<String, String> {
     if runtime::image_input::is_image_path(&input.path) {
         return to_pretty_json(
             runtime::image_input::read_image(fs, &input.path).map_err(io_to_string)?,
         );
     }
-    to_pretty_json(read_file(fs, &input.path, input.offset, input.limit).map_err(io_to_string)?)
+    let seen = views.and_then(|_| runtime::FileViews::before(fs, &input.path));
+    let output = read_file(fs, &input.path, input.offset, input.limit).map_err(io_to_string)?;
+    if let Some((views, seen)) = views.zip(seen) {
+        views.read(seen);
+    }
+    to_pretty_json(output)
 }
 
 /// Page an offloaded oversized tool result back into context. The model
@@ -3776,7 +3785,11 @@ fn seek_tool_output(
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_write_file(input: WriteFileInput, fs: &dyn FsBackend) -> Result<String, String> {
+fn run_write_file(
+    input: WriteFileInput,
+    views: Option<&runtime::FileViews>,
+    fs: &dyn FsBackend,
+) -> Result<String, ToolError> {
     // Detect file intent and redirect if draft. The workspace root comes
     // from the backend (`current_dir` for std, the agent's VFS workspace
     // for the kernel backend) so the draft redirect lands in the same
@@ -3790,18 +3803,25 @@ fn run_write_file(input: WriteFileInput, fs: &dyn FsBackend) -> Result<String, S
         runtime::FileIntent::Final => std::path::PathBuf::from(&input.path),
     };
 
-    to_pretty_json(
-        write_file(
-            fs,
-            actual_path.to_str().unwrap_or(&input.path),
-            &input.content,
-        )
-        .map_err(io_to_string)?,
-    )
+    let path = actual_path.to_str().unwrap_or(&input.path);
+    let seen = views.and_then(|_| runtime::FileViews::before(fs, path));
+    if let Some((views, seen)) = views.zip(seen.as_ref()) {
+        views.check_write(seen).map_err(ToolError::invalid_input)?;
+    }
+    let output = write_file(fs, path, &input.content)
+        .map_err(|error| ToolError::new(io_to_string(error)))?;
+    if let Some((views, seen)) = views.zip(seen) {
+        views.wrote(seen, &input.content);
+    }
+    to_pretty_json(output).map_err(ToolError::new)
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_edit_file(input: EditFileInput, fs: &dyn FsBackend) -> Result<String, String> {
+fn run_edit_file(
+    input: EditFileInput,
+    views: Option<&runtime::FileViews>,
+    fs: &dyn FsBackend,
+) -> Result<String, String> {
     // Read existing content for intent detection through the backend so a
     // co-hosted agent inspects the VFS, not the host filesystem.
     let existing_content = fs.read_to_string(&input.path).ok();
@@ -3821,16 +3841,20 @@ fn run_edit_file(input: EditFileInput, fs: &dyn FsBackend) -> Result<String, Str
         std::path::PathBuf::from(&input.path)
     };
 
-    to_pretty_json(
-        edit_file(
-            fs,
-            actual_path.to_str().unwrap_or(&input.path),
-            &input.old_string,
-            &input.new_string,
-            input.replace_all.unwrap_or(false),
-        )
-        .map_err(io_to_string)?,
+    let path = actual_path.to_str().unwrap_or(&input.path);
+    let seen = views.and_then(|_| runtime::FileViews::before(fs, path));
+    let output = edit_file(
+        fs,
+        path,
+        &input.old_string,
+        &input.new_string,
+        input.replace_all.unwrap_or(false),
     )
+    .map_err(io_to_string)?;
+    if let Some((views, seen)) = views.zip(seen) {
+        views.edited(fs, &seen);
+    }
+    to_pretty_json(output)
 }
 
 #[allow(clippy::needless_pass_by_value)]
