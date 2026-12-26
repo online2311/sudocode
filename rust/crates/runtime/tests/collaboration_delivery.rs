@@ -1,0 +1,135 @@
+//! `/teamwork deliver` reads files and asks Git without holding the session.
+#![cfg(unix)]
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use runtime::agent_mailbox::MailboxEnvelope;
+use runtime::collaboration::{Mode, NewMember, PEER_KIND};
+use runtime::experiments::init_workspace_flags;
+use runtime::mailbox::Mailbox;
+use runtime::session_tasks::TaskTurn;
+use runtime::turn_input::InputDelivery;
+use runtime::Session;
+use serde_json::json;
+
+const RUN: &str = "5ef7c432-e225-43c0-9384-8d73fb3f1ffb";
+
+fn wait_for(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{} is missing", path.display());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Only `git` in this process pauses, so the commands of the test itself run
+/// before `PATH` changes.
+fn pause_git(dir: &Path) {
+    let found = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let git = String::from_utf8(found.stdout).unwrap();
+    let shim = dir.join("git");
+    let script = format!(
+        "#!/bin/sh\ncd_to=$PWD\ntouch '{0}/asked'\nwhile [ ! -e '{0}/answer' ]; do sleep 0.01; done\ncd \"$cd_to\" && exec {1} \"$@\"\n",
+        dir.display(),
+        git.trim()
+    );
+    std::fs::write(&shim, script).unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    std::env::set_var("PATH", format!("{}:{path}", dir.display()));
+}
+
+#[test]
+fn a_delivery_does_not_hold_the_session_while_git_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("work");
+    let shim = dir.path().join("bin");
+    std::fs::create_dir_all(&shim).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let commit = "git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m 1";
+    let made = std::process::Command::new("sh")
+        .args(["-c", commit])
+        .current_dir(&root)
+        .status();
+    assert!(made.unwrap().success());
+    std::fs::write(root.join("a.txt"), "done").unwrap();
+    init_workspace_flags(&root, BTreeMap::from([("teamwork".to_owned(), true)]));
+    let session = Session::new()
+        .with_persistence_path(dir.path().join("session.jsonl"))
+        .with_workspace_root(root.clone());
+    let store = session.task_store().unwrap();
+
+    let mailbox = Mailbox::workspace_local(dir.path(), "author".into());
+    let id = "0b1f7a52-3c1e-4d0a-9f55-000000000001";
+    let offer = json!({
+        "run":RUN, "event":"assign", "event_id":id, "assignment_id":RUN,
+        "spec_revision":1, "attempt":1, "text":"Write a.txt"
+    });
+    let reply = store.receive_assignment(
+        &MailboxEnvelope {
+            from: "lead".into(),
+            to: "author".into(),
+            kind: PEER_KIND.into(),
+            request_id: Some(RUN.into()),
+            send_id: Some(id.into()),
+            timestamp: 0,
+            summary: None,
+            color: None,
+            delivery: InputDelivery::Queue,
+            body: offer.to_string(),
+        },
+        &mailbox,
+    );
+    assert!(reply.unwrap().contains("/teamwork accept"));
+    store.collaborate(Mode::Teamwork, "accept").unwrap();
+    assert!(store.send_assignment(&mailbox).unwrap());
+    let turn = TaskTurn::begin(store.clone(), None).unwrap().0;
+    let binding = turn.collaboration.unwrap();
+    let enqueue = |name: &str, required| {
+        let member = NewMember {
+            name: name.into(),
+            role: "worker".into(),
+            brief: "Do it".into(),
+            files: vec![format!("{name}.txt")],
+            depends_on: Vec::new(),
+            required,
+        };
+        binding.enqueue(&member).unwrap();
+    };
+    enqueue("a", true);
+    binding.activate_queued("a", "pid-a").unwrap();
+    binding
+        .member_done("pid-a", Some("pid-a".into()), None)
+        .unwrap();
+
+    std::env::set_current_dir(&root).unwrap();
+    pause_git(&shim);
+    let deliver = || {
+        let store = store.clone();
+        std::thread::spawn(move || store.collaborate(Mode::Teamwork, "deliver finished"))
+    };
+    let delivery = deliver();
+    wait_for(&shim.join("asked"));
+    let started = Instant::now();
+    enqueue("b", false);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!delivery.is_finished());
+    std::fs::write(shim.join("answer"), "").unwrap();
+    let error = delivery.join().unwrap().map(|r| r.message).unwrap_err();
+    assert!(error.contains("The run changed"), "{error}");
+
+    binding
+        .manage(
+            "kill",
+            &json!({"name":"b"}),
+            &runtime::fs_backend::StdFsBackend,
+        )
+        .unwrap();
+    let delivered = deliver().join().unwrap().map(|r| r.message).unwrap();
+    assert!(delivered.contains("Delivered"), "{delivered}");
+}

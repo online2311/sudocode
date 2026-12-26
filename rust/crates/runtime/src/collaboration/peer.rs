@@ -1,7 +1,9 @@
 //! Versioned, explicitly accepted task offers over the existing peer inbox.
 //! A transport receipt advances the mailbox only after durable intake. It
 //! never grants permission to run tools, verify work, or stop a peer.
-use super::{Mode, Phase, Run, TaskStore};
+use super::evidence::{Artifacts, Deliverables};
+use super::{workspace, Mode, Phase, Run, TaskStore};
+use crate::fs_backend::FsBackend;
 use crate::session_tasks::Intake;
 use crate::{agent_mailbox::MailboxEnvelope, mailbox::Mailbox, turn_input::InputDelivery};
 use serde::{Deserialize, Serialize};
@@ -141,14 +143,14 @@ impl Remote {
     }
     pub(super) fn delivery_files(
         &self,
-        fs: &dyn crate::fs_backend::FsBackend,
+        fs: &dyn FsBackend,
     ) -> Result<&BTreeMap<String, String>, String> {
         if self.files.is_empty() {
             return Err(
                 "Missing peer artifacts. Require a workspace-relative file delivery.".into(),
             );
         }
-        if self.workspace.as_ref() != Some(&super::workspace::identity(fs)?) {
+        if self.workspace.as_ref() != Some(&workspace::identity(fs)?) {
             return Err("Peer workspace or base revision mismatch".into());
         }
         Ok(&self.files)
@@ -525,43 +527,92 @@ fn valid_files(files: &BTreeMap<String, String>) -> bool {
         })
 }
 
+/// What the workspace says about a delivery, and the run that it was read for.
+pub(super) struct Delivery {
+    basis: Basis,
+    files: BTreeMap<String, String>,
+    workspace: Option<String>,
+}
+
+type Basis = (Uuid, u64, State, Deliverables, BTreeMap<String, String>);
+
 impl Run {
-    pub(super) fn check_delivery(
+    fn basis(&self, remote: &Remote) -> Basis {
+        let files = remote.files.clone();
+        (
+            self.id,
+            self.revision,
+            remote.state,
+            self.deliverables(),
+            files,
+        )
+    }
+
+    /// The remote whose files `args` has to check in this state.
+    fn delivers(&self, args: &str) -> Option<&Remote> {
+        self.remote.as_ref().filter(|remote| {
+            (args == "confirm" && remote.state == State::Review)
+                || (args.starts_with("deliver ") && remote.state == State::Executing)
+        })
+    }
+
+    /// Git and large files answer here, before `accept_delivery` locks the session.
+    pub(super) fn inspect_delivery(
+        &self,
+        args: &str,
+        fs: &dyn FsBackend,
+    ) -> Result<Option<Delivery>, String> {
+        let Some(remote) = self.delivers(args) else {
+            return Ok(None);
+        };
+        let basis = self.basis(remote);
+        if remote.state == State::Review {
+            let files = remote.delivery_files(fs)?;
+            Artifacts::capture(fs, self.revision, Deliverables::new(), Some(files))?;
+            return Ok(Some(Delivery {
+                basis,
+                files: files.clone(),
+                workspace: remote.workspace.clone(),
+            }));
+        }
+        if self
+            .members
+            .values()
+            .any(|m| m.role == "worker" && !matches!(m.status.as_str(), "killed" | "delivered"))
+        {
+            return Err("Resolve unfinished workers before delivering".into());
+        }
+        let files = Artifacts::capture(fs, self.revision, self.deliverables(), None)?.into_files();
+        if files.is_empty() {
+            return Err("Missing peer artifacts. Declare a worker file before delivery; use progress for text updates.".into());
+        }
+        if !valid_files(&files)
+            || serde_json::to_vec(&files).map_err(|e| e.to_string())?.len() > 32768
+        {
+            return Err("Expected up to 64 relative artifact paths within 32 KiB".into());
+        }
+        Ok(Some(Delivery {
+            basis,
+            files,
+            workspace: Some(workspace::identity(fs)?),
+        }))
+    }
+
+    pub(super) fn accept_delivery(
         &mut self,
         args: &str,
-        fs: &dyn crate::fs_backend::FsBackend,
+        delivery: Result<Option<Delivery>, String>,
     ) -> Result<(), String> {
-        let deliverables = self.deliverables();
-        let Some(remote) = &mut self.remote else {
+        let Some(remote) = self.delivers(args) else {
             return Ok(());
         };
-        if args == "confirm" && remote.state == State::Review {
-            super::Artifacts::capture(
-                fs,
-                self.revision,
-                BTreeMap::new(),
-                Some(remote.delivery_files(fs)?),
-            )?;
-        } else if args.starts_with("deliver ") && remote.state == State::Executing {
-            if self
-                .members
-                .values()
-                .any(|m| m.role == "worker" && !matches!(m.status.as_str(), "killed" | "delivered"))
-            {
-                return Err("Resolve unfinished workers before delivering".into());
-            }
-            let files =
-                super::Artifacts::capture(fs, self.revision, deliverables, None)?.into_files();
-            if files.is_empty() {
-                return Err("Missing peer artifacts. Declare a worker file before delivery; use progress for text updates.".into());
-            }
-            remote.workspace = Some(super::workspace::identity(fs)?);
-            if !valid_files(&files)
-                || serde_json::to_vec(&files).map_err(|e| e.to_string())?.len() > 32768
-            {
-                return Err("Expected up to 64 relative artifact paths within 32 KiB".into());
-            }
-            remote.files = files;
+        let basis = self.basis(remote);
+        let delivery = delivery?
+            .filter(|delivery| delivery.basis == basis)
+            .ok_or("The run changed while its files were checked. Repeat the command")?;
+        if let Some(remote) = &mut self.remote {
+            remote.files = delivery.files;
+            remote.workspace = delivery.workspace;
         }
         Ok(())
     }
