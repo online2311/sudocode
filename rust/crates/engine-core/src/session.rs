@@ -892,6 +892,28 @@ fn report_turn_worker_result(evt_tx: &EventSink, result: TurnOutcome) {
     }
 }
 
+fn collaboration_input_line(input: &TurnInput, observer: &ObserverAdapter) -> Option<String> {
+    input
+        .management
+        .as_ref()
+        .map(|(line, _)| line.clone())
+        .or_else(|| {
+            if matches!(
+                observer.initial_inputs.as_slice(),
+                [view] if view.source == engine_events::InputSource::Human
+            ) {
+                match input.blocks.as_slice() {
+                    [ContentBlock::Text { text }] if text.trim_start().starts_with('/') => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+}
+
 fn execute_turn_worker(
     worker: &dyn EngineDelegate,
     mut input: TurnInput,
@@ -934,26 +956,7 @@ fn execute_turn_worker(
             tx: turn_tx.clone(),
             table: turn_table.clone(),
         };
-        let collaboration_line = input
-            .management
-            .as_ref()
-            .map(|(line, _)| line.clone())
-            .or_else(|| {
-                if matches!(
-                    observer.initial_inputs.as_slice(),
-                    [view] if view.source == engine_events::InputSource::Human
-                ) {
-                    match input.blocks.as_slice() {
-                        [ContentBlock::Text { text }] if text.trim_start().starts_with('/') => {
-                            Some(text.clone())
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            });
-        if let Some(line) = collaboration_line {
+        if let Some(line) = collaboration_input_line(&input, &observer) {
             if let Some(reply) = worker.collaboration_input(&line)? {
                 observer.on_text_delta(&reply.message);
                 if let Some(text) = reply.prompt {

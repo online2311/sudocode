@@ -207,7 +207,7 @@ pub fn format_duration_ms(ms: u64) -> String {
 }
 
 fn format_time_budget(used_ms: u64, limit_ms: u64) -> String {
-    if limit_ms < 1_000 || limit_ms % 1_000 != 0 {
+    if limit_ms < 1_000 || !limit_ms.is_multiple_of(1_000) {
         format!("{used_ms}ms/{limit_ms}ms")
     } else {
         format!("{}/{}s", format_duration_ms(used_ms), limit_ms / 1_000)
