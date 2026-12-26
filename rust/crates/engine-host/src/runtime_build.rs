@@ -564,18 +564,22 @@ pub fn plugin_load_outcome_for_cwd(
     Ok(plugin_manager.plugin_registry_report()?.load_outcome())
 }
 
+/// Make the experiments and goal defaults in `settings` apply to the workspace
+/// at `root`. Sessions in other workspaces of this process keep their own.
+pub fn install_workspace_settings(root: &Path, settings: &runtime::RuntimeConfig) {
+    runtime::experiments::init_workspace_flags(root, settings.experiments().clone());
+    runtime::session_tasks::init_default_goal_budget(root, settings.goal_default_budget().clone());
+}
+
 pub fn build_runtime_plugin_state_with_loader(
     cwd: &Path,
     loader: &ConfigLoader,
     runtime_config: &runtime::RuntimeConfig,
     session_mcp: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
 ) -> Result<RuntimePluginState, Box<dyn std::error::Error>> {
-    // Surface the settings `experimental` section to the process-global
-    // experiments registry BEFORE anything consults a flag (the MCP gate
-    // below is one consumer). First call wins; ACP session rebuilds
-    // against the same config are no-ops.
-    runtime::experiments::init_config_flags(runtime_config.experiments().clone());
-    runtime::session_tasks::init_default_goal_budget(runtime_config.goal_default_budget().clone());
+    // Before anything consults a flag. The MCP gate below is one consumer.
+    install_workspace_settings(cwd, runtime_config);
+    let _scope = runtime::WorkspaceRootScope::enter(cwd);
     let plugin_manager = build_plugin_manager(cwd, loader, runtime_config);
     let plugin_registry_report = plugin_manager.plugin_registry_report()?;
     let plugin_load_outcome = plugin_registry_report.load_outcome();
@@ -684,8 +688,7 @@ pub fn build_runtime_for_host(
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     let loader = ConfigLoader::default_for(&host.config_root);
     let file_config = loader.load()?;
-    runtime::experiments::init_config_flags(file_config.experiments().clone());
-    runtime::session_tasks::init_default_goal_budget(file_config.goal_default_budget().clone());
+    install_workspace_settings(&host.shell_root, &file_config);
     session.activate_persistence()?;
     let runtime_plugin_state = build_runtime_plugin_state_with_loader(
         &host.config_root,

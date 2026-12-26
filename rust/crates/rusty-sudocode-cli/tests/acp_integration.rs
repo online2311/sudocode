@@ -7676,6 +7676,68 @@ async fn acp_initialize_negotiates_settings_enabled_collaboration() {
     workspace.cleanup();
 }
 
+fn advertises_teamwork(client: &AcpTestClient) -> bool {
+    client.last_available_commands.as_ref().unwrap()["params"]["update"]["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|command| command["name"] == "teamwork")
+}
+
+/// One ACP process serves every workspace, and each keeps its own settings
+/// whichever session opened last.
+#[tokio::test]
+async fn acp_sessions_use_the_settings_of_their_own_workspace() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("settings-per-workspace");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let enabled = workspace.root.join("enabled");
+    let plain = workspace.root.join("plain");
+    for (dir, settings) in [
+        (
+            &enabled,
+            json!({"experimental": {"teamwork": true}, "goal": {"defaultBudget": {"maxTurns": 11}}}),
+        ),
+        (&plain, json!({"goal": {"defaultBudget": {"maxTurns": 22}}})),
+    ] {
+        let config = dir.join(".nexus/sudocode");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("settings.json"), settings.to_string()).unwrap();
+    }
+    let mut client = spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &[],
+        &[("SUDOCODE_EXPERIMENT_TEAMWORK", "")],
+    );
+    scenario_initialize(&mut client).await;
+
+    let first = scenario_session_new(&mut client, &enabled).await;
+    assert!(advertises_teamwork(&client));
+    let other = scenario_session_new(&mut client, &plain).await;
+    assert!(!advertises_teamwork(&client));
+
+    // Opening the plain workspace left the enabled one alone.
+    let (offer, _) = run_slash_command(&mut client, &first, "/teamwork review the parser").await;
+    assert!(offer.contains("Review this assignment"), "{offer}");
+    // Nor did the enabled one change the plain one, opened before or after it.
+    let second = scenario_session_new(&mut client, &enabled).await;
+    assert!(advertises_teamwork(&client));
+    let (refused, _) = run_slash_command(&mut client, &other, "/teamwork review the parser").await;
+    assert!(refused.contains("is not supported"), "{refused}");
+    assert!(!refused.contains("/teamwork,"), "{refused}");
+    let (status, _) = run_slash_command(&mut client, &first, "/teamwork status").await;
+    assert!(status.contains("review the parser"), "{status}");
+
+    for (sid, budget) in [(&other, "turns 0/22"), (&second, "turns 0/11")] {
+        let goal = format!("/goal {SCENARIO_PREFIX}streaming_text");
+        let (created, _) = run_slash_command(&mut client, sid, &goal).await;
+        assert!(created.contains(budget), "{created}");
+    }
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 /// Management uses the same optimistic admission and durable commit as model work.
 #[cfg(unix)]
 #[tokio::test]

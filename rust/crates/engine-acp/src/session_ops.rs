@@ -653,15 +653,26 @@ fn load_persisted_session(cwd: &Path, session_id: &str) -> Result<runtime::Sessi
 // Slash commands
 // ===========================================================================
 
-/// The commands the ACP server advertises + accepts.
+/// The commands the ACP server advertises + accepts for `engine`'s workspace.
 #[must_use]
-pub(crate) fn available_commands() -> &'static [commands::AcpSlashCommandSpec] {
+pub(crate) fn available_commands(
+    engine: &SessionEngine,
+) -> &'static [commands::AcpSlashCommandSpec] {
+    let _scope = WorkspaceRootScope::enter(engine.session_cwd());
     acp_slash_commands()
+}
+
+/// Whether `prompt` starts an interview in `engine`'s workspace.
+#[must_use]
+pub(crate) fn starts_interview(engine: &SessionEngine, prompt: &str) -> bool {
+    let _scope = WorkspaceRootScope::enter(engine.session_cwd());
+    runtime::interview::is_command(prompt) && runtime::interview::enabled()
 }
 
 /// Whether `prompt` (`/name …`) is a slash command that must run under the
 /// process-cwd lease (a runtime-construction path). Unknown commands only print
-/// a hint, so they do not.
+/// a hint, so they do not. Whether an experiment adds commands does not matter:
+/// none of those holds the lease.
 #[must_use]
 pub(crate) fn slash_command_holds_cwd_lease(prompt: &str) -> bool {
     let name = prompt

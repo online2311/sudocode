@@ -17,15 +17,18 @@
 //!    (`0`/`false`/`off`/`no`) force-disables even when config enables.
 //! 3. **Settings** — `"experimental": {"<camelCaseKey>": true}` in the
 //!    deep-merged `settings.json` scopes, surfaced to this module via
-//!    [`init_config_flags`] at process startup.
+//!    [`init_workspace_flags`].
 //! 4. Default: **disabled**.
 //!
 //! Env vars are read live on every check (never cached) so PTY/e2e
 //! harnesses and `EnvGuard`-style tests can toggle them per spawn.
-//! Config flags are process-global and fixed at startup.
+//! Config flags belong to the workspace whose settings set them: a process
+//! serving sessions in several workspaces answers each from its own.
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::path::Path;
+
+use crate::workspace_settings::WorkspaceSettings;
 
 /// Registry of every experimental feature flag. Adding an experiment
 /// means adding a variant here plus its entry in [`Experiment::ALL`],
@@ -114,26 +117,26 @@ impl Experiment {
 }
 
 /// Config-sourced flag values (`experimental` section of the merged
-/// settings), installed at startup and refreshed on workspace load.
-static CONFIG_FLAGS: RwLock<Option<BTreeMap<String, bool>>> = RwLock::new(None);
+/// settings) of each workspace this process loaded.
+static CONFIG_FLAGS: WorkspaceSettings<BTreeMap<String, bool>> = WorkspaceSettings::new();
 
-/// Install or refresh the `experimental` settings section. Returns `true`
-/// on the first installation in this process and `false` on subsequent
-/// refreshes (such as ACP `session/new` loading a workspace's settings
-/// after `initialize` read the startup directory).
-pub fn init_config_flags(flags: BTreeMap<String, bool>) -> bool {
-    let mut guard = CONFIG_FLAGS
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let first = guard.is_none();
-    *guard = Some(flags);
-    first
+/// Install or refresh the `experimental` settings section of the workspace at
+/// `root`. Other workspaces keep theirs.
+pub fn init_workspace_flags(root: &Path, flags: BTreeMap<String, bool>) {
+    CONFIG_FLAGS.install(root, flags);
 }
 
-/// Whether `experiment` is enabled, per the precedence order in the
-/// module docs.
+/// Whether `experiment` is enabled in the calling thread's workspace, per the
+/// precedence order in the module docs.
 #[must_use]
 pub fn is_enabled(experiment: Experiment) -> bool {
+    is_enabled_in(None, experiment)
+}
+
+/// [`is_enabled`] for a caller that knows its workspace and may run on a thread
+/// without a [`crate::WorkspaceRootScope`].
+#[must_use]
+pub fn is_enabled_in(root: Option<&Path>, experiment: Experiment) -> bool {
     if let Some(var) = experiment.legacy_env() {
         if let Some(enabled) = env_flag(var) {
             return enabled;
@@ -144,9 +147,7 @@ pub fn is_enabled(experiment: Experiment) -> bool {
         return enabled;
     }
     CONFIG_FLAGS
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
+        .get(root)
         .and_then(|flags| flags.get(experiment.key()).copied())
         .unwrap_or(false)
 }

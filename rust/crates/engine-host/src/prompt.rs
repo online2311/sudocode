@@ -11,7 +11,12 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use runtime::memory::MemoryMode;
-use runtime::{load_system_prompt_with_memory, SystemPrompt, SystemPromptOverrides};
+use runtime::{
+    load_system_prompt_with_memory, ConfigLoader, SystemPrompt, SystemPromptOverrides,
+    WorkspaceRootScope,
+};
+
+use crate::runtime_build::install_workspace_settings;
 
 /// Process-wide `--system-prompt` / `--append-system-prompt` flags, set once
 /// from `run()` and applied by every prompt build in this process (REPL,
@@ -56,9 +61,12 @@ pub fn build_system_prompt_for_with_memory(
         "unknown",
         memory,
     )?;
-    // Coordinator mode: when the SUDOCODE_COORDINATOR_MODE env var is
-    // set, prepend the ported CC-fork coordinator role prompt so it
-    // takes primacy over the default identity. See
+    // The prompt is built before the runtime, which installs these settings again.
+    let settings = ConfigLoader::default_for(cwd).load()?;
+    install_workspace_settings(cwd, &settings);
+    let _scope = WorkspaceRootScope::enter(cwd);
+    // Coordinator mode prepends the ported CC-fork coordinator role prompt so
+    // it takes primacy over the default identity. See
     // runtime::coordinator_mode for the full port.
     runtime::coordinator_mode::apply_coordinator_prompt_if_enabled(&mut prompt);
     apply_cli_prompt_overrides(&mut prompt);
@@ -109,6 +117,7 @@ pub(crate) fn build_acp_prompt_for_host(
         memory,
     )
     .map_err(|e| format!("failed to build hosted system prompt: {e}"))?;
+    let _scope = WorkspaceRootScope::enter(&host.shell_root);
     runtime::coordinator_mode::apply_coordinator_prompt_if_enabled(&mut prompt);
     apply_cli_prompt_overrides(&mut prompt);
     overrides.apply(&mut prompt);

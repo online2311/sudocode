@@ -1,7 +1,7 @@
 //! Session-scoped delegation. The session writer serializes all state changes,
 //! including goal admission, member reservations and board sequence allocation.
 use crate::agent_mailbox::neutralize_untrusted_markup;
-use crate::experiments::{is_enabled, Experiment};
+use crate::experiments::{is_enabled_in, Experiment};
 use crate::fs_backend::FsBackend;
 use crate::run_ledger::{record_collaboration, CollaborationKind};
 use crate::session_tasks::TaskStore;
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::path::Path;
 use uuid::Uuid;
 mod evidence;
 mod peer;
@@ -32,10 +33,16 @@ impl Mode {
     }
     #[must_use]
     pub fn enabled(self) -> bool {
-        is_enabled(match self {
+        self.enabled_in(None)
+    }
+    /// Whether the workspace at `root` enables this mode.
+    #[must_use]
+    pub fn enabled_in(self, root: Option<&Path>) -> bool {
+        let experiment = match self {
             Self::Teamwork => Experiment::Teamwork,
             Self::Swarm => Experiment::Swarm,
-        })
+        };
+        is_enabled_in(root, experiment)
     }
     /// The coordinator's tool.
     #[must_use]
@@ -387,7 +394,7 @@ fn check_assignment(name: &str, role: &str, brief: &str) -> Result<(), String> {
 impl TaskStore {
     pub fn collaborate(&self, mode: Mode, args: &str) -> Result<Reply, String> {
         let args = args.trim();
-        if !mode.enabled() && !is_control(args) {
+        if !mode.enabled_in(self.workspace()) && !is_control(args) {
             return Err(format!("{} is disabled", mode.slash()));
         }
         let peer_action = mode == Mode::Teamwork
@@ -415,7 +422,7 @@ impl TaskStore {
                         current.mode.slash()
                     ));
                 }
-                if crate::coordinator_mode::is_coordinator_mode() {
+                if is_enabled_in(self.workspace(), Experiment::CoordinatorMode) {
                     return Err("Disable the process-wide coordinatorMode before starting a session coordinator".into());
                 }
                 let mut run = task(mode, args)?;
@@ -986,8 +993,8 @@ impl Run {
         self.remote.as_ref().is_some_and(peer::Remote::pending)
     }
     #[must_use]
-    pub(crate) fn enabled(&self) -> bool {
-        self.mode.enabled()
+    pub(crate) fn enabled_in(&self, root: Option<&Path>) -> bool {
+        self.mode.enabled_in(root)
     }
     #[must_use]
     pub fn peer_name(&self) -> Option<&str> {
@@ -999,8 +1006,8 @@ impl Run {
     }
     /// The run a turn works on. An assignment awaiting approval or acceptance
     /// reserves the session's slot but must not change ordinary turns.
-    pub(crate) fn running(&self) -> bool {
-        self.phase == Phase::Running && self.enabled()
+    pub(crate) fn running_in(&self, root: Option<&Path>) -> bool {
+        self.phase == Phase::Running && self.enabled_in(root)
     }
     pub(crate) fn bind(&self, store: TaskStore) -> Binding {
         Binding {
@@ -1109,7 +1116,6 @@ impl Binding {
                 .filter(|r| {
                     r.id == self.id
                         && r.specs.len() == self.spec_revision
-                        && r.mode.enabled()
                         && r.phase == Phase::Running
                 })
                 .ok_or("Collaboration is stopped, superseded or awaiting approval")?;
