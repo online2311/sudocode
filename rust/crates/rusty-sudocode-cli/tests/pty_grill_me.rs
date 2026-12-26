@@ -1,0 +1,770 @@
+//! Drive the interview through the live CLI and check what the model receives.
+
+#[path = "support/acp_pty.rs"]
+mod acp_pty;
+mod common;
+#[allow(dead_code)]
+#[path = "support/image_fixture.rs"]
+mod image_fixture;
+#[path = "support/wire_requests.rs"]
+mod wire_requests;
+
+use common::TestEnv;
+use pty_expect::PtySession;
+use serde_json::{json, Value};
+
+const ENABLED: (&str, &str) = ("SUDOCODE_EXPERIMENT_GRILL_ME", "1");
+const INSTRUCTIONS: &str = "For this turn, interview the user";
+const DIRECTION: &str = "Which transfers should we support?";
+
+fn start(env: &TestEnv, flags: &[(&str, &str)]) -> PtySession {
+    let cli =
+        env.spawn_with_env_at_size(&["--permission-mode", "danger-full-access"], flags, 60, 150);
+    common::expect_input_line_cleared(&cli, env.timeout(), "initial prompt");
+    cli
+}
+
+fn interview(env: &TestEnv, cli: &mut PtySession, scenario: &str) -> String {
+    let turn = common::turn_status_marker(cli);
+    let prompt = env.prompt("Design file sync", scenario);
+    cli.send(&format!("/grill-me {prompt}\r")).unwrap();
+    turn
+}
+
+fn panel(env: &TestEnv, cli: &PtySession, text: &str) -> String {
+    let screen = common::expect_screen(
+        cli,
+        |screen| common::input_and_footer_of(screen).is_some_and(|area| area.contains(text)),
+        env.timeout(),
+        text,
+    );
+    common::input_and_footer_of(&screen).unwrap()
+}
+
+fn finish(env: &TestEnv, cli: &mut PtySession, turn: &str, expected: &str) {
+    cli.expect(expected).unwrap();
+    common::expect_turn_complete_after(cli, turn, env.timeout(), expected);
+}
+
+fn exit(mut cli: PtySession) {
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+fn results(body: &str) -> Vec<Value> {
+    let request = serde_json::from_str(body).unwrap();
+    wire_requests::request_tool_blocks(&request)
+        .into_iter()
+        .filter(|block| block["type"] == "tool_result")
+        .collect()
+}
+
+fn question_result(body: &str) -> Value {
+    let result = results(body).pop().expect("question result");
+    assert_ne!(result["is_error"], true, "{result}");
+    serde_json::from_str(result["content"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn disabled_interview_stays_local() {
+    let env = TestEnv::new_mock("grill-disabled");
+    let mut cli = start(&env, &[("SUDOCODE_EXPERIMENT_GRILL_ME", "0")]);
+    cli.send("/grill-me Design file sync\r").unwrap();
+    cli.expect("Unknown slash command: /grill-me").unwrap();
+    common::expect_input_line_cleared(&cli, env.timeout(), "disabled command");
+    exit(cli);
+    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+}
+
+#[test]
+fn interview_sends_one_question_at_a_time_and_preserves_multiple_answers() {
+    let env = TestEnv::new_mock("grill-follow-up");
+    let mut cli = start(&env, &[ENABLED]);
+    let turn = interview(&env, &mut cli, "grill_me_follow_up");
+    let first = panel(&env, &cli, DIRECTION);
+    assert!(first.contains("Both directions (recommended)"), "{first}");
+    assert!(
+        first.contains("Keep uploads and downloads in sync."),
+        "{first}"
+    );
+    assert!(first.contains("Upload only"), "{first}");
+    assert!(first.contains("← Skip"), "{first}");
+    let requests = env.captured_message_bodies();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains(INSTRUCTIONS));
+    assert!(requests[0].contains("Design file sync"));
+    cli.send("2").unwrap();
+
+    panel(&env, &cli, "Which checks should run?");
+    let requests = env.captured_message_bodies();
+    assert_eq!(requests.len(), 2);
+    let first = question_result(&requests[1]);
+    assert_eq!(first["status"], "answered");
+    assert_eq!(
+        first["answers"],
+        json!([{"id":"direction", "value":"upload", "label":"Upload only"}])
+    );
+    cli.send("12").unwrap();
+    panel(&env, &cli, "(2 chosen)");
+    cli.send("\x1b[B\x1b[B").unwrap();
+    panel(&env, &cli, "> [Submit] (2 chosen)");
+    cli.send("\r").unwrap();
+    finish(&env, &mut cli, &turn, "Grill consensus: size, checksum");
+    let requests = env.captured_message_bodies();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(results(&requests[2]).len(), 2);
+    assert_eq!(
+        question_result(&requests[2])["answers"],
+        json!([
+            {"id":"checks", "value":"size", "label":"Size"},
+            {"id":"checks", "value":"checksum", "label":"Checksum"}
+        ])
+    );
+    exit(cli);
+}
+
+#[test]
+fn nonblocking_interactions_still_wait_for_a_custom_interview_answer() {
+    let env = TestEnv::new_mock("grill-custom");
+    let mut cli = start(
+        &env,
+        &[
+            ENABLED,
+            ("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1"),
+        ],
+    );
+    let turn = interview(&env, &mut cli, "grill_me");
+    panel(&env, &cli, DIRECTION);
+    cli.send("download only").unwrap();
+    panel(&env, &cli, "download only");
+    assert_eq!(env.captured_message_bodies().len(), 1);
+    cli.send("\r").unwrap();
+    finish(&env, &mut cli, &turn, "Grill consensus: download only");
+    let requests = env.captured_message_bodies();
+    assert_eq!(requests.len(), 2);
+    let answer = question_result(&requests[1]);
+    assert_eq!(answer["status"], "answered");
+    assert_eq!(answer["answers"][0]["value"], "download only");
+    exit(cli);
+}
+
+#[test]
+fn left_skips_and_a_new_interview_can_accept_the_recommendation() {
+    let env = TestEnv::new_mock("grill-skip");
+    let mut cli = start(&env, &[ENABLED]);
+    let turn = interview(&env, &mut cli, "grill_me");
+    panel(&env, &cli, DIRECTION);
+    cli.send("\x1b[D").unwrap();
+    finish(&env, &mut cli, &turn, "Grill consensus: skipped");
+    let result = question_result(env.captured_message_bodies().last().unwrap());
+    assert_eq!(result["status"], "skipped");
+    assert_eq!(result["answers"], json!([]));
+
+    let turn = interview(&env, &mut cli, "grill_me");
+    panel(&env, &cli, DIRECTION);
+    cli.send("\r").unwrap();
+    finish(&env, &mut cli, &turn, "Grill consensus: both");
+    let result = question_result(env.captured_message_bodies().last().unwrap());
+    assert_eq!(result["status"], "answered");
+    assert_eq!(result["answers"][0]["value"], "both");
+    exit(cli);
+}
+
+#[test]
+fn escape_cancels_the_interview_and_releases_the_editor() {
+    let env = TestEnv::new_mock("grill-cancel");
+    let mut cli = start(&env, &[ENABLED]);
+    interview(&env, &mut cli, "grill_me");
+    panel(&env, &cli, DIRECTION);
+    cli.send("\x1b").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.to_lowercase().contains("cancelled"),
+        env.timeout(),
+        "cancelled interview",
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "cancelled");
+    assert_eq!(env.captured_message_bodies().len(), 1);
+    exit(cli);
+}
+
+#[test]
+fn unanswered_interview_times_out_and_releases_the_editor() {
+    let env = TestEnv::new_mock("grill-timeout");
+    let dir = env.workspace_root().join(".nexus/sudocode");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({"hooks":{"PostToolUse":["echo hook-feedback"]}}).to_string(),
+    )
+    .unwrap();
+    let mut cli = start(&env, &[ENABLED, ("SUDOCODE_GRILL_ME_TIMEOUT_SECONDS", "1")]);
+    interview(&env, &mut cli, "grill_me");
+    panel(&env, &cli, DIRECTION);
+    cli.expect("Interview timed out").unwrap();
+    common::expect_input_line_cleared(&cli, env.timeout(), "timed out");
+    assert_eq!(env.captured_message_bodies().len(), 1);
+    exit(cli);
+}
+
+/// The limit covers answering, not waiting behind a member's own prompt.
+#[test]
+fn a_question_queued_behind_a_permission_prompt_keeps_its_full_time() {
+    let env = TestEnv::new_mock("grill-queued-timeout");
+    let root = env.workspace_root();
+    let mut cli = env.spawn_with_env_at_size(
+        &["--permission-mode", "workspace-write"],
+        &[ENABLED, ("SUDOCODE_GRILL_ME_TIMEOUT_SECONDS", "2")],
+        60,
+        150,
+    );
+    common::expect_input_line_cleared(&cli, env.timeout(), "initial prompt");
+    let gate = |name: &str| root.join(name).display().to_string();
+    let wait_for = |path: &str| {
+        let deadline = std::time::Instant::now() + env.timeout();
+        while !root.join(path).exists() {
+            assert!(std::time::Instant::now() < deadline, "{path}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let task = env.tool_batch_prompt(&json!([{
+        "id":"write","name":"bash","stream_wait_for":gate("write"),
+        "input":{"command":"echo approved > member.txt"}
+    }]));
+    let batch = env.tool_batch_prompt(&json!([{
+        "id":"spawn","name":"agent_spawn","input":{
+            "description":"member","prompt":task,"subagent_type":"general-purpose","run_in_background":true
+        }
+    }]));
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("{batch}\r")).unwrap();
+    common::expect_turn_complete_after(&cli, &turn, env.timeout(), "member started");
+    wait_for("write.ready");
+    let batch = env.tool_batch_prompt(&json!([{
+        "id":"ask","name":"AskUserQuestion","stream_wait_for":gate("ask"),
+        "input":{"questions":[{
+            "id":"direction","prompt":DIRECTION,"kind":"single_select","options":[
+                {"label":"Both","value":"both","recommended":true,"description":"Keeps files in sync."},
+                {"label":"Upload","value":"upload"}
+            ]
+        }]}
+    }]));
+    cli.send(&format!("/grill-me sync {batch}\r")).unwrap();
+    wait_for("ask.ready");
+    std::fs::write(gate("write"), "").unwrap();
+    panel(&env, &cli, "Approve bash?");
+    std::fs::write(gate("ask"), "").unwrap();
+    panel(&env, &cli, "2 waiting on you");
+    // Outlast the limit while the member's prompt owns the input.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    panel(&env, &cli, "2 waiting on you");
+    let turn = common::turn_status_marker(&cli);
+    cli.send("1").unwrap();
+    panel(&env, &cli, DIRECTION);
+    cli.send("2").unwrap();
+    finish(&env, &mut cli, &turn, "Concurrency batch done.");
+    // The member's completion can start another turn, which repeats this result.
+    let answer = env
+        .captured_message_bodies()
+        .iter()
+        .flat_map(|body| results(body))
+        .find(|result| result["tool_use_id"] == "ask")
+        .expect("interview answer");
+    assert_ne!(answer["is_error"], true, "{answer}");
+    let answer: Value = serde_json::from_str(answer["content"].as_str().unwrap()).unwrap();
+    assert_eq!(answer["status"], "answered");
+    assert_eq!(answer["answers"][0]["value"], "upload");
+    wait_for("member.txt");
+    exit(cli);
+}
+
+#[test]
+fn three_invalid_recommendations_stop_the_interview() {
+    let env = TestEnv::new_mock("grill-invalid");
+    let mut cli = start(&env, &[ENABLED]);
+    interview(&env, &mut cli, "grill_me_invalid");
+    cli.expect("Interview stopped").unwrap();
+    common::expect_input_line_cleared(&cli, env.timeout(), "invalid questions");
+    let requests = env.captured_message_bodies();
+    assert_eq!(requests.len(), 3, "exactly three model attempts");
+    for (attempt, body) in requests.iter().enumerate().skip(1) {
+        let errors = results(body);
+        assert_eq!(errors.len(), attempt);
+        let error = errors.last().unwrap();
+        assert_eq!(error["is_error"], true, "{error}");
+        assert!(
+            error["content"]
+                .as_str()
+                .unwrap()
+                .contains("exactly one option recommended"),
+            "{error}"
+        );
+    }
+    exit(cli);
+}
+
+#[test]
+fn parallel_questions_in_one_batch_are_rejected() {
+    let env = TestEnv::new_mock("grill-parallel");
+    let mut cli = start(&env, &[ENABLED]);
+    let calls = ["first", "second"].map(|id| json!({
+        "id":id, "name":"AskUserQuestion", "input":{"questions":[{
+            "id":id, "prompt":format!("Enable {id} sync?"), "kind":"single_select",
+            "options":[
+                {"label":"Yes", "value":"yes", "recommended":true, "description":"Keep both copies current."},
+                {"label":"No", "value":"no", "description":"Save bandwidth."}
+            ]
+        }]}
+    }));
+    let turn = common::turn_status_marker(&cli);
+    let batch = env.tool_batch_prompt(&json!(calls));
+    cli.send(&format!("/grill-me {batch}\r")).unwrap();
+    finish(&env, &mut cli, &turn, "Concurrency batch done.");
+    let errors = results(env.captured_message_bodies().last().unwrap());
+    assert_eq!(errors.len(), 2);
+    for id in ["first", "second"] {
+        let error = errors
+            .iter()
+            .find(|error| error["tool_use_id"] == id)
+            .unwrap();
+        assert_eq!(error["is_error"], true, "{error}");
+        assert!(
+            error["content"]
+                .as_str()
+                .unwrap()
+                .contains("single question"),
+            "{error}"
+        );
+    }
+    exit(cli);
+}
+
+#[test]
+fn interview_blocks_writes_only_for_its_own_turn() {
+    let env = TestEnv::new_mock("grill-write");
+    let mut cli = start(&env, &[ENABLED]);
+    let turn = interview(&env, &mut cli, "write_file_denied");
+    finish(&env, &mut cli, &turn, "write_file denied as expected");
+    let blocked = results(env.captured_message_bodies().last().unwrap());
+    assert_eq!(blocked[0]["tool_use_id"], "toolu_write_denied");
+    assert_eq!(blocked[0]["is_error"], true);
+    assert!(
+        blocked[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Interview is read-only"),
+        "{blocked:?}"
+    );
+    assert!(!env.workspace_root().join("generated/denied.txt").exists());
+
+    let turn = common::turn_status_marker(&cli);
+    let prompt = env.prompt("Write an example file", "write_file_allowed");
+    cli.send(&format!("{prompt}\r")).unwrap();
+    finish(&env, &mut cli, &turn, "write_file succeeded");
+    assert_eq!(
+        std::fs::read_to_string(env.workspace_root().join("generated/output.txt")).unwrap(),
+        "created by mock service\n"
+    );
+    exit(cli);
+}
+
+// The mock emits repeated IDs in consecutive responses. This exercises the
+// handoff at a response boundary, followed by an actual filesystem operation.
+#[test]
+fn implementation_handoff_restores_the_original_tool_policy() {
+    let env = TestEnv::new_mock("grill-implement");
+    let mut cli = start(&env, &[ENABLED]);
+    let batch = env.tool_batch_prompt(&json!([
+        {"id":"step","name":"finish_interview","stream_prelude":"Agreed: create the sync marker.","input":{"next":"implement","summary":"Create the sync marker."}},
+        {"id":"step","name":"write_file","input":{"path":"marker.txt","content":"agreed"}}
+    ]));
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("/grill-me decide then implement {batch}\r"))
+        .unwrap();
+    panel(&env, &cli, "Implement under session permissions");
+    cli.send("2").unwrap();
+    finish(&env, &mut cli, &turn, "Concurrency batch done.");
+    assert_eq!(
+        std::fs::read_to_string(env.workspace_root().join("marker.txt")).unwrap(),
+        "agreed"
+    );
+    exit(cli);
+}
+
+#[test]
+fn reusing_a_skipped_id_for_another_decision_keeps_handoff_blocked() {
+    let env = TestEnv::new_mock("grill-skipped-id");
+    let mut cli = start(&env, &[ENABLED]);
+    let ask = |prompt: &str| {
+        json!({
+            "id":"step", "name":"AskUserQuestion", "input":{"questions":[{
+                "id":"choice", "prompt":prompt,
+                "options":[
+                    {"value":"yes", "label":"Yes", "recommended":true, "description":"Use the project default."},
+                    {"value":"no", "label":"No"}
+                ]
+            }]}
+        })
+    };
+    let batch = env.tool_batch_prompt(&json!([
+        ask("Sync both ways?"), ask("Keep logs?"),
+        {"id":"step","name":"finish_interview","input":{"next":"implement","summary":"Start syncing."}}
+    ]));
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("/grill-me discuss sync {batch}\r"))
+        .unwrap();
+    panel(&env, &cli, "Sync both ways?");
+    cli.send("\x1b[D").unwrap();
+    panel(&env, &cli, "Keep logs?");
+    cli.send("1").unwrap();
+    finish(&env, &mut cli, &turn, "Concurrency batch done.");
+    let blocks = results(env.captured_message_bodies().last().unwrap());
+    assert_eq!(blocks.last().unwrap()["is_error"], true);
+    assert!(blocks.last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .contains("skipped decisions"));
+    exit(cli);
+}
+
+#[test]
+fn exiting_plan_review_keeps_the_interview_read_only() {
+    cancel_review(false);
+}
+
+#[test]
+fn escape_cancels_interview_plan_review() {
+    cancel_review(true);
+}
+
+fn cancel_review(escape: bool) {
+    let env = TestEnv::new_mock("grill-plan");
+    let mut cli = start(&env, &[ENABLED, ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    let gate = env.workspace_root().join("release-review");
+    let mut calls = json!([
+        {"id":"step","name":"finish_interview","stream_prelude":"Agreed: one-way sync.","input":{"next":"plan","summary":"One-way sync."}},
+        {"id":"step","name":"write_plan","input":{"content":"# Sync plan\n\nCreate the sync marker.","context":"sync", "constraints":"only a marker", "acceptance":"verify contents"}},
+        {"id":"step","name":"write_file","input":{"path":"marker.txt","content":"unexpected"}}
+    ]);
+    if escape {
+        calls[1]["stream_wait_for"] = json!(gate);
+    }
+    let batch = env.tool_batch_prompt(&calls);
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("/grill-me decide then plan {batch}\r"))
+        .unwrap();
+    panel(&env, &cli, "Prepare a plan for review");
+    cli.send("2").unwrap();
+    if escape {
+        let ready = gate.with_extension("ready");
+        common::expect_screen(&cli, |_| ready.exists(), env.timeout(), "waiting for plan");
+        cli.send("NEXT_TASK\t").unwrap();
+        common::expect_screen(
+            &cli,
+            |s| s.contains("queued: NEXT_TASK"),
+            env.timeout(),
+            "queued task",
+        );
+        std::fs::write(&gate, "release").unwrap();
+    }
+    panel(&env, &cli, "Choose an action");
+    if escape {
+        let footer = panel(&env, &cli, "Esc/Ctrl+C cancel");
+        assert!(
+            !footer.contains("Esc flush") && !footer.contains("Esc interrupt"),
+            "{footer}"
+        );
+        cli.send("\x1b").unwrap();
+        common::expect_screen(
+            &cli,
+            |s| s.to_lowercase().contains("cancelled") && s.contains("queued: NEXT_TASK"),
+            env.timeout(),
+            "review cancelled",
+        );
+        common::expect_input_line_cleared(&cli, env.timeout(), "review cancelled");
+    } else {
+        cli.send("4").unwrap();
+        finish(&env, &mut cli, &turn, "Plan review cancelled");
+    }
+    assert!(!env.workspace_root().join("marker.txt").exists());
+    assert_eq!(env.captured_message_bodies().len(), 2);
+    exit(cli);
+}
+
+#[test]
+fn handoff_requires_an_explicit_answer_even_when_a_model_requests_implementation() {
+    let env = TestEnv::new_mock("grill-no-consent");
+    let mut cli = start(&env, &[ENABLED]);
+    let batch = env.tool_batch_prompt(&json!([
+        {"id":"step","name":"finish_interview","input":{"next":"implement","summary":"Design one-way sync."}},
+        {"id":"step","name":"write_file","input":{"path":"marker.txt","content":"unexpected"}}
+    ]));
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("/grill-me design sync {batch}\r"))
+        .unwrap();
+    panel(&env, &cli, "Stop with this summary");
+    cli.send("1").unwrap();
+    common::expect_turn_complete_after(&cli, &turn, env.timeout(), "summary only");
+    assert!(!env.workspace_root().join("marker.txt").exists());
+    assert_eq!(env.captured_message_bodies().len(), 1);
+    exit(cli);
+}
+
+#[test]
+fn a_permission_rule_blocks_one_read_without_ending_the_interview() {
+    let env = TestEnv::new_mock("grill-deny-rule");
+    let dir = env.workspace_root().join(".nexus/sudocode");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({"permissions":{"deny":["read_file(secret.txt)"]}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(env.workspace_root().join("open.txt"), "public notes").unwrap();
+    let batch = env.tool_batch_prompt(&json!([
+        {"id":"denied","name":"read_file","input":{"path":"secret.txt"}},
+        {"id":"allowed","name":"read_file","input":{"path":"open.txt"}}
+    ]));
+    let mut cli = start(&env, &[ENABLED]);
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("/grill-me {batch}\r")).unwrap();
+    finish(&env, &mut cli, &turn, "Concurrency batch done.");
+    let results = results(env.captured_message_bodies().last().unwrap());
+    let text = |id: &str| {
+        let result = results.iter().find(|r| r["tool_use_id"] == id).unwrap();
+        result["content"].to_string()
+    };
+    assert!(text("denied").contains("denied by rule"), "{results:?}");
+    assert!(text("allowed").contains("public notes"), "{results:?}");
+    exit(cli);
+}
+
+#[test]
+fn an_interview_hands_agreed_work_to_the_running_team() {
+    let env = TestEnv::new_mock("grill-team");
+    std::fs::write(env.workspace_root().join("notes.txt"), "sync notes").unwrap();
+    let mut cli = start(&env, &[ENABLED, ("SUDOCODE_EXPERIMENT_TEAMWORK", "1")]);
+    let turn = common::turn_status_marker(&cli);
+    cli.send("/teamwork [skip-interview] PARITY_SCENARIO:single_turn_text report findings\r")
+        .unwrap();
+    common::expect_turn_complete_after(&cli, &turn, env.timeout(), "start team");
+    let batch = env.tool_batch_prompt(&json!([
+        {"id":"step","name":"read_file","input":{"path":"notes.txt"}},
+        {"id":"step","name":"finish_interview","input":{"next":"plan","summary":"One-way sync."}},
+        {"id":"step","name":"finish_interview","input":{"next":"implement","summary":"One-way sync."}},
+        {"id":"step","name":"write_file","input":{"path":"marker.txt","content":"unexpected"}}
+    ]));
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("/grill-me decide then plan {batch}\r"))
+        .unwrap();
+    panel(&env, &cli, "Implement under session permissions");
+    let outputs = results(env.captured_message_bodies().last().unwrap());
+    let [read, plan] = &outputs[outputs.len() - 2..] else {
+        unreachable!()
+    };
+    assert!(read["content"].to_string().contains("sync notes"), "{read}");
+    assert!(
+        plan["content"]
+            .to_string()
+            .contains("A running team has no plan review"),
+        "{plan}"
+    );
+    cli.send("2").unwrap();
+    finish(&env, &mut cli, &turn, "Concurrency batch done.");
+    // The confirmed work still goes through members, not the coordinator.
+    let last = results(env.captured_message_bodies().last().unwrap())
+        .pop()
+        .unwrap();
+    assert!(
+        last["content"].to_string().contains("Delegate to a member"),
+        "{last}"
+    );
+    assert!(!env.workspace_root().join("marker.txt").exists());
+    exit(cli);
+}
+
+#[test]
+fn a_team_task_cannot_start_an_interview() {
+    let env = TestEnv::new_mock("grill-team-task");
+    let mut cli = start(&env, &[ENABLED, ("SUDOCODE_EXPERIMENT_SWARM", "1")]);
+    let turn = common::turn_status_marker(&cli);
+    let task = env.prompt("/grill-me report findings", "single_turn_text");
+    cli.send(&format!("/swarm {task}\r")).unwrap();
+    common::expect_turn_complete_after(&cli, &turn, env.timeout(), "start swarm");
+    let bodies = env.captured_message_bodies().concat();
+    assert!(bodies.contains("Task: /grill-me report findings"));
+    assert!(!bodies.contains(INSTRUCTIONS));
+    exit(cli);
+}
+
+/// An older review the user never answered must not gate the plan approved
+/// inside an interview.
+#[test]
+fn a_plan_approved_in_an_interview_replaces_an_unanswered_review() {
+    let env = TestEnv::new_mock("grill-plan-journal");
+    let mut cli = start(
+        &env,
+        &[
+            ENABLED,
+            ("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1"),
+        ],
+    );
+    let plan = |content: &str| {
+        json!({"id":"step","name":"write_plan","input":{
+            "content":content,"context":"sync","constraints":"only a marker","acceptance":"verify contents"
+        }})
+    };
+    let turn = common::turn_status_marker(&cli);
+    let batch = env.tool_batch_prompt(&json!([plan("Create the old marker.")]));
+    cli.send(&format!("{batch}\r")).unwrap();
+    common::expect_turn_complete_after(&cli, &turn, env.timeout(), "old review");
+
+    let batch = env.tool_batch_prompt(&json!([
+        {"id":"step","name":"finish_interview","input":{"next":"plan","summary":"One-way sync."}},
+        plan("Create the sync marker."),
+        {"id":"step","name":"write_file","input":{"path":"marker.txt","content":"approved"}}
+    ]));
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("/grill-me decide then plan {batch}\r"))
+        .unwrap();
+    panel(&env, &cli, "Prepare a plan for review");
+    cli.send("2").unwrap();
+    panel(&env, &cli, "Keep context & execute");
+    cli.send("2").unwrap();
+    finish(&env, &mut cli, &turn, "Concurrency batch done.");
+    assert_eq!(
+        std::fs::read_to_string(env.workspace_root().join("marker.txt")).unwrap(),
+        "approved"
+    );
+    exit(cli);
+}
+
+#[test]
+fn a_plan_approved_in_an_interview_updates_the_active_goal() {
+    let env = TestEnv::new_mock("grill-plan-goal");
+    let mut cli = start(
+        &env,
+        &[
+            ENABLED,
+            ("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1"),
+        ],
+    );
+    // Queue the interview behind the turn that creates the goal, so it runs
+    // before the goal's automatic continuation.
+    let batch = env.tool_batch_prompt(&json!([
+        {"id":"step","name":"create_goal","input":{"objective":"Sync files"}},
+        {"id":"step","name":"bash","input":{"command":"touch waiting; until [ -e release ]; do sleep 0.1; done"}}
+    ]));
+    cli.send(&format!("{batch}\r")).unwrap();
+    let deadline = std::time::Instant::now() + env.timeout();
+    while !env.workspace_root().join("waiting").exists() {
+        assert!(std::time::Instant::now() < deadline, "goal turn started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let batch = env.tool_batch_prompt(&json!([
+        {"id":"step","name":"finish_interview","input":{"next":"plan","summary":"One-way sync."}},
+        {"id":"step","name":"write_plan","input":{
+            "content":"Create the sync marker.","context":"sync","constraints":"only a marker","acceptance":"verify contents"
+        }},
+        {"id":"step","name":"write_file","input":{"path":"marker.txt","content":"approved"}},
+        {"id":"step","name":"update_goal","input":{"status":"complete"}}
+    ]));
+    cli.send(&format!("/grill-me decide then plan {batch}\r"))
+        .unwrap();
+    cli.expect("queued: /grill-me").unwrap();
+    std::fs::write(env.workspace_root().join("release"), "").unwrap();
+    panel(&env, &cli, "Prepare a plan for review");
+    let turn = common::turn_status_marker(&cli);
+    cli.send("2").unwrap();
+    panel(&env, &cli, "Keep context & execute");
+    cli.send("2").unwrap();
+    finish(&env, &mut cli, &turn, "Concurrency batch done.");
+    assert_eq!(
+        std::fs::read_to_string(env.workspace_root().join("marker.txt")).unwrap(),
+        "approved"
+    );
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · complete").unwrap();
+    exit(cli);
+}
+
+#[test]
+fn an_interview_that_cannot_start_returns_to_the_queue() {
+    let env = TestEnv::new_mock("grill-requeue");
+    let mut cli = start(&env, &[ENABLED]);
+    let prompt = env.prompt("Design file sync from @sketch.png", "grill_me");
+    cli.send(&format!("/grill-me {prompt}\r")).unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("queued: /grill-me"),
+        env.timeout(),
+        "interview kept",
+    );
+    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    image_fixture::write_fixture_png(&env.workspace_root().join("sketch.png"));
+    let turn = common::turn_status_marker(&cli);
+    cli.send("\x1b").unwrap();
+    panel(&env, &cli, DIRECTION);
+    cli.send("1").unwrap();
+    finish(&env, &mut cli, &turn, "Grill consensus: both");
+    assert!(env.captured_message_bodies()[0].contains(INSTRUCTIONS));
+    // Two starts are one entry in the input history.
+    cli.send("/history\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| {
+            s.lines()
+                .any(|line| line.split_whitespace().eq(["Total", "1"]))
+        },
+        env.timeout(),
+        "one history entry",
+    );
+    exit(cli);
+}
+
+#[test]
+fn a_subagent_prompt_cannot_start_an_interview() {
+    let env = TestEnv::new_mock("grill-subagent");
+    let mut cli = start(&env, &[ENABLED]);
+    let task = env.prompt("/grill-me Write an example file", "write_file_allowed");
+    let batch = env.tool_batch_prompt(&json!([{
+        "id":"spawn","name":"agent_spawn",
+        "input":{"description":"write","prompt":task,"subagent_type":"general-purpose"}
+    }]));
+    cli.send(&format!("{batch}\r")).unwrap();
+    cli.expect("Sub-agent write: completed").unwrap();
+    assert!(env.workspace_root().join("generated/output.txt").exists());
+    assert!(!env
+        .captured_message_bodies()
+        .concat()
+        .contains(INSTRUCTIONS));
+    exit(cli);
+}
+
+/// ACP saves no input views, so the REPL draws the turn from its saved blocks.
+#[test]
+fn resuming_an_acp_interview_shows_only_what_the_user_wrote() {
+    let env = TestEnv::new_mock("grill-acp-resume");
+    let mut host = acp_pty::Host::with_options(
+        &env,
+        true,
+        &[ENABLED, ("SUDOCODE_GRILL_ME_TIMEOUT_SECONDS", "1")],
+    );
+    let command = format!("/grill-me {}", env.prompt("Plan transfers", "grill_me"));
+    host.request(
+        "session/prompt",
+        &json!({"sessionId":host.session,"prompt":[{"type":"text","text":command}]}),
+    );
+    host.close();
+    assert!(env.captured_message_bodies()[0].contains(INSTRUCTIONS));
+
+    let cli = env.spawn_with_env_at_size(&["--resume", &host.session], &[ENABLED], 60, 150);
+    let screen = common::expect_screen(
+        &cli,
+        |s| s.contains("Interview timed out") && s.contains("Plan transfers"),
+        env.timeout(),
+        "restored interview",
+    );
+    assert!(!screen.contains("interview the user"), "{screen}");
+    exit(cli);
+}

@@ -62,6 +62,9 @@ const RECV_TIMEOUT: Duration = Duration::from_secs(90);
 /// broadcast regressed — fail fast instead of waiting out `RECV_TIMEOUT`.
 const AVAILABLE_COMMANDS_TIMEOUT: Duration = Duration::from_secs(10);
 const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+// 1×1 transparent PNG, smaller than every model's image cap.
+const TINY_PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII=";
 
 // ---------------------------------------------------------------------------
 // Workspace setup (mirrors mock_parity_harness.rs HarnessWorkspace)
@@ -1115,10 +1118,6 @@ async fn scenario_session_prompt_with_image_attachment(
     client: &mut AcpTestClient,
     session_id: &str,
 ) {
-    // 67-byte 1×1 transparent PNG — smaller than every conceivable cap.
-    // Generated once, hardcoded for determinism.
-    const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII=";
-
     let prompt_text = format!("{SCENARIO_PREFIX}streaming_text");
     let (_notifs, resp) = client
         .send_request(
@@ -1223,19 +1222,23 @@ async fn run_slash_command(
     if command == "/compact" {
         assert_compaction_lifecycle(&notifs, "completed");
     }
-    let text = notifs
+    let text = agent_message_text(&notifs, session_id);
+    assert!(
+        !text.is_empty(),
+        "{command} should produce text: {notifs:?}"
+    );
+    (text, resp)
+}
+
+fn agent_message_text(notifications: &[Value], session_id: &str) -> String {
+    notifications
         .iter()
         .filter(|m| {
             m["params"]["sessionId"].as_str() == Some(session_id)
                 && m["params"]["update"]["sessionUpdate"].as_str() == Some("agent_message_chunk")
         })
         .filter_map(|m| m["params"]["update"]["content"]["text"].as_str())
-        .collect::<String>();
-    assert!(
-        !text.is_empty(),
-        "{command} should produce text: {notifs:?}"
-    );
-    (text, resp)
+        .collect()
 }
 
 /// Run one `streaming_text` turn tagged with `marker` and return the
@@ -1512,6 +1515,7 @@ async fn scenario_slash_help_and_unknown(client: &mut AcpTestClient, session_id:
             "/help should list {expected}: {help}"
         );
     }
+    assert!(!help.contains("/grill-me"), "experiment is off by default");
     for repl_only in ["/exit", "/resume", "/clear", "Ctrl-R"] {
         assert!(
             !help.contains(repl_only),
@@ -3272,9 +3276,6 @@ async fn acp_stdio_same_session_prompts_stay_serial() {
 /// (pointing at hk.sudorouter.ai) but hung 90+ s on CI's isolated network.
 #[tokio::test]
 async fn acp_wrong_model_vlm_full_roundtrip() {
-    // 1×1 transparent PNG.
-    const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII=";
-
     // `sonnet` = CLI alias other tests use (safe pass-through to mock).
     // `claude-sonnet-4-6` = the WIRE model name scode resolves the alias
     // to, and what push_images actually calls vision_capable() with — the
@@ -6106,6 +6107,326 @@ async fn acp_compaction_failure_is_terminal_and_preserves_history() {
     workspace.cleanup();
 }
 
+fn assert_grill_me_question(question: &Value, sid: &str) {
+    let params = &question["params"];
+    assert_eq!(params["sessionId"], sid, "{question}");
+    assert_eq!(params["presentation"], "interview");
+    let field = &params["questions"][0];
+    assert_eq!(field["id"], "direction");
+    assert_eq!(field["options"][0]["value"], "both");
+    assert_eq!(field["options"][1]["value"], "upload");
+}
+
+#[tokio::test]
+async fn acp_grill_me_forwards_the_prompt_and_releases_each_question() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("stdio-grill-me");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let mut client = spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &[],
+        &[
+            ("SUDOCODE_EXPERIMENT_GRILL_ME", "1"),
+            ("SUDOCODE_GRILL_ME_TIMEOUT_SECONDS", "3"),
+        ],
+    );
+    initialize_task_completions(&mut client).await;
+    for (reply, expected, model_calls) in [
+        (
+            Some(json!({"answers":[{"id":"direction","value":"both"}]})),
+            "Grill consensus: both",
+            2,
+        ),
+        (
+            Some(json!({"outcome":"skipped"})),
+            "Grill consensus: skipped",
+            2,
+        ),
+        (
+            Some(json!({"outcome":"cancelled"})),
+            "Interview cancelled",
+            1,
+        ),
+        (None, "Interview timed out", 1),
+    ] {
+        let sid = scenario_session_new(&mut client, &workspace.root).await;
+        let commands = &client.last_available_commands.as_ref().unwrap()["params"]["update"]
+            ["availableCommands"];
+        assert!(commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "grill-me"));
+        let before = server.captured_requests().await.len();
+        let command = format!("/grill-me {SCENARIO_PREFIX}grill_me Plan file transfers");
+        let prompt = client
+            .send_request_no_wait(
+                "session/prompt",
+                json!({
+                    "sessionId":sid,
+                    "_meta":{"traceId":"grill:1"},
+                    "prompt":[
+                        {"type":"image", "mimeType":"image/png", "data":TINY_PNG_BASE64},
+                        {"type":"text", "text":command}
+                    ]
+                }),
+            )
+            .await;
+        let (_, question) = client
+            .recv_until(RECV_TIMEOUT, |message| {
+                is_server_request(message, "_scode/ask_user_question")
+                    || is_response_to(message, prompt)
+            })
+            .await
+            .unwrap();
+        assert_grill_me_question(&question, &sid);
+        if let Some(reply) = reply {
+            client
+                .send_raw(&json!({"jsonrpc":"2.0","id":question["id"],"result":reply}))
+                .await;
+        }
+        let (updates, completed) = client
+            .recv_until(RECV_TIMEOUT, |message| is_response_to(message, prompt))
+            .await
+            .unwrap();
+        let (_, attention) = client
+            .send_request("_sudocode/session/attention", json!({"sessionId":sid}))
+            .await;
+        assert_eq!(attention["result"]["requests"], json!([]), "{attention}");
+        let requests = server.captured_requests().await;
+        let turns: Vec<_> = requests[before..]
+            .iter()
+            .filter(|request| request.path == "/v1/messages")
+            .collect();
+        assert_eq!(turns.len(), model_calls, "{expected}");
+        let first = &turns[0].raw_body;
+        assert!(first.contains(&command) && first.contains(TINY_PNG_BASE64));
+        let text = agent_message_text(&updates, &sid);
+        assert!(
+            text.contains(expected),
+            "expected {expected}, got {text} {completed}"
+        );
+        let result = &completed["result"];
+        assert_eq!(result["stopReason"], "end_turn", "{completed}");
+        assert_eq!(
+            result["_meta"]["sudocode"]["contextRef"]["lastTraceId"],
+            "grill:1"
+        );
+    }
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+#[tokio::test]
+async fn acp_grill_me_permission_cancel_stops_the_entire_read_batch() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("grill-permission-cancel");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let mut client = spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &[],
+        &[("SUDOCODE_EXPERIMENT_GRILL_ME", "1")],
+    );
+    scenario_initialize(&mut client).await;
+    let sid = scenario_session_new(&mut client, &workspace.root).await;
+    set_permission_mode(&mut client, &sid, "prompt").await;
+    let calls = ["first", "second"]
+        .map(|id| json!({"id":id,"name":"read_file","input":{"path":"sample.txt"}}));
+    let batch = json!(calls);
+    let prompt = client.send_request_no_wait("session/prompt",json!({"sessionId":sid,
+        "prompt":[{"type":"text","text":format!("/grill-me sync {SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{batch}")}]
+    })).await;
+    let is_permission_or_done =
+        |m: &Value| is_server_request(m, "session/request_permission") || is_response_to(m, prompt);
+    let (_, first) = client
+        .recv_until(RECV_TIMEOUT, is_permission_or_done)
+        .await
+        .unwrap();
+    assert!(
+        is_server_request(&first, "session/request_permission"),
+        "{first}"
+    );
+    client
+        .send_raw(
+            &json!({"jsonrpc":"2.0","id":first["id"],"result":{"outcome":{"outcome":"cancelled"}}}),
+        )
+        .await;
+    let (events, done) = client
+        .recv_until(RECV_TIMEOUT, is_permission_or_done)
+        .await
+        .unwrap();
+    assert!(is_response_to(&done, prompt), "{done}");
+    assert!(agent_message_text(&events, &sid).contains("Interview stopped"));
+    assert_eq!(
+        server
+            .captured_requests()
+            .await
+            .iter()
+            .filter(|r| r.path == "/v1/messages")
+            .count(),
+        1
+    );
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+async fn grill_question(client: &mut AcpTestClient, prompt: u64, id: &str) -> Value {
+    let (_, permission) = client
+        .recv_until(RECV_TIMEOUT, |m| {
+            is_server_request(m, "session/request_permission") || is_response_to(m, prompt)
+        })
+        .await
+        .unwrap();
+    assert!(
+        is_server_request(&permission, "session/request_permission"),
+        "{permission}"
+    );
+    allow_permission(client, &permission["id"]).await;
+    let (_, question) = client
+        .recv_until(RECV_TIMEOUT, |m| {
+            is_server_request(m, "_scode/ask_user_question") || is_response_to(m, prompt)
+        })
+        .await
+        .unwrap();
+    assert_eq!(question["params"]["questions"][0]["id"], id, "{question}");
+    question
+}
+
+/// The policy outlives compaction, so the model needs its instructions again.
+/// The first scenario compacts on the budget, the second on a rejection.
+#[tokio::test]
+async fn acp_grill_me_restores_its_instructions_after_compaction() {
+    for scenario in ["tool_loop_context_growth", "context_limit_then_text"] {
+        let server = MockAnthropicService::spawn().await.expect("mock service");
+        let workspace = TestWorkspace::new("grill-compaction");
+        workspace.create();
+        workspace.write_sudocode_json(&server.base_url());
+        fs::write(workspace.root.join("fixture.txt"), "fixture\n").expect("fixture");
+        let (session_id, _) = seed_filler_history(&server, &workspace, 64).await;
+        let mut client = spawn_stdio_client_with_args_and_env(
+            &workspace,
+            &[],
+            &[("SUDOCODE_EXPERIMENT_GRILL_ME", "1")],
+        );
+        scenario_initialize(&mut client).await;
+        let cwd = workspace.root.to_string_lossy();
+        client
+            .send_request(
+                "session/load",
+                json!({"sessionId":session_id,"cwd":cwd,"mcpServers":[]}),
+            )
+            .await;
+        let text = format!("/grill-me sync {SCENARIO_PREFIX}{scenario}");
+        let (_, response) = client
+            .send_request(
+                "session/prompt",
+                json!({"sessionId":session_id,"prompt":[{"type":"text","text":text}]}),
+            )
+            .await;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        let requests = server.captured_requests().await;
+        let resumed = &requests.last().expect("resumed request").raw_body;
+        assert!(resumed.contains("continued from a previous conversation"));
+        assert_eq!(
+            resumed.matches("For this turn, interview the user").count(),
+            2,
+            "{scenario}: original and restored instructions"
+        );
+        client.shutdown().await;
+        workspace.cleanup();
+    }
+}
+
+#[tokio::test]
+async fn acp_grill_me_requires_a_single_explicit_plan_approval() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("grill-plan-review");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let mut client = spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &[],
+        &[
+            ("SUDOCODE_EXPERIMENT_GRILL_ME", "1"),
+            ("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1"),
+            ("SUDOCODE_GRILL_ME_TIMEOUT_SECONDS", "3"),
+        ],
+    );
+    scenario_initialize(&mut client).await;
+    let calls = json!([
+        {"id":"step","name":"finish_interview","input":{"next":"plan","summary":"One-way sync."}},
+        {"id":"step","name":"write_plan","input":{"content":"Create the sync marker.","context":"sync", "constraints":"only a marker", "acceptance":"verify contents"}},
+        {"id":"step","name":"write_file","input":{"path":"marker.txt","content":"unexpected"}}
+    ]);
+    for (reply, expected) in [
+        (
+            Some(json!({"answers":[["action","2",null]]})),
+            "Plan review cancelled",
+        ),
+        (
+            Some(json!({"answers":[{"id":"other","value":"1"}]})),
+            "Invalid plan review answer",
+        ),
+        (
+            Some(json!({"answers":[{"id":"action","value":"2"},{"id":"action","value":"4"}]})),
+            "Invalid plan review answer",
+        ),
+        (
+            Some(json!({"outcome":"cancelled"})),
+            "Plan review cancelled",
+        ),
+        (None, "Plan review timed out"),
+    ] {
+        let sid = scenario_session_new(&mut client, &workspace.root).await;
+        set_permission_mode(&mut client, &sid, "prompt").await;
+        let (_, configured) = client
+            .send_request(
+                "_sudocode/session/interactions",
+                json!({
+                    "sessionId":sid, "action":"configure", "enabled":true, "delivery":"engine"
+                }),
+            )
+            .await;
+        assert_eq!(configured["result"]["requests"], json!([]), "{configured}");
+        let before = server.captured_requests().await.len();
+        let prompt = client.send_request_no_wait("session/prompt",json!({"sessionId":sid,
+            "prompt":[{"type":"text","text":format!("/grill-me design then plan {SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{calls}")}]
+        })).await;
+        for (id, answer) in [
+            (
+                "handoff",
+                Some(json!({"answers":[{"id":"handoff","value":"plan"}]})),
+            ),
+            ("action", reply),
+        ] {
+            let question = grill_question(&mut client, prompt, id).await;
+            if let Some(answer) = answer {
+                client
+                    .send_raw(&json!({"jsonrpc":"2.0","id":question["id"],"result":answer}))
+                    .await;
+            }
+        }
+        let (updates, completed) = client
+            .recv_until(RECV_TIMEOUT, |m| is_response_to(m, prompt))
+            .await
+            .unwrap();
+        let text = agent_message_text(&updates, &sid);
+        assert!(text.contains(expected), "{text} {completed}");
+        assert_eq!(
+            server.captured_requests().await[before..]
+                .iter()
+                .filter(|r| r.path == "/v1/messages")
+                .count(),
+            2
+        );
+        assert!(!workspace.root.join("marker.txt").exists());
+    }
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 /// ACP consumes the same resolved defaults as the terminal question editor.
 #[tokio::test]
 async fn acp_questions_receive_default_custom_input_and_explicit_opt_out() {
@@ -6131,6 +6452,7 @@ async fn acp_questions_receive_default_custom_input_and_explicit_opt_out() {
         })
         .await
         .unwrap_or_else(|seen| panic!("missing normalized question: {seen:?}"));
+    assert!(question["params"].get("presentation").is_none());
     let fields = question["params"]["questions"].as_array().unwrap();
     assert_eq!(fields.len(), 3);
     assert_eq!(
