@@ -163,6 +163,8 @@ pub struct SessionEngine {
     compaction_abort_signal: runtime::HookAbortSignal,
     turn_inputs: runtime::turn_input::TurnInputInbox,
     session: std::sync::Mutex<AcpCliSession>,
+    /// The session's directory for its whole life, readable during a turn.
+    cwd: PathBuf,
     /// The session's blocking runtime for turn work. `Option` so `Drop` can take
     /// it and `shutdown_background()` it: the seam pump owns this delegate and
     /// drops it from inside its own async context (`rt.block_on(drive)`), and a
@@ -201,8 +203,9 @@ impl SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(guard));
         self
     }
-    pub(crate) fn session_cwd(&self) -> PathBuf {
-        self.lock_session().cwd.clone()
+    /// The directory whose settings and commands this session uses.
+    pub fn session_cwd(&self) -> &Path {
+        &self.cwd
     }
 
     fn build_async_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -243,6 +246,7 @@ impl SessionEngine {
             background_tasks: runtime::background_tasks::BackgroundTasks::default(),
             turn_inputs: runtime::turn_input::TurnInputInbox::default(),
             compaction_abort_signal: session.abort_signal.clone(),
+            cwd: session.cwd.clone(),
             session: std::sync::Mutex::new(session),
             tokio_runtime: Some(Self::build_async_runtime()?),
             allowed_tools,
@@ -1137,6 +1141,10 @@ fn require_fit_without_compaction(
 }
 
 impl engine_core::EngineDelegate for SessionEngine {
+    fn settings_root(&self) -> Option<PathBuf> {
+        Some(self.cwd.clone())
+    }
+
     fn interaction_journal(
         &self,
     ) -> Result<Option<std::sync::Arc<runtime::session_interactions::InteractionJournal>>, String>
@@ -1545,6 +1553,7 @@ impl engine_core::EngineDelegate for SessionEngine {
         &self,
         line: &str,
     ) -> Result<Option<runtime::collaboration::Reply>, runtime::RuntimeError> {
+        let _scope = runtime::WorkspaceRootScope::enter(&self.cwd);
         let Ok(Some(commands::SlashCommand::Collaboration { mode, args })) =
             commands::SlashCommand::parse(line)
         else {
@@ -2191,7 +2200,7 @@ impl SessionLifecycle for SessionEngine {
     }
 
     fn effort_resolver(&self) -> EffortResolver {
-        let cwd = self.session_cwd();
+        let cwd = self.cwd.clone();
         let auth_override = self.auth_override();
         std::sync::Arc::new(move |model| {
             let _scope = runtime::WorkspaceRootScope::enter(&cwd);

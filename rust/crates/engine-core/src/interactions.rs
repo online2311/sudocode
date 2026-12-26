@@ -309,7 +309,8 @@ impl SessionInteractions {
         running: bool,
     ) -> Result<(), String> {
         if enabled
-            && !runtime::experiments::is_enabled(
+            && !runtime::experiments::is_enabled_in(
+                delegate.settings_root().as_deref(),
                 runtime::experiments::Experiment::NonblockingInteractions,
             )
         {

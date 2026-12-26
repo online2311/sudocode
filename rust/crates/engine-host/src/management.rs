@@ -17,10 +17,10 @@ pub(crate) fn execute(
     observer: &mut dyn runtime::RuntimeObserver,
 ) -> Result<bool, String> {
     let cwd = engine.session_cwd();
-    let _scope = WorkspaceRootScope::enter(&cwd);
+    let _scope = WorkspaceRootScope::enter(cwd);
     let (text, cancelled) = match commands::bash_mode::parse_bang_prompt(line) {
         Some(command) => (run_bang_command(engine, command)?, false),
-        None => handle_slash_command(engine, build, &cwd, line, observer)?,
+        None => handle_slash_command(engine, build, cwd, line, observer)?,
     };
     observer.on_text_delta(&text);
     Ok(cancelled)

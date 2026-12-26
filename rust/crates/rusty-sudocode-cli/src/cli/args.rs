@@ -970,20 +970,19 @@ fn convert_cli_to_action(cli: Cli) -> Result<CliAction, String> {
 // Local commands and one-shot validation run before engine startup installs
 // the workspace's experiment flags. Keep help available with broken settings.
 pub(crate) fn load_slash_experiments() {
-    if let Ok(settings) = load_settings() {
-        runtime::experiments::init_config_flags(settings.experiments().clone());
-    }
+    let _ = load_settings();
 }
 
 /// `--resume <session> /goal …` builds no runtime that would load the defaults.
 pub(crate) fn load_goal_defaults() -> Result<(), runtime::ConfigError> {
-    let settings = load_settings()?;
-    runtime::session_tasks::init_default_goal_budget(settings.goal_default_budget().clone());
-    Ok(())
+    load_settings()
 }
 
-fn load_settings() -> Result<runtime::RuntimeConfig, runtime::ConfigError> {
-    ConfigLoader::default_for(runtime::current_workspace_root_or_default()).load()
+fn load_settings() -> Result<(), runtime::ConfigError> {
+    let root = runtime::current_workspace_root_or_default();
+    let settings = ConfigLoader::default_for(&root).load()?;
+    engine_host::install_workspace_settings(&root, &settings);
+    Ok(())
 }
 
 pub(crate) fn validate_noninteractive_prompt(prompt: &str) -> Result<(), String> {

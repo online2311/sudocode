@@ -1188,7 +1188,7 @@ impl RuntimeConfig {
     }
 
     /// The parsed `experimental` settings section (flag key -> enabled).
-    /// Feed this to `crate::experiments::init_config_flags` at startup.
+    /// Feed this to `crate::experiments::init_workspace_flags`.
     #[must_use]
     pub fn experiments(&self) -> &BTreeMap<String, bool> {
         &self.feature_config.experiments

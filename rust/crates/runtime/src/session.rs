@@ -925,7 +925,8 @@ impl Session {
             existing && Transcript::open(self.backend(), path)?.format == Format::Records;
         if record_history
             || ((!existing || self.backend().fenced_locks())
-                && crate::experiments::is_enabled(
+                && crate::experiments::is_enabled_in(
+                    self.workspace_root(),
                     crate::experiments::Experiment::SharedSessionHistory,
                 ))
         {

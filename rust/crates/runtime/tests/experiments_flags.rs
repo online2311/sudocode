@@ -90,10 +90,10 @@ fn legacy_env_var_wins_over_generic() {
     );
 }
 
-// The config-install branch (`init_config_flags` with a truthy flag)
-// lives in its own test binary, `experiments_config_install.rs`: the
-// installed map is a process-global OnceLock, so a truthy install here
-// would leak into `disabled_by_default_when_nothing_set` in whichever
+// The config-install branch (`init_workspace_flags` with a truthy flag)
+// lives in its own test binary, `experiments_config_install.rs`: the first
+// workspace installed also answers for unscoped callers, so a truthy install
+// here would leak into `disabled_by_default_when_nothing_set` in whichever
 // order the harness runs them.
 
 // ── registry ↔ settings-schema mirror ─────────────────────────────

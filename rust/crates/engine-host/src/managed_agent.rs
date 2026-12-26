@@ -20,7 +20,7 @@ use runtime::{PermissionMode, SystemPrompt};
 
 use crate::config::{require_sudocode_config_for_cwd, resolve_auth_mode};
 use crate::managed_context::ManagedRuntimeContext;
-use crate::runtime_build::{HostContext, RuntimeConfig};
+use crate::runtime_build::{install_workspace_settings, HostContext, RuntimeConfig};
 
 /// Label key where `ManagedAgentService` stores the model id in the
 /// descriptor's `labels` map.
@@ -195,8 +195,7 @@ pub fn prepare_managed_agent(
     let settings = runtime::ConfigLoader::default_for(&host.config_root)
         .load()
         .map_err(|error| format!("co-host: load runtime settings: {error}"))?;
-    runtime::experiments::init_config_flags(settings.experiments().clone());
-    runtime::session_tasks::init_default_goal_budget(settings.goal_default_budget().clone());
+    install_workspace_settings(&host.shell_root, &settings);
     let (session, lease) =
         crate::managed_session::prepare_session(ctx, resume_id, &config.model, abort.clone())?;
     Ok(PreparedManagedAgent {

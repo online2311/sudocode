@@ -38,6 +38,7 @@
 //! on completion or cancellation. Synchronous compatibility callers use the
 //! same bridge with `block_in_place`; the normal tool loop awaits replies.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -52,7 +53,7 @@ use engine_events::{
 };
 use runtime::{
     HookAbortSignal, PermissionPrompter, QuestionPrompter, RuntimeError, RuntimeObserver,
-    TokenUsage,
+    TokenUsage, WorkspaceRootScope,
 };
 
 use crate::interaction_control::InteractionControls;
@@ -70,6 +71,12 @@ use crate::subagent_completion::{CompletionState, EventSink};
 /// The driver never inspects engine internals — it only calls these methods and
 /// forwards the results as [`EngineEvent`]s.
 pub trait EngineDelegate: Send + Sync + 'static {
+    /// The workspace whose settings apply to this session. The pump admits
+    /// input outside any workspace scope, so it has to ask.
+    fn settings_root(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Called at session composition, never while a turn owns the runtime lock.
     fn interaction_journal(
         &self,
@@ -814,6 +821,7 @@ pub(crate) fn admit_input(
     action: engine_events::InputAction,
     sink: &EventSink,
 ) -> Result<(serde_json::Value, Option<engine_events::InputState>, bool), String> {
+    let _settings = delegate.settings_root().map(WorkspaceRootScope::enter);
     if matches!(
         action,
         engine_events::InputAction::Submit { .. }

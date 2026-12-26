@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 mod goal_work;
 use goal::{Command, Status, TaskSpec, Tasks};
@@ -21,24 +21,20 @@ use crate::mailbox::AssignmentOwner;
 use crate::session_snapshot as snapshot;
 use crate::session_writer::{ExecutionOwner, ExecutionOwnerState, SessionWriter};
 use crate::workspace_mark::Mark;
+use crate::workspace_settings::WorkspaceSettings;
 use crate::{Session, Todo, TodoStatus, TodoStore, TurnSummary};
 
 pub(crate) fn storage_path(transcript: &Path) -> PathBuf {
     transcript.with_extension("tasks.json")
 }
 
-static DEFAULT_GOAL_BUDGET: OnceLock<goal::Budget> = OnceLock::new();
+static DEFAULT_GOAL_BUDGET: WorkspaceSettings<goal::Budget> = WorkspaceSettings::new();
 
-/// Install the process-wide default goal budget loaded from `settings.json`
-/// (`goal.defaultBudget`). Explicit `/goal --max-*` or `create_goal.budget`
-/// fields override these defaults.
-pub fn init_default_goal_budget(budget: goal::Budget) {
-    // First call wins, as for the experiment flags loaded beside it.
-    let _ = DEFAULT_GOAL_BUDGET.set(budget);
-}
-
-fn default_goal_budget() -> goal::Budget {
-    DEFAULT_GOAL_BUDGET.get().cloned().unwrap_or_default()
+/// Install the default goal budget from the `settings.json`
+/// (`goal.defaultBudget`) of the workspace at `root`. Explicit `/goal --max-*`
+/// or `create_goal.budget` fields override these defaults.
+pub fn init_default_goal_budget(root: &Path, budget: goal::Budget) {
+    DEFAULT_GOAL_BUDGET.install(root, budget);
 }
 
 /// Turns with the same failure and no progress before the goal stops.
@@ -537,12 +533,6 @@ impl State {
 
     fn apply(&mut self, command: Command) -> Result<(), String> {
         let previous = self.goal_id();
-        let command = match command {
-            Command::Create(spec, budget) => {
-                Command::Create(spec, budget.merge_over(&default_goal_budget()))
-            }
-            other => other,
-        };
         let resumes = matches!(command, Command::Resume(_));
         let clears = matches!(command, Command::Clear);
         self.tasks.apply(command)?;
@@ -581,6 +571,8 @@ pub struct TaskStore {
     transcript: String,
     sid: String,
     writer: Arc<SessionWriter>,
+    /// Whose settings apply to this session, on whichever thread it runs.
+    workspace: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for TaskStore {
@@ -605,6 +597,7 @@ impl Session {
             transcript: path.to_string_lossy().into_owned(),
             sid: self.session_id.clone(),
             writer: self.persisted_writer()?,
+            workspace: self.workspace_root.clone(),
         })
     }
 
@@ -676,6 +669,10 @@ pub(crate) enum Intake {
 }
 
 impl TaskStore {
+    pub(crate) fn workspace(&self) -> Option<&Path> {
+        self.workspace.as_deref()
+    }
+
     pub(crate) fn collaboration_fs(&self) -> &dyn FsBackend {
         self.fs.as_ref()
     }
@@ -782,6 +779,7 @@ impl TaskStore {
         if matches!(command, Command::Get) {
             return Ok(project(&self.read()?));
         }
+        let command = self.with_default_budget(command);
         let (result, completed) = self.change(|state| {
             let complete = |state: &State| {
                 let goal = state.tasks.goal.as_ref();
@@ -796,6 +794,16 @@ impl TaskStore {
             crate::run_ledger::record_goal_outcome(&self.sid, &goal, None);
         }
         Ok(result)
+    }
+
+    fn with_default_budget(&self, command: Command) -> Command {
+        match command {
+            Command::Create(spec, budget) => {
+                let default = DEFAULT_GOAL_BUDGET.get(self.workspace());
+                Command::Create(spec, budget.merge_over(&default.unwrap_or_default()))
+            }
+            other => other,
+        }
     }
 
     /// Keep receipt identity after a later run replaces the visible task slot.
@@ -1030,7 +1038,10 @@ impl TaskTurn {
                 return Err("Goal continuation superseded".into());
             }
         }
-        let collaboration = state.collaboration.as_ref().filter(|run| run.running());
+        let collaboration = state
+            .collaboration
+            .as_ref()
+            .filter(|run| run.running_in(store.workspace()));
         let root = store.fs.host_workspace_root();
         let workspace = root.as_deref().and_then(Mark::capture);
         let turn = Self {
@@ -1135,6 +1146,7 @@ impl TaskTurn {
         if let Command::Create(spec, _) = &command {
             goal_work::check_required(spec)?;
         }
+        let command = self.store.with_default_budget(command);
         let proof = match &command {
             Command::Complete(claim) if self.store.read()?.tasks.ready() => {
                 Some(self.prove(claim, fs, tasks)?)

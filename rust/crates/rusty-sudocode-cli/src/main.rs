@@ -1215,7 +1215,7 @@ fn run_stats(
 fn run_cache_stats(output_format: CliOutputFormat) -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     let settings = ConfigLoader::default_for(&cwd).load()?;
-    runtime::experiments::init_config_flags(settings.experiments().clone());
+    engine_host::install_workspace_settings(&cwd, &settings);
     let root = engine_core::cache_root();
     let mut sessions: Vec<(String, engine_core::PromptCacheStats)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&root) {

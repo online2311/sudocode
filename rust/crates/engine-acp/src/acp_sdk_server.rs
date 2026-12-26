@@ -626,7 +626,7 @@ async fn drive_prompt(
     }
     // The engine starts the interview from the original prompt, including attachments.
     let is_management_slash = prompt_text.starts_with('/')
-        && !(runtime::interview::is_command(&prompt_text) && runtime::interview::enabled());
+        && !session_ops::starts_interview(&admitted_engine, &prompt_text);
     // Bang mode skips host system reminders before looking for the command.
     let is_management =
         is_management_slash || commands::bash_mode::parse_bang_prompt(&prompt_text).is_some();
@@ -3383,16 +3383,13 @@ pub(crate) async fn run_acp_on_transport(
                                 subagent_completions::META_KEY,
                             ));
                     subagent_completions.store(completion_version, Ordering::SeqCst);
-                    let mut meta = initialize_meta(subagent_version);
                     if !hosted {
-                        if let Ok(settings) = runtime::ConfigLoader::default_for(
-                            runtime::current_workspace_root_or_default(),
-                        )
-                        .load()
-                        {
-                            runtime::experiments::init_config_flags(settings.experiments().clone());
+                        let root = runtime::current_workspace_root_or_default();
+                        if let Ok(settings) = runtime::ConfigLoader::default_for(&root).load() {
+                            engine_host::install_workspace_settings(&root, &settings);
                         }
                     }
+                    let mut meta = initialize_meta(subagent_version);
                     for mode in [
                         runtime::collaboration::Mode::Teamwork,
                         runtime::collaboration::Mode::Swarm,
@@ -3505,7 +3502,6 @@ pub(crate) async fn run_acp_on_transport(
                     };
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
-                    let commands = session_ops::available_commands();
                     let peer_offers = Arc::clone(&peer_offers);
                     let cx_notify = cx.clone();
                     let completions_enabled = subagent_completions.load(Ordering::SeqCst);
@@ -3565,6 +3561,7 @@ pub(crate) async fn run_acp_on_transport(
 
                         match result {
                             Ok((engine, session_id, cwd)) => {
+                                let commands = session_ops::available_commands(&engine);
                                 engine.require_host_context(host_context);
                                 let completion = if completions_enabled {
                                     match registry.completion_route(
@@ -3888,7 +3885,6 @@ pub(crate) async fn run_acp_on_transport(
                     };
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
-                    let commands = session_ops::available_commands();
                     let peer_offers = Arc::clone(&peer_offers);
                     let cx_notify = cx.clone();
                     let sid = req.session_id.to_string();
@@ -3969,8 +3965,9 @@ pub(crate) async fn run_acp_on_transport(
 
                         match result {
                             Ok((engine, session_id, cwd)) => {
-                                // A reload of a live session keeps its route, so
+                                let commands = session_ops::available_commands(&engine);
                                 engine.require_host_context(host_context);
+                                // A reload of a live session keeps its route, so
                                 // background agents it already spawned still
                                 // reach the client.
                                 let completion = if completions_enabled {

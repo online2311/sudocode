@@ -245,7 +245,9 @@ impl TaskStore {
             return Ok(false);
         };
         if event == Event::Assign
-            && (!run.enabled() || run.phase != Phase::Running || remote.state != State::Offered)
+            && (!run.enabled_in(self.workspace())
+                || run.phase != Phase::Running
+                || remote.state != State::Offered)
         {
             return Ok(false);
         }
@@ -378,7 +380,7 @@ impl TaskStore {
                 owner.sid
             ));
         }
-        if owner.is_none() && !Mode::Teamwork.enabled() {
+        if owner.is_none() && !Mode::Teamwork.enabled_in(self.workspace()) {
             return self.decline(payload.run, mailbox, sender, "Teamwork is disabled");
         }
         let intake = self.receive_offer(payload.run, |slot| {

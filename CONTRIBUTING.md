@@ -1926,7 +1926,9 @@ The mechanism is `runtime::experiments`:
   fail loud, not silently leave the experiment off.
 - **Gate** every consumer through
   `experiments::is_enabled(Experiment::<Name>)` — never a raw
-  `std::env::var` check.
+  `std::env::var` check. Settings belong to a workspace and one
+  process can serve several, so code that runs outside a
+  `WorkspaceRootScope` passes its workspace to `is_enabled_in`.
 - **Graduate** by deleting the flag and the dead branch in one PR —
   never by flipping the default to `true`. If the experiment fails,
   the flag's removal deletes the feature with it.

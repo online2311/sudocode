@@ -1,4 +1,5 @@
 //! Composition of a control-only session with its subsequently opened model.
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::subagent_completion::CompletionState;
@@ -210,6 +211,10 @@ impl DeferredDelegate {
 }
 
 impl EngineDelegate for DeferredDelegate {
+    fn settings_root(&self) -> Option<PathBuf> {
+        self.get().ok()?.settings_root()
+    }
+
     fn agent_directory(&self) -> Result<serde_json::Value, String> {
         self.get()?.agent_directory()
     }
