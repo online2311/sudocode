@@ -74,6 +74,36 @@ fn board_commits_posts_and_rejects_overlapping_runs() {
 }
 
 #[test]
+fn a_command_word_alone_does_not_start_a_run() {
+    let env = TestEnv::new_mock("swarm-command-word");
+    let mut cli = env.spawn_with_env(
+        &[],
+        &[
+            ("SUDOCODE_EXPERIMENT_SWARM", "1"),
+            ("SUDOCODE_EXPERIMENT_TEAMWORK", "1"),
+        ],
+    );
+    cli.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
+    for (command, usage) in [
+        ("/swarm accept", "Usage: /teamwork accept. "),
+        ("/swarm help", "Usage: /swarm <task>. "),
+        ("/teamwork deliver", "Usage: /teamwork deliver <text>. "),
+        ("/teamwork spec", "Usage: /teamwork spec <JSON>. "),
+    ] {
+        cli.send(&format!("{command}\r")).unwrap();
+        cli.expect(usage).unwrap();
+    }
+    cli.send("/swarm status\r").unwrap();
+    cli.expect("No /swarm run").unwrap();
+    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    cli.send("/teamwork -- deliver\r").unwrap();
+    cli.expect("Review this assignment: deliver").unwrap();
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[test]
 fn wake_continues_the_named_child() {
     let env = TestEnv::new_mock("swarm-wake");
     let mut cli = env.spawn_with_env(&[], &[("SUDOCODE_EXPERIMENT_SWARM", "1")]);

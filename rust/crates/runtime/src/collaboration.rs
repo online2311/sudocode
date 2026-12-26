@@ -318,6 +318,21 @@ pub fn is_control(args: &str) -> bool {
     matches!(args, "status" | "board" | "stop" | "abandon") || args.starts_with("board ")
 }
 
+/// A command word without what it needs is a slip, not a task of one word.
+fn check_task_word(mode: Mode, word: &str) -> Result<(), String> {
+    let slash = mode.slash();
+    let usage = match word {
+        "deliver" | "progress" | "blocked" => format!("/teamwork {word} <text>"),
+        "spec" => "/teamwork spec <JSON>".to_owned(),
+        "accept" | "decline" | "confirm" | "retry" => format!("/teamwork {word}"),
+        "help" | "--help" => format!("{slash} <task>"),
+        _ => return Ok(()),
+    };
+    Err(format!(
+        "Usage: {usage}. To start a run with this task, use {slash} -- {word}"
+    ))
+}
+
 fn task(mode: Mode, args: &str) -> Result<Run, String> {
     let mut text = args.trim();
     let mut interview = mode == Mode::Teamwork;
@@ -412,6 +427,9 @@ impl TaskStore {
             && !matches!(args, "approve" | "resume")
             && !peer_action
             && !spec_action;
+        if start {
+            check_task_word(mode, args)?;
+        }
         self.update_run(|slot| {
             if start {
                 if let Some(current) = slot.as_ref().filter(|r| r.busy()) {
