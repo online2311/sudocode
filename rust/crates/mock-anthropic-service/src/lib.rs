@@ -239,6 +239,9 @@ enum Scenario {
     LlmCompactionRoundtrip,
     AskUserQuestionRoundtrip,
     AskUserQuestionTwoFields,
+    GrillMe,
+    GrillMeFollowUp,
+    GrillMeInvalid,
     /// Streaming request without a compaction summary in its history is
     /// rejected with Anthropic's real `input length and max_tokens exceed
     /// context limit` 400; once the history carries a summary the request is
@@ -402,6 +405,9 @@ impl Scenario {
             "tool_loop_context_growth" => Some(Self::ToolLoopContextGrowth),
             "ask_user_question_roundtrip" => Some(Self::AskUserQuestionRoundtrip),
             "ask_user_question_two_fields" => Some(Self::AskUserQuestionTwoFields),
+            "grill_me" => Some(Self::GrillMe),
+            "grill_me_follow_up" => Some(Self::GrillMeFollowUp),
+            "grill_me_invalid" => Some(Self::GrillMeInvalid),
             "retry_then_succeed" => Some(Self::RetryThenSucceed),
             "deferred_tool_roundtrip" => Some(Self::DeferredToolRoundtrip),
             "unified_send_roundtrip" => Some(Self::UnifiedSendRoundtrip),
@@ -485,6 +491,9 @@ impl Scenario {
             Self::DelayedText => "delayed_text",
             Self::AskUserQuestionRoundtrip => "ask_user_question_roundtrip",
             Self::AskUserQuestionTwoFields => "ask_user_question_two_fields",
+            Self::GrillMe => "grill_me",
+            Self::GrillMeFollowUp => "grill_me_follow_up",
+            Self::GrillMeInvalid => "grill_me_invalid",
             Self::RetryThenSucceed => "retry_then_succeed",
             Self::ContextLimitThenText => "context_limit_then_text",
             Self::ToolLoopContextGrowth => "tool_loop_context_growth",
@@ -1887,9 +1896,71 @@ fn plan_fixture_response(request: &MessageRequest, scenario: Scenario) -> Messag
     )
 }
 
+fn grill_me_response(request: &MessageRequest, scenario: Scenario) -> MessageResponse {
+    let completed = current_turn_blocks(request)
+        .filter(|block| matches!(block, InputContentBlock::ToolResult { .. }))
+        .count();
+    let mut direction = json!({
+        "id":"direction", "prompt":"Which transfers should we support?", "kind":"single_select",
+        "options":[
+            {"label":"Both directions", "value":"both", "recommended":true,
+             "description":"Keep uploads and downloads in sync."},
+            {"label":"Upload only", "value":"upload", "description":"Ship a smaller first release."}
+        ]
+    });
+    if scenario == Scenario::GrillMeInvalid {
+        // Each request is valid for ordinary AskUserQuestion. Only the interview
+        // requires exactly one recommendation with a reason.
+        match completed {
+            0 => direction["options"][0]["recommended"] = json!(false),
+            1 => direction["options"][1]["recommended"] = json!(true),
+            2 => direction["options"][0]["description"] = json!(""),
+            _ => return text_message_response("msg_grill_overrun", "Unexpected fourth request"),
+        }
+    } else if scenario == Scenario::GrillMeFollowUp && completed == 1 {
+        return tool_message_response(
+            "msg_grill_checks",
+            "toolu_grill_checks",
+            "AskUserQuestion",
+            json!({"questions":[{
+                "id":"checks", "prompt":"Which checks should run?", "kind":"multi_select",
+                "options":[
+                    {"label":"Size", "value":"size", "recommended":true,
+                     "description":"Catch truncated transfers quickly."},
+                    {"label":"Checksum", "value":"checksum", "description":"Verify the contents."}
+                ]
+            }]}),
+        );
+    } else if let Some((output, _)) = current_turn_tool_result(request) {
+        let result = serde_json::from_str::<Value>(&output).unwrap_or_default();
+        let answers = result["answers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|answer| answer["value"].as_str())
+            .collect::<Vec<_>>();
+        let answer = if answers.is_empty() {
+            result["status"].as_str().unwrap_or(&output).to_owned()
+        } else {
+            answers.join(", ")
+        };
+        return text_message_response("msg_grill_done", &format!("Grill consensus: {answer}"));
+    }
+    tool_message_response(
+        "msg_grill_direction",
+        &format!("toolu_grill_direction_{completed}"),
+        "AskUserQuestion",
+        json!({"questions":[direction]}),
+    )
+}
+
 fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
     let render: fn(&MessageRequest, Scenario) -> String = match scenario {
-        Scenario::PlanExecutionRoundtrip | Scenario::QuestionMarkdownMany => stream_plan_review,
+        Scenario::PlanExecutionRoundtrip
+        | Scenario::QuestionMarkdownMany
+        | Scenario::GrillMe
+        | Scenario::GrillMeFollowUp
+        | Scenario::GrillMeInvalid => stream_single_block,
         Scenario::ProsePreview => stream_prose_preview,
         Scenario::SpinnerActivity => stream_spinner_activity,
         Scenario::ToolConcurrency => stream_tool_concurrency,
@@ -1967,14 +2038,14 @@ fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
     render(request, scenario)
 }
 
-fn stream_plan_review(request: &MessageRequest, scenario: Scenario) -> String {
-    let response = plan_fixture_response(request, scenario);
+fn stream_single_block(request: &MessageRequest, scenario: Scenario) -> String {
+    let response = build_message_response(request, scenario);
     match &response.content[0] {
         OutputContentBlock::ToolUse {
             id, name, input, ..
         } => tool_use_sse(id, name, &[&input.to_string()]),
         OutputContentBlock::Text { text } => final_text_sse(text),
-        _ => unreachable!("plan fixture only emits text or a tool"),
+        _ => unreachable!("expected a text or tool fixture"),
     }
 }
 
@@ -2779,6 +2850,9 @@ fn stream_subagent_calc_child(request: &MessageRequest, _scenario: Scenario) -> 
 #[allow(clippy::too_many_lines)]
 fn build_message_response(request: &MessageRequest, scenario: Scenario) -> MessageResponse {
     match scenario {
+        Scenario::GrillMe | Scenario::GrillMeFollowUp | Scenario::GrillMeInvalid => {
+            grill_me_response(request, scenario)
+        }
         Scenario::PlanExecutionRoundtrip | Scenario::QuestionMarkdownMany => {
             plan_fixture_response(request, scenario)
         }
@@ -3658,6 +3732,9 @@ fn request_id_for(scenario: Scenario) -> &'static str {
         Scenario::LlmCompactionRoundtrip => "req_llm_compaction_roundtrip",
         Scenario::AskUserQuestionRoundtrip => "req_ask_user_question_roundtrip",
         Scenario::AskUserQuestionTwoFields => "req_ask_user_question_two_fields",
+        Scenario::GrillMe => "req_grill_me",
+        Scenario::GrillMeFollowUp => "req_grill_me_follow_up",
+        Scenario::GrillMeInvalid => "req_grill_me_invalid",
         Scenario::RetryThenSucceed => "req_retry_then_succeed",
         Scenario::ContextLimitThenText => "req_context_limit_then_text",
         Scenario::ToolLoopContextGrowth => "req_tool_loop_context_growth",
