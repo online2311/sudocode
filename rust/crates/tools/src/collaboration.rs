@@ -542,8 +542,8 @@ fn start(
         let checkpoint = claim(&pid)?;
         let launch = brief_member(binding, member, checkpoint, &mut job, fs)
             .and_then(|()| spawn_agent_job(job));
-        if launch.is_err() {
-            let _ = binding.member_done(&pid, None, None);
+        if let Err(error) = &launch {
+            let _ = binding.fail_launch(&pid, error);
         }
         launch
     })?;

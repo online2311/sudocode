@@ -794,13 +794,28 @@ impl Run {
     }
 
     fn check_capacity(&self, role: &str) -> Result<(), String> {
+        if self.members.len() >= 256 {
+            return Err("Member name reserved or run capacity reached".into());
+        }
         if self.mode == Mode::Teamwork {
             // Keep both independent acceptance roles available even after
             // a full set of workers. Retries reuse their original slot.
-            if self.members.values().filter(|m| m.role == role).count() >= 32 {
+            if self
+                .members
+                .values()
+                .filter(|m| m.status != "killed" && m.role == role)
+                .count()
+                >= 32
+            {
                 return Err(format!("Teamwork {role} capacity reached"));
             }
-        } else if self.members.len() >= 32 {
+        } else if self
+            .members
+            .values()
+            .filter(|m| m.status != "killed")
+            .count()
+            >= 32
+        {
             return Err("Member name reserved or run capacity reached".into());
         }
         Ok(())
@@ -1175,8 +1190,36 @@ impl Binding {
     /// Forget a member that never started.
     pub fn withdraw(&self, name: &str) -> Result<(), String> {
         self.update(|run| {
-            run.members
-                .retain(|other, m| other != name || m.status != "queued");
+            let unstarted = run.members.get(name).is_some_and(|m| {
+                m.status == "queued"
+                    || (m.generation == 1 && m.checkpoint.is_none() && m.status == "failed")
+            });
+            if unstarted {
+                if let Some(removed) = run.members.remove(name) {
+                    if removed.generation == 1
+                        && removed.role == "worker"
+                        && run.revision == removed.revision
+                    {
+                        run.revision -= 1;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Record a synchronous launch failure while preserving any prior checkpoint.
+    pub fn fail_launch(&self, pid: &str, reason: &str) -> Result<(), String> {
+        self.update(|run| {
+            let member = run
+                .members
+                .values_mut()
+                .find(|m| m.agent_id == pid && m.status == "working")
+                .ok_or("Stale member generation")?;
+            member.status = "failed".into();
+            member.return_scope = None;
+            member.staged_read = None;
+            member.reason = Some(reason.chars().take(200).collect());
             Ok(())
         })
     }
@@ -1301,7 +1344,11 @@ impl Binding {
             let mut member = previous.clone();
             let mut checkpoint = None;
             if wake {
-                if member.status != "waiting" || member.role != role || member.pending.is_none() {
+                if role != "worker"
+                    || member.status != "waiting"
+                    || member.role != role
+                    || member.pending.is_none()
+                {
                     return Err("Member has no pending wake".into());
                 }
                 checkpoint = Some(
@@ -1324,7 +1371,6 @@ impl Binding {
                     return Err("Teamwork check retry budget exhausted".into());
                 }
                 brief.clone_into(&mut member.brief);
-                member.checkpoint = None;
                 member.written = Vec::new();
                 member.read = run.posts.len() as u64;
             }
@@ -1353,9 +1399,10 @@ impl Binding {
                 .find(|(_, m)| m.agent_id == pid && m.status == "working")
                 .ok_or("Stale member generation")?;
             let role = m.role.clone();
-            m.status = if checkpoint.is_none() {
+            let completed = checkpoint.is_some();
+            m.status = if !completed {
                 "failed"
-            } else if run.mode == Mode::Swarm {
+            } else if run.mode == Mode::Swarm && role == "worker" {
                 "waiting"
             } else {
                 "delivered"
@@ -1370,7 +1417,7 @@ impl Binding {
                 }
                 // A post racing the checkpoint is either here or will update
                 // pending after us. Only acknowledge a contiguous saved page.
-                if run.mode == Mode::Swarm {
+                if run.mode == Mode::Swarm && role == "worker" {
                     m.pending = pending_post(&run.posts, name, m.read, m.any_post);
                 }
             } else {
@@ -1379,7 +1426,7 @@ impl Binding {
             let failed = role != "worker" && evidence.is_none();
             m.evidence = evidence;
             // New findings outweigh an earlier approval of the same files.
-            if role == "reviewer" && failed && m.checkpoint.is_some() {
+            if role == "reviewer" && failed && completed {
                 let findings = m.clone();
                 for other in run.members.values_mut() {
                     if other.role == "reviewer" && other.overlaps(&findings) {
@@ -1425,7 +1472,10 @@ impl Binding {
                 .iter()
                 .flat_map(|role| run.members.iter().filter(move |(_, m)| m.role == *role));
             for (name, m) in in_order {
-                let wakes = m.status == "waiting" && m.pending.is_some() && m.generation < 64;
+                let wakes = m.role == "worker"
+                    && m.status == "waiting"
+                    && m.pending.is_some()
+                    && m.generation < 64;
                 if (wakes || run.can_start(m).is_ok())
                     && admits(active.iter().copied(), &m.role, &m.paths()).is_ok()
                 {
@@ -1529,13 +1579,18 @@ impl Binding {
                 }
                 let seq = run.posts.len() as u64 + 1;
                 for (name, member) in &mut run.members {
-                    if name != &actor && member.any_post && member.status != "killed" {
+                    if name != &actor
+                        && member.role == "worker"
+                        && member.any_post
+                        && member.status != "killed"
+                    {
                         member.pending = Some(seq);
                     }
                 }
                 for target in mentions(text) {
                     for (name, m) in &mut run.members {
                         if name != &actor
+                            && m.role == "worker"
                             && m.status != "killed"
                             && (target == name || target == "all")
                         {

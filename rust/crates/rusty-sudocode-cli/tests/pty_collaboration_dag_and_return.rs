@@ -467,8 +467,81 @@ fn a_swarm_check_can_run_again_after_its_environment_is_repaired() {
     wait_status(&env, &cli, "check", "environment_blocked");
     probe(&env);
     request_with(&env, &mut cli, "swarm", "recheck", &check);
-    wait_status(&env, &cli, "check", "waiting");
+    wait_status(&env, &cli, "check", "delivered");
     assert!(members(&env)["check"]["evidence"].is_string());
+    exit(cli);
+}
+
+#[test]
+fn failed_check_launch_rolls_back_for_same_brief_retry() {
+    let env = TestEnv::new_mock("teamwork-failed-launch-rollback");
+    let mut cli = start(&env);
+
+    // Worker declares out.txt, but finishes without creating it yet.
+    add(
+        &env,
+        &mut cli,
+        "writer",
+        json!({
+            "files": ["out.txt"],
+            "brief": "PARITY_SCENARIO:single_turn_text skipped creating out.txt"
+        }),
+    );
+
+    let rev = json!({"action": "add", "name": "rev", "role": "reviewer", "brief": APPROVE});
+    let ver = json!({
+        "action": "add",
+        "name": "ver",
+        "role": "verifier",
+        "brief": shell(&env, "test -f out.txt")
+    });
+    call(&env, &mut cli, "rev-missing", &rev, "Cannot check");
+    call(&env, &mut cli, "ver-missing", &ver, "Cannot check");
+
+    let current = members(&env);
+    assert!(
+        current["rev"].is_null(),
+        "unstarted reviewer must be withdrawn: {current:#}"
+    );
+    assert!(
+        current["ver"].is_null(),
+        "unstarted verifier must be withdrawn: {current:#}"
+    );
+
+    // Have the worker create out.txt, then retry the exact same reviewer and verifier definitions.
+    call(
+        &env,
+        &mut cli,
+        "fix-out",
+        &json!({
+            "action": "return",
+            "name": "writer",
+            "reason": write(&env, "out.txt"),
+            "scope": ["out.txt"]
+        }),
+        "Sub-agent return worker writer: completed",
+    );
+    call(
+        &env,
+        &mut cli,
+        "rev-ok",
+        &rev,
+        "Sub-agent reviewer rev: completed",
+    );
+    call(
+        &env,
+        &mut cli,
+        "ver-ok",
+        &ver,
+        "Sub-agent verifier ver: completed",
+    );
+    call(
+        &env,
+        &mut cli,
+        "finish",
+        &json!({"action": "finish"}),
+        "/teamwork Verified",
+    );
     exit(cli);
 }
 
