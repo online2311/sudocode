@@ -1126,11 +1126,12 @@ fn command_identity(
 
 /// `Monitor` watches a shell command in the background, through the same
 /// launcher as a backgrounded `Bash`, so its card is the same command identity
-/// plus the task it started. The rest of its result tells the model to keep
-/// working and not poll; that is for the model, not the user. A result that
-/// names no task is shown raw rather than dropped.
+/// plus the task it started, in the body because a long command would cut it
+/// off the header. The rest of its result tells the model to keep working and
+/// not poll; that is for the model, not the user. A result that names no task
+/// is shown raw rather than dropped.
 fn monitor_card(input: &serde_json::Value, output: Option<&serde_json::Value>) -> ToolCardContent {
-    let (mut header, highlighted) = command_identity("Monitor", "bash", input, output.is_some());
+    let (header, highlighted) = command_identity("Monitor", "bash", input, output.is_some());
     let Some(output) = output else {
         return ToolCardContent::header_only(header);
     };
@@ -1140,8 +1141,7 @@ fn monitor_card(input: &serde_json::Value, output: Option<&serde_json::Value>) -
     else {
         return value_card(header, output);
     };
-    let _ = std::fmt::Write::write_fmt(&mut header, format_args!(" watching ({task})"));
-    let mut content = ToolCardContent::header_only(header);
+    let mut content = ToolCardContent::new(header, format!("watching ({task})"));
     content.command = highlighted;
     content
 }
