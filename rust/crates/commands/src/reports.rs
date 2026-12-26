@@ -475,7 +475,7 @@ fn is_idle_shell_command(command: &str) -> bool {
 
 fn git_worktree_is_dirty(workspace: &Path) -> bool {
     let output = Command::new("git")
-        .arg("-C")
+        .args(["-c", "core.fsmonitor=false", "-C"])
         .arg(workspace)
         .args(["status", "--porcelain"])
         .output();

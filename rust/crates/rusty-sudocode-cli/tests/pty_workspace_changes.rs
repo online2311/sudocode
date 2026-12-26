@@ -173,6 +173,39 @@ fn a_swarm_verdict_follows_the_commit() {
     verdict_follows_the_commit("swarm");
 }
 
+/// A cloned repository must not choose a program that a session starts by itself.
+#[cfg(unix)]
+#[test]
+fn automatic_git_queries_do_not_start_the_fsmonitor_of_the_repository() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new_mock("workspace-fsmonitor");
+    let root = env.workspace_root().to_path_buf();
+    let marker = env.config_home().join("monitor-ran");
+    let hook = env.config_home().join("monitor.sh");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sh(
+        &root,
+        &format!(
+            "git init -q -b main; echo base > base.txt; git add base.txt; {COMMIT}; echo mine > base.txt; git config core.fsmonitor '{}'; git status -s",
+            hook.display()
+        ),
+    );
+    assert!(marker.exists(), "Git ignores the setting");
+    std::fs::remove_file(&marker).unwrap();
+
+    let mut team = Team::start(env, "teamwork", "PARITY_SCENARIO:single_turn_text start");
+    let work = team.env.tool_batch_prompt(&json!([
+        {"id": "r", "name": "read_file", "input": {"path": "base.txt"}},
+        {"id": "w", "name": "write_file", "input": {"path": "base.txt", "content": "work"}}
+    ]));
+    team.add("builder", "worker", &work, "completed");
+    team.check("-1", "grep -q work base.txt");
+    team.finish("/teamwork Verified");
+    exit(team.cli);
+    assert!(!marker.exists());
+}
+
 /// The snapshot dates from the start of the check, not from its end.
 #[test]
 fn a_switch_during_a_check_fails_it() {

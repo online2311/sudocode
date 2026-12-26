@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use crate::workspace_mark::NO_FSMONITOR;
+
 /// A single git commit entry from the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCommitEntry {
@@ -26,6 +28,7 @@ impl GitContext {
     pub fn detect(cwd: &Path) -> Option<Self> {
         // Quick gate: is this a git repo at all?
         let rev_parse = Command::new("git")
+            .args(NO_FSMONITOR)
             .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(cwd)
             .output()
@@ -72,6 +75,7 @@ impl GitContext {
 
 fn read_branch(cwd: &Path) -> Option<String> {
     let output = Command::new("git")
+        .args(NO_FSMONITOR)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(cwd)
         .output()
@@ -90,6 +94,7 @@ fn read_branch(cwd: &Path) -> Option<String> {
 
 fn read_recent_commits(cwd: &Path) -> Vec<GitCommitEntry> {
     let output = Command::new("git")
+        .args(NO_FSMONITOR)
         .args([
             "--no-optional-locks",
             "log",
@@ -126,6 +131,7 @@ fn read_recent_commits(cwd: &Path) -> Vec<GitCommitEntry> {
 
 fn read_staged_files(cwd: &Path) -> Vec<String> {
     let output = Command::new("git")
+        .args(NO_FSMONITOR)
         .args(["--no-optional-locks", "diff", "--cached", "--name-only"])
         .current_dir(cwd)
         .output()
