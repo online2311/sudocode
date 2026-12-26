@@ -180,6 +180,71 @@ fn crossed_offers_release_both_sessions() {
     exit(lead);
 }
 
+/// An unconfigured agent is named after its workspace folder.
+#[test]
+fn agents_named_after_any_folder_can_exchange_offers() {
+    let env = TestEnv::new_mock("offer-names");
+    let mut author = session(&env, "author");
+    let mut lead = session(&env, "my 项目.v2-1a2b3c");
+    lead.send("/teamwork [skip-interview] --peer author inspect output\r")
+        .unwrap();
+    author
+        .expect("/teamwork accept or /teamwork decline")
+        .unwrap();
+    author.send("/teamwork decline\r").unwrap();
+    lead.expect("Declined").unwrap();
+    author
+        .send("/teamwork [skip-interview] --peer \"my 项目.v2-1a2b3c\" review output\r")
+        .unwrap();
+    author.expect("Peer event sent").unwrap();
+    lead.expect("/teamwork accept or /teamwork decline")
+        .unwrap();
+    exit(author);
+    exit(lead);
+}
+
+#[test]
+fn text_a_peer_would_refuse_is_never_sent_or_dropped() {
+    let env = TestEnv::new_mock("offer-control");
+    let lead = Mailbox::workspace_local(&local_pair_root_in(env.config_home()), "lead".into());
+    let mut cli = session(&env, "author");
+    lead.send(teamwork::event(RUN, "assign", "Inspect\u{1} output"))
+        .unwrap();
+    cli.expect("Declined teamwork offer from lead. Invalid assignment")
+        .unwrap();
+    let reply = lead.read_conversation("author").unwrap().pop().unwrap();
+    let reply: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(reply["event"], "decline");
+
+    lead.send(teamwork::event(
+        "5ef7c432-e225-43c0-9384-8d73fb3f1ffe",
+        "assign",
+        &env.prompt("Inspect output", "single_turn_text"),
+    ))
+    .unwrap();
+    cli.expect("/teamwork accept or /teamwork decline").unwrap();
+    turn(&mut cli, "/teamwork accept");
+    for command in ["progress", "blocked"] {
+        cli.send(&format!(
+            "\u{1b}[200~/teamwork {command} half\u{1} done\u{1b}[201~"
+        ))
+        .unwrap();
+        cli.send("\r").unwrap();
+        cli.expect("Remove the control characters").unwrap();
+    }
+    // The refused reports left nothing pending.
+    cli.send("/teamwork progress half done\r").unwrap();
+    cli.expect("Peer event sent").unwrap();
+    exit(cli);
+    let bodies: Vec<Value> = lead
+        .read_conversation("author")
+        .unwrap()
+        .iter()
+        .map(|message| serde_json::from_str(&message.body).unwrap())
+        .collect();
+    assert_eq!(bodies.last().unwrap()["text"], "half done");
+}
+
 #[test]
 fn an_unanswered_cancellation_can_be_abandoned() {
     let env = TestEnv::new_mock("offer-abandon");

@@ -1241,6 +1241,7 @@ This also applies to Swarm.
 
 To send an assignment to a configured peer, use `/teamwork --peer author
 Check the inventory fix` and approve it. Both sessions need Teamwork enabled.
+Quote a name that contains spaces: `/teamwork --peer "my project-1a2b3c" …`.
 The recipient chooses `/teamwork accept` or `/teamwork decline`. A session with
 another assignment or an active goal, or with Teamwork off, declines
 automatically. After accepting, use `/teamwork progress <update>` or

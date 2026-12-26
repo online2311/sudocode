@@ -18,7 +18,7 @@ mod workspace;
 pub use evidence::Artifacts;
 use evidence::Observed;
 pub use goal::quote_commands;
-pub use peer::PEER_KIND;
+pub use peer::{check_peer, PEER_KIND};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
@@ -335,15 +335,19 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
             }
         }
         if let Some(rest) = text.strip_prefix("--peer ") {
-            let (name, body) = rest
-                .trim_start()
-                .split_once(char::is_whitespace)
-                .ok_or("Expected --peer NAME TASK")?;
-            if !valid_name(name) {
+            let rest = rest.trim_start();
+            // A name derived from the workspace folder can contain spaces.
+            let (name, body) = match rest.strip_prefix('"') {
+                Some(quoted) => quoted.split_once('"'),
+                None => rest.split_once(char::is_whitespace),
+            }
+            .ok_or("Expected --peer NAME TASK")?;
+            if !peer::valid_address(name) {
                 return Err("Invalid peer name".into());
             }
-            peer = Some(name.to_owned());
             text = body.trim_start();
+            peer::check_text(text)?;
+            peer = Some(name.to_owned());
         }
     }
     if text.is_empty() || text.len() > 16384 {

@@ -1954,9 +1954,7 @@ impl SessionLifecycle for SessionEngine {
     ) -> Result<runtime::collaboration::Reply, String> {
         let store = self.collaboration_tasks()?;
         if let Some(peer) = mode.requested_peer(args) {
-            if peer == self.collaboration_mailbox()?.self_id() {
-                return Err("Choose a different agent for --peer".into());
-            }
+            runtime::collaboration::check_peer(&peer, self.collaboration_mailbox()?.self_id())?;
         }
         let mut result = store.collaborate(mode, args)?;
         if (args == "status" || result.prompt.is_some())
