@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{Binding, Run};
+use super::{peer::Remote, Binding, Run};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Artifacts {
@@ -25,19 +25,16 @@ impl Binding {
     /// Only read the declared deliverables. Resolve through the actual tool
     /// backend so a managed host observes the same mounted files as its tools.
     pub fn artifacts(&self, fs: &dyn FsBackend) -> Result<Artifacts, String> {
-        let (revision, paths, delivery) = self.update(|run| {
-            let paths = run.deliverables();
-            let delivery = run
-                .remote
-                .as_ref()
-                .filter(|r| r.confirmed())
-                .map(|r| r.delivery_files(fs))
-                .transpose()?
-                .cloned();
-            Ok((run.revision, paths, delivery))
+        let (revision, paths, remote) = self.update(|run| {
+            let remote = run.remote.clone().filter(Remote::confirmed);
+            Ok((run.revision, run.deliverables(), remote))
         })?;
+        let delivery = remote
+            .as_ref()
+            .map(|remote| remote.delivery_files(fs))
+            .transpose()?;
         // A peer chooses some of the names an error can quote to the model.
-        Artifacts::capture(fs, revision, paths, delivery.as_ref())
+        Artifacts::capture(fs, revision, paths, delivery)
             .map_err(|error| neutralize_untrusted_markup(&error))
     }
 }

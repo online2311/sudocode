@@ -455,6 +455,10 @@ impl TaskStore {
         if start {
             check_task_word(mode, args)?;
         }
+        let delivery = match self.collaboration()? {
+            Some(run) if run.mode == mode => run.inspect_delivery(args, self.collaboration_fs()),
+            _ => Ok(None),
+        };
         self.update_run(|slot| {
             if start {
                 if let Some(current) = slot.as_ref().filter(|r| r.busy()) {
@@ -496,9 +500,7 @@ impl TaskStore {
                 }
                 run.owner = Some(owner);
             }
-            if mode == Mode::Teamwork && (args.starts_with("deliver ") || args == "confirm") {
-                run.check_delivery(args, self.collaboration_fs())?;
-            }
+            run.accept_delivery(args, delivery)?;
             let mut reply = run.command(args, start && run.phase == Phase::Running, peer_action)?;
             if args == "status"
                 && run.working()
