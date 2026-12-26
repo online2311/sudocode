@@ -1,12 +1,15 @@
 //! Members judge the work by the task that the user approved, not only by the
 //! coordinator's brief.
+#[path = "support/capture_server.rs"]
+mod capture_server;
 mod common;
 #[path = "support/team.rs"]
 mod team;
 
+use capture_server::CaptureServer;
 use common::TestEnv;
 use serde_json::{json, Value};
-use team::{exit, sh, wait_for, Team, APPROVE};
+use team::{exit, sh, spawn, wait_for, Team, APPROVE};
 
 const CONTRACT: &str = "Approved task for the whole run.";
 
@@ -314,4 +317,166 @@ fn a_verifier_can_check_a_server_that_it_started() {
     team.finish("/swarm Verified");
     assert_eq!(team.member("second")["evidence"], "`test -d .`");
     exit(team.cli);
+}
+
+/// A verifier that inspects with a passing command and reports failure must not
+/// count as passing evidence.
+#[test]
+fn a_verifier_that_reports_failure_gives_no_evidence() {
+    let env = TestEnv::new_mock("member-contract-rejected");
+    let tool_use = |id: &str, name: &str, input: &Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
+    let text = |reply: &str| json!({"type": "text", "text": reply});
+    let capture = CaptureServer::new(Box::new(move |request, _| {
+        let is_coordinator = request["tools"].to_string().contains("\"swarm\"");
+        let messages = request["messages"].to_string();
+        if !is_coordinator {
+            if messages.contains("REJECT_CHECK") {
+                let ran = messages.matches("\"tool_result\"").count();
+                return if ran == 0 {
+                    tool_use("ls", "bash", &json!({"command": "ls"}))
+                } else {
+                    text("VERIFICATION_FAILED: output does not match the specification")
+                };
+            }
+            return text("WORKER_DONE");
+        }
+        let results = messages.matches("\"tool_result\"").count();
+        if !messages.contains("WORK_IT") {
+            return tool_use(
+                "w",
+                "swarm",
+                &json!({"action": "add", "name": "builder", "role": "worker", "brief": "WORK_IT"}),
+            );
+        }
+        if messages.contains("WORKER_DONE") && !messages.contains("REJECT_CHECK") {
+            return tool_use(
+                "v",
+                "swarm",
+                &json!({"action": "add", "name": "verify", "role": "verifier", "brief": "REJECT_CHECK"}),
+            );
+        }
+        if messages.contains("VERIFICATION_FAILED") && !messages.contains("\"action\":\"finish\"") {
+            return tool_use("f", "swarm", &json!({"action": "finish"}));
+        }
+        if messages.contains("\"action\":\"finish\"") && results >= 3 {
+            return text("FINISH_SETTLED");
+        }
+        text("COORDINATOR_WAITING")
+    }));
+    capture.configure_env(env.config_home());
+    let mut cli = spawn(&env, &[]);
+    cli.send("/swarm START_SWARM\r").unwrap();
+    cli.expect("FINISH_SETTLED").unwrap();
+    let joined: String = capture
+        .bodies()
+        .into_iter()
+        .map(|body| body.to_string())
+        .collect();
+    assert!(
+        joined.contains("Missing or failed verifier evidence"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("the verifier reported a failure"),
+        "{joined}"
+    );
+    assert!(!joined.contains("a shell call was refused"), "{joined}");
+    let sessions = env.workspace_root().join(".scode/sessions");
+    let tasks_path = common::find_session_transcript(&sessions)
+        .unwrap()
+        .with_extension("tasks.json");
+    let state: Value = serde_json::from_slice(&std::fs::read(tasks_path).unwrap()).unwrap();
+    assert!(state["collaboration"]["members"]["verify"]["evidence"].is_null());
+    exit(cli);
+}
+
+/// An early readiness probe that fails before the target is ready does not
+/// poison the check when the verifier re-runs the exact same foreground command
+/// and it passes.
+#[test]
+fn a_retried_foreground_check_counts_by_its_latest_run() {
+    let env = TestEnv::new_mock("member-contract-retry-probe");
+    let mut team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    team.add(
+        "builder",
+        "worker",
+        "PARITY_SCENARIO:single_turn_text report",
+        "completed",
+    );
+    let check =
+        |id: &str, command: &str| json!({"id": id, "name": "bash", "input": {"command": command}});
+    let probe_and_retry = team.env.tool_batch_prompt(&json!([
+        check("early", "test -f ready"),
+        check("prepare", "touch ready"),
+        check("ready", "test -f ready"),
+    ]));
+    team.add("verify", "verifier", &probe_and_retry, "completed");
+    team.finish("/swarm Verified");
+    assert_eq!(
+        team.member("verify")["evidence"],
+        "`test -f ready`, `touch ready`"
+    );
+    exit(team.cli);
+}
+
+/// Unapproved `PowerShell` calls cannot bypass `shell_check` to count as proof.
+#[test]
+fn unapproved_powershell_check_is_no_evidence() {
+    let env = TestEnv::new_mock("member-contract-powershell");
+    let mut path_env = std::env::var_os("PATH").unwrap_or_default();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = env.config_home().join("pwsh-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("pwsh");
+        std::fs::write(&stub, "#!/bin/sh\nprintf 'ok\\n'\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut paths = vec![bin];
+        paths.extend(std::env::split_paths(&path_env));
+        path_env = std::env::join_paths(paths).unwrap();
+    }
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[
+            ("SUDOCODE_EXPERIMENT_TEAMWORK", "1"),
+            ("SUDOCODE_EXPERIMENT_SWARM", "1"),
+            ("PATH", path_env.to_str().unwrap()),
+        ],
+    );
+    let timeout = std::time::Duration::from_secs(20);
+    cli.set_default_timeout(timeout);
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
+    cli.send("/swarm PARITY_SCENARIO:single_turn_text start\r")
+        .unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "start swarm");
+
+    let ps_check = env.tool_batch_prompt(&json!([
+        {"id": "ps", "name": "PowerShell", "input": {"command": "Write-Output ok"}}
+    ]));
+    for (id, input, expected) in [
+        (
+            "c1",
+            json!({"action": "add", "name": "builder", "role": "worker", "brief": "PARITY_SCENARIO:single_turn_text report"}),
+            "Sub-agent worker builder: completed",
+        ),
+        (
+            "c2",
+            json!({"action": "add", "name": "verify", "role": "verifier", "brief": ps_check}),
+            "Sub-agent verifier verify: completed",
+        ),
+        (
+            "c3",
+            json!({"action": "finish"}),
+            "failed verifier evidence",
+        ),
+    ] {
+        let prompt = env.tool_batch_prompt(&json!([{"id": id, "name": "swarm", "input": input}]));
+        cli.send(&format!("{prompt}\r")).unwrap();
+        cli.expect(expected).unwrap();
+    }
+    let bodies = env.captured_message_bodies().join("");
+    assert!(bodies.contains("PowerShell can hide a failure"), "{bodies}");
+    exit(cli);
 }

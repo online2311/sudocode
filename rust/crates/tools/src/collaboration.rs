@@ -106,7 +106,13 @@ impl Assignment {
                 let command = bare_command(command, fs.host_workspace_root().as_deref());
                 // The user approved the required ones as they are.
                 let approved = self.required_checks.iter().any(|check| check == command);
-                let hidden = hidden_failure(command).filter(|_| tool == "bash" && !approved);
+                let hidden = if approved {
+                    None
+                } else if tool == "bash" {
+                    hidden_failure(command)
+                } else {
+                    Some("PowerShell can hide a failure, so run checks in `bash` or list them as required checks")
+                };
                 let mut checks = self.checks();
                 checks.push(Check {
                     command: command.to_owned(),
@@ -521,7 +527,7 @@ fn start(
     let (preset, instruction) = match role.as_str() {
         "worker" => ("general-purpose", "Report the actual result and any blockers."),
         "reviewer" => ("Explore", "Inspect the current changes. You can read files but not run commands. A verifier runs those, so do not report them as unmet. Compare them with each acceptance condition of the approved task that concerns the files you check. Reply exactly APPROVED if every condition is met and there are no findings. Otherwise list each unmet condition and all findings."),
-        "verifier" => ("Verification", "Run the required foreground checks and report failures. Run each check by itself, because its exit code is the evidence. Never modify the implementation."),
+        "verifier" => ("Verification", "Run the required foreground checks and report failures. Run each check by itself, because its exit code is the evidence. If verification fails or no command can verify the task, begin your reply with VERIFICATION_FAILED and explain why. Never modify the implementation."),
         _ => return Err("Expected a worker, reviewer or verifier role".into()),
     };
     let args = from_value(&json!({
@@ -642,18 +648,21 @@ fn settle(
             &format!("Check stopped by its environment: {detail}. Repair it, then add the same check again. If the work itself is at fault, kill the check and return the work."),
         );
     }
-    match evidence(job, a, outcome.as_deref().unwrap_or_default()) {
+    let note = match evidence(job, a, outcome.as_deref().unwrap_or_default()) {
         Ok(evidence) => {
-            if evidence.is_none() && a.role == "verifier" {
-                outcome = with_note(outcome, &missing_evidence(a));
-            }
+            let note = (evidence.is_none() && a.role == "verifier")
+                .then(|| missing_evidence(a, outcome.as_deref().unwrap_or_default()));
             a.binding
                 .member_done(&a.pid, Some(a.pid.clone()), evidence)?;
+            note
         }
         Err(error) => {
             a.binding.member_done(&a.pid, None, None)?;
             return Err(error);
         }
+    };
+    if let Some(note) = note {
+        outcome = with_note(outcome, &note);
     }
     outcome
 }
@@ -666,7 +675,7 @@ fn evidence(job: &AgentJob, a: &Assignment, reply: &str) -> Result<Option<String
         .map_err(|e| e.to_string())?;
     let evidence = match a.role.as_str() {
         "reviewer" => (reply.trim() == "APPROVED").then(|| a.pid.clone()),
-        "verifier" => verifier_evidence(a, &session),
+        "verifier" => verifier_evidence(a, &session, reply),
         _ => None,
     };
     if let Some(baseline) = &a.baseline {
@@ -710,16 +719,59 @@ fn environment_failure(a: &Assignment) -> Option<String> {
     Some(format!("`{command}` could not run"))
 }
 
-/// Whether a run of this command proves it.
-fn shown(checks: &[Check], command: &str) -> bool {
+/// Keep every background command and the latest foreground run of each command,
+/// in the order each command first ran.
+fn effective_checks(checks: &[Check]) -> Vec<&Check> {
+    let mut latest_fg = BTreeMap::new();
+    for (idx, check) in checks.iter().enumerate() {
+        if check.background.is_none() {
+            latest_fg.insert(check.command.as_str(), idx);
+        }
+    }
+    let mut seen_fg = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(checks.len());
+    for check in checks {
+        if check.background.is_some() {
+            out.push(check);
+        } else if seen_fg.insert(check.command.as_str()) {
+            out.push(&checks[latest_fg[check.command.as_str()]]);
+        }
+    }
+    out
+}
+
+fn verifier_rejected(reply: &str) -> bool {
+    if reply.contains("VERIFICATION_FAILED") {
+        return true;
+    }
+    let Some(first) = reply
+        .lines()
+        .map(|line| line.trim().trim_start_matches(['*', '`']).trim_start())
+        .find(|line| !line.is_empty())
+    else {
+        return false;
+    };
+    let lower = first.to_ascii_lowercase();
+    let starts_word = |prefix: &str| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric())
+    };
+    starts_word("failed") || starts_word("verification failed")
+}
+
+/// Whether the latest foreground run of this command proves it.
+fn shown(checks: &[&Check], command: &str) -> bool {
     checks
         .iter()
         .any(|check| check.command == command && check.proves())
 }
 
 /// Tell the coordinator what to correct, so that it does not have to guess.
-fn missing_evidence(a: &Assignment) -> String {
-    let checks = a.checks();
+fn missing_evidence(a: &Assignment, reply: &str) -> String {
+    let raw_checks = a.checks();
+    let checks = effective_checks(&raw_checks);
+    let rejected = verifier_rejected(reply);
     let quote = |command: &str| quote_commands([command]);
     let mut problems: Vec<String> = a
         .required_checks
@@ -734,7 +786,7 @@ fn missing_evidence(a: &Assignment) -> String {
         .collect();
     // Beside the required commands, one may only show text.
     let explain = a.required_checks.is_empty() || !problems.is_empty();
-    for check in checks.iter() {
+    for check in &checks {
         let command = quote(&check.command);
         match check.hidden {
             _ if check.background.is_some() => {
@@ -750,19 +802,22 @@ fn missing_evidence(a: &Assignment) -> String {
             _ => {}
         }
     }
-    if checks.is_empty() {
+    if rejected {
+        problems.push("the verifier reported a failure".into());
+    } else if checks.is_empty() {
         problems.push("no shell command ran".into());
     } else if problems.is_empty() {
-        let reason = if checks.iter().any(Check::proves) {
+        let reason = if checks.iter().copied().any(Check::proves) {
             "a shell call was refused"
         } else {
             "no command finished in the foreground"
         };
         problems.push(reason.into());
     }
-    let failed = checks
-        .iter()
-        .any(|check| check.failed() && (check.exit_code.is_some() || check.background.is_some()));
+    let failed = rejected
+        || checks.iter().any(|check| {
+            check.failed() && (check.exit_code.is_some() || check.background.is_some())
+        });
     let first = if failed {
         "If the work is at fault, return it to its worker, then add a check with a new name. Otherwise,"
     } else {
@@ -778,10 +833,14 @@ fn missing_evidence(a: &Assignment) -> String {
     )
 }
 
-// Every command this generation ran must pass, including all required ones. When
-// those prove the work, another command may only show text, as `git diff | head`
-// does. The transcript only adds calls refused before they reached the executor.
-fn verifier_evidence(assignment: &Assignment, session: &Session) -> Option<String> {
+// Every command this generation ran must pass by its latest foreground run,
+// including all required ones. When those prove the work, another command may
+// only show text, as `git diff | head` does. The transcript only adds calls
+// refused before they reached the executor.
+fn verifier_evidence(assignment: &Assignment, session: &Session, reply: &str) -> Option<String> {
+    if verifier_rejected(reply) {
+        return None;
+    }
     let refused = session
         .messages()
         .iter()
@@ -791,15 +850,18 @@ fn verifier_evidence(assignment: &Assignment, session: &Session) -> Option<Strin
             matches!(block, ContentBlock::ToolResult { tool_name, is_error: true, .. }
                 if matches!(super::canonicalize_tool_name(tool_name).as_str(), "bash" | "PowerShell"))
         });
-    let checks = assignment.checks();
+    let raw_checks = assignment.checks();
+    let checks = effective_checks(&raw_checks);
     let required = &assignment.required_checks;
     let complete = required.iter().all(|required| shown(&checks, required));
     let sound = |check: &Check| {
         !check.failed()
             && (check.hidden.is_none() || check.background.is_some() || !required.is_empty())
     };
-    let proofs = checks.iter().filter(|check| check.proves());
-    let passed =
-        !refused && complete && checks.iter().all(sound) && proofs.clone().next().is_some();
+    let proofs = checks.iter().copied().filter(|check| check.proves());
+    let passed = !refused
+        && complete
+        && checks.iter().copied().all(sound)
+        && proofs.clone().next().is_some();
     passed.then(|| quote_commands(proofs.map(|check| check.command.as_str())))
 }
