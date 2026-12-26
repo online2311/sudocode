@@ -330,6 +330,9 @@ pub struct Goal {
     #[serde(default, skip_serializing_if = "Budget::is_empty")]
     pub budget_step: Budget,
     pub reason: Option<String>,
+    /// The goal ended with a check that passed on its final files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
     pub stalled_turns: u8,
 }
 
@@ -399,7 +402,20 @@ pub enum Command {
     Reject,
     Resume(BudgetChange),
     Set(Status, Option<String>),
+    /// The model's claim that the goal is done. Only the session's record of
+    /// the work can accept it, and then turns it into a `Set`.
+    Complete(Completion),
     Clear,
+}
+
+/// What the model offers as proof that a goal is done.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Completion {
+    pub reason: Option<String>,
+    /// Commands that passed.
+    pub checks: Vec<String>,
+    /// Why no command can check the result.
+    pub unverified: Option<String>,
 }
 
 impl Command {
@@ -453,6 +469,9 @@ impl Command {
             status: Option<Status>,
             reason: Option<String>,
             proposed: Option<TaskSpec>,
+            #[serde(default)]
+            checks: Vec<String>,
+            unverified: Option<String>,
         }
         let invalid = |e: serde_json::Error| e.to_string();
         match name {
@@ -471,9 +490,36 @@ impl Command {
             }
             "update_goal" => {
                 let update: Update = serde_json::from_value(input.clone()).map_err(invalid)?;
+                let unverified = update
+                    .unverified
+                    .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+                let checks: Vec<_> = update
+                    .checks
+                    .iter()
+                    .map(|check| check.trim().to_owned())
+                    .collect();
+                if checks.iter().any(String::is_empty)
+                    || unverified
+                        .as_ref()
+                        .is_some_and(|text| text.is_empty() || text.len() > 512)
+                {
+                    return Err(
+                        "Expected nonempty checks, and an unverified reason of 1 to 512 bytes"
+                            .into(),
+                    );
+                }
+                let proof = !checks.is_empty() || unverified.is_some();
+                if proof && update.status != Some(Status::Complete)
+                    || !checks.is_empty() && unverified.is_some()
+                {
+                    return Err(
+                        "Supply either checks or unverified, and only with status complete".into(),
+                    );
+                }
                 match (update.status, update.proposed, update.reason) {
                     (None, Some(spec), None) => Ok(Self::Propose(spec)),
-                    (Some(status @ (Status::Paused | Status::Complete | Status::Blocked)), None, reason) =>
+                    (Some(Status::Complete), None, reason) => Ok(Self::Complete(Completion { reason, checks, unverified })),
+                    (Some(status @ (Status::Paused | Status::Blocked)), None, reason) =>
                         Ok(Self::Set(status, reason)),
                     _ => Err("Supply either proposed fields for human review or a status of paused, blocked or complete".into()),
                 }
@@ -536,6 +582,7 @@ impl Tasks {
                 goal.change_budget(&change)?;
                 goal.status = Status::Active;
                 goal.reason = None;
+                goal.checked = false;
                 goal.stalled_turns = 0;
             }
             Command::Edit(ref patch) | Command::Propose(ref patch) => {
@@ -567,9 +614,13 @@ impl Tasks {
                 }
                 goal.status = status;
                 goal.reason = reason;
+                goal.checked = false;
                 if status == Status::Active {
                     goal.stalled_turns = 0;
                 }
+            }
+            Command::Complete(_) => {
+                return Err("Completing a goal requires the record of its work".into());
             }
             Command::Clear => {
                 self.goal = None;
@@ -601,6 +652,7 @@ impl Tasks {
             budget_step: budget.clone(),
             budget,
             reason: None,
+            checked: false,
             stalled_turns: 0,
         });
         self.plan = None;

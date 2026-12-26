@@ -667,7 +667,8 @@ fn a_plan_approved_in_an_interview_updates_the_active_goal() {
             "content":"Create the sync marker.","context":"sync","constraints":"only a marker","acceptance":"verify contents"
         }},
         {"id":"step","name":"write_file","input":{"path":"marker.txt","content":"approved"}},
-        {"id":"step","name":"update_goal","input":{"status":"complete"}}
+        {"id":"step","name":"bash","input":{"command":"grep -q approved marker.txt"}},
+        {"id":"step","name":"update_goal","input":{"status":"complete","checks":["grep -q approved marker.txt"]}}
     ]));
     cli.send(&format!("/grill-me decide then plan {batch}\r"))
         .unwrap();

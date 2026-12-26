@@ -187,6 +187,9 @@ the outcome. **Context** explains the starting point. **Constraints** limit
 implementation choices, for example keeping terminal input event-driven.
 **How to verify** names an observable check, for example measuring p95
 keystroke latency before and after the change on the same PTY workload.
+Commands in backticks there are required checks, and `/goal` lists them as
+`Required checks`. A fenced block holds one command per line. The rest is for
+whoever judges the result.
 
 A goal tracks execution status and usage. A plan adds an implementation and
 a review revision. It inherits the goal's task definition, so the model can
@@ -195,6 +198,36 @@ goal only when the user approves that revision. The model can also suggest a
 correction independently through `update_goal` with `proposed`. Automatic turns
 wait for a decision. A plan alone never enables automatic continuation.
 Use `TodoWrite` for visible multi-step progress. A single step can skip it.
+
+### What completes a goal
+
+After the model changes files with `write_file` or `edit_file`, it cannot
+complete the goal on its word. The engine compares the claim with its own record
+of shell commands:
+
+| The model's claim | Result |
+| --- | --- |
+| No file changed for this goal. | The goal completes. |
+| Every required check and every command it names passed on the final files, and there is at least one. | ``Goal · complete · Checked with `cargo test` `` |
+| It says why no command can check the result. | `Goal · complete · Not verified: <reason>` |
+| Anything else, or a background agent is still working. | The goal stays active, and the model learns which command is missing, failed or out of date. |
+
+A passing command stops counting when a changed file, the task or the Git commit
+changes after the command starts. Committing only the changed files keeps it. A
+background command counts once it has exited with code 0. Work by subagents counts
+too. `/goal complete` is your own decision and needs no check. If no file changed,
+or the model says why no command can check the result, required checks are not
+enforced either. The status then says `Not verified`, or names no check.
+
+The record has limits. It covers workspace files that the file tools changed and
+the latest 64 commands. With more than 512 changed files, more than 64 MiB of
+them, or a changed file behind a symbolic link inside the workspace, no check
+can prove the result, so the goal ends only as `Not verified` or by your `/goal
+complete`. Changes made only by a shell command, an MCP server, a plugin or a
+call from another agent do not require a check, and uncommitted changes to other
+files are not noticed. Edits count while the goal is paused or complete too, so
+a goal that you resume can need a new check. A check proves that a command
+passed, not that it tests the right thing.
 
 ### Budgets and early stops
 
@@ -212,7 +245,8 @@ Limits are checked after each turn, so the last turn can go past a token or
 time limit. Progress is a successful `write_file` or `edit_file`, a newly
 completed todo, a new confirmed or rejected entry in the decision ledger, or
 success of a call that failed before. Files that a shell command changes do not
-count. A different failing command starts the count again. The model gets a
+count. A different failing command starts the count again, but a refused
+completion counts as the same call whatever it names. The model gets a
 warning before the goal stalls. `/goal resume` moves a reached limit by the amount that the goal started
 with. For example, `--max-turns 20` becomes 40, then 60. A new limit must be
 higher than what the goal has already used. `--max-time` accepts `ms`, `s`, `m`
@@ -248,7 +282,8 @@ interrupted or failed goal turn pauses the goal.
 The engine injects the current task at the turn boundary. Its variable text
 stays outside the cached system prefix. The model can read the same facts with
 `get_goal`, create a goal on explicit request with `create_goal`, or use
-`update_goal` to propose a correction or report status. Only the user can
+`update_goal` to propose a correction or report status, with `checks` or
+`unverified` when it completes a goal. Only the user can
 resume a paused goal. Hosts using the native ACP input queue can expose the
 same commands without starting a separate scheduler.
 
@@ -257,7 +292,9 @@ same commands without starting a separate scheduler.
 The session owns a bounded `*.tasks.json` snapshot beside its transcript.
 Task definitions have immutable revisions. Goal and Plan reference them.
 The latest successful whole-list Todo write wins for the same goal. A tool
-from a replaced goal cannot overwrite the next goal's progress. An explicit
+from a replaced goal cannot overwrite the next goal's progress. The snapshot also
+holds which files changed for the goal and digests of the commands that checked
+them, without the command text. An explicit
 `SUDOCODE_TODO_STORE` remains a host override. Older workspace checklists can
 still be read. Compaction reassembles progress after the summary arrives and
 checks the resulting history against the current budget.
@@ -1068,7 +1105,8 @@ events. The report covers:
   `execution_failure` and `environment`. A missing command, a timeout, a killed
   process or an unreachable MCP server is an `environment` failure. A program
   that crashes is an `execution_failure`.
-- Goals by latest outcome, with the completion rate. A resumed goal counts once.
+- Goals by latest outcome, with the completion rate and how many were completed
+  with a passing check. A resumed goal counts once.
 - Collaboration runs, with the share verified without rework and the share that an
   environment stopped.
 

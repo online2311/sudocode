@@ -1035,7 +1035,7 @@ impl GlobalToolRegistry {
         // `unsupported tool: Bash`.
         let canonical = canonicalize_tool_name(name);
         if mvp_tool_specs().iter().any(|spec| spec.name == canonical) {
-            return execute_tool_with_enforcer(
+            return goal_work::execute(
                 self.enforcer.as_ref(),
                 name,
                 input,
@@ -1444,10 +1444,12 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "update_goal",
-            description: "Verify before completing. Pause only on user request. Report blocked with a reason after three consecutive turns on the same blocker. For edits, propose changes and await user review.",
+            description: "To complete after file changes, name in checks the exact shell commands that passed on the final files. Commands in backticks in how_to_verify are always required. Use unverified with a reason only if no command can check the result. Pause only on user request. Report blocked with a reason after three consecutive turns on the same blocker. For edits, propose changes and await user review.",
             input_schema: json!({"type":"object","properties":{
                 "status":{"type":"string","enum":["complete","paused","blocked"]},
                 "reason":{"type":"string"},
+                "checks":{"type":"array","items":{"type":"string"}},
+                "unverified":{"type":"string"},
                 "proposed":task_spec_schema(false)
             }, "additionalProperties":false}),
             required_permission: PermissionMode::WorkspaceWrite,
@@ -2019,9 +2021,7 @@ fn execute_tool_with_enforcer(
         "Sleep" => run_sleep(tool_input(input)?, abort_signal),
         "Config" => run_config(tool_input(input)?),
         "get_goal" | "create_goal" | "update_goal" => {
-            let turn = task_turn
-                .ok_or_else(|| ToolError::policy_denied("Goals require a persistent session"))?;
-            to_pretty_json(turn.tool(name, input).map_err(ToolError::invalid_input)?)
+            return goal_work::tool(name, input, ctx, fs.as_ref());
         }
         "write_plan" => return run_write_plan(input, fs, task_turn),
         "StructuredOutput" => run_structured_output(tool_input(input)?),
@@ -4503,6 +4503,8 @@ pub struct AgentRunTelemetry {
 #[derive(Clone)]
 struct AgentJob {
     collaboration: Option<collaboration::Assignment>,
+    /// The turn whose goal this agent's work counts toward.
+    goal_turn: Option<runtime::session_tasks::TaskTurn>,
     manifest: AgentOutput,
     prompt: String,
     system_prompt: SystemPrompt,
@@ -5757,6 +5759,7 @@ fn prepare_agent_job(
         .unwrap_or(PermissionMode::WorkspaceWrite);
     let job = AgentJob {
         collaboration: None,
+        goal_turn: ctx.and_then(ToolDispatchContext::goal_turn).cloned(),
         fs: Arc::clone(fs),
         manifest: manifest.clone(),
         prompt: prompt_body,
@@ -6523,6 +6526,7 @@ fn build_agent_runtime(
     // commands even after the parent explicitly allowed them.
     let mut tool_executor = SubagentToolExecutor::new(allowed_tools).with_fs(Arc::clone(&job.fs));
     tool_executor.collaboration.clone_from(&job.collaboration);
+    tool_executor.goal_turn.clone_from(&job.goal_turn);
     Ok(ConversationRuntime::new(
         session,
         api_client,
@@ -8054,6 +8058,7 @@ async fn stream_with_provider(
 
 struct SubagentToolExecutor {
     collaboration: Option<collaboration::Assignment>,
+    goal_turn: Option<runtime::session_tasks::TaskTurn>,
     allowed_tools: BTreeSet<String>,
     enforcer: Option<PermissionEnforcer>,
     /// The sub-agent's abort signal, handed over by
@@ -8072,6 +8077,7 @@ impl SubagentToolExecutor {
     fn new(allowed_tools: BTreeSet<String>) -> Self {
         Self {
             collaboration: None,
+            goal_turn: None,
             allowed_tools,
             fs: runtime::host_fs_arc().clone(),
             mailbox: runtime::mailbox::sending_mailbox(),
@@ -8158,7 +8164,8 @@ impl ToolExecutor for SubagentToolExecutor {
         let enforcer = self.enforcer.clone();
         let abort = self.abort_signal.clone();
         let fs = Arc::clone(&self.fs);
-        let ctx = ctx.clone();
+        let mut ctx = ctx.clone();
+        ctx.goal_turn.clone_from(&self.goal_turn);
         let workspace = WorkspaceRootHandoff::capture();
         let mailbox = Arc::clone(&self.mailbox);
         // Like the parent executor, keep blocking tools off the async polling
@@ -8172,7 +8179,7 @@ impl ToolExecutor for SubagentToolExecutor {
                 return Err(ToolError::new("tool cancelled before execution"));
             }
             let _mailbox = runtime::mailbox::MailboxScope::enter(mailbox);
-            let output = execute_tool_with_enforcer(
+            let output = goal_work::execute(
                 enforcer.as_ref(),
                 &tool_name,
                 &value,
@@ -8440,6 +8447,7 @@ pub fn is_core_tool(name: &str) -> bool {
 }
 
 mod collaboration;
+mod goal_work;
 pub use collaboration::is_collaboration_tool;
 
 fn deferred_tool_specs() -> Vec<ToolSpec> {

@@ -78,7 +78,7 @@ impl Observed {
 }
 
 /// Paths to check, and whether each one may be absent.
-pub(super) type Deliverables = BTreeMap<String, bool>;
+pub(crate) type Deliverables = BTreeMap<String, bool>;
 
 impl Run {
     /// A declared file must exist. A path that file tools only targeted may have
@@ -107,7 +107,7 @@ impl Run {
 }
 
 impl Artifacts {
-    pub(super) fn capture(
+    pub(crate) fn capture(
         fs: &dyn FsBackend,
         revision: u64,
         mut paths: Deliverables,
@@ -240,6 +240,15 @@ impl Artifacts {
                 short(new)
             )
         })
+    }
+
+    pub(crate) fn head(&self) -> Option<&String> {
+        self.head.as_ref()
+    }
+
+    /// One digest of all files and their paths.
+    pub(crate) fn digest(&self) -> String {
+        format!("{:x}", Sha256::digest(json!(self.files).to_string()))
     }
 
     /// Read-only view of all captured digests (`None` records a removed path).

@@ -891,6 +891,9 @@ pub struct ToolDispatchContext {
     pub interview: bool,
     /// Same SID binding for Goal, `WritePlan` and `TodoWrite`.
     pub task_turn: Option<crate::session_tasks::TaskTurn>,
+    /// In a sub-agent, the turn whose goal its work counts toward. It grants no
+    /// access to that goal.
+    pub goal_turn: Option<crate::session_tasks::TaskTurn>,
     /// Host-owned instance discovery; independent of transcript/model history.
     pub runtime_observation: Option<Arc<dyn crate::runtime_status::RuntimeObservationHost>>,
     /// The parent's assistant message that emitted the currently-
@@ -951,6 +954,12 @@ pub struct ToolDispatchContext {
 }
 
 impl ToolDispatchContext {
+    /// The turn whose goal, if it has or gets one, this call works for.
+    #[must_use]
+    pub fn goal_turn(&self) -> Option<&crate::session_tasks::TaskTurn> {
+        self.goal_turn.as_ref().or(self.task_turn.as_ref())
+    }
+
     /// Stable identity assigned before dispatch, shared by all call producers.
     #[must_use]
     pub fn assistant_message_id(&self) -> Option<&str> {

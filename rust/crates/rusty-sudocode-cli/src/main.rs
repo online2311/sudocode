@@ -1174,6 +1174,10 @@ fn run_stats(
     for (status, count) in &report.goals.by_status {
         println!("    {status:<18} {count}");
     }
+    println!(
+        "    completed with a passing check  {}",
+        report.goals.checked
+    );
     if let Some(pct) = report.goals.completion_rate_pct {
         println!("    completion rate    {pct:.1}%");
     }

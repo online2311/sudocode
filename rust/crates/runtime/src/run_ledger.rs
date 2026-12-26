@@ -44,6 +44,9 @@ pub enum RunLedgerEvent {
         /// Absent when the model or a person ended the goal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<StopCause>,
+        /// The goal ended with a passing check.
+        #[serde(default)]
+        checked: bool,
     },
     CollaborationEvent {
         run: uuid::Uuid,
@@ -126,6 +129,7 @@ pub fn record_goal_outcome(sid: &str, goal: &goal::Goal, cause: Option<StopCause
             tokens: goal.usage.tokens,
             elapsed_ms: goal.usage.elapsed_ms,
             cause,
+            checked: goal.checked,
         },
     );
 }

@@ -17,6 +17,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         ToolDispatchContext {
             interview: false,
             task_turn: self.task_turn.clone(),
+            goal_turn: None,
             runtime_observation: None,
             parent_assistant_message: None,
             parent_session_messages: self.session.messages.clone(),

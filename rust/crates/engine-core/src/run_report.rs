@@ -26,6 +26,8 @@ pub struct ToolFailureSummary {
 pub struct GoalSummary {
     pub total: u64,
     pub by_status: BTreeMap<String, u64>,
+    /// Completed goals whose last file changes passed a check.
+    pub checked: u64,
     pub completion_rate_pct: Option<f64>,
     pub total_turns: u64,
     pub total_tokens: u64,
@@ -108,9 +110,10 @@ pub fn read_report(path: &Path, limit: Option<usize>) -> RunStatsReport {
                 status,
                 turns,
                 tokens,
+                checked,
                 ..
             } => {
-                outcomes.insert(*goal, (*status, *turns, *tokens));
+                outcomes.insert(*goal, (*status, *turns, *tokens, *checked));
             }
             RunLedgerEvent::CollaborationEvent { run, kind, .. } => {
                 runs.entry(*run).or_default().push(*kind);
@@ -118,7 +121,8 @@ pub fn read_report(path: &Path, limit: Option<usize>) -> RunStatsReport {
         }
     }
 
-    for (status, turns, tokens) in outcomes.into_values() {
+    for (status, turns, tokens, checked) in outcomes.into_values() {
+        goals.checked += u64::from(checked);
         let status = serde_json::json!(status);
         let status = status.as_str().unwrap_or_default().to_owned();
         goals.total += 1;
