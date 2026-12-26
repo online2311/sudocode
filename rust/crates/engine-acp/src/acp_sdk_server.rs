@@ -624,10 +624,12 @@ async fn drive_prompt(
             "Tool execution is paused by the user",
         ));
     }
-    let is_slash_command = prompt_text.starts_with('/');
+    // The engine starts the interview from the original prompt, including attachments.
+    let is_management_slash = prompt_text.starts_with('/')
+        && !(runtime::interview::is_command(&prompt_text) && runtime::interview::enabled());
     // Bang mode skips host system reminders before looking for the command.
     let is_management =
-        is_slash_command || commands::bash_mode::parse_bang_prompt(&prompt_text).is_some();
+        is_management_slash || commands::bash_mode::parse_bang_prompt(&prompt_text).is_some();
     // Same-session ordering: wait (asynchronously) for this
     // session's lane; other sessions are unaffected.
     let _lane = registry.enter_lane(&sid).await;
@@ -663,7 +665,7 @@ async fn drive_prompt(
         .is_some_and(runtime::managed_tools::KnowledgeContext::evidence);
     let context = Some(context);
     let holds_cwd_lease =
-        is_slash_command && session_ops::slash_command_holds_cwd_lease(&prompt_text);
+        is_management_slash && session_ops::slash_command_holds_cwd_lease(&prompt_text);
     let driver = registry
         .driver(&sid)
         .ok_or_else(|| AcpError::internal("missing engine session driver"))?;
@@ -2955,12 +2957,14 @@ struct AcpQuestionFieldPayload {
     options: Vec<AcpQuestionOptionPayload>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AcpAskUserQuestionRequestPayload {
     session_id: String,
     request_id: engine_core::RequestId,
     tool_call_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presentation: Option<&'static str>,
     title: Option<String>,
     description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2968,22 +2972,38 @@ struct AcpAskUserQuestionRequestPayload {
     questions: Vec<AcpQuestionFieldPayload>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AcpAskUserQuestionAnswerPayload {
-    id: String,
-    value: String,
-    label: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize)]
 struct AcpAskUserQuestionResponsePayload {
-    answers: Vec<AcpAskUserQuestionAnswerPayload>,
+    answers: Vec<QuestionPromptAnswer>,
 }
 
-/// Ask the client to decide one engine permission request, then hand the
-/// decision back to the engine. Cancelling the session denies it.
+fn question_answers(
+    response: serde_json::Value,
+    interview: bool,
+) -> Result<Vec<QuestionPromptAnswer>, String> {
+    // Existing clients send only answers. An absent answer list must never
+    // implicitly skip an interview or approve a plan review.
+    if let Some(outcome) = response.get("outcome") {
+        match outcome.as_str() {
+            Some("skipped" | "skip") if interview => return Ok(Vec::new()),
+            Some("cancelled" | "cancel") => return Err("Cancelled by the ACP client.".into()),
+            Some("answered") => {}
+            _ => return Err("Invalid interview outcome".into()),
+        }
+    }
+    if !response
+        .get("answers")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|answers| answers.iter().all(serde_json::Value::is_object))
+    {
+        return Err("Expected an array of answer objects".into());
+    }
+    serde_json::from_value::<AcpAskUserQuestionResponsePayload>(response)
+        .map(|payload| payload.answers)
+        .map_err(|error| format!("deserialize: {error}"))
+}
+
+/// The session driver retires this task when the engine releases the request.
 pub(crate) fn answer_question(
     session_id: &str,
     id: engine_core::RequestId,
@@ -2991,10 +3011,15 @@ pub(crate) fn answer_question(
     driver: &Arc<crate::session_driver::SessionDriver>,
     cx_reply: ConnectionTo<Client>,
 ) -> futures::future::BoxFuture<'static, ()> {
+    let interview = matches!(
+        question_req.presentation,
+        runtime::QuestionPresentation::Interview
+    );
     let payload = AcpAskUserQuestionRequestPayload {
         session_id: session_id.to_owned(),
         request_id: id,
         tool_call_id: format!("ask-{}", uuid_v4()),
+        presentation: interview.then_some("interview"),
         title: question_req.title.clone(),
         description: question_req
             .description
@@ -3039,19 +3064,7 @@ pub(crate) fn answer_question(
                     .block_task()
                     .await;
                 match answer {
-                    Ok(resp) => serde_json::from_value::<AcpAskUserQuestionResponsePayload>(resp)
-                        .map_err(|error| format!("deserialize: {error}"))
-                        .map(|payload| {
-                            payload
-                                .answers
-                                .into_iter()
-                                .map(|answer| QuestionPromptAnswer {
-                                    id: answer.id,
-                                    value: answer.value,
-                                    label: answer.label,
-                                })
-                                .collect::<Vec<_>>()
-                        }),
+                    Ok(resp) => question_answers(resp, interview),
                     Err(error) => Err(error.to_string()),
                 }
             }
