@@ -48,14 +48,9 @@ fn seed_session(env: &TestEnv, name: &str) -> std::path::PathBuf {
     path
 }
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn decision_ledger_survives_todo_replace_compact_and_resume() {
-    let env = TestEnv::new_mock("decision-ledger");
-    let path = seed_session(&env, "ledger-seed");
+fn decision_ledger_capture() -> CaptureServer {
     let oversized = "x".repeat(600);
-    let oversized_clone = oversized.clone();
-    let capture = CaptureServer::new(Box::new(move |req, n| {
+    CaptureServer::new(Box::new(move |req, n| {
         if req.to_string().contains("Create a concise checkpoint") {
             return text("Checkpoint summary: investigating login case sensitivity.");
         }
@@ -88,7 +83,7 @@ fn decision_ledger_survives_todo_replace_compact_and_resume() {
                 "TodoWrite",
                 &json!({
                     "decisions": {
-                        "add_confirmed": [oversized_clone]
+                        "add_confirmed": [oversized.clone()]
                     }
                 }),
             ),
@@ -102,7 +97,14 @@ fn decision_ledger_survives_todo_replace_compact_and_resume() {
             8 => text("MANY_REJECTED"),
             _ => text("AFTER_RESUME"),
         }
-    }));
+    }))
+}
+
+#[test]
+fn decision_ledger_survives_todo_replace_compact_and_resume() {
+    let env = TestEnv::new_mock("decision-ledger");
+    let path = seed_session(&env, "ledger-seed");
+    let capture = decision_ledger_capture();
     capture.configure_env(env.config_home());
 
     let mut cli = env.spawn(&[

@@ -46,6 +46,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     // Member completions enter the normal inbox. Start queued members and resume
     // pending recipients under the newly admitted turn's permissions, model and
     // completion journal.
+    // `&mut self` serializes turn execution on a single task while `ToolScheduler`
+    // borrows `&T` from the `MutexGuard`.
     #[allow(clippy::await_holding_lock)]
     pub(super) async fn dispatch_ready_members(
         &mut self,

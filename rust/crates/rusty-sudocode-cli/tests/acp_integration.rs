@@ -6428,8 +6428,29 @@ async fn acp_grill_me_requires_a_single_explicit_plan_approval() {
 }
 
 #[cfg(unix)]
+async fn submit_acp_session_input(
+    client: &mut AcpTestClient,
+    sid: &str,
+    client_id: &str,
+    delivery: &str,
+    text: String,
+) -> (Vec<Value>, Value) {
+    client
+        .send_request(
+            "_sudocode/session/input",
+            json!({
+                "sessionId": sid,
+                "action": "submit",
+                "clientId": client_id,
+                "delivery": delivery,
+                "content": [{"type": "text", "text": text}]
+            }),
+        )
+        .await
+}
+
+#[cfg(unix)]
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
     let server = MockAnthropicService::spawn().await.unwrap();
     let workspace = TestWorkspace::new("acp-input-grill-isolation");
@@ -6457,18 +6478,14 @@ async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
     };
 
     let hold_batch = json!([{"id":"hold-1","name":"Bash","input":{"command":"sh hold-turn.sh"}}]);
-    let (_, started) = client
-        .send_request(
-            "_sudocode/session/input",
-            json!({
-                "sessionId": sid,
-                "action": "submit",
-                "clientId": "turn-1",
-                "delivery": "steer",
-                "content": [{"type": "text", "text": format!("{SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{hold_batch}")}]
-            }),
-        )
-        .await;
+    let (_, started) = submit_acp_session_input(
+        &mut client,
+        &sid,
+        "turn-1",
+        "steer",
+        format!("{SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{hold_batch}"),
+    )
+    .await;
     assert!(started.get("error").is_none(), "{started}");
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while !workspace.root.join("turn-1-started").exists() {
@@ -6480,18 +6497,14 @@ async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
     }
 
     // 1. Submit /grill-me with delivery="steer" during an active turn: must stay queued.
-    let (_, grill_receipt) = client
-        .send_request(
-            "_sudocode/session/input",
-            json!({
-                "sessionId": sid,
-                "action": "submit",
-                "clientId": "grill-steered",
-                "delivery": "steer",
-                "content": [{"type": "text", "text": format!("/grill-me {SCENARIO_PREFIX}write_file_denied FIRST_GRILL")}]
-            }),
-        )
-        .await;
+    let (_, grill_receipt) = submit_acp_session_input(
+        &mut client,
+        &sid,
+        "grill-steered",
+        "steer",
+        format!("/grill-me {SCENARIO_PREFIX}write_file_denied FIRST_GRILL"),
+    )
+    .await;
     let check_queued = |resp: &Value| {
         let item = resp["result"]["state"]["pending"]
             .as_array()
@@ -6531,18 +6544,7 @@ async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
             format!("{SCENARIO_PREFIX}write_file_allowed AFTER_SECOND_GRILL"),
         ),
     ] {
-        let (_, resp) = client
-            .send_request(
-                "_sudocode/session/input",
-                json!({
-                    "sessionId": sid,
-                    "action": "submit",
-                    "clientId": id,
-                    "delivery": "queue",
-                    "content": [{"type": "text", "text": text}]
-                }),
-            )
-            .await;
+        let (_, resp) = submit_acp_session_input(&mut client, &sid, id, "queue", text).await;
         assert!(resp.get("error").is_none(), "{resp}");
     }
 
@@ -6555,6 +6557,54 @@ async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
             .unwrap_or_else(|err| panic!("missing turn_complete #{step}: {err:?}"));
     }
 
+    let requests = server.captured_requests().await;
+    assert_isolated_grill_requests(&workspace, &requests);
+
+    // 4. Collaboration command via _sudocode/session/input commits its receipt and runs cleanly.
+    verify_acp_collaboration_input_turn(&mut client, &server, &sid, requests.len()).await;
+
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+#[cfg(unix)]
+async fn verify_acp_collaboration_input_turn(
+    client: &mut AcpTestClient,
+    server: &MockAnthropicService,
+    sid: &str,
+    before_teamwork: usize,
+) {
+    let is_turn_complete = |m: &Value| {
+        m["method"] == "_sudocode/session/input_update"
+            && m["params"]["update"]["kind"] == "turn_complete"
+    };
+    let (mut events, submitted) = submit_acp_session_input(
+        client,
+        sid,
+        "teamwork-input",
+        "steer",
+        "/teamwork inspect parser".to_string(),
+    )
+    .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    if !events.iter().any(&is_turn_complete) {
+        let (more, end) = client
+            .recv_until(RECV_TIMEOUT, is_turn_complete)
+            .await
+            .unwrap();
+        events.extend(more);
+        events.push(end);
+    }
+    let text = agent_message_text(&events, sid);
+    assert!(text.contains("Review this assignment"), "{text}");
+    assert_eq!(server.captured_requests().await.len(), before_teamwork);
+}
+
+#[cfg(unix)]
+fn assert_isolated_grill_requests(
+    workspace: &TestWorkspace,
+    requests: &[mock_anthropic_service::CapturedRequest],
+) {
     assert!(
         !workspace.root.join("generated/denied.txt").exists(),
         "both /grill-me turns must enforce the read-only interview tool gate"
@@ -6563,7 +6613,6 @@ async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
         workspace.root.join("generated/output.txt").exists(),
         "trailing normal turn must run unrestricted"
     );
-    let requests = server.captured_requests().await;
     let first_grill: Vec<_> = requests
         .iter()
         .filter(|r| r.raw_body.contains("FIRST_GRILL"))
@@ -6581,36 +6630,6 @@ async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
         .raw_body
         .contains("For this turn, interview the user"));
     assert!(!second_grill[0].raw_body.contains("AFTER_SECOND_GRILL"));
-
-    // 4. Collaboration command via _sudocode/session/input commits its receipt and runs cleanly.
-    let before_teamwork = server.captured_requests().await.len();
-    let (mut events, submitted) = client
-        .send_request(
-            "_sudocode/session/input",
-            json!({
-                "sessionId": sid,
-                "action": "submit",
-                "clientId": "teamwork-input",
-                "delivery": "steer",
-                "content": [{"type": "text", "text": "/teamwork inspect parser"}]
-            }),
-        )
-        .await;
-    assert!(submitted.get("error").is_none(), "{submitted}");
-    if !events.iter().any(&is_turn_complete) {
-        let (more, end) = client
-            .recv_until(RECV_TIMEOUT, is_turn_complete)
-            .await
-            .unwrap();
-        events.extend(more);
-        events.push(end);
-    }
-    let text = agent_message_text(&events, &sid);
-    assert!(text.contains("Review this assignment"), "{text}");
-    assert_eq!(server.captured_requests().await.len(), before_teamwork);
-
-    client.shutdown().await;
-    workspace.cleanup();
 }
 
 /// ACP consumes the same resolved defaults as the terminal question editor.

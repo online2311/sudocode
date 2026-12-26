@@ -57,6 +57,7 @@ pub struct RunStatsReport {
     pub collaborations: CollaborationSummary,
 }
 
+// Display percentages lose precision only above 2^53 events.
 #[allow(clippy::cast_precision_loss)]
 fn percentage(part: u64, total: u64) -> Option<f64> {
     (total > 0).then(|| (part as f64 / total as f64) * 100.0)

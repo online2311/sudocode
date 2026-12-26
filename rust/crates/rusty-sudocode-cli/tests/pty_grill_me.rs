@@ -3,6 +3,7 @@
 #[path = "support/acp_pty.rs"]
 mod acp_pty;
 mod common;
+// Shared fixture module exposes helpers used by sibling integration test binaries.
 #[allow(dead_code)]
 #[path = "support/image_fixture.rs"]
 mod image_fixture;
