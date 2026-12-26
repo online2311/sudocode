@@ -705,12 +705,20 @@ impl CliToolExecutor {
                         .iter()
                         .any(|answer| answer.id != field.id || answer.value.trim().is_empty())
                 {
-                    return Err(ToolError::new("Invalid interview answer"));
+                    (
+                        serde_json::json!({"status":"cancelled","error":"Invalid interview answer"})
+                            .to_string(),
+                        Outcome::Stop(
+                            "Invalid interview answer. Previous answers are in the conversation."
+                                .into(),
+                        ),
+                    )
+                } else {
+                    (
+                        tools::question_result(request, &answers).map_err(ToolError::new)?,
+                        Outcome::Answered(identity),
+                    )
                 }
-                (
-                    tools::question_result(request, &answers).map_err(ToolError::new)?,
-                    Outcome::Answered(identity),
-                )
             }
         };
         let mut output = ToolOutput::text(text);

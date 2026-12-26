@@ -6427,6 +6427,192 @@ async fn acp_grill_me_requires_a_single_explicit_plan_approval() {
     workspace.cleanup();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("acp-input-grill-isolation");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    fs::write(
+        workspace.root.join("hold-turn.sh"),
+        "printf started > turn-1-started\nwhile [ ! -f release-turn-1 ]; do sleep 0.05; done\nprintf done\n",
+    )
+    .unwrap();
+    let mut client = spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &["--permission-mode", "danger-full-access"],
+        &[
+            ("SUDOCODE_EXPERIMENT_GRILL_ME", "1"),
+            ("SUDOCODE_EXPERIMENT_TEAMWORK", "1"),
+        ],
+    );
+    scenario_initialize(&mut client).await;
+    let sid = scenario_session_new(&mut client, &workspace.root).await;
+
+    let is_turn_complete = |m: &Value| {
+        m["method"] == "_sudocode/session/input_update"
+            && m["params"]["update"]["kind"] == "turn_complete"
+    };
+
+    let hold_batch = json!([{"id":"hold-1","name":"Bash","input":{"command":"sh hold-turn.sh"}}]);
+    let (_, started) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({
+                "sessionId": sid,
+                "action": "submit",
+                "clientId": "turn-1",
+                "delivery": "steer",
+                "content": [{"type": "text", "text": format!("{SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{hold_batch}")}]
+            }),
+        )
+        .await;
+    assert!(started.get("error").is_none(), "{started}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !workspace.root.join("turn-1-started").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "turn 1 shell did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Submit /grill-me with delivery="steer" during an active turn: must stay queued.
+    let (_, grill_receipt) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({
+                "sessionId": sid,
+                "action": "submit",
+                "clientId": "grill-steered",
+                "delivery": "steer",
+                "content": [{"type": "text", "text": format!("/grill-me {SCENARIO_PREFIX}write_file_denied FIRST_GRILL")}]
+            }),
+        )
+        .await;
+    let check_queued = |resp: &Value| {
+        let item = resp["result"]["state"]["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["clientId"] == "grill-steered")
+            .expect("grill-steered pending");
+        assert_eq!(item["delivery"], "queue", "{resp}");
+    };
+    check_queued(&grill_receipt);
+
+    // 2. Both `flush` and `flush_or_cancel` during an active turn must leave /grill-me queued.
+    for action in ["flush", "flush_or_cancel"] {
+        let (_, flushed) = client
+            .send_request(
+                "_sudocode/session/input",
+                json!({"sessionId": sid, "action": action}),
+            )
+            .await;
+        assert_eq!(flushed["result"]["cancelled"], false, "{flushed}");
+        check_queued(&flushed);
+    }
+
+    // 3. Queue [before-second-grill, grill-queued, after-second-grill] behind grill-steered
+    //    so drain_next must stop BEFORE grill-queued and lease_command must stop BEFORE trailing items.
+    for (id, text) in [
+        (
+            "before-second-grill",
+            format!("{SCENARIO_PREFIX}single_turn_text BEFORE_SECOND_GRILL"),
+        ),
+        (
+            "grill-queued",
+            format!("/grill-me {SCENARIO_PREFIX}write_file_denied SECOND_GRILL"),
+        ),
+        (
+            "after-second-grill",
+            format!("{SCENARIO_PREFIX}write_file_allowed AFTER_SECOND_GRILL"),
+        ),
+    ] {
+        let (_, resp) = client
+            .send_request(
+                "_sudocode/session/input",
+                json!({
+                    "sessionId": sid,
+                    "action": "submit",
+                    "clientId": id,
+                    "delivery": "queue",
+                    "content": [{"type": "text", "text": text}]
+                }),
+            )
+            .await;
+        assert!(resp.get("error").is_none(), "{resp}");
+    }
+
+    // Release Turn 1: expect 5 distinct turn_complete events (turn-1 + 4 isolated turns).
+    fs::write(workspace.root.join("release-turn-1"), "go").unwrap();
+    for step in 1..=5 {
+        let _ = client
+            .recv_until(RECV_TIMEOUT, is_turn_complete)
+            .await
+            .unwrap_or_else(|err| panic!("missing turn_complete #{step}: {err:?}"));
+    }
+
+    assert!(
+        !workspace.root.join("generated/denied.txt").exists(),
+        "both /grill-me turns must enforce the read-only interview tool gate"
+    );
+    assert!(
+        workspace.root.join("generated/output.txt").exists(),
+        "trailing normal turn must run unrestricted"
+    );
+    let requests = server.captured_requests().await;
+    let first_grill: Vec<_> = requests
+        .iter()
+        .filter(|r| r.raw_body.contains("FIRST_GRILL"))
+        .collect();
+    let second_grill: Vec<_> = requests
+        .iter()
+        .filter(|r| r.raw_body.contains("SECOND_GRILL"))
+        .collect();
+    assert!(!first_grill.is_empty() && !second_grill.is_empty());
+    assert!(first_grill[0]
+        .raw_body
+        .contains("For this turn, interview the user"));
+    assert!(!first_grill[0].raw_body.contains("BEFORE_SECOND_GRILL"));
+    assert!(second_grill[0]
+        .raw_body
+        .contains("For this turn, interview the user"));
+    assert!(!second_grill[0].raw_body.contains("AFTER_SECOND_GRILL"));
+
+    // 4. Collaboration command via _sudocode/session/input commits its receipt and runs cleanly.
+    let before_teamwork = server.captured_requests().await.len();
+    let (mut events, submitted) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({
+                "sessionId": sid,
+                "action": "submit",
+                "clientId": "teamwork-input",
+                "delivery": "steer",
+                "content": [{"type": "text", "text": "/teamwork inspect parser"}]
+            }),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    if !events.iter().any(&is_turn_complete) {
+        let (more, end) = client
+            .recv_until(RECV_TIMEOUT, is_turn_complete)
+            .await
+            .unwrap();
+        events.extend(more);
+        events.push(end);
+    }
+    let text = agent_message_text(&events, &sid);
+    assert!(text.contains("Review this assignment"), "{text}");
+    assert_eq!(server.captured_requests().await.len(), before_teamwork);
+
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 /// ACP consumes the same resolved defaults as the terminal question editor.
 #[tokio::test]
 async fn acp_questions_receive_default_custom_input_and_explicit_opt_out() {

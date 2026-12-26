@@ -180,16 +180,19 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         let count = self.calls.len();
         for index in 0..count {
             let call = &self.calls[index];
+            let canonical = crate::tool_names::canonicalize_tool_name(&call.name);
             let reason = if !policy.phase.allows(&call.name) {
                 "Interview is read-only. Explore with read_file, glob_search or grep_search and ask one decision at a time."
             } else if count > 1
                 && matches!(
-                    call.name.as_str(),
+                    canonical.as_str(),
                     "AskUserQuestion" | crate::interview::FINISH | "write_plan"
                 )
             {
                 "Submit a single question or handoff in its own response."
-            } else if call.name == crate::interview::FINISH && !policy.can_finish() {
+            } else if matches!(canonical.as_str(), crate::interview::FINISH | "write_plan")
+                && !policy.can_finish()
+            {
                 "Summarize the skipped decisions and stop, or ask them again with the same id and question text before handoff."
             } else {
                 continue;

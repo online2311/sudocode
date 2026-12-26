@@ -769,3 +769,73 @@ fn resuming_an_acp_interview_shows_only_what_the_user_wrote() {
     assert!(!screen.contains("interview the user"), "{screen}");
     exit(cli);
 }
+
+#[test]
+fn skipped_followup_in_plan_phase_blocks_write_plan_until_resolved() {
+    let env = TestEnv::new_mock("grill-plan-skipped");
+    let mut cli = start(&env, &[ENABLED]);
+    let ask = json!({
+        "id":"step",
+        "name":"AskUserQuestion",
+        "input":{"questions":[{
+            "id":"retention",
+            "prompt":"Keep conflict backups?",
+            "kind":"single_select",
+            "options":[
+                {"label":"Yes", "value":"yes", "recommended":true, "description":"Preserve local copies on conflict."},
+                {"label":"No", "value":"no"}
+            ]
+        }]}
+    });
+    let plan = json!({
+        "id":"step",
+        "name":"write_plan",
+        "input":{
+            "content":"Create the sync marker.",
+            "context":"sync",
+            "constraints":"only a marker",
+            "acceptance":"verify contents"
+        }
+    });
+    let batch = env.tool_batch_prompt(&json!([
+        {"id":"step","name":"finish_interview","input":{"next":"plan","summary":"One-way sync."}},
+        ask,
+        plan,
+        ask,
+        plan,
+        {"id":"step","name":"write_file","input":{"path":"marker.txt","content":"resolved"}}
+    ]));
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("/grill-me decide then plan {batch}\r"))
+        .unwrap();
+    panel(&env, &cli, "Prepare a plan for review");
+    cli.send("2").unwrap();
+    panel(&env, &cli, "Keep conflict backups?");
+    cli.send("\x1b[D").unwrap();
+    // write_plan is denied while `retention` is skipped, so the model re-asks it.
+    cli.expect("skipped decisions").unwrap();
+    panel(&env, &cli, "Keep conflict backups?");
+    cli.send("1").unwrap();
+    panel(&env, &cli, "Keep context & execute");
+    cli.send("2").unwrap();
+    finish(&env, &mut cli, &turn, "Concurrency batch done.");
+    assert_eq!(
+        std::fs::read_to_string(env.workspace_root().join("marker.txt")).unwrap(),
+        "resolved"
+    );
+    let denied_plan = env
+        .captured_message_bodies()
+        .iter()
+        .flat_map(|body| results(body))
+        .any(|block| {
+            block["is_error"] == true
+                && block["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("skipped decisions"))
+        });
+    assert!(
+        denied_plan,
+        "expected rejected write_plan before resolution"
+    );
+    exit(cli);
+}

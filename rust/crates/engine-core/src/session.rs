@@ -934,13 +934,33 @@ fn execute_turn_worker(
             tx: turn_tx.clone(),
             table: turn_table.clone(),
         };
-        if let Some((line, _)) = &input.management {
-            if let Some(reply) = worker.collaboration_input(line)? {
+        let collaboration_line = input
+            .management
+            .as_ref()
+            .map(|(line, _)| line.clone())
+            .or_else(|| {
+                if matches!(
+                    observer.initial_inputs.as_slice(),
+                    [view] if view.source == engine_events::InputSource::Human
+                ) {
+                    match input.blocks.as_slice() {
+                        [ContentBlock::Text { text }] if text.trim_start().starts_with('/') => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+        if let Some(line) = collaboration_line {
+            if let Some(reply) = worker.collaboration_input(&line)? {
                 observer.on_text_delta(&reply.message);
                 if let Some(text) = reply.prompt {
                     input.blocks = vec![ContentBlock::Text { text }];
                     input.management = None;
                 } else {
+                    observer.on_prompt_committed();
                     return Ok(TurnComplete {
                         iterations: 0,
                         turn_usage: TokenUsage::default(),

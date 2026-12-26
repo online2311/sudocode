@@ -143,6 +143,8 @@ impl State {
         } else {
             // Identity is allocated by the session, never trusted from the wire.
             input.id = 0;
+            let is_command = input.source == engine_events::InputSource::Human
+                && is_isolated_command(&input.text);
             let item = QueuedInput {
                 input,
                 receipt: Some(Receipt {
@@ -150,12 +152,12 @@ impl State {
                     draft,
                     context,
                 }),
-                is_command: false,
+                is_command,
             };
             if item.input.source == engine_events::InputSource::Human && delivery.is_steer() {
                 self.queue.resume();
             }
-            let id = if delivery.is_steer() && self.queue.can_deliver() {
+            let id = if delivery.is_steer() && !item.is_command && self.queue.can_deliver() {
                 let input = self.queue.steer(item);
                 let id = input.id;
                 self.admit(vec![input], inbox);
@@ -306,7 +308,9 @@ impl SessionInputs {
                     state.queue.resume();
                     if state.queue.can_deliver() {
                         let inputs = state.queue.flush();
-                        state.admit(inputs, inbox);
+                        if !inputs.is_empty() {
+                            state.admit(inputs, inbox);
+                        }
                     }
                 } else if matches!(action, InputAction::FlushOrCancel) {
                     cancel = state.queue.is_running();
@@ -564,12 +568,16 @@ impl SessionInputs {
         {
             return None;
         }
-        let inputs = state.queue.drain_next()?.inputs;
+        let next = state
+            .queue
+            .lease_command(|_| true)
+            .or_else(|| state.queue.drain_next())?;
+        let inputs = next.inputs;
         state.active_turn_id = inputs.first().map(|input| input.id);
         let mut context = state
             .queue
             .entries()
-            .next()
+            .find(|(item, _)| Some(item.input.id) == state.active_turn_id)
             .and_then(|(item, _)| item.receipt.as_ref())
             .map_or_default(|receipt| {
                 receipt.context.clone().unwrap_or_else(|| PromptContext {
@@ -594,6 +602,29 @@ impl SessionInputs {
             state.snapshot(),
         ))
     }
+}
+
+fn is_collaboration_command(text: &str) -> bool {
+    let trimmed = text.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let mode = match first {
+        "/teamwork" => runtime::collaboration::Mode::Teamwork,
+        "/swarm" => runtime::collaboration::Mode::Swarm,
+        _ => return false,
+    };
+    let remainder = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let history = matches!(remainder, Some("status" | "stop" | "abandon"))
+        || (mode == runtime::collaboration::Mode::Swarm
+            && remainder.is_some_and(runtime::collaboration::is_control));
+    mode.enabled() || history
+}
+
+fn is_isolated_command(text: &str) -> bool {
+    (runtime::interview::is_command(text) && runtime::interview::enabled())
+        || is_collaboration_command(text)
 }
 
 #[cfg(test)]
