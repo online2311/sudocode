@@ -880,6 +880,13 @@ OpenAI-compatible streams finish at `[DONE]` (Chat Completions) or a terminal
 `response.*` event (Responses). A completed SSE message does not wait for the
 HTTP connection to close; usage frames before its terminal event are retained.
 
+### Tool failures
+
+A failed tool call has `_meta.sudocode.failureKind` on its `tool_call_update`:
+`invalid_input`, `policy_denied`, `execution_failure` or `environment`. A shell
+command can fail with this field while its call status remains `completed`,
+because the tool itself ran. Sub-agent tool updates use the same field.
+
 ### Slash commands
 
 A `session/prompt` whose text starts with `/` is a slash command, not a model

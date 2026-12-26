@@ -1696,6 +1696,7 @@ impl RuntimeObserver for ObserverAdapter {
         tool_name: &str,
         output: &str,
         is_error: bool,
+        failure_kind: Option<runtime::ToolFailureKind>,
     ) {
         if self.managed_calls.remove(tool_use_id) {
             if let Some(summary) = self
@@ -1716,6 +1717,7 @@ impl RuntimeObserver for ObserverAdapter {
             name: tool_name.into(),
             output: output.into(),
             is_error,
+            failure_kind,
         });
     }
 

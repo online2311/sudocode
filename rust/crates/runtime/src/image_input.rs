@@ -79,6 +79,7 @@ pub struct ToolOutput {
     pub attachments: Vec<ContentBlock>,
     pub context_action: Option<ToolContextAction>,
     pub interview: Option<crate::interview::Outcome>,
+    pub failure_kind: Option<crate::ToolFailureKind>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,6 +123,7 @@ impl ToolOutput {
             attachments,
             context_action: None,
             interview: None,
+            failure_kind: None,
         })
     }
 
@@ -132,12 +134,33 @@ impl ToolOutput {
             attachments: Vec::new(),
             context_action: None,
             interview: None,
+            failure_kind: None,
         }
     }
 
-    /// Adapt the legacy string dispatcher at the trusted Read boundary only.
+    #[must_use]
+    pub fn with_failure_kind(mut self, failure_kind: Option<crate::ToolFailureKind>) -> Self {
+        self.failure_kind = failure_kind;
+        self
+    }
+
+    /// Adapt the legacy string dispatcher at the trusted Read and shell boundaries.
     /// A shell/plugin returning image-looking JSON cannot inject attachments.
     pub fn from_dispatch(tool: &str, output: String, model: &str) -> Result<Self, ToolError> {
+        if matches!(
+            crate::tool_names::canonicalize_tool_name(tool).as_str(),
+            "bash" | "PowerShell"
+        ) {
+            let failure_kind = serde_json::from_str::<serde_json::Value>(&output)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("failure_kind")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(crate::ToolFailureKind::from_str_value)
+                });
+            return Ok(Self::text(output).with_failure_kind(failure_kind));
+        }
         if !matches!(tool, "Read" | "read_file") {
             return Ok(Self::text(output));
         }
@@ -163,6 +186,7 @@ impl ToolOutput {
             attachments: vec![attachment],
             context_action: None,
             interview: None,
+            failure_kind: None,
         })
     }
 

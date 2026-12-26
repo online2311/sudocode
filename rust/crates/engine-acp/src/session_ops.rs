@@ -18,6 +18,7 @@ use agent_client_protocol_schema::{
 use commands::acp_slash_commands;
 use engine_core::engine_events::{
     CompactionStatus, SubagentEvent, SubagentLifecycle, SubagentStreamRef, SubagentUpdate,
+    ToolFailureKind,
 };
 use engine_core::{EngineEvent, TurnComplete};
 use engine_host::prompt::build_acp_system_prompt;
@@ -129,8 +130,17 @@ pub(crate) fn engine_event_to_session_update(
             name,
             output,
             is_error,
+            failure_kind,
             ..
-        } => tool_result_update(id, &name, output, is_error, subagent_events, None),
+        } => tool_result_update(
+            id,
+            &name,
+            output,
+            is_error,
+            failure_kind,
+            subagent_events,
+            None,
+        ),
         EngineEvent::Subagent(event) if subagent_events => subagent_update(event),
         // Usage/ModelResolved/PromptCache/AutoCompaction/ToolProgress/HookProgress/
         // State/TurnStarted/Notice/etc. have no ACP session/update equivalent:
@@ -252,6 +262,7 @@ fn tool_result_update(
     name: &str,
     output: String,
     is_error: bool,
+    failure_kind: Option<ToolFailureKind>,
     subagent_events: bool,
     stream: Option<Value>,
 ) -> SessionUpdate {
@@ -265,6 +276,9 @@ fn tool_result_update(
     let mut sudocode = Map::new();
     if let Some(stream) = stream {
         sudocode.insert("subagent".into(), stream);
+    }
+    if let Some(kind) = failure_kind {
+        sudocode.insert("failureKind".into(), json!(kind));
     }
     if subagent_events && is_spawn_tool(name) {
         if let Some(spawn) = spawn_meta_from_output(&raw_output) {
@@ -318,7 +332,8 @@ fn subagent_update(event: SubagentEvent) -> SessionUpdate {
             name,
             output,
             is_error,
-        } => tool_result_update(id, &name, output, is_error, true, stream),
+            failure_kind,
+        } => tool_result_update(id, &name, output, is_error, failure_kind, true, stream),
         SubagentUpdate::Lifecycle(lifecycle) => lifecycle_update(*lifecycle, stream),
     }
 }

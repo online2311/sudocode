@@ -86,6 +86,8 @@ pub use runtime::{
     // Incremental + cumulative token usage (AssistantEvent::Usage,
     // TurnSummary::{turn_usage,session_usage}).
     TokenUsage,
+    // Why a tool call failed (ToolResult::failure_kind).
+    ToolFailureKind,
     // Structured live tool-execution progress (streaming bash output, MCP
     // progress notifications). The renderer formats it — no ANSI crosses.
     ToolProgressEvent,
@@ -380,6 +382,7 @@ pub enum EngineEvent {
         name: String,
         output: String,
         is_error: bool,
+        failure_kind: Option<ToolFailureKind>,
     },
     /// Live progress from a still-running tool (streaming `bash` output, MCP
     /// progress notifications) — was the `emit_output`-gated terminal write in

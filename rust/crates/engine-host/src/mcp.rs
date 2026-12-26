@@ -25,6 +25,19 @@ pub struct RuntimeMcpState {
     pub(crate) degraded_report: Option<runtime::McpDegradedReport>,
 }
 
+pub(crate) fn classify_mcp_error(error: &runtime::McpServerManagerError) -> ToolError {
+    use runtime::McpServerManagerError as E;
+    match error {
+        E::Io(_) | E::Transport { .. } | E::Timeout { .. } | E::PermanentlyFailed { .. } => {
+            ToolError::environment(error.to_string())
+        }
+        E::UnknownTool { .. } | E::UnknownServer { .. } => {
+            ToolError::invalid_input(error.to_string())
+        }
+        E::JsonRpc { .. } | E::InvalidResponse { .. } => ToolError::new(error.to_string()),
+    }
+}
+
 impl RuntimeMcpState {
     pub fn new(
         runtime_config: &runtime::RuntimeConfig,
@@ -250,7 +263,7 @@ impl RuntimeMcpState {
                 }),
             ),
         )
-        .map_err(|error| ToolError::new(error.to_string()))
+        .map_err(|error| classify_mcp_error(&error))
     }
 
     pub fn call_tool(
@@ -264,7 +277,7 @@ impl RuntimeMcpState {
                 .expect("mcp state tokio runtime present until drop"),
             self.manager.call_tool(qualified_tool_name, arguments),
         )
-        .map_err(|error| ToolError::new(error.to_string()))?;
+        .map_err(|error| classify_mcp_error(&error))?;
         Self::format_tool_response(qualified_tool_name, response)
     }
 
@@ -300,7 +313,7 @@ impl RuntimeMcpState {
                 .expect("mcp state tokio runtime present until drop"),
             self.manager.list_resources(server_name),
         )
-        .map_err(|error| ToolError::new(error.to_string()))?;
+        .map_err(|error| classify_mcp_error(&error))?;
         serde_json::to_string_pretty(&json!({
             "server": server_name,
             "resources": result.resources,
@@ -353,7 +366,7 @@ impl RuntimeMcpState {
                 .expect("mcp state tokio runtime present until drop"),
             self.manager.read_resource(server_name, uri),
         )
-        .map_err(|error| ToolError::new(error.to_string()))?;
+        .map_err(|error| classify_mcp_error(&error))?;
         serde_json::to_string_pretty(&json!({
             "server": server_name,
             "contents": result.contents,
@@ -368,7 +381,7 @@ impl RuntimeMcpState {
                 .expect("mcp state tokio runtime present until drop"),
             self.manager.list_prompts(server_name),
         )
-        .map_err(|error| ToolError::new(error.to_string()))?;
+        .map_err(|error| classify_mcp_error(&error))?;
         serde_json::to_string_pretty(&json!({
             "server": server_name,
             "prompts": result.prompts,

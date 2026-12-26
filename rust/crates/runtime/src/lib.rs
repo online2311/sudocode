@@ -157,7 +157,7 @@ pub use conversation::{
     AutoCompactionEvent, CompactionMethod, CompactionProgress, CompactionStatus, CompactionTrigger,
     ConversationRuntime, HookProgressSink, ProgressSink, PromptCacheEvent, RetryEvent, RetrySink,
     RuntimeError, RuntimeObserver, StaticToolExecutor, TextCompletion, TextCompletionOptions,
-    ToolDispatchContext, ToolError, ToolExecutor, ToolProgressEvent, TurnSummary,
+    ToolDispatchContext, ToolError, ToolExecutor, ToolFailureKind, ToolProgressEvent, TurnSummary,
     FORK_BOILERPLATE_TAG,
 };
 pub use file_intent::{detect_file_intent, FileIntent, FileOpKind, UserRequestIntent};

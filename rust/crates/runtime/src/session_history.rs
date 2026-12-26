@@ -118,6 +118,8 @@ pub struct MessageIdentity {
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_origins: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_failure_kinds: BTreeMap<String, crate::ToolFailureKind>,
 }
 
 impl MessageIdentity {
@@ -142,6 +144,19 @@ impl MessageIdentity {
                 ),
             );
         }
+        if !self.tool_failure_kinds.is_empty() {
+            value.insert(
+                "tool_failure_kinds".into(),
+                JsonValue::Object(
+                    self.tool_failure_kinds
+                        .iter()
+                        .map(|(call, kind)| {
+                            (call.clone(), JsonValue::String(kind.as_str().to_owned()))
+                        })
+                        .collect(),
+                ),
+            );
+        }
         JsonValue::Object(value)
     }
 
@@ -156,6 +171,7 @@ impl MessageIdentity {
             id: uuid::Uuid::new_v4().to_string(),
             parent_id,
             tool_origins: BTreeMap::new(),
+            tool_failure_kinds: BTreeMap::new(),
         }
     }
 }
@@ -175,6 +191,7 @@ pub(super) fn identify_legacy(session_id: &str, messages: &mut [ConversationMess
                 id: format!("legacy-{:x}", digest.finalize()),
                 parent_id: parent.clone(),
                 tool_origins: BTreeMap::new(),
+                tool_failure_kinds: BTreeMap::new(),
             }));
         }
         parent = message.history.as_ref().map(|identity| identity.id.clone());
@@ -213,6 +230,11 @@ pub(super) fn identify_append(
         .and_then(|message| message.history.as_ref())
         .map(|identity| identity.id.clone());
     let mut identity = MessageIdentity::new(parent);
+    if let Some(previous) = &message.history {
+        identity
+            .tool_failure_kinds
+            .clone_from(&previous.tool_failure_kinds);
+    }
     for block in &message.blocks {
         if let ContentBlock::ToolResult { tool_use_id, .. } = block {
             let expected_origin = tool_origin(message, tool_use_id);
@@ -249,6 +271,20 @@ pub(crate) fn tool_origin<'a>(message: &'a ConversationMessage, call_id: &str) -
     }
 }
 
+/// Structured failure classification recorded for a tool call, if any.
+#[must_use]
+pub fn tool_failure_kind(
+    message: &ConversationMessage,
+    call_id: &str,
+) -> Option<crate::ToolFailureKind> {
+    message
+        .history
+        .as_ref()?
+        .tool_failure_kinds
+        .get(call_id)
+        .copied()
+}
+
 /// A replacement context gets its own immutable ancestry. Retained messages
 /// keep their model payloads while their transcript references follow the new
 /// summary, rather than the history that the summary replaced.
@@ -275,6 +311,9 @@ pub(super) fn rebase(messages: &mut [ConversationMessage]) {
             id,
             parent_id: parent,
             tool_origins: BTreeMap::new(),
+            tool_failure_kinds: previous.as_ref().map_or_else(BTreeMap::new, |identity| {
+                identity.tool_failure_kinds.clone()
+            }),
         };
         for block in &message.blocks {
             match block {

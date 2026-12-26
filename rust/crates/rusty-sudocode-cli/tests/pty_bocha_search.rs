@@ -223,8 +223,9 @@ fn bocha_does_not_reuse_tavily_credentials() {
         ],
     );
     session.expect("search roundtrip error=true").unwrap();
+    // The line may wrap between words.
     session
-        .expect("Bocha search requires BOCHA_API_KEY")
+        .expect(r"Bocha\s+search\s+requires\s+BOCHA_API_KEY")
         .unwrap();
     assert_eq!(session.expect_eof().unwrap(), 0);
     assert!(!session

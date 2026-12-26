@@ -1013,6 +1013,7 @@ impl GlobalToolRegistry {
         abort_signal: Option<&HookAbortSignal>,
     ) -> Result<String, String> {
         self.execute_with_abort_and_context(name, input, abort_signal, None)
+            .map_err(|error| error.to_string())
     }
 
     /// Dispatch a tool with the per-call context threaded through from
@@ -1025,7 +1026,7 @@ impl GlobalToolRegistry {
         input: &Value,
         abort_signal: Option<&HookAbortSignal>,
         ctx: Option<&ToolDispatchContext>,
-    ) -> Result<String, String> {
+    ) -> Result<String, ToolError> {
         // Gate on the CANONICAL name: models may return CC-style
         // PascalCase aliases (`Bash` → `bash`, `Read` → `read_file`, …)
         // which `execute_tool_with_enforcer` folds via
@@ -1046,12 +1047,12 @@ impl GlobalToolRegistry {
         self.plugin_tools
             .iter()
             .find(|tool| tool.definition().name == name)
-            .ok_or_else(|| format!("unsupported tool: {name}"))?
+            .ok_or_else(|| ToolError::invalid_input(format!("unsupported tool: {name}")))?
             .execute_with_call_id(
                 input,
                 ctx.and_then(|context| context.tool_use_id.as_deref()),
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| ToolError::new(error.to_string()))
     }
 
     fn searchable_tool_specs(&self) -> Vec<SearchableToolSpec> {
@@ -1864,6 +1865,7 @@ pub fn execute_tool_with_abort(
         None,
         runtime::host_fs_arc(),
     )
+    .map_err(|error| error.to_string())
 }
 
 /// The alias table's SSOT is [`runtime::tool_names`] — `runtime` sits below
@@ -1898,6 +1900,11 @@ fn enforce_finite_task_mode(name: &str, input: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse a tool's arguments. The model can correct what does not parse.
+fn tool_input<T: for<'de> Deserialize<'de>>(input: &Value) -> Result<T, ToolError> {
+    from_value(input).map_err(ToolError::invalid_input)
+}
+
 fn execute_tool_with_enforcer(
     enforcer: Option<&PermissionEnforcer>,
     name: &str,
@@ -1907,19 +1914,19 @@ fn execute_tool_with_enforcer(
     // The handle, not a borrow of it: a sub-agent outlives this call on its own
     // thread and has to take the parent's filesystem with it.
     fs: &Arc<dyn FsBackend>,
-) -> Result<String, String> {
+) -> Result<String, ToolError> {
     let name = canonicalize_tool_name(name);
     let name = name.as_str();
-    enforce_finite_task_mode(name, input)?;
+    enforce_finite_task_mode(name, input).map_err(ToolError::policy_denied)?;
     // Coordinator hard tool-gate — belt-and-suspenders against a
     // non-compliant model that hallucinates a forbidden tool name
     // even though the LLM schema hides it (see
     // `GlobalToolRegistry::definitions`). Fires only when
     // SUDOCODE_COORDINATOR_MODE is truthy; no cost otherwise.
     if !runtime::coordinator_mode::is_tool_allowed_in_coordinator_mode(name) {
-        return Err(format!(
+        return Err(ToolError::policy_denied(format!(
             "tool `{name}` is not available in coordinator mode; delegate write-side work to a worker via `agent_spawn(...)` (or use `send` to continue an existing worker)."
-        ));
+        )));
     }
     let call = ToolInvocation {
         enforcer,
@@ -1929,81 +1936,76 @@ fn execute_tool_with_enforcer(
         ctx,
         fs,
     };
+    let task_turn = ctx.and_then(|ctx| ctx.task_turn.as_ref());
+    let permit =
+        || maybe_enforce_permission_check(enforcer, name, input).map_err(ToolError::policy_denied);
     match name {
-        name if is_collaboration_tool(name) => collaboration::dispatch(name, input, ctx, fs),
-        "bash" => call.run_bash(),
-        "Monitor" => call.run_monitor(),
+        name if is_collaboration_tool(name) => {
+            return collaboration::dispatch(name, input, ctx, fs).map_err(ToolError::new);
+        }
+        "bash" => return call.run_bash(),
+        "Monitor" => return call.run_monitor(),
         "read_file" => {
-            maybe_enforce_permission_check(enforcer, name, input)?;
-            from_value::<ReadFileInput>(input).and_then(|input| run_read_file(input, fs))
+            permit()?;
+            run_read_file(tool_input(input)?, fs)
         }
         "read_tool_output" => {
-            maybe_enforce_permission_check(enforcer, name, input)?;
-            from_value::<ReadToolOutputInput>(input)
-                .and_then(|input| run_read_tool_output(input, ctx, fs))
+            permit()?;
+            run_read_tool_output(tool_input(input)?, ctx, fs)
         }
         "write_file" => {
-            maybe_enforce_permission_check(enforcer, name, input)?;
-            from_value::<WriteFileInput>(input).and_then(|input| run_write_file(input, fs))
+            permit()?;
+            run_write_file(tool_input(input)?, fs)
         }
         "edit_file" => {
-            maybe_enforce_permission_check(enforcer, name, input)?;
-            from_value::<EditFileInput>(input).and_then(|input| run_edit_file(input, fs))
+            permit()?;
+            run_edit_file(tool_input(input)?, fs)
         }
         "glob_search" => {
-            maybe_enforce_permission_check(enforcer, name, input)?;
-            from_value::<GlobSearchInputValue>(input).and_then(|input| run_glob_search(input, fs))
+            permit()?;
+            run_glob_search(tool_input(input)?, fs)
         }
         "grep_search" => {
-            maybe_enforce_permission_check(enforcer, name, input)?;
-            from_value::<GrepSearchInput>(input)
-                .and_then(|input| run_grep_search(input, fs.as_ref(), abort_signal))
+            permit()?;
+            run_grep_search(tool_input(input)?, fs.as_ref(), abort_signal)
         }
-        "WebFetch" => from_value::<WebFetchInput>(input).and_then(run_web_fetch),
-        "WebSearch" => from_value::<WebSearchInput>(input).and_then(run_web_search),
-        "Skill" => from_value::<SkillInput>(input).and_then(run_skill),
+        "WebFetch" => run_web_fetch(tool_input(input)?),
+        "WebSearch" => run_web_search(tool_input(input)?),
+        "Skill" => run_skill(tool_input(input)?),
         // agent_spawn. A CC-trained model names this `Agent`;
         // TOOL_ALIASES folds that spelling onto this arm. Normalize `agent` →
         // `subagent_type` so the new schema's field name maps to
         // `AgentInput`. A stray `fresh` field is accepted but ignored
         // (sub-agents never resume a session; `fresh` was retired).
-        "agent_spawn" => {
-            let input = normalize_agent_spawn_input(input);
-            from_value::<AgentInput>(&input).and_then(|input| run_agent(input, ctx, fs))
-        }
+        "agent_spawn" => run_agent(tool_input(&normalize_agent_spawn_input(input))?, ctx, fs),
         // pid_fork: synthesize an AgentInput with subagent_type="fork"
         // and delegate to the existing fork machinery.
-        "pid_fork" => {
-            let input = normalize_pid_fork_input(input);
-            from_value::<AgentInput>(&input).and_then(|input| run_agent(input, ctx, fs))
-        }
-        "ToolSearch" => from_value::<ToolSearchInput>(input).and_then(run_tool_search),
-        "Sleep" => from_value::<SleepInput>(input).and_then(|input| run_sleep(input, abort_signal)),
-        "Config" => from_value::<ConfigInput>(input).and_then(run_config),
+        "pid_fork" => run_agent(tool_input(&normalize_pid_fork_input(input))?, ctx, fs),
+        "ToolSearch" => run_tool_search(tool_input(input)?),
+        "Sleep" => run_sleep(tool_input(input)?, abort_signal),
+        "Config" => run_config(tool_input(input)?),
         "get_goal" | "create_goal" | "update_goal" => {
-            let turn = ctx
-                .and_then(|ctx| ctx.task_turn.as_ref())
-                .ok_or("Goals require a persistent session")?;
-            to_pretty_json(turn.tool(name, input)?)
+            let turn = task_turn
+                .ok_or_else(|| ToolError::policy_denied("Goals require a persistent session"))?;
+            to_pretty_json(turn.tool(name, input).map_err(ToolError::invalid_input)?)
         }
-        "write_plan" => run_write_plan(input, fs, ctx.and_then(|ctx| ctx.task_turn.as_ref())),
-        "StructuredOutput" => {
-            from_value::<StructuredOutputInput>(input).and_then(run_structured_output)
+        "write_plan" => return run_write_plan(input, fs, task_turn),
+        "StructuredOutput" => run_structured_output(tool_input(input)?),
+        "PowerShell" => return call.run_powershell(),
+        "AskUserQuestion" => {
+            return ask_user_question::run(input).map_err(ToolError::invalid_input);
         }
-        "PowerShell" => call.run_powershell(),
-        "AskUserQuestion" => ask_user_question::run(input),
         "set_tip" => {
-            maybe_enforce_permission_check(enforcer, name, input)?;
-            let tip: runtime::tips::Tip = from_value(input)?;
-            tip.validate()?;
+            permit()?;
+            let tip: runtime::tips::Tip = tool_input(input)?;
+            tip.validate().map_err(ToolError::invalid_input)?;
             Ok(json!({"tip": tip}).to_string())
         }
-        "TodoWrite" => from_value::<TodoWriteInput>(input)
-            .and_then(|input| run_todo_write(input, fs, ctx.and_then(|c| c.task_turn.as_ref()))),
+        "TodoWrite" => run_todo_write(tool_input(input)?, fs, task_turn),
         // The pid.* family — agent process control.
-        "pid_kill" => call.kill_pid(),
+        "pid_kill" => call.kill_pid(tool_input(&normalize_pid_input(input))?),
         "pid_status" => call.pid_status(),
-        "pid_output" => call.pid_output(),
+        "pid_output" => call.pid_output(tool_input(&normalize_pid_output_input(input))?),
         "agent_list" => run_agent_list(
             input,
             fs.as_ref(),
@@ -2015,14 +2017,20 @@ fn execute_tool_with_enforcer(
         // Defense in depth: the specs are already hidden when the host owns
         // scheduling, so refuse a stale/rogue call rather than persisting a
         // cron nothing will ever fire.
-        "CronCreate" | "CronDelete" | "CronList" if cron_tools_disabled() => Err(cron_refusal()),
-        "CronCreate" => from_value::<CronCreateInput>(input).and_then(run_cron_create),
-        "CronDelete" => from_value::<CronDeleteInput>(input).and_then(run_cron_delete),
+        "CronCreate" | "CronDelete" | "CronList" if cron_tools_disabled() => {
+            return Err(ToolError::policy_denied(cron_refusal()));
+        }
+        "CronCreate" => run_cron_create(tool_input(input)?),
+        "CronDelete" => run_cron_delete(tool_input(input)?),
         "CronList" => run_cron_list(input.clone()),
-        "send" => from_value::<SendMessageInput>(&normalize_send_input(input))
-            .and_then(|input| run_send_message(input, fs)),
-        _ => Err(format!("unsupported tool: {name}")),
+        "send" => run_send_message(tool_input(&normalize_send_input(input))?, fs),
+        _ => {
+            return Err(ToolError::invalid_input(format!(
+                "unsupported tool: {name}"
+            )))
+        }
     }
+    .map_err(ToolError::new)
 }
 
 fn maybe_enforce_permission_check(
@@ -3405,17 +3413,17 @@ fn run_bash(
     input: BashCommandInput,
     abort_signal: Option<&HookAbortSignal>,
     tasks: Option<&runtime::background_tasks::BackgroundTasks>,
-) -> Result<String, String> {
+) -> Result<String, ToolError> {
     if let Some(output) = workspace_test_branch_preflight(&input.command) {
         return serde_json::to_string_pretty(&output.model_output())
-            .map_err(|error| error.to_string());
+            .map_err(|error| ToolError::new(error.to_string()));
     }
     serde_json::to_string_pretty(
         &runtime::execute_bash_with_tasks(input, abort_signal, tasks)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| ToolError::environment(error.to_string()))?
             .model_output(),
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| ToolError::new(error.to_string()))
 }
 
 fn workspace_test_branch_preflight(command: &str) -> Option<BashCommandOutput> {
@@ -3897,30 +3905,31 @@ fn run_write_plan(
     value: &Value,
     fs: &Arc<dyn FsBackend>,
     turn: Option<&runtime::session_tasks::TaskTurn>,
-) -> Result<String, String> {
-    let input: WritePlanInput = from_value(value)?;
+) -> Result<String, ToolError> {
+    let input: WritePlanInput = tool_input(value)?;
     let content = input.content.trim();
     if content.is_empty() {
-        return Err(
-            "write_plan requires a non-empty `content`: write the full plan before presenting it."
-                .into(),
-        );
+        return Err(ToolError::invalid_input(
+            "write_plan requires a non-empty `content`: write the full plan before presenting it.",
+        ));
     }
     let legacy = value.get("acceptance").is_some();
     let (document, revision) = if let Some(turn) = turn {
-        let (document, revision) = turn.draft(&input.spec, content, legacy)?;
+        let (document, revision) = turn
+            .draft(&input.spec, content, legacy)
+            .map_err(ToolError::new)?;
         (document, Some(revision))
     } else {
         (input.spec.document(content, legacy), None)
     };
-    let path = runtime::plan_store::write_plan(&document, fs)?;
+    let path = runtime::plan_store::write_plan(&document, fs).map_err(ToolError::new)?;
     let mut result = runtime::plan_store::PlanReviewResult::new(
         runtime::plan_store::PlanReviewStatus::DraftSaved,
         path.display().to_string(),
         "Plan saved.".into(),
     );
     result.revision = revision;
-    serde_json::to_string_pretty(&result).map_err(|error| error.to_string())
+    serde_json::to_string_pretty(&result).map_err(|error| ToolError::new(error.to_string()))
 }
 
 fn run_structured_output(input: StructuredOutputInput) -> Result<String, String> {
@@ -4720,6 +4729,7 @@ impl RuntimeObserver for SubagentForwarder {
         tool_name: &str,
         output: &str,
         is_error: bool,
+        failure_kind: Option<runtime::ToolFailureKind>,
     ) {
         if let Some(tasks) = &self.tasks {
             tasks.update(&self.agent_id, |task| {
@@ -4736,6 +4746,7 @@ impl RuntimeObserver for SubagentForwarder {
             name: tool_name.to_string(),
             output: output.to_string(),
             is_error,
+            failure_kind,
         });
     }
 
@@ -8025,12 +8036,13 @@ impl ToolExecutor for SubagentToolExecutor {
                 .allowed_tools
                 .contains(&canonicalize_tool_name(tool_name))
         {
-            return Err(ToolError::new(format!(
+            return Err(ToolError::policy_denied(format!(
                 "tool `{tool_name}` is not enabled for this sub-agent"
             )));
         }
-        let value = serde_json::from_str(input)
-            .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+        let value = serde_json::from_str(input).map_err(|error| {
+            ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
+        })?;
         if let Some(member) = &self.collaboration {
             member.binding.actor(&member.pid).map_err(ToolError::new)?;
             if is_collaboration_tool(tool_name) {
@@ -8051,7 +8063,7 @@ impl ToolExecutor for SubagentToolExecutor {
             let sink = ctx.permission_sink.as_ref().ok_or_else(|| {
                 ToolError::new("worker questions require a session-owned human input route")
             })?;
-            let request = parse_question_request(value).map_err(ToolError::new)?;
+            let request = parse_question_request(value).map_err(ToolError::invalid_input)?;
             let answers = sink
                 .begin_question(&request)
                 .await
@@ -8095,8 +8107,7 @@ impl ToolExecutor for SubagentToolExecutor {
                 abort.as_ref(),
                 Some(&ctx),
                 &fs,
-            )
-            .map_err(ToolError::new);
+            );
             if let Some((member, started)) = &collaboration {
                 let recorded = member.finish(started, output.as_deref().ok(), fs.as_ref());
                 if output.is_ok() {
@@ -14602,59 +14613,38 @@ impl ToolInvocation<'_> {
                 .map(|tasks| tasks.for_tool(ctx.assistant_message_id(), ctx.tool_use_id.as_deref()))
         })
     }
-    fn run_bash(&self) -> Result<String, String> {
-        let enforcer = self.enforcer;
-        let name = self.name;
-        let input = self.input;
-        let abort_signal = self.abort_signal;
-
-        // Parse input to get the command for permission classification
-        let bash_input: BashCommandInput = from_value(input)?;
-        let classified_mode = classify_bash_permission(&bash_input.command);
-        maybe_enforce_permission_check_with_mode(enforcer, name, input, classified_mode)?;
-        run_bash(bash_input, abort_signal, self.background_tasks().as_ref())
+    /// A shell command needs the mode that its own text calls for.
+    fn permit(&self, mode: PermissionMode) -> Result<(), ToolError> {
+        maybe_enforce_permission_check_with_mode(self.enforcer, self.name, self.input, mode)
+            .map_err(ToolError::policy_denied)
     }
-    fn run_monitor(&self) -> Result<String, String> {
-        let enforcer = self.enforcer;
-        let name = self.name;
-        let input = self.input;
-
-        let monitor_input: MonitorInput = from_value(input)?;
+    fn run_bash(&self) -> Result<String, ToolError> {
+        let input: BashCommandInput = tool_input(self.input)?;
+        self.permit(classify_bash_permission(&input.command))?;
+        run_bash(input, self.abort_signal, self.background_tasks().as_ref())
+    }
+    fn run_monitor(&self) -> Result<String, ToolError> {
+        let input: MonitorInput = tool_input(self.input)?;
         // A watch runs arbitrary shell, so it is gated exactly like bash.
-        let classified_mode = classify_bash_permission(&monitor_input.command);
-        maybe_enforce_permission_check_with_mode(enforcer, name, input, classified_mode)?;
+        self.permit(classify_bash_permission(&input.command))?;
         // Scoped to this tool call exactly like `bash`: the launcher calls
         // `prepare_terminal`, which REQUIRES the tool identity to register
         // the terminal in the completion journal. Without `for_tool` the
         // launch fails outright ("terminal tool identity missing") in any
         // session that has a journal bound — so a watch has to carry the
         // same identity a background command does.
-        run_monitor(&monitor_input, self.background_tasks().as_ref())
+        run_monitor(&input, self.background_tasks().as_ref()).map_err(ToolError::environment)
     }
-    fn run_powershell(&self) -> Result<String, String> {
-        let enforcer = self.enforcer;
-        let name = self.name;
-        let input = self.input;
-        let abort_signal = self.abort_signal;
-
-        // Parse input to get the command for permission classification
-        let ps_input: PowerShellInput = from_value(input)?;
-        let classified_mode = classify_powershell_permission(&ps_input.command);
-        maybe_enforce_permission_check_with_mode(enforcer, name, input, classified_mode)?;
-        run_powershell(&ps_input, abort_signal, self.background_tasks().as_ref())
+    fn run_powershell(&self) -> Result<String, ToolError> {
+        let input: PowerShellInput = tool_input(self.input)?;
+        self.permit(classify_powershell_permission(&input.command))?;
+        run_powershell(&input, self.abort_signal, self.background_tasks().as_ref())
+            .map_err(ToolError::environment)
     }
-    fn kill_pid(&self) -> Result<String, String> {
-        let input = self.input;
-        let ctx = self.ctx;
-        let fs = self.fs;
-
-        let input = normalize_pid_input(input);
-        if let Some(tasks) = ctx.and_then(|ctx| ctx.background_tasks.as_ref()) {
-            if let Some(id) = input
-                .get("task_id")
-                .and_then(Value::as_str)
-                .filter(|id| tasks.get(id).is_some())
-            {
+    fn kill_pid(&self, input: TaskIdInput) -> Result<String, String> {
+        if let Some(tasks) = self.ctx.and_then(|ctx| ctx.background_tasks.as_ref()) {
+            let id = input.task_id.as_str();
+            if tasks.get(id).is_some() {
                 tasks.stop(id)?;
                 let status = tasks
                     .get(id)
@@ -14662,7 +14652,7 @@ impl ToolInvocation<'_> {
                 return to_pretty_json(json!({"pid": id, "status": status}));
             }
         }
-        from_value::<TaskIdInput>(&input).and_then(|input| run_pid_kill(input, fs.as_ref()))
+        run_pid_kill(input, self.fs.as_ref())
     }
     fn pid_status(&self) -> Result<String, String> {
         let input = self.input;
@@ -14688,16 +14678,13 @@ impl ToolInvocation<'_> {
         }
         run_pid_status(&input, fs.as_ref())
     }
-    fn pid_output(&self) -> Result<String, String> {
-        let input = self.input;
+    fn pid_output(&self, input: TaskOutputInput) -> Result<String, String> {
         let abort_signal = self.abort_signal;
         let ctx = self.ctx;
         let fs = self.fs;
 
-        let input = normalize_pid_output_input(input);
-        let parsed: TaskOutputInput = from_value(&input)?;
         if let Some(tasks) = ctx.and_then(|ctx| ctx.background_tasks.as_ref()) {
-            if let Some(id) = parsed.agent_id.as_deref().or(parsed.task_id.as_deref()) {
+            if let Some(id) = input.agent_id.as_deref().or(input.task_id.as_deref()) {
                 if let Some(result) = tasks.durable_terminal(id)? {
                     if result["retrieval_status"] == "success"
                         || result["status"] == "execution_unconfirmed"
@@ -14709,8 +14696,8 @@ impl ToolInvocation<'_> {
                 if tasks.get(id).is_some_and(|t| {
                     t.kind == runtime::background_tasks::BackgroundTaskKind::Terminal
                 }) {
-                    let timeout = if parsed.block {
-                        Duration::from_millis(parsed.timeout_ms.min(agent_await_timeout_cap_ms()))
+                    let timeout = if input.block {
+                        Duration::from_millis(input.timeout_ms.min(agent_await_timeout_cap_ms()))
                     } else {
                         Duration::ZERO
                     };
@@ -14720,11 +14707,11 @@ impl ToolInvocation<'_> {
                     if let Some(result) = tasks.durable_terminal(id)? {
                         return to_pretty_json(result);
                     }
-                    return background_shell_result(&task, parsed.block);
+                    return background_shell_result(&task, input.block);
                 }
             }
         }
-        run_pid_output(parsed, fs.as_ref())
+        run_pid_output(input, fs.as_ref())
     }
 }
 

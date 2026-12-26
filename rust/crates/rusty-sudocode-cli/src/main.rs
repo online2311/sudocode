@@ -5309,6 +5309,7 @@ impl LiveCli {
                     name,
                     output,
                     is_error,
+                    failure_kind,
                     ..
                 } => {
                     // A successful TodoWrite replaces the shared todo list.
@@ -5342,12 +5343,16 @@ impl LiveCli {
                         // entry, so the two never race across channels.
                         ui.tool_finished(id);
                     }
-                    outcome.tool_results.push(serde_json::json!({
+                    let mut entry = serde_json::json!({
                         "tool_use_id": id,
                         "tool_name": name,
                         "output": output,
                         "is_error": is_error,
-                    }));
+                    });
+                    if let Some(kind) = failure_kind {
+                        entry["failure_kind"] = serde_json::json!(kind);
+                    }
+                    outcome.tool_results.push(entry);
                 }
                 EngineEvent::HostContextRequest { id } => {
                     self.engine_handle

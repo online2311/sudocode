@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
     invalid, metadata_value, to_value, HistoryEvent, HistoryRecord, ProjectionMessage,
-    RecordOutcome,
+    RecordOutcome, FAILURE_KINDS,
 };
 use crate::json::JsonValue;
 use crate::turn_input::{InputSource, InteractionReceipt};
@@ -58,6 +59,19 @@ struct MessageNode {
     message: ConversationMessage,
     parent: Option<String>,
     tool_origins: BTreeMap<String, String>,
+    tool_failure_kinds: FailureKinds,
+}
+
+impl MessageNode {
+    /// What [`decode_message`] read this node from.
+    fn payload(&self) -> io::Result<Value> {
+        let mut value = to_value(&self.message)?;
+        if !self.tool_failure_kinds.is_empty() {
+            value[FAILURE_KINDS] =
+                serde_json::to_value(&self.tool_failure_kinds).map_err(io::Error::other)?;
+        }
+        Ok(value)
+    }
 }
 
 #[derive(Clone)]
@@ -118,12 +132,20 @@ fn digest(record: &HistoryRecord) -> io::Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(&canonical).map_err(io::Error::other)?).into())
 }
 
-fn decode_message(value: &Value) -> io::Result<ConversationMessage> {
+type FailureKinds = BTreeMap<String, crate::ToolFailureKind>;
+
+fn decode_message(value: &Value) -> io::Result<(ConversationMessage, FailureKinds)> {
+    let kinds = value
+        .get(FAILURE_KINDS)
+        .map(FailureKinds::deserialize)
+        .transpose()
+        .map_err(io::Error::other)?
+        .unwrap_or_default();
     let value = JsonValue::parse(&value.to_string()).map_err(io::Error::other)?;
     let mut message =
         super::super::ConversationMessage::from_json(&value).map_err(io::Error::other)?;
     message.history = None;
-    Ok(message)
+    Ok((message, kinds))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -204,7 +226,7 @@ fn is_recovery_projection(messages: &[ProjectionMessage], source: &[String]) -> 
     let mut retained = source.iter();
     for entry in messages {
         if let Some(value) = &entry.message {
-            let message = decode_message(value)?;
+            let (message, _) = decode_message(value)?;
             if !matches!(message.role, MessageRole::Tool | MessageRole::User)
                 || message.blocks.is_empty()
                 || !message
@@ -350,11 +372,11 @@ impl HistoryGraph {
             open.clear();
             let mut copied_tail = false;
             for (index, original) in projection.chain.ids().into_iter().enumerate() {
-                let message = &self
+                let source = self
                     .messages
                     .get(&original)
-                    .expect("indexed source message")
-                    .message;
+                    .expect("indexed source message");
+                let message = &source.message;
                 copied_tail |= mutable.contains(&original);
                 let id = if copied_tail {
                     let bytes = serde_json::to_vec(&(
@@ -380,6 +402,7 @@ impl HistoryGraph {
                             message: message.clone(),
                             parent: chain.tail.last().cloned(),
                             tool_origins: origins,
+                            tool_failure_kinds: source.tool_failure_kinds.clone(),
                         },
                     ));
                 }
@@ -447,12 +470,14 @@ impl HistoryGraph {
                 return Ok(rejected("initial_tool_association_invalid"));
             };
             open = next_open;
+            let (message, kinds) = decode_message(&to_value(message)?)?;
             nodes.insert(
                 id.clone(),
                 MessageNode {
-                    message: decode_message(&to_value(message)?)?,
+                    message,
                     parent: chain.tail.last().cloned(),
                     tool_origins: origins,
+                    tool_failure_kinds: kinds,
                 },
             );
             MessageChain::append(&mut chain, id);
@@ -516,7 +541,7 @@ impl HistoryGraph {
                 if parent_id.as_ref() != context.projection.chain.tail.last() {
                     return Ok(rejected("message_parent_changed"));
                 }
-                let message = decode_message(message)?;
+                let (message, kinds) = decode_message(message)?;
                 let mut receipts = HashSet::new();
                 if interaction_receipts(&message).any(|receipt| {
                     self.interaction_receipts.contains(&receipt) || !receipts.insert(receipt)
@@ -529,6 +554,7 @@ impl HistoryGraph {
                 self.messages.insert(
                     id.clone(),
                     MessageNode {
+                        tool_failure_kinds: kinds,
                         message,
                         parent: parent_id.clone(),
                         tool_origins: origins,
@@ -550,7 +576,7 @@ impl HistoryGraph {
                     .messages
                     .get(message_id)
                     .ok_or_else(|| invalid("assistant update target missing"))?;
-                let message = decode_message(message)?;
+                let (message, _) = decode_message(message)?;
                 if node.message.role != MessageRole::Assistant
                     || message.role != MessageRole::Assistant
                 {
@@ -650,16 +676,14 @@ impl HistoryGraph {
                     if !valid_id(&entry.id) || !ids.insert(entry.id.clone()) {
                         return Ok(rejected("projection_message_identity_conflict"));
                     }
-                    let message = match &entry.message {
+                    let (message, kinds) = match &entry.message {
                         Some(value) if !self.messages.contains_key(&entry.id) => {
                             decode_message(value)?
                         }
-                        None if source.contains(&entry.id) => self
-                            .messages
-                            .get(&entry.id)
-                            .expect("source node")
-                            .message
-                            .clone(),
+                        None if source.contains(&entry.id) => {
+                            let node = self.messages.get(&entry.id).expect("source node");
+                            (node.message.clone(), node.tool_failure_kinds.clone())
+                        }
                         _ => return Ok(rejected("projection_source_message_changed")),
                     };
                     let Ok((next_open, origins)) = tool_changes(&message, &entry.id, &open) else {
@@ -690,6 +714,7 @@ impl HistoryGraph {
                         nodes.push((
                             entry.id.clone(),
                             MessageNode {
+                                tool_failure_kinds: kinds,
                                 message,
                                 parent: chain.tail.last().cloned(),
                                 tool_origins: origins,
@@ -871,6 +896,7 @@ impl HistoryGraph {
                             id: id.clone(),
                             parent_id: node.parent.clone(),
                             tool_origins: node.tool_origins.clone(),
+                            tool_failure_kinds: node.tool_failure_kinds.clone(),
                         })
                         .map_err(io::Error::other)?;
                     Ok(message)
@@ -989,7 +1015,7 @@ impl HistoryGraph {
                 match retained {
                     Some(id) if source.contains(*id) && used.insert(*id) => {
                         let original = self.messages.get(*id).expect("source node");
-                        if to_value(&original.message)? != payload {
+                        if original.payload()? != payload {
                             return Err(invalid("retained projection message changed"));
                         }
                         Ok(ProjectionMessage {

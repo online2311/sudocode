@@ -921,6 +921,7 @@ pub(crate) fn format_tool_result_for_view(
     input: &str,
     output: &str,
     is_error: bool,
+    failure_kind: Option<runtime::ToolFailureKind>,
     view: ToolResultView,
 ) -> String {
     if view == ToolResultView::WithTodoPanel {
@@ -928,14 +929,25 @@ pub(crate) fn format_tool_result_for_view(
             return result.receipt();
         }
     }
-    format_tool_result(name, input, output, is_error)
+    format_tool_result_with_kind(name, input, output, is_error, failure_kind)
 }
 
 fn format_hook_feedback(feedback: &str) -> String {
     format!("{}{feedback}{RESET}", theme().fg_seq(TextRole::Notice))
 }
 
+#[cfg(test)]
 pub(crate) fn format_tool_result(name: &str, input: &str, output: &str, is_error: bool) -> String {
+    format_tool_result_with_kind(name, input, output, is_error, None)
+}
+
+fn format_tool_result_with_kind(
+    name: &str,
+    input: &str,
+    output: &str,
+    is_error: bool,
+    failure_kind: Option<runtime::ToolFailureKind>,
+) -> String {
     let (payload, hook_feedback) = split_hook_feedback(output);
     let status = if is_error {
         ToolStatus::Error
@@ -963,12 +975,17 @@ pub(crate) fn format_tool_result(name: &str, input: &str, output: &str, is_error
         // The extractor's success body (if any) is meaningless on failure;
         // replace it with the raw error text so the identity + error read
         // cleanly.
+        let badge = match failure_kind {
+            Some(runtime::ToolFailureKind::Environment) => "[env] ",
+            Some(runtime::ToolFailureKind::PolicyDenied) => "[denied] ",
+            _ => "",
+        };
         let summary = truncate_for_summary(output.trim(), 160);
-        content.body = if summary.is_empty() {
+        content.body = if summary.is_empty() && badge.is_empty() {
             None
         } else {
             let removed = theme().fg_seq(TextRole::Removed);
-            Some(format!("{removed}{summary}{RESET}"))
+            Some(format!("{removed}{badge}{summary}{RESET}"))
         };
     }
     if let (Some(feedback), false) = (hook_feedback, is_error) {
@@ -1078,7 +1095,12 @@ pub(crate) fn shell_card(
         .or_else(|| status.as_ref().map(runtime::ShellStatus::label));
     let lossy = (output.get("lossyOutput") == Some(&serde_json::Value::Bool(true)))
         .then(|| "lossy output".to_string());
-    let outcome: Vec<String> = ended.into_iter().chain(lossy).collect();
+    let env_tag = (output
+        .get("failure_kind")
+        .and_then(serde_json::Value::as_str)
+        == Some("environment"))
+    .then(|| "[env]".to_string());
+    let outcome: Vec<String> = ended.into_iter().chain(env_tag).chain(lossy).collect();
 
     let stdout_text = output
         .get("stdout")

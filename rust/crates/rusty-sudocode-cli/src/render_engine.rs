@@ -512,7 +512,8 @@ impl EngineEventRenderer {
                 name,
                 output,
                 is_error,
-            ..
+                failure_kind,
+                ..
             } => {
                 let input = self.tool_inputs.take(&id);
                 // Footer advice is rendered once in its slot; traces and
@@ -522,7 +523,14 @@ impl EngineEventRenderer {
                     return RenderOutcome::Continue;
                 }
                 self.write_block(
-                    &format_tool_result_for_view(&name, &input, &output, is_error, self.tool_result_view),
+                    &format_tool_result_for_view(
+                        &name,
+                        &input,
+                        &output,
+                        is_error,
+                        failure_kind,
+                        self.tool_result_view,
+                    ),
                     OutputBlock::Tool,
                 );
                 self.resume_spinner();
@@ -860,6 +868,10 @@ pub(crate) fn replay(messages: &[runtime::ConversationMessage], view: ToolResult
                         name: tool_name.clone(),
                         output: result.clone(),
                         is_error: *is_error,
+                        failure_kind: runtime::session_history::tool_failure_kind(
+                            message,
+                            tool_use_id,
+                        ),
                     });
                 }
             }

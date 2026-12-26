@@ -97,7 +97,7 @@ impl CliToolExecutor {
         if self.allowed_tools.as_ref().is_some_and(|allowed| {
             !allowed.contains(name) && !allowed.contains(&tools::canonicalize_tool_name(name))
         }) {
-            return Err(ToolError::new(format!(
+            return Err(ToolError::policy_denied(format!(
                 "tool `{name}` is not enabled by the current --allowedTools setting"
             )));
         }
@@ -144,8 +144,9 @@ impl CliToolExecutor {
     }
 
     fn execute_search_tool(&self, value: serde_json::Value) -> Result<String, ToolError> {
-        let input: ToolSearchRequest = serde_json::from_value(value)
-            .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+        let input: ToolSearchRequest = serde_json::from_value(value).map_err(|error| {
+            ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
+        })?;
         let (pending_mcp_servers, mcp_degraded) =
             self.mcp_state.as_ref().map_or((None, None), |state| {
                 let state = state
@@ -175,13 +176,12 @@ fn execute_runtime_tool_with_state(
         )));
     };
     let routed = if tool_name == "MCPTool" {
-        let input: McpToolRequest =
-            serde_json::from_value(value.clone()).map_err(|e| ToolError::new(e.to_string()))?;
+        let input: McpToolRequest = serde_json::from_value(value.clone())
+            .map_err(|e| ToolError::invalid_input(e.to_string()))?;
         Some((
-            input
-                .qualified_name
-                .or(input.tool)
-                .ok_or_else(|| ToolError::new("missing required field `qualifiedName`"))?,
+            input.qualified_name.or(input.tool).ok_or_else(|| {
+                ToolError::invalid_input("missing required field `qualifiedName`")
+            })?,
             input.arguments,
         ))
     } else if !matches!(
@@ -217,7 +217,7 @@ fn execute_runtime_tool_with_state(
                 .finish_shared_call(call, &result)?;
             return RuntimeMcpState::format_tool_response(
                 &name,
-                result.map_err(|e| ToolError::new(e.to_string()))?,
+                result.map_err(|error| crate::mcp::classify_mcp_error(&error))?,
             );
         }
     }
@@ -285,7 +285,9 @@ fn parse_tool_call_input(input: &str) -> Result<serde_json::Value, ToolError> {
     match serde_json::from_str::<serde_json::Value>(trimmed) {
         Ok(serde_json::Value::Null) => Ok(serde_json::Value::Object(serde_json::Map::new())),
         Ok(value) => Ok(value),
-        Err(error) => Err(ToolError::new(format!("invalid tool input JSON: {error}"))),
+        Err(error) => Err(ToolError::invalid_input(format!(
+            "invalid tool input JSON: {error}"
+        ))),
     }
 }
 
@@ -530,14 +532,12 @@ impl CliToolExecutor {
                         abort_signal.as_ref(),
                     )
                 } else {
-                    registry
-                        .execute_with_abort_and_context(
-                            &tool_name,
-                            &value,
-                            abort_signal.as_ref(),
-                            Some(&ctx),
-                        )
-                        .map_err(ToolError::new)
+                    registry.execute_with_abort_and_context(
+                        &tool_name,
+                        &value,
+                        abort_signal.as_ref(),
+                        Some(&ctx),
+                    )
                 };
                 runtime::clear_bash_progress_callback();
                 runtime::clear_mcp_progress_callback();
@@ -748,15 +748,12 @@ impl CliToolExecutor {
         value: &serde_json::Value,
         ctx: &runtime::ToolDispatchContext,
     ) -> Result<ToolOutput, ToolError> {
-        let saved = self
-            .tool_registry
-            .execute_with_abort_and_context(
-                "write_plan",
-                value,
-                self.abort_signal.as_ref(),
-                Some(ctx),
-            )
-            .map_err(ToolError::new)?;
+        let saved = self.tool_registry.execute_with_abort_and_context(
+            "write_plan",
+            value,
+            self.abort_signal.as_ref(),
+            Some(ctx),
+        )?;
         let plan = runtime::plan_store::read_plan(&self.tool_registry.fs_handle())
             .ok_or_else(|| ToolError::new("saved plan could not be read for approval"))?;
         let plan_file = runtime::plan_store::plan_file_path(&self.tool_registry.fs_handle())

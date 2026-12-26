@@ -77,6 +77,7 @@ fn identified(
         tool_origins: origin.map_or_else(BTreeMap::new, |origin| {
             BTreeMap::from([("call_1".into(), origin.into())])
         }),
+        tool_failure_kinds: BTreeMap::new(),
     }));
     message
 }

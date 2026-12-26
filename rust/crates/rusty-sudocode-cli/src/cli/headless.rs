@@ -369,14 +369,19 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                         name,
                         output,
                         is_error,
+                        failure_kind,
                         ..
                     } => {
                         if options.format == OutputFormat::StreamJson {
+                            let mut block = json!({"type":"tool_result", "tool_use_id":id,
+                                "tool_name":name, "content":output, "is_error":is_error});
+                            if let Some(kind) = failure_kind {
+                                block["failure_kind"] = json!(kind);
+                            }
                             write_json(
                                 &mut out,
                                 &json!({"type":"user", "session_id":session,
-                                "message":{"id":format!("{run_id}:tool:{id}"), "role":"user", "content":[{"type":"tool_result", "tool_use_id":id,
-                                "tool_name":name, "content":output, "is_error":is_error}]}}),
+                                "message":{"id":format!("{run_id}:tool:{id}"), "role":"user", "content":[block]}}),
                             )?;
                         }
                     }

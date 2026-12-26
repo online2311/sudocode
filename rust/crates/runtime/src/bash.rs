@@ -116,6 +116,11 @@ pub enum ShellStatus {
     Blocked(String),
 }
 
+/// Signals that a program causes by its own fault.
+const CRASH_SIGNALS: [&str; 7] = [
+    "SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGTRAP", "SIGSYS",
+];
+
 impl ShellStatus {
     /// The value models, transcripts and task readers see.
     #[must_use]
@@ -160,6 +165,29 @@ impl ShellStatus {
             Self::Timeout => "timeout".to_owned(),
             Self::Interrupted => "interrupted".to_owned(),
             Self::Blocked(reason) => format!("blocked: {}", reason.replace('_', " ")),
+        }
+    }
+
+    /// Which kind of tool failure this outcome is, if it is one.
+    #[must_use]
+    pub fn failure_kind(&self) -> Option<crate::ToolFailureKind> {
+        use crate::ToolFailureKind;
+        match self {
+            Self::Exit(0) | Self::Interrupted => None,
+            // The program crashed by itself. Any other signal came from outside.
+            Self::Signal(description)
+                if CRASH_SIGNALS
+                    .iter()
+                    .any(|crash| description.contains(crash)) =>
+            {
+                Some(ToolFailureKind::ExecutionFailure)
+            }
+            Self::Exit(126 | 127) | Self::Timeout | Self::Signal(_) => {
+                Some(ToolFailureKind::Environment)
+            }
+            Self::Blocked(_) => Some(ToolFailureKind::PolicyDenied),
+            Self::ParseError => Some(ToolFailureKind::InvalidInput),
+            Self::Exit(_) => Some(ToolFailureKind::ExecutionFailure),
         }
     }
 }
@@ -359,6 +387,14 @@ impl BashCommandOutput {
         self
     }
 
+    /// Deterministic tool failure classification for this command output.
+    #[must_use]
+    pub fn failure_kind(&self) -> Option<crate::ToolFailureKind> {
+        self.return_code_interpretation
+            .as_ref()
+            .and_then(ShellStatus::failure_kind)
+    }
+
     /// Model-facing projection, applied before transcript persistence and output offload.
     /// The full execution result remains available to internal callers via `Serialize`.
     #[must_use]
@@ -377,6 +413,9 @@ impl BashCommandOutput {
         // Preserve names consumed by renderers and task/output readers.
         if let Some(status) = &self.return_code_interpretation {
             object.insert("returnCodeInterpretation".into(), status.wire().into());
+        }
+        if let Some(kind) = self.failure_kind() {
+            object.insert("failure_kind".into(), kind.as_str().into());
         }
         if self.lossy_output {
             object.insert("lossyOutput".into(), true.into());

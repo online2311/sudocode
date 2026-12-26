@@ -11,7 +11,7 @@ use super::{
     format_hook_message, interrupted_tool_output, max_tool_use_concurrency, merge_hook_feedback,
     ConversationMessage, HookAbortSignal, HookProgressSink, HookRunResult, HookRunner,
     PermissionContext, PermissionOutcome, PermissionPolicy, PermissionPrompter, RuntimeError,
-    SinkHookReporter, ToolDispatchContext, ToolError, ToolExecutor,
+    SinkHookReporter, ToolDispatchContext, ToolError, ToolExecutor, ToolFailureKind,
 };
 use crate::{
     hooks::HookEvent,
@@ -84,6 +84,10 @@ pub(super) struct ToolScheduler<'a, T> {
     context_action: Option<ToolContextAction>,
     approval: Option<Box<ApprovedInvocation>>,
     pending: Option<Box<crate::session_interactions::Interaction>>,
+}
+
+fn denied(reason: String) -> ToolOutput {
+    ToolOutput::text(reason).with_failure_kind(Some(ToolFailureKind::PolicyDenied))
 }
 
 pub(super) struct ApprovedInvocation {
@@ -188,7 +192,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 continue;
             };
             self.interview = Some(crate::interview::Outcome::Rejected);
-            self.complete(index, ToolOutput::text(reason.into()), true, None);
+            self.complete(index, denied(reason.into()), true, None);
         }
     }
 
@@ -249,12 +253,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 // foreground model call and a host grant for these exact bytes.
                 if let Some(turn) = self.executor.managed_mcp(&call.name, &call.input) {
                     if turn.blocked_by(&self.policy, &call.name, &call.input) {
-                        self.complete(
-                            index,
-                            ToolOutput::text("policy_denied".to_owned()),
-                            true,
-                            None,
-                        );
+                        self.complete(index, denied("policy_denied".to_owned()), true, None);
                         continue;
                     }
                     call.phase = Phase::Authorized;
@@ -283,7 +282,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                         let reason =
                             "Tool input changed after approval; the operation was not executed."
                                 .to_owned();
-                        self.complete(index, ToolOutput::text(reason.clone()), true, Some(reason));
+                        self.deny(index, reason);
                         continue;
                     }
                     if let Some(prompter) = prompter.as_deref() {
@@ -291,12 +290,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                             &call.name,
                             self.policy.required_mode_for(&call.name),
                         ) {
-                            self.complete(
-                                index,
-                                ToolOutput::text(reason.clone()),
-                                true,
-                                Some(reason),
-                            );
+                            self.deny(index, reason);
                             continue;
                         }
                     }
@@ -306,12 +300,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 } else if call.phase == Phase::Authorized {
                     if let Some(approval) = &self.approval {
                         if let Err(reason) = approval.journal.claim_permission(approval.receipt) {
-                            self.complete(
-                                index,
-                                ToolOutput::text(reason.clone()),
-                                true,
-                                Some(reason),
-                            );
+                            self.deny(index, reason);
                             continue;
                         }
                     }
@@ -453,14 +442,14 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 };
                 call.pre_hook = hook;
                 if let Some(reason) = denial {
-                    self.complete(index, ToolOutput::text(reason.clone()), true, Some(reason));
+                    self.deny(index, reason);
                 }
             }
             Stage::Authorized(ToolAuthorization::Decision(PermissionOutcome::Allow)) => {
                 call.phase = Phase::Authorized;
             }
             Stage::Authorized(ToolAuthorization::Decision(PermissionOutcome::Deny { reason })) => {
-                self.complete(index, ToolOutput::text(reason.clone()), true, Some(reason));
+                self.deny(index, reason);
             }
             Stage::Authorized(ToolAuthorization::Refused(reason)) => {
                 self.refuse(index, reason);
@@ -481,7 +470,12 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             Stage::Executed(result) => {
                 let (mut output, is_error) = match result {
                     Ok(output) => (output, false),
-                    Err(error) => (ToolOutput::text(error.to_string()), true),
+                    // A call that the user cancelled did not fail by itself.
+                    Err(error) => (
+                        ToolOutput::text(error.to_string())
+                            .with_failure_kind((!self.abort.is_aborted()).then(|| error.kind())),
+                        true,
+                    ),
                 };
                 if self.executor.managed_mcp(&call.name, &call.input).is_some() {
                     self.complete(index, output, is_error, None);
@@ -515,6 +509,9 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 let failed = hook.is_denied() || hook.is_failed() || hook.is_cancelled();
                 output.text = merge_hook_feedback(hook.messages(), output.text, failed);
                 let is_error = call.is_error || failed;
+                if output.failure_kind.is_none() && failed && !hook.is_cancelled() {
+                    output.failure_kind = Some(ToolFailureKind::PolicyDenied);
+                }
                 self.complete(index, output, is_error, None);
             }
         }
@@ -523,11 +520,15 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
     /// A person's "no" also ends an interview, which a rule's denial does not.
     fn refuse(&mut self, index: usize, reason: String) {
         let stop = format!("Interview stopped. {reason}");
-        self.complete(index, ToolOutput::text(reason.clone()), true, Some(reason));
+        self.deny(index, reason);
         if self.context.as_ref().is_some_and(|ctx| ctx.interview) {
             self.cancel();
             self.interview = Some(crate::interview::Outcome::Stop(stop));
         }
+    }
+
+    fn deny(&mut self, index: usize, reason: String) {
+        self.complete(index, denied(reason.clone()), true, Some(reason));
     }
 
     fn complete(
@@ -537,6 +538,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         is_error: bool,
         denial: Option<String>,
     ) {
+        let failure_kind = output.failure_kind;
         let call = &mut self.calls[index];
         output.text = if denial.is_some() {
             merge_hook_feedback(call.pre_hook.messages(), output.text, true)
@@ -565,11 +567,16 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             self.context_action = context_action;
         }
         let mut message = output.into_message(call.id.clone(), call.name.clone(), is_error);
-        if let Some(origin) = &call.origin {
+        if call.origin.is_some() || failure_kind.is_some() {
             let mut identity = crate::session_history::MessageIdentity::new(None);
-            identity
-                .tool_origins
-                .insert(call.id.clone(), origin.clone());
+            if let Some(origin) = &call.origin {
+                identity
+                    .tool_origins
+                    .insert(call.id.clone(), origin.clone());
+            }
+            if let Some(kind) = failure_kind {
+                identity.tool_failure_kinds.insert(call.id.clone(), kind);
+            }
             message.history = Some(std::sync::Arc::new(identity));
         }
         call.phase = Phase::Complete;

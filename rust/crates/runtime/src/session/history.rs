@@ -100,13 +100,22 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+/// Key of a message's tool failure kinds, here and in `MessageIdentity`.
+const FAILURE_KINDS: &str = "tool_failure_kinds";
+
 fn to_value(message: &ConversationMessage) -> io::Result<Value> {
     let mut value: Value =
         serde_json::from_str(&message.to_json().render()).map_err(io::Error::other)?;
     // Graph records own identity and ancestry; the provider payload must not
-    // carry a second copy that changes when a context is projected.
+    // carry a second copy that changes when a context is projected. How a tool
+    // failed is a fact about the message, so it stays with the message.
     if let Some(object) = value.as_object_mut() {
-        object.remove("history");
+        let kinds = object
+            .remove("history")
+            .and_then(|mut history| history.get_mut(FAILURE_KINDS).map(Value::take));
+        if let Some(kinds) = kinds {
+            object.insert(FAILURE_KINDS.into(), kinds);
+        }
     }
     Ok(value)
 }

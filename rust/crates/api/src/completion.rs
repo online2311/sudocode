@@ -227,6 +227,24 @@ pub fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
     convert_history(messages, false)
 }
 
+/// A finished shell command already carries its `failure_kind` as a JSON field.
+fn tool_result_text(
+    message: &ConversationMessage,
+    tool_use_id: &str,
+    tool_name: &str,
+    output: &str,
+    is_error: bool,
+) -> String {
+    let kind = runtime::session_history::tool_failure_kind(message, tool_use_id).filter(|_| {
+        let shell = matches!(tool_name, "bash" | "PowerShell");
+        is_error && !(shell && output.trim_start().starts_with('{'))
+    });
+    kind.map_or_else(
+        || output.to_owned(),
+        |kind| format!("[failure_kind={}] {output}", kind.as_str()),
+    )
+}
+
 fn convert_history(messages: &[ConversationMessage], keep_unsigned: bool) -> Vec<InputMessage> {
     let history = runtime::model_tool_history(messages);
     let messages = history.as_ref();
@@ -304,7 +322,7 @@ fn convert_history(messages: &[ConversationMessage], keep_unsigned: bool) -> Vec
                 }),
                 ContentBlock::ToolResult {
                     tool_use_id,
-                    tool_name: _,
+                    tool_name,
                     output,
                     is_error,
                 } => {
@@ -329,8 +347,8 @@ fn convert_history(messages: &[ConversationMessage], keep_unsigned: bool) -> Vec
                     // That is the path the deferred-tools prompt section
                     // describes, and keeping the text is what lets the model see
                     // what a keyword search actually matched.
-                    let content: Vec<ToolResultContentBlock> = vec![ToolResultContentBlock::Text {
-                        text: output.clone(),
+                    let content = vec![ToolResultContentBlock::Text {
+                        text: tool_result_text(message, tool_use_id, tool_name, output, *is_error),
                     }];
                     Some(InputContentBlock::ToolResult {
                         tool_use_id: tool_use_id.clone(),

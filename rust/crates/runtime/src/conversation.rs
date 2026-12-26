@@ -638,6 +638,7 @@ pub trait RuntimeObserver {
         _tool_name: &str,
         _output: &str,
         _is_error: bool,
+        _failure_kind: Option<ToolFailureKind>,
     ) {
     }
 
@@ -1042,18 +1043,79 @@ pub trait ToolExecutor: Send {
     fn set_abort_signal(&mut self, _abort_signal: HookAbortSignal) {}
 }
 
+/// Structured classification of a failed tool invocation so models, runtimes,
+/// and renderers distinguish environment outages from code/assertion failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolFailureKind {
+    InvalidInput,
+    PolicyDenied,
+    Environment,
+    ExecutionFailure,
+}
+
+impl ToolFailureKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid_input",
+            Self::PolicyDenied => "policy_denied",
+            Self::Environment => "environment",
+            Self::ExecutionFailure => "execution_failure",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_value(value: &str) -> Option<Self> {
+        match value {
+            "invalid_input" => Some(Self::InvalidInput),
+            "policy_denied" => Some(Self::PolicyDenied),
+            "environment" => Some(Self::Environment),
+            "execution_failure" => Some(Self::ExecutionFailure),
+            _ => None,
+        }
+    }
+}
+
 /// Error returned when a tool invocation fails locally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError {
     message: String,
+    kind: ToolFailureKind,
 }
 
 impl ToolError {
     #[must_use]
     pub fn new(message: impl Into<String>) -> Self {
+        Self::with_kind(ToolFailureKind::ExecutionFailure, message)
+    }
+
+    #[must_use]
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::with_kind(ToolFailureKind::InvalidInput, message)
+    }
+
+    #[must_use]
+    pub fn policy_denied(message: impl Into<String>) -> Self {
+        Self::with_kind(ToolFailureKind::PolicyDenied, message)
+    }
+
+    #[must_use]
+    pub fn environment(message: impl Into<String>) -> Self {
+        Self::with_kind(ToolFailureKind::Environment, message)
+    }
+
+    #[must_use]
+    pub fn with_kind(kind: ToolFailureKind, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            kind,
         }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> ToolFailureKind {
+        self.kind
     }
 }
 
@@ -3616,6 +3678,7 @@ where
         };
 
         let Some(ContentBlock::ToolResult {
+            tool_use_id,
             tool_name,
             is_error,
             ..
@@ -3628,6 +3691,12 @@ where
         attributes.insert("iteration".to_string(), Value::from(iteration as u64));
         attributes.insert("tool_name".to_string(), Value::String(tool_name.clone()));
         attributes.insert("is_error".to_string(), Value::Bool(*is_error));
+        if let Some(kind) = crate::session_history::tool_failure_kind(result_message, tool_use_id) {
+            attributes.insert(
+                "failure_kind".to_string(),
+                Value::String(kind.as_str().to_string()),
+            );
+        }
         session_tracer.record("tool_execution_finished", attributes);
     }
 
@@ -3927,6 +3996,7 @@ fn notify_tool_result(
         tool_name,
         output,
         *is_error,
+        crate::session_history::tool_failure_kind(result_message, tool_use_id),
     );
 }
 
@@ -4367,6 +4437,7 @@ mod tests {
             tool_name: &str,
             output: &str,
             is_error: bool,
+            _failure_kind: Option<super::ToolFailureKind>,
         ) {
             self.events.push(ObservedRuntimeEvent::ToolResult {
                 tool_use_id: tool_use_id.to_string(),
