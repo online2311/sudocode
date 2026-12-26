@@ -204,10 +204,15 @@ impl Remote {
             }
             (State::Incoming | State::Executing | State::CancelRequested, "stop") => {
                 self.enqueue(Event::Cancelled, State::Cancelled);
+                *phase = Phase::Stopped;
             }
-            (State::Offered, "stop") if !self.dispatched => self.state = State::Cancelled,
+            (State::Offered, "stop") if !self.dispatched => {
+                self.state = State::Cancelled;
+                *phase = Phase::Stopped;
+            }
             (State::Offered | State::Accepted | State::Blocked, "stop") => {
                 self.enqueue(Event::CancelRequest, State::Cancelling);
+                *phase = Phase::Stopped;
             }
             (_, "accept" | "decline" | "confirm") => {
                 return Err("No matching peer decision pending".into())

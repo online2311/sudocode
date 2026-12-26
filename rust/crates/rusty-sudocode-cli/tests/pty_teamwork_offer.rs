@@ -217,3 +217,106 @@ fn an_unanswered_cancellation_can_be_abandoned() {
     disabled.expect("Cancelled").unwrap();
     assert_eq!(disabled.expect_eof().unwrap(), 0);
 }
+
+#[test]
+fn verified_incoming_offer_guides_delivery_and_stops_cleanly() {
+    let env = TestEnv::new_mock("offer-verified-stop");
+    let root = local_pair_root_in(env.config_home());
+    let lead = Mailbox::workspace_local(&root, "lead".into());
+    node_home::pin_agent_name(env.workspace_root(), "author");
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_EXPERIMENT_TEAMWORK", "1")],
+    );
+    cli.set_default_timeout(TIMEOUT);
+    common::expect_input_line_cleared(&cli, TIMEOUT, "ready");
+
+    let task = env.prompt("Write report.txt", "single_turn_text");
+    lead.send(teamwork::event(RUN, "assign", &task)).unwrap();
+    cli.expect("/teamwork accept or /teamwork decline").unwrap();
+    turn(&mut cli, "/teamwork accept");
+
+    let write = env.tool_batch_prompt(&json!([
+        {"id": "w", "name": "write_file", "input": {"path": "report.txt", "content": "ok\n"}}
+    ]));
+    let verify = env.tool_batch_prompt(&json!([
+        {"id": "v", "name": "bash", "input": {"command": "test -f report.txt"}}
+    ]));
+    for (id, input, expected) in [
+        (
+            "worker",
+            json!({"action": "add", "name": "writer", "role": "worker", "files": ["report.txt"], "brief": write}),
+            "Sub-agent worker writer: completed",
+        ),
+        (
+            "reviewer",
+            json!({"action": "add", "name": "rev", "role": "reviewer", "brief": "PARITY_SCENARIO:single_turn_text REVIEW_VERDICT_APPROVED"}),
+            "Sub-agent reviewer rev: completed",
+        ),
+        (
+            "verifier",
+            json!({"action": "add", "name": "ver", "role": "verifier", "brief": verify}),
+            "Sub-agent verifier ver: completed",
+        ),
+        ("finish", json!({"action": "finish"}), "/teamwork Verified"),
+    ] {
+        let prompt =
+            env.tool_batch_prompt(&json!([{"id": id, "name": "teamwork", "input": input}]));
+        cli.send(&format!("{prompt}\r")).unwrap();
+        cli.expect(expected)
+            .unwrap_or_else(|e| panic!("{id}: {e:?} {}", cli.render(common::screen_contents)));
+    }
+
+    cli.send("/teamwork status\r").unwrap();
+    cli.expect("Use /teamwork deliver <summary> to send the verified result, or /teamwork stop.")
+        .unwrap_or_else(|e| {
+            panic!(
+                "deliver hint: {e:?} {}",
+                cli.render(common::screen_contents)
+            )
+        });
+    assert!(
+        !cli.render(common::screen_contents)
+            .contains("Use /teamwork abandon"),
+        "verified executing run must not suggest abandon"
+    );
+
+    cli.send("/teamwork replacement\r").unwrap();
+    cli.expect("Use /teamwork status or stop")
+        .unwrap_or_else(|e| {
+            panic!(
+                "active stop hint: {e:?} {}",
+                cli.render(common::screen_contents)
+            )
+        });
+
+    lead.send(teamwork::event(RUN, "cancel_request", ""))
+        .unwrap();
+    cli.expect("Peer requests cancellation").unwrap();
+    cli.send("/teamwork status\r").unwrap();
+    cli.expect("Peer requested cancellation. Use /teamwork stop to acknowledge.")
+        .unwrap_or_else(|e| panic!("cancel hint: {e:?} {}", cli.render(common::screen_contents)));
+
+    // Simulate an offline peer transport when sending the cancellation acknowledgement.
+    let inbox = std::path::PathBuf::from(lead.transcript_path("author"));
+    std::fs::remove_file(&inbox).unwrap();
+    std::fs::create_dir(&inbox).unwrap();
+
+    cli.send("/teamwork stop\r").unwrap();
+    cli.expect("/teamwork Stopped")
+        .unwrap_or_else(|e| panic!("stop phase: {e:?} {}", cli.render(common::screen_contents)));
+    cli.expect("Use /teamwork abandon to release")
+        .unwrap_or_else(|e| {
+            panic!(
+                "abandon hint: {e:?} {}",
+                cli.render(common::screen_contents)
+            )
+        });
+
+    cli.send("/teamwork abandon\r").unwrap();
+    cli.expect("Cancelled")
+        .unwrap_or_else(|e| panic!("abandon: {e:?} {}", cli.render(common::screen_contents)));
+    cli.send("/teamwork replacement\r").unwrap();
+    cli.expect("Review this assignment").unwrap();
+    exit(cli);
+}

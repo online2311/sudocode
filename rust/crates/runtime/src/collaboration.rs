@@ -378,25 +378,36 @@ impl TaskStore {
         self.update_run(|slot| {
             if start {
                 if let Some(current) = slot.as_ref().filter(|r| r.busy()) {
-                    let action = if current.active() { "stop" } else { "abandon" };
-                    return Err(format!("Active run {}. Use {} status or {action}",current.id,current.mode.slash()));
+                    let action = if current.phase == Phase::Stopped {
+                        "abandon"
+                    } else {
+                        "stop"
+                    };
+                    return Err(format!(
+                        "Active run {}. Use {} status or {action}",
+                        current.id,
+                        current.mode.slash()
+                    ));
                 }
                 if crate::coordinator_mode::is_coordinator_mode() {
                     return Err("Disable the process-wide coordinatorMode before starting a session coordinator".into());
                 }
-                let mut run = task(mode,args)?;
+                let mut run = task(mode, args)?;
                 if run.peer.is_some() {
                     run.remote = Some(peer::Remote::outgoing());
                 }
                 *slot = Some(run);
             }
-            let run = slot.as_mut().filter(|r| r.mode == mode)
-                .ok_or_else(|| format!("No {} run",mode.slash()))?;
-            if !is_control(args) || matches!(args, "stop" | "abandon") {
+            let run = slot
+                .as_mut()
+                .filter(|r| r.mode == mode)
+                .ok_or_else(|| format!("No {} run", mode.slash()))?;
+            let terminal_cleanup = matches!(args, "stop" | "abandon");
+            if !is_control(args) || terminal_cleanup {
                 let owner = self.collaboration_owner()?;
                 if let Some(previous) = &run.owner {
-                    self.check_collaboration_owner(previous)?;
-                    if previous != &owner && args != "stop" && run.working() {
+                    self.check_collaboration_owner(previous, terminal_cleanup)?;
+                    if previous != &owner && !terminal_cleanup && run.working() {
                         if args != "resume" {
                             return Err(format!("The process that ran the active members ended. Use {0} resume to continue without them, or {0} stop.", mode.slash()));
                         }
@@ -408,7 +419,18 @@ impl TaskStore {
             if mode == Mode::Teamwork && (args.starts_with("deliver ") || args == "confirm") {
                 run.check_delivery(args, self.collaboration_fs())?;
             }
-            run.command(args, start && run.phase == Phase::Running, peer_action)
+            let mut reply = run.command(args, start && run.phase == Phase::Running, peer_action)?;
+            if args == "status"
+                && run.working()
+                && self.collaboration_owner_retired(run.owner.as_ref())?
+            {
+                let _ = write!(
+                    reply.message,
+                    "\nThe process that ran the active members ended. Use {0} resume to continue without them, or {0} stop.",
+                    mode.slash()
+                );
+            }
+            Ok(reply)
         })
     }
 }
@@ -492,7 +514,13 @@ impl Run {
             args
         };
         match args {
-            "stop" if self.active() => {
+            "stop"
+                if self.active()
+                    || self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.pending() || r.awaiting_reply()) =>
+            {
                 self.phase = Phase::Stopped;
                 for member in self.members.values_mut() {
                     match member.status.as_str() {
@@ -522,13 +550,26 @@ impl Run {
             start = remote.command(args, &mut self.phase, start)?;
         }
         let mut message = self.status();
-        if !self.active()
+        if self.phase == Phase::Stopped
             && self
                 .remote
                 .as_ref()
-                .is_some_and(peer::Remote::awaiting_reply)
+                .is_some_and(|r| r.pending() || r.awaiting_reply())
         {
             message.push_str("\nWaiting for the peer. Use /teamwork abandon to release this session without its reply.");
+        } else if self.phase == Phase::Verified {
+            if self.remote.as_ref().is_some_and(peer::Remote::executing) {
+                message.push_str(
+                    "\nUse /teamwork deliver <summary> to send the verified result, or /teamwork stop.",
+                );
+            } else if self
+                .remote
+                .as_ref()
+                .is_some_and(|r| !r.executing() && r.awaiting_reply())
+            {
+                message
+                    .push_str("\nPeer requested cancellation. Use /teamwork stop to acknowledge.");
+            }
         }
         if self.phase == Phase::Interview {
             let _ = write!(message, "\nReview this assignment: {}", self.request);

@@ -701,17 +701,30 @@ impl TaskStore {
         self.writer.execution_owner()
     }
 
-    pub(crate) fn check_collaboration_owner(&self, owner: &ExecutionOwner) -> Result<(), String> {
+    pub(crate) fn check_collaboration_owner(
+        &self,
+        owner: &ExecutionOwner,
+        terminal_cleanup: bool,
+    ) -> Result<(), String> {
         let state = self.writer.execution_owner_state(Some(owner))?;
-        if matches!(
-            state,
-            ExecutionOwnerState::Current | ExecutionOwnerState::Retired
-        ) || (state == ExecutionOwnerState::Unverified
-            && self.writer.execution_owner_state(None)? == ExecutionOwnerState::Retired)
+        if (terminal_cleanup && state != ExecutionOwnerState::Live)
+            || matches!(
+                state,
+                ExecutionOwnerState::Current | ExecutionOwnerState::Retired
+            )
+            || (state == ExecutionOwnerState::Unverified
+                && self.writer.execution_owner_state(None)? == ExecutionOwnerState::Retired)
         {
             return Ok(());
         }
         Err("Another session owns this collaboration or its execution is unconfirmed".into())
+    }
+
+    pub(crate) fn collaboration_owner_retired(
+        &self,
+        owner: Option<&ExecutionOwner>,
+    ) -> Result<bool, String> {
+        Ok(self.writer.execution_owner_state(owner)? == ExecutionOwnerState::Retired)
     }
 
     fn read(&self) -> Result<State, String> {

@@ -40,6 +40,13 @@ fn continues_after_a_crash(tool: &'static str) {
     team.wait_for_status("later", "queued");
 
     team = team.killed_and_resumed();
+    team.cli.send(&format!("/{tool} status\r")).unwrap();
+    team.expect(
+        &format!(
+            "The process that ran the active members ended. Use /{tool} resume to continue without them, or /{tool} stop."
+        ),
+        "retired owner status notice",
+    );
     team.turn(&format!("/{tool} resume"));
     let builder = team.member("builder");
     assert_eq!(builder["status"], "failed", "{builder:#}");
@@ -121,13 +128,62 @@ fn a_live_run_cannot_be_taken_over() {
     team.submit(&json!({"action": "add", "name": "builder", "brief": brief}));
     wait_for(&root.join("working"));
     let mut other = spawn(&team.env, &["--resume", "latest"]);
-    other.send("/swarm resume\r").unwrap();
-    other
-        .expect("Another session owns this collaboration")
-        .unwrap();
+    for cmd in ["/swarm resume", "/swarm stop"] {
+        other.send(&format!("{cmd}\r")).unwrap();
+        other
+            .expect("Another session owns this collaboration")
+            .unwrap();
+    }
     assert_eq!(team.member("builder")["status"], "working");
     std::fs::write(root.join("release"), "").unwrap();
     team.expect("Sub-agent worker builder: completed", "still running");
     exit(other);
     exit(team.cli);
+}
+
+#[test]
+fn unverified_owner_blocks_resume_but_allows_stop_and_abandon() {
+    let env = TestEnv::new_mock("interrupted-unverified-owner");
+    std::fs::write(
+        env.config_home().join("settings.json"),
+        r#"{"experimental":{"sharedSessionHistory":true}}"#,
+    )
+    .unwrap();
+    let mut cli = spawn(&env, &[]);
+    cli.send("/teamwork [skip-interview] --peer ghost report\r")
+        .unwrap();
+    cli.expect("Peer event sent").unwrap();
+    exit(cli);
+
+    let sessions = env.workspace_root().join(".scode/sessions");
+    let tasks = common::find_session_transcript(&sessions)
+        .unwrap()
+        .with_extension("tasks.json");
+    let set_unverified_owner = |id: &str| {
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+        state["collaboration"]["owner"] = json!({
+            "kind": "unverified_instance",
+            "id": id,
+        });
+        std::fs::write(&tasks, serde_json::to_vec(&state).unwrap()).unwrap();
+    };
+    set_unverified_owner("00000000-0000-4000-8000-000000000091");
+
+    let mut reconnected = spawn(&env, &["--resume", "latest"]);
+    reconnected.send("/teamwork resume\r").unwrap();
+    reconnected
+        .expect("Another session owns this collaboration or its execution is unconfirmed")
+        .unwrap();
+    reconnected.send("/teamwork stop\r").unwrap();
+    reconnected
+        .expect("Use /teamwork abandon to release")
+        .unwrap();
+    exit(reconnected);
+
+    set_unverified_owner("00000000-0000-4000-8000-000000000092");
+    let mut reconnected_again = spawn(&env, &["--resume", "latest"]);
+    reconnected_again.send("/teamwork abandon\r").unwrap();
+    reconnected_again.expect("Cancelled").unwrap();
+    exit(reconnected_again);
 }
