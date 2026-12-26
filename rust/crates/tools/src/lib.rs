@@ -3810,7 +3810,7 @@ fn run_write_file(
     }
     let output = write_file(fs, path, &input.content)
         .map_err(|error| ToolError::new(io_to_string(error)))?;
-    if let Some((views, seen)) = views.zip(seen) {
+    if let Some((views, seen)) = views.zip(seen.as_ref()) {
         views.wrote(fs, seen, &input.content);
     }
     to_pretty_json(output).map_err(ToolError::new)

@@ -144,7 +144,7 @@ impl FileViews {
     }
 
     /// The model wrote the whole file, so it knows the content.
-    pub fn wrote(&self, fs: &dyn FsBackend, seen: Seen, content: &str) {
+    pub fn wrote(&self, fs: &dyn FsBackend, seen: &Seen, content: &str) {
         let digest: Version = Sha256::digest(content.as_bytes()).into();
         let post_key = canonical_key(fs, &seen.path);
         let mut views = self.views();

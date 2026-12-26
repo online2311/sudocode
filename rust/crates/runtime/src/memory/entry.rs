@@ -249,12 +249,11 @@ fn strip_yaml_comment(raw: &str) -> &str {
     for (idx, byte) in raw.bytes().enumerate() {
         match quote {
             Some(q) if byte == q => quote = None,
-            Some(_) => {}
             None if byte == b'\'' || byte == b'"' => quote = Some(byte),
             None if byte == b'#' && (idx == 0 || raw.as_bytes()[idx - 1].is_ascii_whitespace()) => {
                 return &raw[..idx];
             }
-            None => {}
+            Some(_) | None => {}
         }
     }
     raw
