@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Rotation {
+pub struct Rotation {
     pub max_bytes: u64,
     pub retained_files: usize,
 }
 
 #[derive(Debug)]
-pub(crate) struct JsonlFile {
+pub struct JsonlFile {
     path: PathBuf,
     lock_file: Mutex<File>,
     rotation: Option<Rotation>,
@@ -50,21 +50,26 @@ impl JsonlFile {
         let mut record = serde_json::to_vec(value).map_err(io::Error::other)?;
         record.push(b'\n');
         self.with_lock(|| {
-            if let Some(rotation) = self.rotation {
-                if std::fs::metadata(&self.path)
+            let full = self.rotation.filter(|rotation| {
+                std::fs::metadata(&self.path)
                     .is_ok_and(|metadata| metadata.len() >= rotation.max_bytes)
-                {
-                    if let Err(error) = self.rotate(rotation.retained_files) {
-                        eprintln!("[scode telemetry] Failed to rotate log: {error}");
-                    }
-                }
-            }
+            });
+            // The record is still written. The caller decides who hears of it.
+            let rotated = full.map_or(Ok(()), |rotation| {
+                self.rotate(rotation.retained_files).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("record saved, but log rotation failed: {error}"),
+                    )
+                })
+            });
             // A cached data handle could now point at another process's
             // rotated file. Open the active path while holding the same lock
             // that protects rotation, then close it before unlocking.
             let mut file = self.open_current()?;
             file.write_all(&record)?;
-            file.flush()
+            file.flush()?;
+            rotated
         })
     }
 

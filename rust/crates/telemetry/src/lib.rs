@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 mod jsonl_file;
 mod response_capture;
 mod retry_diagnostics;
-use jsonl_file::{JsonlFile, Rotation};
+pub use jsonl_file::{JsonlFile, Rotation};
 pub use response_capture::{
     ResponseArchive, ResponseCaptureEnd, ResponseCaptureMetadata, ResponseRecorder,
 };
