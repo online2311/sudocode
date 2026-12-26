@@ -7424,6 +7424,53 @@ async fn collaboration_admission_is_bound_to_one_session() {
     workspace.cleanup();
 }
 
+#[tokio::test]
+async fn acp_initialize_negotiates_settings_enabled_collaboration() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("collaboration-settings-init");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    fs::write(
+        workspace.config_home.join("settings.json"),
+        json!({"experimental": {"teamwork": true, "swarm": true}}).to_string(),
+    )
+    .unwrap();
+    let mut client = spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &[],
+        &[
+            ("SUDOCODE_EXPERIMENT_TEAMWORK", ""),
+            ("SUDOCODE_EXPERIMENT_SWARM", ""),
+        ],
+    );
+    let (_, init) = client
+        .send_request(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sudocode":{
+                "teamwork":{"version":1},"swarm":{"version":1}
+            }}}}),
+        )
+        .await;
+    let capabilities = &init["result"]["_meta"]["sudocode"];
+    assert_eq!(capabilities["teamwork"]["version"], 1, "{init}");
+    assert_eq!(capabilities["swarm"]["version"], 1, "{init}");
+    let _sid = scenario_session_new(&mut client, &workspace.root).await;
+    let commands = &client.last_available_commands.as_ref().unwrap()["params"]["update"]
+        ["availableCommands"]
+        .as_array()
+        .unwrap();
+    assert!(
+        commands.iter().any(|c| c["name"] == "teamwork"),
+        "{commands:?}"
+    );
+    assert!(
+        commands.iter().any(|c| c["name"] == "swarm"),
+        "{commands:?}"
+    );
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 /// Management uses the same optimistic admission and durable commit as model work.
 #[cfg(unix)]
 #[tokio::test]

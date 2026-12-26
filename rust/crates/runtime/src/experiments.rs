@@ -25,7 +25,7 @@
 //! Config flags are process-global and fixed at startup.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 /// Registry of every experimental feature flag. Adding an experiment
 /// means adding a variant here plus its entry in [`Experiment::ALL`],
@@ -114,14 +114,20 @@ impl Experiment {
 }
 
 /// Config-sourced flag values (`experimental` section of the merged
-/// settings), installed once at process startup by the CLI.
-static CONFIG_FLAGS: OnceLock<BTreeMap<String, bool>> = OnceLock::new();
+/// settings), installed at startup and refreshed on workspace load.
+static CONFIG_FLAGS: RwLock<Option<BTreeMap<String, bool>>> = RwLock::new(None);
 
-/// Install the `experimental` settings section. First call wins; later
-/// calls (e.g. per-ACP-session runtime rebuilds against the same config
-/// files) are no-ops. Returns whether this call installed the flags.
+/// Install or refresh the `experimental` settings section. Returns `true`
+/// on the first installation in this process and `false` on subsequent
+/// refreshes (such as ACP `session/new` loading a workspace's settings
+/// after `initialize` read the startup directory).
 pub fn init_config_flags(flags: BTreeMap<String, bool>) -> bool {
-    CONFIG_FLAGS.set(flags).is_ok()
+    let mut guard = CONFIG_FLAGS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = guard.is_none();
+    *guard = Some(flags);
+    first
 }
 
 /// Whether `experiment` is enabled, per the precedence order in the
@@ -138,7 +144,9 @@ pub fn is_enabled(experiment: Experiment) -> bool {
         return enabled;
     }
     CONFIG_FLAGS
-        .get()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
         .and_then(|flags| flags.get(experiment.key()).copied())
         .unwrap_or(false)
 }

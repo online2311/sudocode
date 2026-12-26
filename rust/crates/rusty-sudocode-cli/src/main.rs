@@ -1113,7 +1113,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         CliAction::HelpTopic {
             topic,
             output_format,
-        } => print_help_topic(topic, output_format)?,
+        } => {
+            cli::args::load_slash_experiments();
+            print_help_topic(topic, output_format)?;
+        }
         CliAction::Help { output_format } => {
             cli::args::load_slash_experiments();
             print_help(output_format)?;
@@ -1735,6 +1738,7 @@ fn run_resume(
         return dispatch_repl(cli);
     }
 
+    cli::args::load_slash_experiments();
     let mut session = session;
     let mut resolved_path = resolved_path;
     for raw_command in commands {

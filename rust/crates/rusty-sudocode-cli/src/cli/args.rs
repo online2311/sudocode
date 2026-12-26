@@ -987,10 +987,17 @@ fn load_settings() -> Result<runtime::RuntimeConfig, runtime::ConfigError> {
 }
 
 pub(crate) fn validate_noninteractive_prompt(prompt: &str) -> Result<(), String> {
-    if runtime::interview::is_command(prompt) {
+    let trimmed = prompt.trim();
+    if trimmed.starts_with('/') {
         load_slash_experiments();
-        if runtime::interview::enabled() {
+        if runtime::interview::is_command(trimmed) && runtime::interview::enabled() {
             return Err(runtime::interview::NEEDS_UI.to_owned());
+        }
+        if matches!(
+            SlashCommand::parse(trimmed),
+            Ok(Some(SlashCommand::Collaboration { .. }))
+        ) {
+            return Err("Collaboration requires the interactive REPL.".to_owned());
         }
     }
     Ok(())
@@ -999,9 +1006,7 @@ pub(crate) fn validate_noninteractive_prompt(prompt: &str) -> Result<(), String>
 fn parse_slash_command_invocation(args: &[String]) -> Result<CliAction, String> {
     let raw = args.join(" ");
     let output_format = CliOutputFormat::Text;
-    if runtime::interview::is_command(&raw) {
-        load_slash_experiments();
-    }
+    load_slash_experiments();
 
     match SlashCommand::parse(&raw) {
         Ok(Some(SlashCommand::GrillMe { .. })) => Err(runtime::interview::NEEDS_UI.to_owned()),
@@ -1065,10 +1070,10 @@ fn parse_resume_from_clap(
     auth_mode: Option<AuthMode>,
     reasoning_effort: Option<String>,
 ) -> Result<CliAction, String> {
-    if runtime::interview::is_command(session_str)
+    if session_str.trim_start().starts_with('/')
         || trailing
             .iter()
-            .any(|token| runtime::interview::is_command(token))
+            .any(|token| token.trim_start().starts_with('/'))
     {
         load_slash_experiments();
     }

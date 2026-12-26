@@ -461,3 +461,75 @@ fn revised_checks_require_fresh_approval_and_exact_foreground_commands() {
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn settings_enabled_collaboration_works_across_non_repl_cli_paths() {
+    use serde_json::json;
+    let env = TestEnv::new_mock("teamwork-settings-cli");
+    let clear_env = &[
+        ("SUDOCODE_EXPERIMENT_TEAMWORK", ""),
+        ("SUDOCODE_EXPERIMENT_SWARM", ""),
+    ];
+    std::fs::write(
+        env.config_home().join("settings.json"),
+        json!({"experimental": {"teamwork": true, "swarm": true}}).to_string(),
+    )
+    .unwrap();
+
+    let mut cli = env.spawn_with_env(&[], clear_env);
+    cli.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
+    cli.send("/teamwork inspect parser\r").unwrap();
+    cli.expect("Review this assignment").unwrap();
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    for args in [
+        &["--resume", "/teamwork status"][..],
+        &["--resume", "latest", "/teamwork status"][..],
+    ] {
+        let mut status = env.spawn_with_env(args, clear_env);
+        status.set_default_timeout(Duration::from_secs(20));
+        status
+            .expect("Review this assignment: inspect parser")
+            .unwrap();
+        assert_eq!(status.expect_eof().unwrap(), 0);
+    }
+
+    let mut help = env.spawn_with_env(&["--resume", "latest", "/help"], clear_env);
+    help.set_default_timeout(Duration::from_secs(20));
+    help.expect("spec <JSON>").unwrap();
+    help.expect(r"board \[since \[limit\]\]").unwrap();
+    assert_eq!(help.expect_eof().unwrap(), 0);
+
+    let binary = env.binary_path();
+    let mut direct_help = env.spawn_binary_with_env(&binary, &["/help"], clear_env);
+    direct_help.set_default_timeout(Duration::from_secs(20));
+    direct_help.expect("spec <JSON>").unwrap();
+    assert_eq!(direct_help.expect_eof().unwrap(), 0);
+
+    let mut direct = env.spawn_binary_with_env(&binary, &["/teamwork", "inspect"], clear_env);
+    direct.set_default_timeout(Duration::from_secs(20));
+    direct
+        .expect("slash command /teamwork is interactive-only")
+        .unwrap();
+    assert_ne!(direct.expect_eof().unwrap(), 0);
+
+    let mut oneshot = env.spawn_with_env(&["/teamwork", "inspect"], clear_env);
+    oneshot.set_default_timeout(Duration::from_secs(20));
+    oneshot
+        .expect("Collaboration requires the interactive REPL.")
+        .unwrap();
+    assert_ne!(oneshot.expect_eof().unwrap(), 0);
+
+    for prompt in ["/teamwork inspect", "/swarm inspect"] {
+        let mut print = env.spawn_with_env(&["-p", prompt], clear_env);
+        print.set_default_timeout(Duration::from_secs(20));
+        print
+            .expect("Collaboration requires the interactive REPL.")
+            .unwrap();
+        assert_ne!(print.expect_eof().unwrap(), 0);
+    }
+    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+}

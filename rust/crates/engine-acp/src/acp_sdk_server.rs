@@ -3384,6 +3384,15 @@ pub(crate) async fn run_acp_on_transport(
                             ));
                     subagent_completions.store(completion_version, Ordering::SeqCst);
                     let mut meta = initialize_meta(subagent_version);
+                    if !hosted {
+                        if let Ok(settings) = runtime::ConfigLoader::default_for(
+                            runtime::current_workspace_root_or_default(),
+                        )
+                        .load()
+                        {
+                            runtime::experiments::init_config_flags(settings.experiments().clone());
+                        }
+                    }
                     for mode in [
                         runtime::collaboration::Mode::Teamwork,
                         runtime::collaboration::Mode::Swarm,

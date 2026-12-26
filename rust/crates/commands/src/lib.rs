@@ -103,6 +103,8 @@ pub enum SkillSlashDispatch {
     Invoke(String),
 }
 
+const GOAL_ARGUMENT_HINT: &str = "[[--max-turns N] [--max-tokens N] [--max-time 30m] objective | edit <objective> | pause | resume [--max-turns [+]N] [--max-tokens [+]N] [--max-time [+]30m] | accept | reject | complete | clear]";
+
 /// The slash commands the ACP agent (`scode acp`) accepts in `session/prompt`.
 ///
 /// Single source of truth for the `available_commands_update` broadcast,
@@ -143,9 +145,7 @@ const ACP_SLASH_COMMANDS: &[AcpSlashCommandSpec] = &[
     AcpSlashCommandSpec {
         name: "goal",
         description: "Show or manage the session goal",
-        input_hint: Some(
-            "[[--max-turns N] [--max-tokens N] [--max-time 30m] objective | edit <objective> | pause | resume | accept | reject | complete | clear]",
-        ),
+        input_hint: Some(GOAL_ARGUMENT_HINT),
         holds_cwd_lease: false,
     },
     AcpSlashCommandSpec {
@@ -185,7 +185,7 @@ pub fn acp_slash_commands() -> &'static [AcpSlashCommandSpec] {
     }
     TABLES[flags].get_or_init(|| {
         let mut table = ACP_SLASH_COMMANDS.to_vec();
-        for spec in slash_command_specs()
+        for spec in slash_command_specs_for(flags)
             .iter()
             .filter(|s| matches!(s.name, "teamwork" | "swarm" | "grill-me"))
         {
@@ -267,7 +267,7 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         name: "goal",
         aliases: &[],
         summary: "Show or manage the session goal",
-        argument_hint: Some("[[--max-turns N] [--max-tokens N] [--max-time 30m] objective | edit <objective> | pause | resume | accept | reject | complete | clear]"),
+        argument_hint: Some(GOAL_ARGUMENT_HINT),
         resume_supported: true,
     },
     SlashCommandSpec {
@@ -2348,38 +2348,43 @@ fn slash_command_flags() -> usize {
 
 #[must_use]
 pub fn slash_command_specs() -> &'static [SlashCommandSpec] {
+    slash_command_specs_for(slash_command_flags())
+}
+
+fn slash_command_specs_for(flags: usize) -> &'static [SlashCommandSpec] {
     use runtime::collaboration::Mode;
     static SPECS: [std::sync::OnceLock<Vec<SlashCommandSpec>>; SLASH_FLAG_COMBINATIONS] =
         [const { std::sync::OnceLock::new() }; SLASH_FLAG_COMBINATIONS];
-    let flags = slash_command_flags();
     if flags == 0 {
         return SLASH_COMMAND_SPECS;
     }
     SPECS[flags].get_or_init(|| {
         let mut specs = SLASH_COMMAND_SPECS.to_vec();
-        for (mode, summary, hint) in [
+        for (bit, mode, summary, hint) in [
             (
+                1,
                 Mode::Teamwork,
                 "Delegate, review and verify a task",
-                "[skip-interview] [--peer name] <task> | approve | status | resume | stop",
+                "[skip-interview] [--peer name] <task> | spec <JSON> | approve [N] | accept | decline | progress <update> | blocked <reason> | deliver <summary> | confirm | retry | abandon | status | resume | stop",
             ),
             (
+                2,
                 Mode::Swarm,
                 "Coordinate named workers on a shared board",
-                "<task> | board | status | resume | stop",
+                "<task> | board [since [limit]] | status | resume | stop",
             ),
         ] {
-            if mode.enabled() {
+            if (flags & bit) != 0 {
                 specs.push(SlashCommandSpec {
                     name: &mode.slash()[1..],
                     aliases: &[],
                     summary,
                     argument_hint: Some(hint),
-                    resume_supported: false,
+                    resume_supported: true,
                 });
             }
         }
-        if runtime::interview::enabled() {
+        if (flags & 4) != 0 {
             specs.push(SlashCommandSpec {
                 name: "grill-me",
                 aliases: &[],
