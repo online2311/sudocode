@@ -9,6 +9,47 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub const PEER_KIND: &str = "teamwork.v1";
+const MAX_TEXT: usize = 16_384;
+const MAX_BODY: usize = 100_000;
+
+/// Whether `name` can be a peer. An unconfigured agent is named after its
+/// workspace folder, so this accepts every name the mailbox can address.
+pub(super) fn valid_address(name: &str) -> bool {
+    (1..=255).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\', '"'])
+        && !name.chars().any(char::is_control)
+}
+
+/// Whether the agent `own` can offer work to `peer` and hear back.
+pub fn check_peer(peer: &str, own: &str) -> Result<(), String> {
+    if peer == own {
+        return Err("Choose a different agent for --peer".into());
+    }
+    if !valid_address(own) {
+        return Err(format!(
+            "Peers cannot answer the agent name {own:?}. Change agentName in the settings"
+        ));
+    }
+    Ok(())
+}
+
+/// The receiver refuses a payload that fails this, so the sender applies it
+/// while the user can still correct the text.
+pub(super) fn check_text(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() || text.len() > MAX_TEXT {
+        return Err(format!("Expected a text of 1 to {MAX_TEXT} bytes"));
+    }
+    if has_control(text) {
+        return Err("Remove the control characters from the text".into());
+    }
+    Ok(())
+}
+
+fn has_control(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ch.is_control() && !ch.is_whitespace())
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -164,9 +205,7 @@ impl Remote {
             if self.state != State::Executing || *phase != Phase::Running {
                 return Err("No accepted peer assignment".into());
             }
-            if text.trim().is_empty() || text.len() > 16384 {
-                return Err("Expected a report of 1 to 16384 bytes".into());
-            }
+            check_text(text)?;
             self.result = Some(text.trim().to_owned());
             let event = if kind == "blocked" {
                 Event::Blocked
@@ -195,9 +234,7 @@ impl Remote {
             }
             (State::Executing, arg) if arg.starts_with("deliver ") => {
                 let text = arg[8..].trim();
-                if text.is_empty() || text.len() > 16_384 {
-                    return Err("Expected a result of 1 to 16384 bytes".into());
-                }
+                check_text(text)?;
                 self.result = Some(text.to_owned());
                 self.enqueue(Event::Result, State::Delivered);
                 *phase = Phase::Stopped;
@@ -252,9 +289,7 @@ impl TaskStore {
             return Ok(false);
         }
         let target = run.peer.as_ref().ok_or("Missing peer address")?;
-        if target == mailbox.self_id() {
-            return Err("Choose a different agent for --peer".into());
-        }
+        check_peer(target, mailbox.self_id())?;
         if !mailbox.claim_assignment(target, run.id, &self.assignment_owner())? {
             return Err("Another session owns this teamwork assignment".into());
         }
@@ -293,8 +328,8 @@ impl TaskStore {
         let verified = mailbox.authenticates_senders();
         if envelope.kind != PEER_KIND
             || envelope.to != mailbox.self_id()
-            || !super::valid_name(&envelope.from)
-            || envelope.body.len() > 100_000
+            || !valid_address(&envelope.from)
+            || envelope.body.len() > MAX_BODY
         {
             return Ok("Unsupported teamwork offer".into());
         }
@@ -311,12 +346,14 @@ impl TaskStore {
                 && (!payload.files.is_empty() || payload.workspace.is_some()))
             || !valid_files(&payload.files)
             || envelope.send_id.as_deref() != Some(&payload.event_id.to_string())
-            || payload.text.len() > 16384
-            || payload
-                .text
-                .chars()
-                .any(|ch| ch.is_control() && !ch.is_whitespace())
+            || payload.text.len() > MAX_TEXT
+            || has_control(&payload.text)
         {
+            if payload.event == Event::Assign
+                && !mailbox.assignment_receipt(&envelope.from, payload.run, false)?
+            {
+                return self.decline(payload.run, mailbox, &envelope.from, "Invalid assignment");
+            }
             return Ok("Invalid teamwork payload".into());
         }
         if payload.event == Event::Assign {
@@ -456,6 +493,10 @@ impl Payload {
     }
 
     fn send(&self, mailbox: &Mailbox, to: &str) -> Result<(), String> {
+        let body = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        if body.len() > MAX_BODY {
+            return Err(format!("Peer event exceeds {MAX_BODY} bytes"));
+        }
         mailbox.send(MailboxEnvelope {
             from: mailbox.self_id().to_owned(),
             to: to.to_owned(),
@@ -463,7 +504,7 @@ impl Payload {
             kind: PEER_KIND.into(),
             request_id: Some(self.run.to_string()),
             send_id: Some(self.event_id.to_string()),
-            body: serde_json::to_string(self).map_err(|e| e.to_string())?,
+            body,
             timestamp: 0,
             summary: Some(format!("Teamwork {:?}", self.event)),
             color: None,
