@@ -25,6 +25,8 @@ struct TurnRecovery {
 struct TurnCompactions {
     count: usize,
     recorded_exhausted: bool,
+    /// Restore the interview's instructions, which compaction can drop.
+    in_interview: bool,
     overflow: Option<AutoCompactionEvent>,
 }
 #[derive(Default)]
@@ -79,6 +81,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         mut observer: Option<&mut dyn RuntimeObserver>,
         turn_id: String,
         input_reconciled: &mut bool,
+        interview: &mut Option<crate::interview::Interview>,
     ) -> Result<TurnSummary, RuntimeError> {
         let started = self
             .begin_turn_input(blocks, &mut observer, &mut prompter, turn_id)
@@ -88,17 +91,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             // compact, or advance the latest completed conversation projection.
             *input_reconciled = true;
             self.finish_current_turn_tracking();
-            return Ok(TurnSummary {
-                assistant_messages: Vec::new(),
-                tool_results: Vec::new(),
-                prompt_cache_events: Vec::new(),
-                iterations: 0,
-                turn_usage: crate::TokenUsage::default(),
-                session_usage: self.usage_tracker.cumulative_usage(),
-                auto_compaction: None,
-                cancelled: false,
-                response_model: None,
-            });
+            return Ok(self.empty_turn_summary());
         };
         let mut state = TurnProgress::default();
         loop {
@@ -108,8 +101,13 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             }
             self.commit_turn_inputs(&mut observer, &mut prompter)
                 .await?;
-            self.dispatch_swarm_wakes(&mut observer, &mut prompter)
-                .await?;
+            if interview.is_none() {
+                self.dispatch_swarm_wakes(&mut observer, &mut prompter)
+                    .await?;
+            }
+            self.api_client
+                .set_interview(interview.as_ref().map(|policy| policy.phase));
+            state.compaction.in_interview = interview.is_some();
             let final_answer = self.prepare_turn_iteration(&mut state)?;
             if !self
                 .enforce_turn_request_budget(&mut state, &mut observer)
@@ -130,6 +128,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     stream,
                     state.iterations,
                     !final_answer,
+                    interview.as_ref(),
                     &mut observer,
                     &mut prompter,
                 )
@@ -163,13 +162,14 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             if response.cancelled || self.hook_abort_signal.is_aborted() {
                 return Ok(self.cancelled_turn_state(&mut state));
             }
-            if !response.yielded {
-                if let Some(observer) = observer.as_deref_mut() {
-                    observer.on_response_committed();
-                }
-            }
-            if let Some(action) = response.context_action {
-                self.apply_tool_context_action(action, exchange_start, &mut observer)?;
+            if self.complete_exchange(
+                &mut state,
+                &response,
+                exchange_start,
+                interview,
+                &mut observer,
+            )? {
+                break;
             }
             let parked = swarm_parked(&state.tool_results, pending_tool_count);
             if (pending_tool_count == 0 || parked) && self.turn_inputs.seal_if_empty() {
@@ -179,6 +179,61 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         }
         self.finish_turn_state(&mut state, Some(started), &mut observer)
             .await
+    }
+
+    fn empty_turn_summary(&self) -> TurnSummary {
+        TurnSummary {
+            assistant_messages: Vec::new(),
+            tool_results: Vec::new(),
+            prompt_cache_events: Vec::new(),
+            iterations: 0,
+            turn_usage: crate::TokenUsage::default(),
+            session_usage: self.usage_tracker.cumulative_usage(),
+            auto_compaction: None,
+            cancelled: false,
+            response_model: None,
+        }
+    }
+
+    fn complete_exchange(
+        &mut self,
+        state: &mut TurnProgress,
+        response: &response::ExecutedResponse,
+        exchange_start: usize,
+        interview: &mut Option<crate::interview::Interview>,
+        observer: &mut Option<&mut dyn RuntimeObserver>,
+    ) -> Result<bool, RuntimeError> {
+        if !response.yielded {
+            if let Some(observer) = observer.as_deref_mut() {
+                observer.on_response_committed();
+            }
+        }
+        if let Some(action) = response.context_action {
+            self.apply_tool_context_action(action, exchange_start, observer)?;
+        }
+        let Some(policy) = interview else {
+            return Ok(false);
+        };
+        match policy.advance(response.interview.as_ref()) {
+            crate::interview::Transition::Continue => {}
+            crate::interview::Transition::Release => {
+                self.turn_inputs = std::mem::take(&mut policy.inbox);
+                *interview = None;
+            }
+            crate::interview::Transition::Stop(text) => {
+                let message =
+                    ConversationMessage::assistant(vec![ContentBlock::Text { text: text.clone() }]);
+                self.session
+                    .push_message(message.clone())
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                state.assistant_messages.push(message);
+                if let Some(observer) = observer.as_deref_mut() {
+                    observer.on_text_delta(&text);
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn begin_turn_input(
@@ -369,6 +424,22 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         Ok(final_answer)
     }
 
+    fn record_turn_compaction(
+        &mut self,
+        state: &mut TurnProgress,
+        event: AutoCompactionEvent,
+    ) -> Result<(), RuntimeError> {
+        state.compaction.count += 1;
+        state.compaction.overflow =
+            merge_auto_compaction(state.compaction.overflow.take(), Some(event));
+        if state.compaction.in_interview {
+            self.session
+                .push_user_text(crate::interview::INSTRUCTIONS)
+                .map_err(|error| RuntimeError::new(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     async fn enforce_turn_request_budget(
         &mut self,
         state: &mut TurnProgress,
@@ -404,13 +475,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 if let Some(event) =
                     attempt.map_err(|error| RuntimeError::new(error.to_string()))?
                 {
-                    state.compaction.overflow =
-                        merge_auto_compaction(state.compaction.overflow.take(), Some(event));
+                    self.record_turn_compaction(state, event)?;
                 } else {
                     return Err(RuntimeError::context_window_blocked(
                             "Context cannot be compacted safely; history preserved. No model request sent."));
                 }
-                state.compaction.count += 1;
             } else if !state.compaction.recorded_exhausted {
                 self.record_compaction_budget_exhausted(CompactionTrigger::InTurnBudget);
                 state.compaction.recorded_exhausted = true;
@@ -513,11 +582,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                         if let Some(event) =
                             attempt.map_err(|error| RuntimeError::new(error.to_string()))?
                         {
-                            state.compaction.count += 1;
-                            state.compaction.overflow = merge_auto_compaction(
-                                state.compaction.overflow.take(),
-                                Some(event),
-                            );
+                            self.record_turn_compaction(state, event)?;
                             return Ok(TurnStream::Yielded);
                         }
                     }

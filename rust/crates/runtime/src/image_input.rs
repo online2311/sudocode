@@ -78,6 +78,7 @@ pub struct ToolOutput {
     pub text: String,
     pub attachments: Vec<ContentBlock>,
     pub context_action: Option<ToolContextAction>,
+    pub interview: Option<crate::interview::Outcome>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +121,7 @@ impl ToolOutput {
                 .map_err(|error| ToolError::new(error.to_string()))?,
             attachments,
             context_action: None,
+            interview: None,
         })
     }
 
@@ -129,6 +131,7 @@ impl ToolOutput {
             text,
             attachments: Vec::new(),
             context_action: None,
+            interview: None,
         }
     }
 
@@ -159,6 +162,7 @@ impl ToolOutput {
             ),
             attachments: vec![attachment],
             context_action: None,
+            interview: None,
         })
     }
 

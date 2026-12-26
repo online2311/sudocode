@@ -583,8 +583,11 @@ impl From<&str> for PromptText {
 pub enum QuestionPresentation {
     #[default]
     Question,
+    Interview,
     PlanReview {
         plan_file: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interview: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<goal::Revision>,
     },
@@ -650,6 +653,8 @@ pub enum PermissionOutcome {
 
 pub(crate) enum ToolAuthorization {
     Decision(PermissionOutcome),
+    /// The person asked said no, rather than a rule or the permission mode.
+    Refused(String),
     Pending(Box<crate::session_interactions::Interaction>),
 }
 
@@ -887,7 +892,14 @@ impl PermissionPolicy {
                         Some(reply) => Some(reply.await),
                         None => None,
                     };
-                    ToolAuthorization::Decision(resolve_permission(&request, decision))
+                    match decision {
+                        Some(PermissionPromptDecision::Deny { reason }) => {
+                            ToolAuthorization::Refused(reason)
+                        }
+                        decision => {
+                            ToolAuthorization::Decision(resolve_permission(&request, decision))
+                        }
+                    }
                 })
             }
         }

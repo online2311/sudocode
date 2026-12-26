@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use runtime::image_input::{ToolContextAction, ToolOutput};
+use runtime::interview::{Outcome, FINISH};
 use runtime::{
     PermissionMode, PermissionPolicy, QuestionField, QuestionKind, QuestionOption,
     QuestionPromptRequest, QuestionPrompter, ToolError, ToolExecutor, WorkspaceRootHandoff,
@@ -352,10 +353,12 @@ impl ToolExecutor for CliToolExecutor {
         input: &str,
         ctx: &runtime::ToolDispatchContext,
     ) -> Result<ToolOutput, ToolError> {
+        // The team's coordinator cannot use the interview's handoff tool.
         if let Some(binding) = ctx
             .task_turn
             .as_ref()
             .and_then(|turn| turn.collaboration.as_ref())
+            .filter(|_| !(ctx.interview && tool_name == FINISH))
         {
             binding
                 .authorize(&tools::canonicalize_tool_name(tool_name))
@@ -367,6 +370,10 @@ impl ToolExecutor for CliToolExecutor {
             .map(runtime::background_tasks::BackgroundTasks::begin_operation)
             .transpose()
             .map_err(ToolError::new)?;
+        if ctx.interview && tool_name == FINISH {
+            self.check_allowed_tool("AskUserQuestion")?;
+            return self.confirm_interview(input, ctx).await;
+        }
         if let Some(turn) = self.managed_mcp(tool_name, input) {
             let blocked = || ToolError::new("policy_denied");
             if ctx.external_a2a.is_some() || ctx.parent_assistant_message.is_none() {
@@ -418,6 +425,11 @@ impl CliToolExecutor {
 
         self.check_external_tool_dispatch(&tool_name, &value, ctx)?;
 
+        if ctx.interview && tool_name == "AskUserQuestion" {
+            let mut request = tools::parse_question_request(value).map_err(ToolError::new)?;
+            runtime::interview::prepare_question(&mut request).map_err(ToolError::new)?;
+            return self.interview_question(&request, None).await;
+        }
         if tool_name == "AskUserQuestion"
             && self
                 .question_prompter
@@ -551,15 +563,12 @@ impl CliToolExecutor {
         request: &QuestionPromptRequest,
         ctx: &runtime::ToolDispatchContext,
     ) -> Result<Option<runtime::session_interactions::Interaction>, ToolError> {
-        let Some(call_id) = ctx.tool_use_id.as_deref() else {
+        if ctx.interview {
+            return Ok(None);
+        }
+        let Some(source) = question_source(ctx) else {
             return Ok(None);
         };
-        let parent_id = ctx
-            .parent_assistant_message
-            .as_ref()
-            .and_then(|message| message.history.as_ref())
-            .map(|identity| identity.id.as_str());
-        let source = runtime::session_history::tool_source_key(parent_id, call_id);
         let mut guard = self
             .question_prompter
             .lock()
@@ -586,6 +595,127 @@ impl CliToolExecutor {
             .as_mut()
             .ok_or_else(|| ToolError::new("question requires an interactive prompter"))?;
         Ok(prompter.begin_question(request, shown))
+    }
+
+    async fn confirm_interview(
+        &self,
+        input: &str,
+        ctx: &runtime::ToolDispatchContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let args = parse_tool_call_input(input)?;
+        let summary = args["summary"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::new("Present a consensus summary for confirmation"))?;
+        let (action, label, decision) = match args["next"].as_str() {
+            Some("plan")
+                if ctx
+                    .task_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.collaboration.is_some()) =>
+            {
+                return Err(ToolError::new(
+                    "A running team has no plan review. Use next=implement to hand the agreed work to the team, or end with the summary.",
+                ));
+            }
+            Some("plan") => ("plan", "Prepare a plan for review", Outcome::Plan),
+            Some("implement") => (
+                "implement",
+                "Implement under session permissions",
+                Outcome::Implement,
+            ),
+            _ => return Err(ToolError::new("Expected next=plan or implement")),
+        };
+        let request = QuestionPromptRequest {
+            presentation: runtime::QuestionPresentation::Interview,
+            title: Some("Interview summary".into()),
+            description: Some(runtime::PromptText::Markdown(summary.into())),
+            fields: vec![QuestionField {
+                id: "handoff".into(),
+                prompt: "How should we proceed?".into(),
+                kind: QuestionKind::SingleSelect,
+                required: false,
+                allow_custom_input: false,
+                custom_input_hint: None,
+                options: vec![
+                    QuestionOption {
+                        label: "Stop with this summary".into(),
+                        value: "stop".into(),
+                        recommended: true,
+                        description: Some("Keep the decisions in this conversation.".into()),
+                    },
+                    QuestionOption {
+                        label: label.into(),
+                        value: action.into(),
+                        recommended: false,
+                        description: None,
+                    },
+                ],
+            }],
+        };
+        self.interview_question(&request, Some((action, decision, summary)))
+            .await
+    }
+
+    async fn interview_question(
+        &self,
+        request: &QuestionPromptRequest,
+        handoff: Option<(&str, Outcome, &str)>,
+    ) -> Result<ToolOutput, ToolError> {
+        let (shown, on_shown) = tokio::sync::oneshot::channel();
+        let wait = self.begin_question(request, Some(shown))?;
+        let field = &request.fields[0];
+        let identity = (field.id.trim().to_owned(), field.prompt.trim().to_owned());
+        let (text, event) = match (
+            runtime::interview::answer_in_time(wait, on_shown).await,
+            handoff,
+        ) {
+            (None, _) => (
+                serde_json::json!({"status":"timed_out"}).to_string(),
+                Outcome::Stop(
+                    "Interview timed out. Previous answers are in the conversation.".into(),
+                ),
+            ),
+            (Some(Err(reason)), _) => (
+                serde_json::json!({"status":"cancelled"}).to_string(),
+                Outcome::Stop(format!("Interview cancelled. {reason}")),
+            ),
+            (Some(Ok(answers)), Some((action, decision, summary))) => {
+                if matches!(answers.as_slice(), [answer] if answer.id == field.id && answer.value == action)
+                {
+                    (
+                        format!("User confirmed the summary. Proceed with {action}."),
+                        decision,
+                    )
+                } else {
+                    (
+                        "User stopped at the summary.".into(),
+                        Outcome::Stop(summary.into()),
+                    )
+                }
+            }
+            (Some(Ok(answers)), None) if answers.is_empty() => (
+                serde_json::json!({"status":"skipped","id":field.id,"answers":[]}).to_string(),
+                Outcome::Skipped(identity),
+            ),
+            (Some(Ok(answers)), None) => {
+                if (field.kind == QuestionKind::SingleSelect && answers.len() != 1)
+                    || answers
+                        .iter()
+                        .any(|answer| answer.id != field.id || answer.value.trim().is_empty())
+                {
+                    return Err(ToolError::new("Invalid interview answer"));
+                }
+                (
+                    tools::question_result(request, &answers).map_err(ToolError::new)?,
+                    Outcome::Answered(identity),
+                )
+            }
+        };
+        let mut output = ToolOutput::text(text);
+        output.interview = Some(event);
+        Ok(output)
     }
 
     async fn execute_ask_user_question(
@@ -668,7 +798,7 @@ impl CliToolExecutor {
         plan_file: String,
         revision: Option<runtime::goal::Revision>,
     ) -> Result<ToolOutput, ToolError> {
-        let request = plan_review_request(&plan, &plan_file, revision);
+        let request = plan_review_request(&plan, &plan_file, revision, ctx.interview);
         if let Some(interaction) = self.submit_question(&request, ctx)? {
             return Ok(ToolOutput::text(
                 serde_json::json!({
@@ -683,10 +813,27 @@ impl CliToolExecutor {
             ));
         }
 
-        let answers = self
-            .begin_question(&request, None)?
-            .await
-            .map_err(ToolError::new)?;
+        let (shown, on_shown) = tokio::sync::oneshot::channel();
+        let wait = self.begin_question(&request, Some(shown))?;
+        let answers = if ctx.interview {
+            match runtime::interview::answer_in_time(wait, on_shown).await {
+                Some(Ok(answers)) if matches!(answers.as_slice(), [a] if a.id == "action" && !a.value.trim().is_empty()) => {
+                    answers
+                }
+                response => {
+                    let reason = match response {
+                        None => "Plan review timed out.",
+                        Some(Err(_)) => "Plan review cancelled.",
+                        Some(Ok(_)) => "Invalid plan review answer.",
+                    };
+                    let mut output = ToolOutput::text(saved);
+                    output.interview = Some(Outcome::Stop(format!("{reason} The draft is saved.")));
+                    return Ok(output);
+                }
+            }
+        } else {
+            wait.await.map_err(ToolError::new)?
+        };
         // No interactive answer is not approval. One-shot/pipe callers can
         // save a draft without inventing a human decision or blocking forever.
         let Some(answer) = answers.first() else {
@@ -703,6 +850,17 @@ impl CliToolExecutor {
                 }
                 if let (Some(turn), Some(revision)) = (&ctx.task_turn, revision) {
                     turn.approve(&plan, revision).map_err(ToolError::new)?;
+                }
+                if let Some(source) = question_source(ctx).filter(|_| ctx.interview) {
+                    let mut guard = self
+                        .question_prompter
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(prompter) = guard.as_mut() {
+                        prompter
+                            .record_plan_approval(&source, &request, &answers)
+                            .map_err(ToolError::new)?;
+                    }
                 }
                 // No echo of the plan: this result stays paired with its write_plan
                 // call under both options (clearing context keeps the current
@@ -749,14 +907,29 @@ impl CliToolExecutor {
     }
 }
 
+/// Identifies the tool call that asked, for session-owned interactions.
+fn question_source(ctx: &runtime::ToolDispatchContext) -> Option<String> {
+    let call_id = ctx.tool_use_id.as_deref()?;
+    let parent_id = ctx
+        .parent_assistant_message
+        .as_ref()
+        .and_then(|message| message.history.as_ref())
+        .map(|identity| identity.id.as_str());
+    Some(runtime::session_history::tool_source_key(
+        parent_id, call_id,
+    ))
+}
+
 fn plan_review_request(
     plan: &str,
     plan_file: &str,
     revision: Option<runtime::goal::Revision>,
+    interview: bool,
 ) -> QuestionPromptRequest {
     QuestionPromptRequest {
         presentation: runtime::QuestionPresentation::PlanReview {
             plan_file: plan_file.to_owned(),
+            interview,
             revision,
         },
         title: Some("Choose an action".to_string()),
@@ -801,9 +974,17 @@ fn plan_review_request(
 fn plan_review_output(
     result: &runtime::plan_store::PlanReviewResult,
 ) -> Result<ToolOutput, ToolError> {
-    serde_json::to_string_pretty(result)
-        .map(ToolOutput::text)
-        .map_err(|error| ToolError::new(error.to_string()))
+    let mut output = ToolOutput::text(
+        serde_json::to_string_pretty(result).map_err(|error| ToolError::new(error.to_string()))?,
+    );
+    output.interview = match result.status {
+        runtime::plan_store::PlanReviewStatus::Approved => Some(Outcome::Implement),
+        runtime::plan_store::PlanReviewStatus::Cancelled => Some(Outcome::Stop(
+            "Plan review cancelled. The draft is saved.".into(),
+        )),
+        _ => None,
+    };
+    Ok(output)
 }
 
 /// Build a `bash` progress callback that forwards STRUCTURED progress to a seam
@@ -849,7 +1030,9 @@ pub fn permission_policy(
     cwd: &std::path::Path,
     memory: runtime::memory::MemoryMode,
 ) -> Result<PermissionPolicy, String> {
-    let base = PermissionPolicy::new(mode).with_permission_rules(feature_config.permission_rules());
+    let base = PermissionPolicy::new(mode)
+        .with_permission_rules(feature_config.permission_rules())
+        .with_tool_requirement(FINISH, PermissionMode::ReadOnly);
     let base = if memory.is_enabled() {
         let context = runtime::memory::MemoryContext::resolve(
             None,

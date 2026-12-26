@@ -47,6 +47,8 @@ pub enum Experiment {
     SharedSessionHistory,
     /// Session-owned question/review/approval lifecycle under acceptance.
     NonblockingInteractions,
+    /// Interactive task clarification through /grill-me.
+    GrillMe,
 }
 
 /// Settings keys of experiments that graduated. A settings file that still
@@ -62,6 +64,7 @@ impl Experiment {
         Experiment::McpConfigServers,
         Experiment::SharedSessionHistory,
         Experiment::NonblockingInteractions,
+        Experiment::GrillMe,
     ];
 
     /// Key under `"experimental"` in `settings.json` (camelCase, like
@@ -75,6 +78,7 @@ impl Experiment {
             Experiment::McpConfigServers => "mcpConfigServers",
             Experiment::SharedSessionHistory => "sharedSessionHistory",
             Experiment::NonblockingInteractions => "nonblockingInteractions",
+            Experiment::GrillMe => "grillMe",
         }
     }
 
@@ -88,6 +92,7 @@ impl Experiment {
             Experiment::McpConfigServers => "MCP_CONFIG_SERVERS",
             Experiment::SharedSessionHistory => "SHARED_SESSION_HISTORY",
             Experiment::NonblockingInteractions => "NONBLOCKING_INTERACTIONS",
+            Experiment::GrillMe => "GRILL_ME",
         }
     }
 
@@ -102,7 +107,8 @@ impl Experiment {
             Experiment::Teamwork
             | Experiment::Swarm
             | Experiment::SharedSessionHistory
-            | Experiment::NonblockingInteractions => None,
+            | Experiment::NonblockingInteractions
+            | Experiment::GrillMe => None,
         }
     }
 }

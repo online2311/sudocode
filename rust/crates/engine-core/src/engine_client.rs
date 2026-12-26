@@ -38,6 +38,7 @@ enum ResponseDelivery {
 /// The engine's provider client. Produces an incremental
 /// [`AssistantEventStream`]; renders nothing.
 pub struct EngineApiClient {
+    interview: Option<runtime::interview::Phase>,
     collaboration: Option<runtime::collaboration::Mode>,
     require_model_mount: bool,
     client: ProviderClient,
@@ -170,6 +171,26 @@ impl EngineApiClient {
         publish: bool,
     ) -> Option<Vec<api::ToolDefinition>> {
         let mut tools = self.request_tools(request)?;
+        if let Some(phase) = self.interview {
+            tools.retain(|tool| phase.allows(&tool.name));
+            for tool in &mut tools {
+                tool.defer_loading = false;
+            }
+            if phase == runtime::interview::Phase::Interview {
+                tools.push(ToolDefinition {
+                    name: runtime::interview::FINISH.into(),
+                    description: Some("After summarizing consensus, transition only to the next step explicitly requested by the user. Call alone.".into()),
+                    input_schema: serde_json::json!({
+                        "type":"object", "properties":{
+                            "next":{"type":"string", "enum":["plan","implement"]},
+                            "summary":{"type":"string", "description":"Consensus summary to present for user confirmation"}
+                        }, "required":["next","summary"], "additionalProperties":false
+                    }),
+                    defer_loading: false,
+                });
+            }
+            return Some(tools);
+        }
         if self.collaboration.is_some() {
             return Some(tools);
         }
@@ -311,6 +332,7 @@ impl EngineApiClient {
 
         Ok(Self {
             require_model_mount: access.require_mount,
+            interview: None,
             collaboration: None,
             client,
             session_id: session_id.to_string(),
@@ -512,6 +534,12 @@ impl api::RetryNotifier for RetrySinkNotifier {
 
 #[async_trait]
 impl ApiClient for EngineApiClient {
+    fn supports_interview(&self) -> bool {
+        true
+    }
+    fn set_interview(&mut self, phase: Option<runtime::interview::Phase>) {
+        self.interview = phase;
+    }
     fn set_collaboration(&mut self, mode: Option<runtime::collaboration::Mode>) {
         self.collaboration = mode;
     }

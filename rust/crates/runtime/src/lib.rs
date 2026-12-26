@@ -38,6 +38,7 @@ pub mod green_contract;
 mod hooks;
 pub mod image_input;
 pub mod image_registry;
+pub mod interview;
 mod json;
 mod kernel_context;
 mod lane_events;

@@ -675,7 +675,7 @@ impl TerminalRenderer {
         width: usize,
     ) -> String {
         match presentation {
-            runtime::QuestionPresentation::Question => {
+            runtime::QuestionPresentation::Question | runtime::QuestionPresentation::Interview => {
                 let rendered = self.render_prompt_text(content, width);
                 let mut text = String::new();
                 rendered.write_ansi_lines(&mut text);

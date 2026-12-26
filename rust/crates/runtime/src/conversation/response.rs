@@ -15,6 +15,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         prompter: &Option<&mut dyn PermissionPrompter>,
     ) -> ToolDispatchContext {
         ToolDispatchContext {
+            interview: false,
             task_turn: self.task_turn.clone(),
             runtime_observation: None,
             parent_assistant_message: None,
@@ -249,6 +250,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         stream: AssistantEventStream,
         iteration: usize,
         allow_tools: bool,
+        interview: Option<&crate::interview::Interview>,
         observer: &mut Option<&mut dyn RuntimeObserver>,
         prompter: &mut Option<&mut dyn PermissionPrompter>,
     ) -> ExecutedResponse {
@@ -280,7 +282,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             tokio::select! {
                 biased;
                 () = abort.cancelled() => { cancelled = true; break; }
-                () = &mut input_ready, if !ended && at_boundary => {
+                () = &mut input_ready, if !ended && at_boundary && interview.is_none() => {
                     // Stop sampling only. Already-admitted tools still settle and
                     // retain their real results; no interruption marker is added.
                     drop(stream.take());
@@ -289,7 +291,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     observe_assistant_event(observer, &AssistantEvent::MessageStop);
                     events.push(AssistantEvent::MessageStop);
                 }
-                update = scheduler.next(prompter), if !scheduler.is_finished() => {
+                // An interview needs the complete batch before showing any question.
+                update = scheduler.next(prompter), if !scheduler.is_finished() && (interview.is_none() || ended) => {
                     self.observe_tool_update(update, &mut scheduler, iteration, observer);
                     if let Err(failure) = self.persist_ready_results(&scheduler, &mut persisted_results) { error = Some(failure); break; }
                 }
@@ -306,7 +309,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                                 break;
                             }
                             if assistant_index.is_none() {
-                                scheduler.initialize_context(self.dispatch_context(observer, prompter));
+                                let mut context = self.dispatch_context(observer, prompter);
+                                context.interview = interview.is_some();
+                                scheduler.initialize_context(context);
                             }
                             let dispatched = self.checkpoint_tool_parent(&events, event.clone(), &mut assistant_index, observer)
                                 .and_then(|parent| scheduler.enqueue(id.clone(), name.clone(), input.clone(), Some(parent)));
@@ -326,31 +331,22 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                             error = Some(RuntimeError::new("assistant stream ended without a message stop event"));
                             break;
                         }
+                        if let Some(policy) = interview { scheduler.check_interview(policy); }
                     }
                 }
             }
         }
         drop(stream);
         if cancelled || error.is_some() {
-            // Latch cancellation for workers already running on the blocking
-            // pool. A later turn reset cannot resurrect these invocations.
             abort.abort();
-            scheduler.cancel();
-            while let Some(update) = scheduler.take_update() {
-                self.observe_tool_update(update, &mut scheduler, iteration, observer);
-            }
-            if cancelled {
-                events.push(AssistantEvent::TextDelta(format!(
-                    "\n\n[{INTERRUPT_MESSAGE}]"
-                )));
-            }
-            events.push(AssistantEvent::MessageStop);
+            self.cancel_response(&mut scheduler, iteration, observer, &mut events, cancelled);
         }
         if let Err(failure) = self.persist_ready_results(&scheduler, &mut persisted_results) {
             error = Some(failure);
         }
         ExecutedResponse {
             events,
+            interview: scheduler.interview.take(),
             context_action: scheduler.context_action(),
             results: scheduler.into_results(),
             assistant_index,
@@ -359,6 +355,26 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             cancelled,
             yielded,
         }
+    }
+
+    fn cancel_response(
+        &mut self,
+        scheduler: &mut tool_execution::ToolScheduler<'_, T>,
+        iteration: usize,
+        observer: &mut Option<&mut dyn RuntimeObserver>,
+        events: &mut Vec<AssistantEvent>,
+        cancelled: bool,
+    ) {
+        scheduler.cancel();
+        while let Some(update) = scheduler.take_update() {
+            self.observe_tool_update(update, scheduler, iteration, observer);
+        }
+        if cancelled {
+            events.push(AssistantEvent::TextDelta(format!(
+                "\n\n[{INTERRUPT_MESSAGE}]"
+            )));
+        }
+        events.push(AssistantEvent::MessageStop);
     }
 
     /// Run one tool by name outside any model turn, through the gates a
@@ -468,6 +484,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
 }
 
 pub(super) struct ExecutedResponse {
+    pub(super) interview: Option<crate::interview::Outcome>,
     pub(super) assistant_index: Option<usize>,
     pub(super) persisted_results: usize,
     pub(super) events: Vec<AssistantEvent>,

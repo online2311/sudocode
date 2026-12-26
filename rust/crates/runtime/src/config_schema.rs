@@ -395,6 +395,11 @@ const TEAMMATE_MODE_OPTIONS: &[&str] = &["tmux", "in-process", "auto"];
 /// here but missing there would validate and then fail to load.
 const EXPERIMENTAL_CHILDREN: &[FieldSchema] = &[
     FieldSchema::leaf(
+        "grillMe",
+        FieldType::Bool,
+        "Clarify a task with an interactive /grill-me interview",
+    ),
+    FieldSchema::leaf(
         "nonblockingInteractions",
         FieldType::Bool,
         "Session-owned pending interactions (experimental)",

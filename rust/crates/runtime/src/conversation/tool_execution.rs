@@ -72,6 +72,7 @@ pub(super) enum ToolUpdate {
 pub(super) struct ToolScheduler<'a, T> {
     executor: &'a T,
     calls: Vec<Invocation>,
+    pub(super) interview: Option<crate::interview::Outcome>,
     active: FuturesUnordered<LocalBoxFuture<'a, (usize, Stage)>>,
     updates: VecDeque<ToolUpdate>,
     hooks: Arc<HookRunner>,
@@ -102,6 +103,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         Self {
             executor,
             calls: Vec::new(),
+            interview: None,
             active: FuturesUnordered::new(),
             updates: VecDeque::new(),
             hooks: Arc::new(hooks),
@@ -161,6 +163,33 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             result: None,
         });
         Ok(())
+    }
+
+    /// Called once, after the provider closes the stream and before admission.
+    pub(super) fn check_interview(&mut self, policy: &crate::interview::Interview) {
+        // Only one permission prompt may own input. Keep later reads queued
+        // until the current read, including its permission decision, settles.
+        self.limit = 1;
+        let count = self.calls.len();
+        for index in 0..count {
+            let call = &self.calls[index];
+            let reason = if !policy.phase.allows(&call.name) {
+                "Interview is read-only. Explore with read_file, glob_search or grep_search and ask one decision at a time."
+            } else if count > 1
+                && matches!(
+                    call.name.as_str(),
+                    "AskUserQuestion" | crate::interview::FINISH | "write_plan"
+                )
+            {
+                "Submit a single question or handoff in its own response."
+            } else if call.name == crate::interview::FINISH && !policy.can_finish() {
+                "Summarize the skipped decisions and stop, or ask them again with the same id and question text before handoff."
+            } else {
+                continue;
+            };
+            self.interview = Some(crate::interview::Outcome::Rejected);
+            self.complete(index, ToolOutput::text(reason.into()), true, None);
+        }
     }
 
     pub(super) fn is_managed_mcp(&self, name: &str, input: &str) -> bool {
@@ -323,23 +352,39 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                     identity: external.identity.clone(),
                 },
             );
+        // Durable permission continuations run outside this turn's interview policy.
+        let interview = self.context.as_ref().is_some_and(|ctx| ctx.interview);
+        let (shown, on_shown) = tokio::sync::oneshot::channel();
         let reply = self.policy.begin_authorization(
             &call.name,
             &call.input,
             &context,
             ToolApproval {
-                source: source.as_deref(),
+                source: source.as_deref().filter(|_| !interview),
                 granted: self.approval.as_ref().map(|approval| &approval.request),
                 origin,
-                shown: None,
+                shown: Some(shown),
             },
             prompter
                 .as_mut()
                 .map(|p| &mut **p as &mut dyn PermissionPrompter),
         );
         call.phase = Phase::Authorizing;
-        self.active
-            .push(async move { (index, Stage::Authorized(reply.await)) }.boxed_local());
+        self.active.push(
+            async move {
+                let decision = if interview {
+                    crate::interview::answer_in_time(reply, on_shown)
+                        .await
+                        .unwrap_or_else(|| {
+                            ToolAuthorization::Refused("Interview permission timed out.".into())
+                        })
+                } else {
+                    reply.await
+                };
+                (index, Stage::Authorized(decision))
+            }
+            .boxed_local(),
+        );
     }
 
     fn execute(&mut self, index: usize) {
@@ -417,6 +462,9 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             Stage::Authorized(ToolAuthorization::Decision(PermissionOutcome::Deny { reason })) => {
                 self.complete(index, ToolOutput::text(reason.clone()), true, Some(reason));
             }
+            Stage::Authorized(ToolAuthorization::Refused(reason)) => {
+                self.refuse(index, reason);
+            }
             Stage::Authorized(ToolAuthorization::Pending(interaction)) => {
                 let output = ToolOutput::text(
                     serde_json::json!({
@@ -472,6 +520,16 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         }
     }
 
+    /// A person's "no" also ends an interview, which a rule's denial does not.
+    fn refuse(&mut self, index: usize, reason: String) {
+        let stop = format!("Interview stopped. {reason}");
+        self.complete(index, ToolOutput::text(reason.clone()), true, Some(reason));
+        if self.context.as_ref().is_some_and(|ctx| ctx.interview) {
+            self.cancel();
+            self.interview = Some(crate::interview::Outcome::Stop(stop));
+        }
+    }
+
     fn complete(
         &mut self,
         index: usize,
@@ -485,6 +543,19 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         } else {
             output.text
         };
+        if self.context.as_ref().is_some_and(|ctx| ctx.interview)
+            && matches!(
+                call.name.as_str(),
+                "AskUserQuestion" | crate::interview::FINISH | "write_plan"
+            )
+        {
+            use crate::interview::Outcome;
+            self.interview = match output.interview.take() {
+                Some(event @ (Outcome::Stop(_) | Outcome::Skipped(_))) => Some(event),
+                _ if is_error => Some(Outcome::Rejected),
+                other => other,
+            };
+        }
         let context_action = if is_error {
             None
         } else {

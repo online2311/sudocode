@@ -317,6 +317,12 @@ pub type AssistantEventStream =
 /// abort signal for instant cancellation.
 #[async_trait]
 pub trait ApiClient: Send {
+    /// Whether this client serves a foreground conversation that can interview
+    /// its user. A subagent's prompt can also start with `/grill-me`.
+    fn supports_interview(&self) -> bool {
+        false
+    }
+    fn set_interview(&mut self, _phase: Option<crate::interview::Phase>) {}
     fn set_collaboration(&mut self, _mode: Option<crate::collaboration::Mode>) {}
     /// A new/resumed context or a durably committed compaction. Optional local
     /// instrumentation must not change the request or reset cumulative usage.
@@ -870,6 +876,8 @@ pub const FORK_BOILERPLATE_TAG: &str = "fork-boilerplate";
 /// `execute` without reading `ctx`.
 #[derive(Debug, Clone, Default)]
 pub struct ToolDispatchContext {
+    /// Only the foreground interview uses blocking, single-decision questions.
+    pub interview: bool,
     /// Same SID binding for Goal, `WritePlan` and `TodoWrite`.
     pub task_turn: Option<crate::session_tasks::TaskTurn>,
     /// Host-owned instance discovery; independent of transcript/model history.
@@ -2264,16 +2272,30 @@ where
             .and_then(RuntimeObserver::hook_progress_sink)
             .is_some();
         let catalog = self.api_client.model_catalog();
-        let (blocks, pending_notifications) = Self::prepend_pending_task_notifications(blocks)?;
+        let mut interview = self
+            .api_client
+            .supports_interview()
+            .then(|| crate::interview::Interview::begin(&blocks, observer.as_deref()))
+            .flatten();
+        let (mut blocks, pending_notifications) = Self::prepend_pending_task_notifications(blocks)?;
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
         let started = std::time::Instant::now();
         let mut input_reconciled = false;
+        // Leave steering receipts on the engine inbox. The normal turn finalizer
+        // returns them through InputDeferred, including arrivals during streaming.
+        if let Some(policy) = &mut interview {
+            blocks.push(ContentBlock::Text {
+                text: crate::interview::INSTRUCTIONS.into(),
+            });
+            policy.inbox = std::mem::take(&mut self.turn_inputs);
+        }
         let turn = self.run_turn_with_blocks_inner(
             blocks,
             prompter,
             observer,
             turn_id.clone(),
             &mut input_reconciled,
+            &mut interview,
         );
         let summary = if let Some(catalog) = catalog {
             catalog.refresh_in_background();
@@ -2281,6 +2303,10 @@ where
         } else {
             turn.await
         };
+        if let Some(policy) = interview {
+            self.turn_inputs = policy.inbox;
+        }
+        self.api_client.set_interview(None);
         if summary.is_err() {
             self.finish_current_turn_tracking();
         }
