@@ -169,6 +169,43 @@ fn member_post_only_resumes_the_addressed_session() {
     assert_eq!(turns, [1, 1, 2]);
 }
 
+/// A mention counts wherever a person would read it as one.
+#[test]
+fn mentions_in_punctuation_wake_the_member_and_unknown_names_are_reported() {
+    use serde_json::json;
+    let env = TestEnv::new_mock("swarm-mentions");
+    let mut cli = env.spawn_with_env(&[], &[("SUDOCODE_EXPERIMENT_SWARM", "1")]);
+    cli.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
+    let add = env.tool_batch_prompt(&json!([{
+        "id":"add","name":"swarm","input":{"action":"add","name":"alice",
+        "brief":"PARITY_SCENARIO:single_turn_text Fix the parser"}
+    }]));
+    cli.send(&format!("/swarm {add}\r")).unwrap();
+    cli.expect("Sub-agent worker alice: completed").unwrap();
+    for (index, text) in [
+        "Please look (@alice)",
+        "The lexer is @alice's; go on",
+        "An unclosed ` here\nand then @alice, `@other` and @types/node",
+        "请@alice处理, @bob; @bob",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let post = env.tool_batch_prompt(&json!([{
+            "id":format!("post-{index}"),"name":"swarm_post_message","input":{"text":text}
+        }]));
+        cli.send(&format!("{post}\r")).unwrap();
+        cli.expect("Sub-agent worker alice: completed").unwrap();
+    }
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    let sent = env.captured_message_bodies().concat();
+    assert!(sent.contains(r#"\"unmatched\":[\"bob\"]"#), "{sent}");
+    assert!(!sent.contains(r#"\"other\"]"#) && !sent.contains(r#"\"types\"]"#));
+    assert!(sent.contains(r#"\"status\":\"running\"}]"#), "{sent}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_call_during_verification_waits_without_failed_launches() {

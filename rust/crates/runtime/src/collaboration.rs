@@ -1649,7 +1649,9 @@ impl Binding {
                         member.pending = Some(seq);
                     }
                 }
+                let mut unmatched = Vec::new();
                 for target in mentions(text) {
+                    let mut found = target == actor || matches!(target, "all" | "coordinator");
                     for (name, m) in &mut run.members {
                         if name != &actor
                             && m.role == "worker"
@@ -1657,8 +1659,16 @@ impl Binding {
                             && (target == name || target == "all")
                         {
                             m.pending = Some(seq);
+                            found = true;
                         }
                     }
+                    if !found && !unmatched.contains(&target) {
+                        unmatched.push(target);
+                    }
+                }
+                let mut receipt = json!({"seq":seq});
+                if !unmatched.is_empty() {
+                    receipt["unmatched"] = json!(unmatched);
                 }
                 run.posts.push(Post {
                     seq,
@@ -1666,7 +1676,7 @@ impl Binding {
                     text: text.into(),
                     key: key.into(),
                 });
-                return Ok(json!({"seq":seq}).to_string());
+                return Ok(receipt.to_string());
             }
             let mut since = input["since"].as_u64().unwrap_or_else(|| {
                 run.members
@@ -1719,40 +1729,72 @@ fn pending_post(posts: &[Post], name: &str, read: u64, any_post: bool) -> Option
         .rev()
         .take_while(|p| p.seq > read)
         .find(|p| {
-            p.actor != name && (any_post || mentions(&p.text).any(|t| t == name || t == "all"))
+            p.actor != name
+                && (any_post || mentions(&p.text).iter().any(|t| *t == name || *t == "all"))
         })
         .map(|p| p.seq)
 }
 
-fn mentions(text: &str) -> impl Iterator<Item = &str> {
+/// The names that `text` calls with `@`, outside of code.
+fn mentions(text: &str) -> Vec<&str> {
     // Match whole delimiter runs so a single backtick inside a fence
     // cannot expose the code that follows it as a real mention.
-    let mut delimiter = None;
+    let mut fence = None;
     let mut targets = Vec::new();
     for line in text.lines() {
         let mut rest = line;
         while !rest.is_empty() {
             let end = rest.find(['`', '~']).unwrap_or(rest.len());
             let (plain, tail) = rest.split_at(end);
-            if delimiter.is_none() {
-                targets.extend(plain.split_whitespace().filter_map(|word| {
-                    word.strip_prefix('@')
-                        .map(|s| s.trim_end_matches([',', '.', ':', '!', '?', '，', '。', '：']))
-                }));
+            if fence.is_none() {
+                targets.extend(called_names(plain));
             }
             let Some(marker) = tail.chars().next() else {
                 break;
             };
             rest = tail.trim_start_matches(marker);
             let run = &tail[..tail.len() - rest.len()];
-            if delimiter == Some(run) {
-                delimiter = None;
-            } else if delimiter.is_none() && (marker == '`' || run.len() >= 3) {
-                delimiter = Some(run);
+            if fence == Some(run) {
+                fence = None;
+            } else if fence.is_none() && run.len() >= 3 {
+                fence = Some(run);
+            } else if fence.is_none() && marker == '`' {
+                // A backtick that nothing closes on its line is text.
+                rest = after_code(rest, run.len()).unwrap_or(rest);
             }
         }
     }
-    targets.into_iter()
+    targets
+}
+
+/// What follows the inline code that starts `text` and ends with `len` backticks.
+fn after_code(text: &str, len: usize) -> Option<&str> {
+    let mut rest = text;
+    loop {
+        let tail = &rest[rest.find('`')?..];
+        rest = tail.trim_start_matches('`');
+        if tail.len() - rest.len() == len {
+            return Some(rest);
+        }
+    }
+}
+
+fn called_names(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices('@').filter_map(|(at, _)| {
+        // `a@b`, `x/@b` and `@scope/package` name something else.
+        let joined = |ch: char| ch.is_ascii_alphanumeric() || "_-./@".contains(ch);
+        let part = |ch: char| ch.is_ascii_alphanumeric() || "_-".contains(ch);
+        let rest = &text[at + 1..];
+        let end = rest.find(|ch| !part(ch)).unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        let mut after = after.chars();
+        let continues = match after.next() {
+            Some('/' | '@') => true,
+            Some('.') => after.next().is_some_and(part),
+            _ => false,
+        };
+        (!name.is_empty() && !text[..at].ends_with(joined) && !continues).then_some(name)
+    })
 }
 
 pub fn field<'a>(input: &'a Value, name: &str) -> Result<&'a str, String> {
