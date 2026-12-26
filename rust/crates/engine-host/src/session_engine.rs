@@ -293,6 +293,7 @@ impl SessionEngine {
             &mcp_servers,
             abort_signal.clone(),
             None,
+            None,
         )
         .map_err(|e| format!("build hosted session engine: {e}"))?;
         let cwd = host.shell_root.clone();
@@ -372,6 +373,7 @@ impl SessionEngine {
             mcp_servers,
             abort_signal.clone(),
             reasoning_effort.clone(),
+            None,
         )
         .map_err(|e| format!("failed to build runtime: {e}"))?;
         runtime
@@ -457,6 +459,7 @@ impl SessionEngine {
             mcp_servers,
             abort_signal.clone(),
             reasoning_effort.clone(),
+            None,
         )
         .map_err(|e| format!("failed to build runtime: {e}"))?;
 
@@ -503,7 +506,7 @@ impl SessionEngine {
         let previous_memory = std::mem::replace(&mut session.memory, memory);
         let snapshot = session.runtime.session().clone();
         let handle = session.handle.clone();
-        if let Err(error) = self.rebuild_locked(&mut session, snapshot, handle) {
+        if let Err(error) = self.rebuild_locked(&mut session, snapshot, handle, true) {
             session.session_mcp_servers = previous_servers;
             session.prompt_overrides = previous_prompt;
             session.memory = previous_memory;
@@ -541,6 +544,7 @@ impl SessionEngine {
         session: &mut AcpCliSession,
         mut new_session: runtime::Session,
         handle: SessionHandle,
+        preserve_file_views: bool,
     ) -> Result<(), String> {
         let cwd = session.cwd.clone();
         let _scope = runtime::WorkspaceRootScope::enter(&cwd);
@@ -551,6 +555,9 @@ impl SessionEngine {
         // date-rollover reminder (#128, issue #135). The *model* is deliberately
         // not carried — a rebuild is where it legitimately changes.
         let inherited_known_date = session.runtime.prompt_known_date().map(str::to_string);
+        let inherited_file_views = (preserve_file_views
+            && new_session.session_id == session.runtime.session().session_id)
+            .then(|| session.runtime.file_views().clone());
         if new_session.model.is_none() {
             new_session
                 .model
@@ -590,6 +597,7 @@ impl SessionEngine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            inherited_file_views,
         )
         .map_err(|e| e.to_string())?;
         let runtime = match inherited_known_date {
@@ -702,7 +710,7 @@ impl SessionEngine {
                 let mut new_session = session.runtime.session().clone();
                 new_session.model = Some(resolved.clone());
                 let handle = session.handle.clone();
-                self.rebuild_locked(&mut session, new_session, handle)?;
+                self.rebuild_locked(&mut session, new_session, handle, true)?;
                 (previous, message_count, turns, true)
             }
         };
@@ -1215,7 +1223,7 @@ impl engine_core::EngineDelegate for SessionEngine {
             // that assembled seed; subsequent context updates reuse it again.
             snapshot.clear_prompt_snapshot();
             let handle = session.handle.clone();
-            if let Err(error) = self.rebuild_locked(&mut session, snapshot, handle) {
+            if let Err(error) = self.rebuild_locked(&mut session, snapshot, handle, true) {
                 session.prompt_overrides.append_system_prompt = Some(previous);
                 return Err(runtime::RuntimeError::new(error));
             }
@@ -2146,7 +2154,7 @@ impl SessionLifecycle for SessionEngine {
                 .map_err(|error| error.to_string())?;
             let new_session = session.runtime.session().clone();
             let handle = session.handle.clone();
-            self.rebuild_locked(&mut session, new_session, handle)?;
+            self.rebuild_locked(&mut session, new_session, handle, true)?;
         }
         Ok(self.current_billing_account())
     }
@@ -2236,7 +2244,7 @@ impl SessionLifecycle for SessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mode);
         let new_session = session.runtime.session().clone();
         let handle = session.handle.clone();
-        self.rebuild_locked(&mut session, new_session, handle)
+        self.rebuild_locked(&mut session, new_session, handle, true)
     }
 
     fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), String> {
@@ -2256,7 +2264,7 @@ impl SessionLifecycle for SessionEngine {
             .map_err(|e| e.to_string())?;
         let mut fresh = session_state.with_persistence_path(handle.path.clone());
         fresh.model = current_model;
-        self.rebuild_locked(&mut session, fresh, handle.clone())?;
+        self.rebuild_locked(&mut session, fresh, handle.clone(), false)?;
         Ok(handle)
     }
 
@@ -2274,7 +2282,7 @@ impl SessionLifecycle for SessionEngine {
         // Keep the current effective model (REPL parity: the runtime model is
         // config-driven, not adopted from the resumed session).
         loaded.model.clone_from(&session.runtime.session().model);
-        self.rebuild_locked(&mut session, loaded, handle.clone())?;
+        self.rebuild_locked(&mut session, loaded, handle.clone(), false)?;
         Ok((handle, message_count))
     }
 
@@ -2303,7 +2311,7 @@ impl SessionLifecycle for SessionEngine {
         forked
             .save_fork_to_path(session.runtime.session(), &handle.path)
             .map_err(|e| e.to_string())?;
-        self.rebuild_locked(&mut session, forked, handle.clone())?;
+        self.rebuild_locked(&mut session, forked, handle.clone(), false)?;
         Ok((handle, message_count, branch_name))
     }
 
@@ -2316,7 +2324,7 @@ impl SessionLifecycle for SessionEngine {
         let mut new_session = session.runtime.session().clone();
         new_session.clear_prompt_snapshot();
         let handle = session.handle.clone();
-        self.rebuild_locked(&mut session, new_session, handle)?;
+        self.rebuild_locked(&mut session, new_session, handle, true)?;
         let path = session.handle.path.clone();
         session
             .runtime

@@ -1759,6 +1759,21 @@ where
         self
     }
 
+    /// Current session's seen file versions, carried across same-session
+    /// runtime rebuilds (`/model`, `/auth`, `/account`, `/plugins`, ACP
+    /// `reconfigure` / `apply_host_context`) and never across new/fork/resumed
+    /// sessions.
+    #[must_use]
+    pub fn file_views(&self) -> &crate::FileViews {
+        &self.file_views
+    }
+
+    #[must_use]
+    pub fn with_file_views(mut self, file_views: crate::FileViews) -> Self {
+        self.file_views = file_views;
+        self
+    }
+
     /// Set the trace ID in-place (non-builder pattern).
     pub fn set_trace_id(&mut self, trace_id: impl Into<String>) {
         self.trace_id = Some(trace_id.into());

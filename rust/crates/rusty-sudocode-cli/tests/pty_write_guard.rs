@@ -253,3 +253,123 @@ fn a_woken_swarm_member_reads_before_it_replaces_a_file() {
         .any(|body| body.to_string().contains(UNREAD)));
     exit(cli);
 }
+
+#[test]
+fn model_switch_aliases_new_subdirs_and_emptied_edits_stay_guarded() {
+    let env = TestEnv::new_mock("write-guard-model-and-keys");
+    let file = |name: &str| env.workspace_root().join(name);
+    let text = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+    std::fs::write(file("existing.txt"), "initial").unwrap();
+    std::fs::write(file("shrink.txt"), "will-be-emptied").unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::write(file("real.txt"), "via-real").unwrap();
+        std::os::unix::fs::symlink(file("real.txt"), file("link.txt")).unwrap();
+    }
+
+    let mut cli = start(&env, &[]);
+    let mut initial_reads = vec![
+        read("read-existing", "existing.txt"),
+        read("read-shrink", "shrink.txt"),
+    ];
+    #[cfg(unix)]
+    initial_reads.push(read("read-link", "link.txt"));
+    turn(&env, &mut cli, "", &Value::Array(initial_reads));
+
+    // Same-session /model rebuild must preserve FileViews.
+    cli.send("/model claude-haiku\r").unwrap();
+    cli.expect("Model updated").unwrap();
+
+    let mut post_switch_calls = vec![
+        write("write-after-model", "existing.txt", "after-model-switch"),
+        write("sub-1", "./new_dir/sub/file.txt", "v1"),
+        write("sub-2", "./new_dir/sub/file.txt", "v2"),
+        json!({
+            "id": "empty-it",
+            "name": "edit_file",
+            "input": {
+                "path": "shrink.txt",
+                "old_string": "will-be-emptied",
+                "new_string": ""
+            }
+        }),
+    ];
+    #[cfg(unix)]
+    post_switch_calls.push(write(
+        "write-real-from-link-read",
+        "real.txt",
+        "updated-real",
+    ));
+
+    let body = turn(&env, &mut cli, "", &Value::Array(post_switch_calls));
+    assert_eq!(body.matches(UNREAD).count(), 0, "{body}");
+    assert_eq!(body.matches(CHANGED).count(), 0, "{body}");
+    assert_eq!(text("existing.txt"), "after-model-switch");
+    assert_eq!(text("new_dir/sub/file.txt"), "v2");
+    assert_eq!(text("shrink.txt"), "");
+    #[cfg(unix)]
+    assert_eq!(text("real.txt"), "updated-real");
+
+    // External revert of an emptied file back to its pre-edit content must be refused!
+    std::fs::write(file("shrink.txt"), "will-be-emptied").unwrap();
+    let body = turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([write("clobber-reverted", "shrink.txt", "lost")]),
+    );
+    assert_eq!(body.matches(UNREAD).count(), 1, "{body}");
+    assert_eq!(text("shrink.txt"), "will-be-emptied");
+    exit(cli);
+
+    // Resuming in a fresh process must still reset FileViews.
+    let mut cli = start(&env, &["--resume", "latest"]);
+    let body = turn(
+        &env,
+        &mut cli,
+        "",
+        &json!([write("resumed-without-read", "existing.txt", "lost")]),
+    );
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let last_msg = parsed["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
+    assert_eq!(last_msg.matches(UNREAD).count(), 1, "{last_msg}");
+    assert_eq!(text("existing.txt"), "after-model-switch");
+    exit(cli);
+}
+
+#[test]
+fn std_fs_new_subdirectory_twice_without_read_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let _scope = runtime::WorkspaceRootScope::enter(dir.path());
+    let views = runtime::FileViews::default();
+    let ctx = runtime::ToolDispatchContext {
+        file_views: Some(views),
+        ..Default::default()
+    };
+    let registry = tools::GlobalToolRegistry::builtin();
+    registry
+        .execute_with_abort_and_context(
+            "write_file",
+            &json!({"path": "./new_dir/sub/file.txt", "content": "first"}),
+            None,
+            Some(&ctx),
+        )
+        .expect("first write into missing subdirectory should succeed");
+    registry
+        .execute_with_abort_and_context(
+            "write_file",
+            &json!({"path": "./new_dir/sub/file.txt", "content": "second"}),
+            None,
+            Some(&ctx),
+        )
+        .expect("second write to own newly-created subdirectory file should succeed");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("new_dir/sub/file.txt")).unwrap(),
+        "second"
+    );
+}

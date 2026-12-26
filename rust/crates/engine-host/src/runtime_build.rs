@@ -458,6 +458,16 @@ impl BuiltRuntime {
         self
     }
 
+    #[must_use]
+    pub fn with_file_views(mut self, file_views: runtime::FileViews) -> Self {
+        let runtime = self
+            .runtime
+            .take()
+            .expect("runtime should exist before installing file views");
+        self.runtime = Some(runtime.with_file_views(file_views));
+        self
+    }
+
     /// Set the trace ID for the next request.
     pub fn set_trace_id(&mut self, trace_id: impl Into<String>) {
         if let Some(ref mut runtime) = self.runtime {
@@ -646,9 +656,13 @@ pub fn build_engine_runtime(
     session_mcp: &std::collections::BTreeMap<String, runtime::ScopedMcpServerConfig>,
     abort_signal: runtime::HookAbortSignal,
     reasoning_effort: Option<String>,
+    inherited_file_views: Option<runtime::FileViews>,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     let mut runtime = build_runtime_for_host(host, session, handle_id, config, session_mcp)?;
     runtime = runtime.with_hook_abort_signal(abort_signal);
+    if let Some(views) = inherited_file_views {
+        runtime = runtime.with_file_views(views);
+    }
     if let Some(rt) = runtime.runtime.as_mut() {
         let settings = ConfigLoader::default_for(&host.config_root).load()?;
         rt.api_client_mut().set_reasoning_effort(
