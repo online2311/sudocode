@@ -116,6 +116,7 @@ mod trust_resolver;
 mod usage;
 pub mod user_paths;
 pub mod worker_boot;
+mod workspace_mark;
 pub mod workspace_root;
 pub mod zone_context;
 

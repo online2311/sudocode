@@ -11,6 +11,7 @@ use runtime::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// A shell command as it ran. The saved transcript bounds large output, drops
@@ -58,12 +59,14 @@ impl Assignment {
         match tool {
             "write_file" | "edit_file" => {
                 let path = workspace_path(&input["path"], fs).map_err(ToolError::invalid_input)?;
+                // Read before the claim. Content that a parallel call writes
+                // after it then never looks untouched.
+                let file = workspace_file(&path, fs).map_err(ToolError::new)?;
+                let before = fs.read(&file).ok();
                 let added = self
                     .binding
                     .record_write(&self.pid, &path)
                     .map_err(ToolError::policy_denied)?;
-                let file = workspace_file(&path, fs).map_err(ToolError::new)?;
-                let before = fs.read(&file).ok();
                 Ok(Some(Started::Write {
                     path,
                     added,
@@ -165,23 +168,38 @@ fn refused(message: String) -> ToolError {
     }
 }
 
-fn workspace_file(path: &str, fs: &dyn FsBackend) -> Result<String, String> {
+pub(super) fn workspace_file(path: &str, fs: &dyn FsBackend) -> Result<String, String> {
     let root = fs.working_root().map_err(|e| e.to_string())?;
     Ok(fs.join_path(&root, path))
 }
 
 /// The tools use the path exactly as given, including outer spaces.
 fn workspace_path(path: &Value, fs: &dyn FsBackend) -> Result<String, String> {
+    relative_path(path, fs)?.ok_or_else(|| "Expected an artifact in the current workspace".into())
+}
+
+/// `None` for a path outside the workspace.
+pub(super) fn relative_path(path: &Value, fs: &dyn FsBackend) -> Result<Option<String>, String> {
     let path = path.as_str().ok_or("Expected a file path")?;
     let root = fs.working_root().map_err(|e| e.to_string())?;
     let full = fs
         .normalize_allow_missing(path)
         .map_err(|e| e.to_string())?;
-    std::path::Path::new(&full)
-        .strip_prefix(&root)
-        .ok()
-        .and_then(artifact_path)
-        .ok_or_else(|| "Expected an artifact in the current workspace".into())
+    let full = Path::new(&full);
+    let inside = |full: &Path, root: &Path| artifact_path(full.strip_prefix(root).ok()?);
+    // The workspace can have other names, such as a link that the shell shows.
+    Ok(inside(full, Path::new(&root)).or_else(|| {
+        let root = fs.host_workspace_root()?.canonicalize().ok()?;
+        inside(&resolved(full)?, &root)
+    }))
+}
+
+/// Resolve the part of `path` that exists.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|parent| {
+        let rest = path.strip_prefix(parent).ok()?;
+        Some(parent.canonicalize().ok()?.join(rest))
+    })
 }
 
 #[must_use]
@@ -595,11 +613,14 @@ fn evidence(job: &AgentJob, a: &Assignment, reply: &str) -> Result<Option<String
         _ => None,
     };
     if let Some(baseline) = &a.baseline {
-        if a.binding.artifacts(fs).as_ref() != Ok(baseline) {
-            return Err(
-                "Artifacts changed during verification. Review the changes and rerun checks."
-                    .into(),
-            );
+        let changed = match a.binding.artifacts(fs) {
+            Ok(now) => baseline.outdated(&now, fs),
+            Err(error) => Some(error),
+        };
+        if let Some(reason) = changed {
+            return Err(format!(
+                "The workspace changed during verification: {reason}. Review the changes and rerun checks."
+            ));
         }
         a.binding.record_artifacts(&a.pid, baseline.clone())?;
     }

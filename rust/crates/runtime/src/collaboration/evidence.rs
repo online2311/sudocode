@@ -4,7 +4,9 @@ use std::path::{Component, Path};
 
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::fs_backend::FsBackend;
+use crate::workspace_mark::{changes, short, Mark};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{Binding, Run};
@@ -14,6 +16,9 @@ pub struct Artifacts {
     revision: u64,
     /// Digest by path. `None` records a file that was written and later removed.
     files: BTreeMap<String, Option<String>>,
+    /// The commit that everything else in the workspace was based on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<String>,
 }
 
 impl Binding {
@@ -34,6 +39,41 @@ impl Binding {
         // A peer chooses some of the names an error can quote to the model.
         Artifacts::capture(fs, revision, paths, delivery.as_ref())
             .map_err(|error| neutralize_untrusted_markup(&error))
+    }
+}
+
+/// The delivered files now, and why the workspace is no longer on the commit of
+/// each check. Git answers before the run is locked.
+pub(super) struct Observed {
+    pub(super) artifacts: Artifacts,
+    moves: BTreeMap<Option<String>, Option<String>>,
+}
+
+impl Observed {
+    pub(super) fn new(binding: &Binding, fs: &dyn FsBackend) -> Result<Self, String> {
+        let artifacts = binding.artifacts(fs)?;
+        let heads: Vec<_> = binding.update(|run| {
+            let checked = run.members.values().filter_map(|m| m.artifacts.as_ref());
+            Ok(checked.map(|a| a.head.clone()).collect())
+        })?;
+        let mut moves = BTreeMap::new();
+        for head in heads {
+            moves
+                .entry(head)
+                .or_insert_with_key(|head| artifacts.moved_from(head.as_ref(), fs));
+        }
+        Ok(Self { artifacts, moves })
+    }
+
+    pub(super) fn outdates(&self, checked: &Artifacts) -> Option<String> {
+        checked.outdated_with(&self.artifacts, |head| {
+            // A check that ended since then has not been compared.
+            let unknown = || Some("the Git HEAD of the check was not compared".into());
+            self.moves
+                .get(&head.cloned())
+                .cloned()
+                .unwrap_or_else(unknown)
+        })
     }
 }
 
@@ -83,7 +123,10 @@ impl Artifacts {
             let mut full = root.clone();
             for component in Path::new(&path).components() {
                 let Component::Normal(part) = component else {
-                    return Err(format!("Expected a workspace-relative artifact: {path}"));
+                    return Err(format!(
+                        "Expected a workspace-relative artifact: {}",
+                        json!(path)
+                    ));
                 };
                 full = fs.join_path(&full, part.to_str().ok_or("Invalid artifact name")?);
                 let metadata = match fs.symlink_metadata(&full) {
@@ -98,10 +141,10 @@ impl Artifacts {
                         files.insert(path, None);
                         continue 'paths;
                     }
-                    Err(e) => return Err(format!("Cannot check {path}: {e}")),
+                    Err(e) => return Err(format!("Cannot check {}: {e}", json!(path))),
                 };
                 if metadata.is_symlink {
-                    return Err(format!("Artifact crosses a symbolic link: {path}"));
+                    return Err(format!("Artifact crosses a symbolic link: {}", json!(path)));
                 }
             }
             let metadata = fs.stat(&full).map_err(|e| e.to_string())?;
@@ -111,12 +154,16 @@ impl Artifacts {
             }
             if !metadata.is_file || metadata.len > budget {
                 return Err(format!(
-                    "Expected a regular file within the 64 MiB verification budget: {path}"
+                    "Expected a regular file within the 64 MiB verification budget: {}",
+                    json!(path)
                 ));
             }
             let data = fs.read(&full).map_err(|e| e.to_string())?;
             if data.len() as u64 != metadata.len {
-                return Err(format!("Artifact changed during verification: {path}"));
+                return Err(format!(
+                    "Artifact changed during verification: {}",
+                    json!(path)
+                ));
             }
             budget -= metadata.len;
             let digest = format!("{:x}", Sha256::digest(data));
@@ -124,11 +171,75 @@ impl Artifacts {
                 .and_then(|expected| expected.get(&path))
                 .is_some_and(|value| value != &digest)
             {
-                return Err(format!("Peer artifact mismatch: {path}"));
+                return Err(format!("Peer artifact mismatch: {}", json!(path)));
             }
             files.insert(path, Some(digest));
         }
-        Ok(Artifacts { revision, files })
+        let head = fs
+            .host_workspace_root()
+            .and_then(|root| Mark::capture(&root))
+            .map(|mark| mark.head);
+        Ok(Artifacts {
+            revision,
+            files,
+            head,
+        })
+    }
+
+    /// Why a verdict on this snapshot does not cover `now`, if it does not.
+    /// Committing the checked files keeps it. Moving to a commit that changes
+    /// anything else does not, because the check ran against other code.
+    pub fn outdated(&self, now: &Self, fs: &dyn FsBackend) -> Option<String> {
+        self.outdated_with(now, |head| now.moved_from(head, fs))
+    }
+
+    /// `outdated` for a caller that must not wait for Git.
+    pub(super) fn outdated_with(
+        &self,
+        now: &Self,
+        moved_from: impl FnOnce(Option<&String>) -> Option<String>,
+    ) -> Option<String> {
+        if self.revision != now.revision {
+            return Some("work was assigned after the check".into());
+        }
+        let paths = self.files.keys().chain(now.files.keys());
+        if let Some(path) = paths
+            .into_iter()
+            .find(|path| self.files.get(*path) != now.files.get(*path))
+        {
+            // A peer can choose this name.
+            let path = neutralize_untrusted_markup(&json!(path).to_string());
+            return Some(format!("{path} changed"));
+        }
+        moved_from(self.head.as_ref())
+    }
+
+    /// Whether the workspace left the commit `head` for one that changes files
+    /// outside this snapshot.
+    pub(crate) fn moved_from(&self, head: Option<&String>, fs: &dyn FsBackend) -> Option<String> {
+        let (Some(old), Some(new)) = (head, self.head.as_ref()) else {
+            return (head != self.head.as_ref()).then(|| "the Git HEAD changed".into());
+        };
+        if old == new {
+            return None;
+        }
+        let only_checked_files = fs
+            .host_workspace_root()
+            .and_then(|root| changes(&root, old, new))
+            .is_some_and(|changes| {
+                changes.outside == 0
+                    && changes
+                        .files
+                        .iter()
+                        .all(|file| self.files.contains_key(file))
+            });
+        (!only_checked_files).then(|| {
+            format!(
+                "HEAD moved from {} to {}, which changes other files",
+                short(old),
+                short(new)
+            )
+        })
     }
 
     /// Read-only view of all captured digests (`None` records a removed path).

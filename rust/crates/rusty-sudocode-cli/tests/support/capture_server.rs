@@ -133,6 +133,9 @@ fn write_http(socket: &mut TcpStream, content_type: &str, body: &str) {
 }
 
 fn build_sse(id: &str, content: &Value, stop_reason: &str) -> String {
+    if content["type"] == "error" {
+        return format!("event: error\ndata: {content}\n\n");
+    }
     let is_tool = content["type"] == "tool_use";
     let start_block = if is_tool {
         json!({"type": "tool_use", "id": content["id"], "name": content["name"], "input": {}})

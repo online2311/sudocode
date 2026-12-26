@@ -2,6 +2,7 @@
 //! including goal admission, member reservations and board sequence allocation.
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::experiments::{is_enabled, Experiment};
+use crate::fs_backend::FsBackend;
 use crate::run_ledger::{record_collaboration, CollaborationKind};
 use crate::session_tasks::TaskStore;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ mod evidence;
 mod peer;
 mod workspace;
 pub use evidence::Artifacts;
+use evidence::Observed;
 pub use peer::PEER_KIND;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -737,7 +739,31 @@ impl Run {
         Ok(())
     }
 
-    fn finish(&mut self, observed: &Artifacts) -> Result<(), String> {
+    /// Why an accepted verdict stopped counting, for a run that has no other.
+    /// A review of named files compares only those, so it has no such reason.
+    fn outdated_verdict(&self, role: &str, observed: &Observed) -> Option<String> {
+        let (name, reason) = self
+            .members
+            .iter()
+            .filter(|(_, m)| {
+                m.role == role
+                    && m.status != "killed"
+                    && m.revision == self.revision
+                    && m.evidence.is_some()
+                    && (role != "reviewer" || m.files.is_empty())
+            })
+            .find_map(|(name, m)| Some((name, observed.outdates(m.artifacts.as_ref()?)?)))?;
+        Some(format!(
+            "The result of {role} {name} no longer holds: {reason}. Check the workspace, then add a {role} with a new name."
+        ))
+    }
+
+    fn finish(&mut self, observed: &Observed) -> Result<(), String> {
+        let holds = |m: &Member| {
+            m.artifacts
+                .as_ref()
+                .is_some_and(|checked| observed.outdates(checked).is_none())
+        };
         let delivered = |m: &Member| matches!(m.status.as_str(), "delivered" | "waiting");
         let has_work = self.remote.as_ref().is_some_and(peer::Remote::confirmed)
             || self
@@ -773,12 +799,9 @@ impl Run {
                     self.revision
                 ));
             }
-            let full_reviewer_valid = reviewers.iter().any(|m| {
-                delivered(m)
-                    && m.files.is_empty()
-                    && m.evidence.is_some()
-                    && m.artifacts.as_ref() == Some(observed)
-            });
+            let full_reviewer_valid = reviewers
+                .iter()
+                .any(|m| delivered(m) && m.files.is_empty() && m.evidence.is_some() && holds(m));
             let reviewed = |path: &str, digest: &Option<String>| {
                 reviewers.iter().any(|m| {
                     delivered(m)
@@ -795,16 +818,16 @@ impl Run {
                     seen.is_some_and(Option::is_some) || m.written.iter().any(|w| w == path)
                 })
             };
-            let files = observed.digests();
+            let files = observed.artifacts.digests();
             let scoped_review_valid = files.iter().any(|(path, digest)| reviewed(path, digest))
                 && files.iter().all(|(path, digest)| {
                     reviewed(path, digest) || (digest.is_none() && only_planned(path))
                 });
             if !full_reviewer_valid && !scoped_review_valid {
-                return Err(format!(
+                return Err(self.outdated_verdict("reviewer", observed).unwrap_or_else(|| format!(
                     "Missing or failed reviewer evidence for revision {}. Address findings and recheck.",
                     self.revision
-                ));
+                )));
             }
         }
         let verifiers: Vec<&Member> = self
@@ -815,14 +838,15 @@ impl Run {
         let has_current_verifier_failure = verifiers
             .iter()
             .any(|m| m.revision == self.revision && (!delivered(m) || m.evidence.is_none()));
-        let has_assembly_verifier = verifiers.iter().any(|m| {
-            delivered(m) && m.evidence.is_some() && m.artifacts.as_ref() == Some(observed)
-        });
+        let has_assembly_verifier = verifiers
+            .iter()
+            .any(|m| delivered(m) && m.evidence.is_some() && holds(m));
         if has_current_verifier_failure || !has_assembly_verifier {
-            return Err(format!(
+            let outdated = self.outdated_verdict("verifier", observed);
+            return Err(outdated.filter(|_| !has_current_verifier_failure).unwrap_or_else(|| format!(
                 "Missing or failed verifier evidence for revision {}. Address findings and recheck.",
                 self.revision
-            ));
+            )));
         }
         self.phase = Phase::Verified;
         Ok(())
@@ -1311,10 +1335,10 @@ impl Binding {
         &self,
         action: &str,
         input: &Value,
-        fs: &dyn crate::fs_backend::FsBackend,
+        fs: &dyn FsBackend,
     ) -> Result<String, String> {
         let observed = if action == "finish" {
-            Some(self.artifacts(fs)?)
+            Some(Observed::new(self, fs)?)
         } else {
             None
         };
@@ -1340,7 +1364,8 @@ impl Binding {
                     return Ok(member.agent_id.clone());
                 }
                 "finish" => {
-                    run.finish(observed.as_ref().ok_or("Missing verification snapshot")?)?;
+                    let observed = observed.as_ref().ok_or("Missing verification snapshot")?;
+                    run.finish(observed)?;
                 }
                 _ => return Err("Unknown collaboration action".into()),
             }

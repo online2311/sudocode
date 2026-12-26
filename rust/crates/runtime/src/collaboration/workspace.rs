@@ -1,6 +1,5 @@
 //! Opaque peer workspace binding. Never forward Git output or filesystem errors.
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use crate::fs_backend::FsBackend;
 use sha2::{Digest, Sha256};
@@ -23,21 +22,9 @@ pub(super) fn identity(fs: &dyn FsBackend) -> Result<String, String> {
 }
 
 fn git_identity(root: &Path) -> Result<String, String> {
-    // Inherited GIT_DIR, GIT_WORK_TREE and config overrides can redirect a
-    // query to a different checkout. Keep discovery relative to the tool root.
     let git = |args: &[&str]| -> Result<String, String> {
-        let mut cmd = Command::new("git");
-        cmd.current_dir(root).env_clear();
-        for key in ["PATH", "SystemRoot"] {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
-        let output = cmd
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_ALLOW_PROTOCOL", "")
+        let output = crate::workspace_mark::git(root)
             .args(args)
-            .stderr(Stdio::null())
             .output()
             .map_err(|_| GIT_ERROR)?;
         if args[0] == "config" && output.status.code() == Some(1) {

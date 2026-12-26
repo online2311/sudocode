@@ -319,7 +319,7 @@ fn members_queue_behind_dependencies_and_file_conflicts_then_start() {
         &mut cli,
         "finish-early",
         &json!({"action":"finish"}),
-        "Unverified work|Cannot check up.txt",
+        "Unverified work|Cannot check \"up.txt\"",
     );
     call(
         &env,
@@ -412,7 +412,7 @@ fn a_repaired_environment_releases_blocked_dependents() {
         "next",
         &json!({"action":"add","name":"next","depends_on":["check"],"brief":write(&env, "next.txt")}),
     );
-    assert_eq!(members(&env)["next"]["status"], "blocked");
+    wait_status(&env, &cli, "next", "blocked");
 
     probe(&env);
     request(&env, &mut cli, "recheck", &check);
@@ -438,7 +438,7 @@ fn queued_members_survive_a_restart_and_use_the_current_permissions() {
         "down",
         &json!({"action":"add","name":"down","depends_on":["up"],"brief":write(&env, "down.txt")}),
     );
-    assert_eq!(members(&env)["down"]["status"], "queued");
+    wait_status(&env, &cli, "down", "queued");
     exit(cli);
     // Closing stops the running member. The one behind it never had its turn.
     assert_eq!(members(&env)["down"]["status"], "queued");
@@ -549,7 +549,7 @@ fn a_returned_worker_holds_only_the_files_it_corrects() {
         "taken",
         &json!({"action":"add","name":"taken","files":["new.txt"],"brief":write(&env, "new.txt")}),
     );
-    assert_eq!(members(&env)["taken"]["status"], "queued");
+    wait_status(&env, &cli, "taken", "queued");
     std::fs::write(env.workspace_root().join("go"), "").unwrap();
     wait_status(&env, &cli, "taken", "delivered");
     exit(cli);
@@ -714,7 +714,7 @@ fn a_revised_spec_voids_scoped_reviews_and_drops_members_that_never_started() {
         "late",
         &json!({"action": "add", "name": "late", "depends_on": ["bad"], "brief": late}),
     );
-    assert_eq!(members(&env)["late"]["status"], "blocked");
+    wait_status(&env, &cli, "late", "blocked");
 
     cli.send("/teamwork spec {\"how_to_verify\":\"printf checked\"}\r")
         .unwrap();

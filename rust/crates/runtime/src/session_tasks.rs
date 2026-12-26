@@ -16,6 +16,7 @@ use crate::fs_backend::FsBackend;
 use crate::mailbox::AssignmentOwner;
 use crate::session_snapshot as snapshot;
 use crate::session_writer::{ExecutionOwner, ExecutionOwnerState, SessionWriter};
+use crate::workspace_mark::Mark;
 use crate::{Session, Todo, TodoStatus, TodoStore, TurnSummary};
 
 pub(crate) fn storage_path(transcript: &Path) -> PathBuf {
@@ -446,6 +447,9 @@ struct State {
     progress: Option<Progress>,
     claim: Option<Claim>,
     outcomes: VecDeque<Outcome>,
+    /// Where the last successful turn left the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<Mark>,
 }
 
 impl State {
@@ -462,6 +466,7 @@ impl State {
                 progress: None,
                 claim: None,
                 outcomes: VecDeque::new(),
+                workspace: None,
             });
         };
         let state: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -959,6 +964,8 @@ pub struct TaskTurn {
     bound: Arc<Mutex<Option<(Uuid, Uuid)>>>,
     ticket: Option<Uuid>,
     started_with: Option<Uuid>,
+    /// The workspace when the turn began.
+    workspace: Option<Mark>,
     active: bool,
     /// The model ended the goal during this turn. `finish` reports it once the
     /// turn's usage is counted.
@@ -986,6 +993,8 @@ impl TaskTurn {
             }
         }
         let collaboration = state.collaboration.as_ref().filter(|run| run.running());
+        let root = store.fs.host_workspace_root();
+        let workspace = root.as_deref().and_then(Mark::capture);
         let turn = Self {
             collaboration: collaboration.map(|run| run.bind(store.clone())),
             store,
@@ -993,6 +1002,7 @@ impl TaskTurn {
             bound: Arc::new(Mutex::new(state.binding())),
             ticket,
             started_with: state.goal_id(),
+            workspace: workspace.clone(),
             active: state.tasks.ready(),
             ended: Arc::default(),
         };
@@ -1013,8 +1023,34 @@ impl TaskTurn {
             message.push_str("\nRespect new user direction. Keep TodoWrite concise for multi-step work, skip it for a simple step. Verify the outcome before update_goal complete. Propose corrections with update_goal proposed and wait for the user's decision.\n</system-reminder>");
             message
         });
-        let reminder = context.or_else(|| collaboration.map(crate::collaboration::Run::reminder));
-        Ok((turn, reminder))
+        let context = context.or_else(|| collaboration.map(crate::collaboration::Run::reminder));
+        let moved = state
+            .workspace
+            .as_ref()
+            .zip(workspace.as_ref())
+            .filter(|(before, now)| before != now)
+            .zip(root.as_deref())
+            .map(|((before, now), root)| before.notice(now, root));
+        let reminders: Vec<_> = moved.into_iter().chain(context).collect();
+        Ok((turn, (!reminders.is_empty()).then(|| reminders.join("\n"))))
+    }
+
+    /// Remember where a successful turn left the workspace. The turn's own
+    /// commits are not news to the model.
+    fn record_workspace(&self, summary: &TurnSummary) -> Result<(), String> {
+        let workspace = if summary.tool_results.is_empty() {
+            self.workspace.clone()
+        } else {
+            let root = self.store.fs.host_workspace_root();
+            root.as_deref().and_then(Mark::capture)
+        };
+        if workspace.is_none() || self.store.read()?.workspace == workspace {
+            return Ok(());
+        }
+        self.store.change(|state| {
+            state.workspace = workspace;
+            Ok(())
+        })
     }
 
     fn change<T>(&self, f: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
@@ -1162,6 +1198,11 @@ impl TaskTurn {
         summary: Option<&TurnSummary>,
         elapsed_ms: u64,
     ) -> Result<Option<GoalStopped>, String> {
+        if let Some(summary) = summary.filter(|summary| !summary.cancelled) {
+            if let Err(error) = self.record_workspace(summary) {
+                tracing::warn!(%error, "could not record the workspace commit");
+            }
+        }
         let bound = *self.bound.lock().map_err(|_| "Task turn poisoned")?;
         if self.ticket.is_none()
             && (bound.is_none() || (!self.active && self.started_with == bound.map(|(id, _)| id)))

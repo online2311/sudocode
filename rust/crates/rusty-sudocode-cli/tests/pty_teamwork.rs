@@ -347,7 +347,8 @@ fn two_peers_require_acceptance_and_local_verification() {
     reject_other_base(&env, &mut lead);
     std::fs::write(&artifact, "modified").unwrap();
     lead.send("/teamwork confirm\r").unwrap();
-    lead.expect("Peer artifact mismatch: draft.txt").unwrap();
+    lead.expect("Peer artifact mismatch: \"draft.txt\"")
+        .unwrap();
     std::fs::write(&artifact, "original").unwrap();
     let before = common::turn_status_marker(&lead);
     lead.send("/teamwork confirm\r").unwrap();
@@ -399,7 +400,8 @@ fn verify_delivery(env: &TestEnv, lead: &mut pty_expect::PtySession, artifact: &
     );
     std::fs::write(artifact, "edited again").unwrap();
     lead.send(&format!("{finish}\r")).unwrap();
-    lead.expect("Peer artifact mismatch: draft.txt").unwrap();
+    lead.expect("Peer artifact mismatch: \"draft.txt\"")
+        .unwrap();
     std::fs::write(artifact, "original").unwrap();
     lead.send(&format!("{finish}\r")).unwrap();
     if let Err(error) = lead.expect("/teamwork Verified") {

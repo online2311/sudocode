@@ -169,7 +169,7 @@ fn every_written_file_is_tracked_where_it_landed() {
             &mut cli,
             &format!("stale{index}"),
             &json!({"action":"finish"}),
-            "failed reviewer evidence",
+            "review no longer holds",
         );
         std::fs::write(&artifact, "x").unwrap();
     }
@@ -209,7 +209,7 @@ fn edits_from_a_killed_worker_stay_under_review() {
         &mut cli,
         "stale",
         &json!({"action":"finish"}),
-        "failed reviewer evidence",
+        "review no longer holds",
     );
     std::fs::write(&artifact, "first").unwrap();
     call(
@@ -264,7 +264,7 @@ fn a_declared_file_must_exist_before_review() {
         &mut cli,
         "review",
         &json!({"action":"add","name":"review","role":"reviewer","brief":APPROVE}),
-        "Cannot check report.txt",
+        "Cannot check \"report.txt\"",
     );
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);

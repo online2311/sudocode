@@ -1165,6 +1165,15 @@ cannot return work to a worker until you repair the environment and the check
 runs again. If the work itself is at fault, such as a test that never ends, ask
 the coordinator to retire the check first. Swarm members follow the same rules.
 
+A verdict covers the files and the Git commit that the check started with. If a
+file or the commit changes during the check, the check fails. If one changes
+afterwards, `finish` says what changed and the coordinator adds a new check.
+Committing only the checked files keeps the verdict. A review of named files
+covers only those files, not the commit. The run does not notice
+uncommitted changes to files that no member declared or edited with a file tool.
+Outside Git, or if Git refuses to read the repository, only the files count.
+This also applies to Swarm.
+
 To send an assignment to a configured peer, use `/teamwork --peer author
 Check the inventory fix` and approve it. Both sessions need Teamwork enabled.
 The recipient chooses `/teamwork accept` or `/teamwork decline`. A session with
@@ -1183,6 +1192,8 @@ worker deletes, since a delivery only carries files that exist. Use `progress`
 for text updates. `deliver` requires at least one recorded file. Both peers must use local workspaces with matching Git
 origin, committed HEAD and project subdirectory. Without a usable origin,
 use the same Git common directory. Outside Git, use the same local directory.
+This comparison includes the commit, so do not commit between `deliver` and the
+end of the run, not even the delivered files.
 Virtual backends without a local workspace identity cannot verify peer files.
 To retry a failed local review or verification, ask the coordinator to reuse
 the check's name, role and file list with a revised brief. Other failed
@@ -1345,6 +1356,13 @@ when no interactive history exists. Empty startup sessions stay behind saved
 conversations. Resuming a one-shot transcript in the REPL makes it an
 interactive session for subsequent `latest` selection. Older transcripts
 without a session-mode field remain interactive for compatibility.
+
+If the Git branch or commit changed since the last successful turn, the next turn
+tells the model the old and new branch and commit and up to 20 files that differ.
+This also works while a session stays open. The cached system prompt stays the
+same. Commits made during a turn that used tools are not reported, whoever made
+them. A commit from a background command or agent after the turn is reported.
+Uncommitted changes are not.
 
 The shared engine reconciles interrupted tool exchanges before continuing. It
 accepts results stored in either `tool` or `user` messages and leaves complete

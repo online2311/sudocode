@@ -42,7 +42,7 @@ fn verifier_evidence_is_bound_to_the_delivered_file() {
         );
         cli.send(&format!("{finish}\r")).unwrap();
         cli.expect(if changed {
-            "failed verifier evidence"
+            "\\\"result.txt\\\" changed"
         } else {
             "/swarm Verified"
         })
