@@ -797,6 +797,10 @@ pub(crate) struct ToolCardContent {
     /// Highlighted Bash input, retained separately from the result (including
     /// errors). Show it when the one-line header cannot contain the command.
     command: Option<String>,
+    /// What became of a shell command (`exit 1`, `backgrounded (…)`). It has a
+    /// row of its own above the body: a long title is cut at its end, and an
+    /// error replaces the body.
+    outcome: Option<String>,
 }
 
 impl ToolCardContent {
@@ -806,6 +810,7 @@ impl ToolCardContent {
             wrap_header: false,
             body: None,
             command: None,
+            outcome: None,
         }
     }
 
@@ -815,6 +820,7 @@ impl ToolCardContent {
             wrap_header: false,
             body: Some(body),
             command: None,
+            outcome: None,
         }
     }
 }
@@ -894,6 +900,7 @@ pub(crate) fn render_tool_card_with_width(
             .iter()
             .flat_map(|rows| rows.iter().skip(1))
             .chain(command.iter())
+            .chain(content.outcome.iter())
             .chain(content.body.iter())
             .map(String::as_str),
         term_width,
@@ -1046,14 +1053,12 @@ pub(crate) fn shell_card(
     input: &serde_json::Value,
     output: Option<&serde_json::Value>,
 ) -> ToolCardContent {
-    use std::fmt::Write as _;
-
     let language = if label == "PowerShell" {
         "powershell"
     } else {
         "bash"
     };
-    let (mut header, highlighted) = command_identity(label, language, input, output.is_some());
+    let (header, highlighted) = command_identity(label, language, input, output.is_some());
 
     let Some(output) = output else {
         // Staging: no result yet — identity only.
@@ -1066,17 +1071,14 @@ pub(crate) fn shell_card(
         .and_then(|value| value.as_str())
         .filter(|status| !status.is_empty())
         .map(runtime::ShellStatus::from_wire);
-    if let Some(task_id) = output
+    let ended = output
         .get("backgroundTaskId")
         .and_then(|value| value.as_str())
-    {
-        write!(&mut header, " backgrounded ({task_id})").expect("write to string");
-    } else if let Some(status) = &status {
-        write!(&mut header, " {}", status.label()).expect("write to string");
-    }
-    if output.get("lossyOutput") == Some(&serde_json::Value::Bool(true)) {
-        header.push_str(" · lossy output");
-    }
+        .map(|task_id| format!("backgrounded ({task_id})"))
+        .or_else(|| status.as_ref().map(runtime::ShellStatus::label));
+    let lossy = (output.get("lossyOutput") == Some(&serde_json::Value::Bool(true)))
+        .then(|| "lossy output".to_string());
+    let outcome: Vec<String> = ended.into_iter().chain(lossy).collect();
 
     let stdout_text = output
         .get("stdout")
@@ -1089,6 +1091,7 @@ pub(crate) fn shell_card(
 
     let mut content = stdout_stderr_card(header, stdout_text, stderr_text, status.is_some());
     content.command = highlighted;
+    content.outcome = (!outcome.is_empty()).then(|| outcome.join(" · "));
     content
 }
 
@@ -1126,10 +1129,9 @@ fn command_identity(
 
 /// `Monitor` watches a shell command in the background, through the same
 /// launcher as a backgrounded `Bash`, so its card is the same command identity
-/// plus the task it started, in the body because a long command would cut it
-/// off the header. The rest of its result tells the model to keep working and
-/// not poll; that is for the model, not the user. A result that names no task
-/// is shown raw rather than dropped.
+/// plus the task it started. The rest of its result tells the model to keep
+/// working and not poll; that is for the model, not the user. A result that
+/// names no task is shown raw rather than dropped.
 fn monitor_card(input: &serde_json::Value, output: Option<&serde_json::Value>) -> ToolCardContent {
     let (header, highlighted) = command_identity("Monitor", "bash", input, output.is_some());
     let Some(output) = output else {
@@ -1141,8 +1143,9 @@ fn monitor_card(input: &serde_json::Value, output: Option<&serde_json::Value>) -
     else {
         return value_card(header, output);
     };
-    let mut content = ToolCardContent::new(header, format!("watching ({task})"));
+    let mut content = ToolCardContent::header_only(header);
     content.command = highlighted;
+    content.outcome = Some(format!("watching ({task})"));
     content
 }
 /// Prefix an already highlighted script without reparsing it at paint time.
@@ -4064,5 +4067,15 @@ mod tests {
         ));
         assert!(plain.contains("Bash(false)"), "{plain}");
         assert!(plain.contains("exit code 1"), "{plain}");
+
+        // A hook can fail a call whose command had already ended.
+        let plain = strip_ansi(&format_tool_result(
+            "bash",
+            r#"{"command":"false"}"#,
+            "{\"stdout\":\"\",\"returnCodeInterpretation\":\"exit_code:1\"}\n\n\
+             Hook feedback (error):\ndenied",
+            true,
+        ));
+        assert!(plain.contains("│ exit 1"), "{plain}");
     }
 }

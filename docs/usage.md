@@ -561,9 +561,11 @@ roles and terminal capabilities are resolved once and cached.
 Tool names use the shared Codex blue accent. Titles occupy one
 row and use an ellipsis when they exceed the available width. Running titles
 reflow on resize; completed titles remain as printed in terminal scrollback.
-Bash commands that cannot fit the title are preserved in the card body. Long
-list items keep their continuation lines aligned with the item text, including
-in session replay. Replayed message blocks have one blank separator.
+Bash commands that cannot fit the title are preserved in the card body. How a
+shell command ended, such as `exit 1`, or the background task it became, has its
+own row below the title, so a long command does not hide it. Long list items
+keep their continuation lines aligned with the item text, including in session
+replay. Replayed message blocks have one blank separator.
 
 In the live REPL UI, Bash and MCP progress takes priority in the existing
 status row; input requests take priority over activity. It does not append partial

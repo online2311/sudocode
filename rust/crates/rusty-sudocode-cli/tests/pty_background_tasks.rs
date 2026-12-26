@@ -710,6 +710,38 @@ fn monitor_card_shows_the_watch_not_the_model_instruction() {
     close_after_unread(session);
 }
 
+/// How a shell call ended has a row of its own. At the end of the title, an
+/// ordinary command and description would push it off the screen.
+#[test]
+fn shell_cards_show_the_outcome_of_a_long_command() {
+    let (env, _release) = task_env("shell-card-outcome");
+    if env.is_live() {
+        return;
+    }
+    let long = "a command long enough to fill the whole title";
+    let description = "Check that the outcome stays visible";
+    let session = start(
+        &env,
+        &[
+            json!({
+                "id": "failing",
+                "name": "Bash",
+                "input": {
+                    "command": format!("echo '{long}'; exit 7"),
+                    "description": description,
+                },
+            }),
+            shell("background", &format!("echo '{long}'"), description),
+        ],
+    );
+    let view = screen(&session, "│ backgrounded (");
+    assert!(
+        view.contains("│ exit 7"),
+        "card is missing its exit:\n{view}"
+    );
+    close_after_unread(session);
+}
+
 /// An unread failure is red on the status row at the turn ends around it, not
 /// at every later turn end: after that it is one of the footer's new results.
 #[test]
