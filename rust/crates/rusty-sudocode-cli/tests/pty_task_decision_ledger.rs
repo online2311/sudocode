@@ -20,6 +20,14 @@ fn text(s: &str) -> Value {
     json!({"type": "text", "text": s})
 }
 
+fn send_turn(cli: &mut pty_expect::PtySession, prompt: &str, expected: &str) {
+    let before = common::turn_status_marker(cli);
+    cli.send(&format!("{prompt}\r")).unwrap();
+    cli.expect(expected)
+        .unwrap_or_else(|e| panic!("{prompt}: {e:?}\n{}", cli.render(common::screen_contents)));
+    common::expect_turn_complete_after(cli, &before, WAIT, prompt);
+}
+
 fn seed_session(env: &TestEnv, name: &str) -> std::path::PathBuf {
     let mut session = Session::new().with_workspace_root(env.workspace_root());
     for index in 0..16 {
@@ -104,15 +112,10 @@ fn decision_ledger_survives_todo_replace_compact_and_resume() {
         "workspace-write",
     ]);
     common::expect_input_line_cleared(&cli, WAIT, "seeded session ready");
-    cli.send("record findings\r").unwrap();
-    cli.expect("RECORDED_DECISION").unwrap();
-    cli.send("update todos\r").unwrap();
-    cli.expect("TODOS_UPDATED").unwrap();
-    cli.send("try big decision\r").unwrap();
-    cli.expect("BIG_REJECTED").unwrap();
-    cli.send("try many decisions\r").unwrap();
-    cli.expect("MANY_REJECTED").unwrap();
-    common::expect_input_line_cleared(&cli, WAIT, "decision turns finished");
+    send_turn(&mut cli, "record findings", "RECORDED_DECISION");
+    send_turn(&mut cli, "update todos", "TODOS_UPDATED");
+    send_turn(&mut cli, "try big decision", "BIG_REJECTED");
+    send_turn(&mut cli, "try many decisions", "MANY_REJECTED");
     cli.send("/compact\r").unwrap();
     common::expect_screen(
         &cli,
@@ -131,10 +134,7 @@ fn decision_ledger_survives_todo_replace_compact_and_resume() {
         "workspace-write",
     ]);
     common::expect_input_line_cleared(&resumed, WAIT, "resumed ready");
-    resumed.send("continue after resume\r").unwrap();
-    resumed
-        .expect("AFTER_RESUME")
-        .unwrap_or_else(|e| panic!("{e:?}\n{}", resumed.render(common::screen_contents)));
+    send_turn(&mut resumed, "continue after resume", "AFTER_RESUME");
     resumed.send("/exit\r").unwrap();
     assert_eq!(resumed.expect_eof().unwrap(), 0);
 
@@ -197,12 +197,9 @@ fn an_unchanged_ledger_is_sent_once_and_a_first_goal_keeps_it() {
     }));
     capture.configure_env(env.config_home());
     let mut cli = env.spawn(&["--permission-mode", "workspace-write"]);
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, WAIT, "ready");
     for n in 2..=5 {
-        let before = common::turn_status_marker(&cli);
-        cli.send("go on\r").unwrap();
-        cli.expect(&format!("REPLY_{n}")).unwrap();
-        common::expect_turn_complete_after(&cli, &before, env.timeout(), "ledger turn");
+        send_turn(&mut cli, "go on", &format!("REPLY_{n}"));
     }
     let shown = |body: &Value| {
         let messages = body["messages"].to_string();
@@ -213,10 +210,10 @@ fn an_unchanged_ledger_is_sent_once_and_a_first_goal_keeps_it() {
     assert_eq!(shown(&bodies[2]), 1);
     assert_eq!(shown(&bodies[4]), 1, "nothing changed since");
 
-    cli.send("/goal Warm the cache\r").unwrap();
-    cli.expect("GOAL_DONE").unwrap();
+    send_turn(&mut cli, "/goal Warm the cache", "GOAL_DONE");
     cli.send("/goal\r").unwrap();
     cli.expect("- The cache is cold").unwrap();
+    common::expect_input_line_cleared(&cli, WAIT, "goal status");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
@@ -235,13 +232,12 @@ fn clear_empties_the_ledger_without_a_goal() {
     }));
     capture.configure_env(env.config_home());
     let mut cli = env.spawn(&["--permission-mode", "workspace-write"]);
-    cli.expect("❯").unwrap();
-    cli.send("look\r").unwrap();
-    cli.expect("SAVED").unwrap();
+    common::expect_input_line_cleared(&cli, WAIT, "ready");
+    send_turn(&mut cli, "look", "SAVED");
     cli.send("/goal clear\r").unwrap();
     cli.expect("No goal").unwrap();
-    cli.send("go on\r").unwrap();
-    cli.expect("AFTER_CLEAR").unwrap();
+    common::expect_input_line_cleared(&cli, WAIT, "goal clear");
+    send_turn(&mut cli, "go on", "AFTER_CLEAR");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let last = capture.bodies().last().unwrap()["messages"].to_string();

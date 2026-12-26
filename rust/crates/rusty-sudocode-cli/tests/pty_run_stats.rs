@@ -21,15 +21,19 @@ fn run_stats_reports_recorded_failures_goals_and_survives_malformed_rows() {
     }));
     capture.configure_env(env.config_home());
 
+    let timeout = env.timeout();
     let mut cli = env.spawn_with_env(
         &["--permission-mode", "danger-full-access"],
         &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
     );
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
     cli.send("/goal --max-turns 1 Trigger stats\r").unwrap();
     cli.expect("STATS_GOAL_DONE").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "goal turn");
     cli.send("/goal\r").unwrap();
     cli.expect("Goal · budget_exhausted · 1 turns").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "goal status");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 

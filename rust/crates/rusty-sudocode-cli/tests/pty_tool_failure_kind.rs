@@ -128,10 +128,13 @@ fn a_read_only_session_denies_a_write() {
         _ => text("DENIED_DONE"),
     }));
     capture.configure_env(env.config_home());
+    let timeout = env.timeout();
     let mut cli = env.spawn(&["--permission-mode", "read-only"]);
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
     cli.send("try write\r").unwrap();
     cli.expect("DENIED_DONE").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "try write");
     let screen = cli.render(common::screen_contents);
     assert!(screen.contains("[denied]"), "{screen}");
     cli.send("/exit\r").unwrap();
@@ -188,12 +191,15 @@ fn failure_kinds(env: &TestEnv, calls: Vec<Value>, vars: &[(&str, &str)]) -> (St
         }
     }));
     capture.configure_env(env.config_home());
+    let timeout = env.timeout();
     let mut cli = env.spawn_with_env(&["--permission-mode", "danger-full-access"], vars);
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
     for turn in 1..=turns {
+        let before = common::turn_status_marker(&cli);
         cli.send("next\r").unwrap();
         cli.expect(&format!("TURN_{turn}_DONE"))
             .unwrap_or_else(|error| panic!("{error:?}\n{}", cli.render(common::screen_contents)));
+        common::expect_turn_complete_after(&cli, &before, timeout, "failure kind turn");
     }
     let screen = cli.render(common::screen_contents);
     cli.send("/exit\r").unwrap();
@@ -220,9 +226,14 @@ fn a_timed_out_command_is_an_environment_failure() {
 #[cfg(unix)]
 fn a_crash_is_the_program_and_a_kill_is_the_environment() {
     let env = TestEnv::new_mock("tool-signal-kind");
+    // PID 1 inside Linux's `unshare --pid` sandbox ignores signals sent to `$$`.
     let signal = |name: &str| {
         let command = format!("kill -{name} $$");
-        tool_use(name, "bash", &json!({"command": command}))
+        tool_use(
+            name,
+            "bash",
+            &json!({"command": command, "dangerouslyDisableSandbox": true}),
+        )
     };
     let calls = vec![signal("SEGV"), signal("KILL")];
     let (_, kinds) = failure_kinds(&env, calls, &[]);
@@ -293,10 +304,13 @@ fn a_shared_session_keeps_failure_kinds_after_resume() {
     ] {
         let mut cli = env.spawn(args);
         // A resumed screen shows old prompts before it takes input.
-        common::expect_input_line_cleared(&cli, std::time::Duration::from_secs(30), "ready");
+        let wait = std::time::Duration::from_secs(30);
+        common::expect_input_line_cleared(&cli, wait, "ready");
+        let before = common::turn_status_marker(&cli);
         cli.send("go on\r").unwrap();
         cli.expect(reply)
             .unwrap_or_else(|error| panic!("{error:?}\n{}", cli.render(common::screen_contents)));
+        common::expect_turn_complete_after(&cli, &before, wait, reply);
         cli.send("/exit\r").unwrap();
         assert_eq!(cli.expect_eof().unwrap(), 0);
     }

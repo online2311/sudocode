@@ -29,22 +29,29 @@ fn goal_budget_exhausted_then_resume_and_complete() {
     }));
     capture.configure_env(env.config_home());
 
+    let timeout = env.timeout();
     let mut cli = env.spawn_with_env(
         &["--permission-mode", "workspace-write"],
         &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
     );
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
     cli.send("/goal --max-turns 2 Fix budget issue\r").unwrap();
     cli.expect("BUDGET_TURN_2").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "budget exhausted");
     cli.send("/goal\r").unwrap();
     cli.expect("Goal · budget_exhausted · 2 turns").unwrap();
     cli.expect("turns 2/2").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "goal status");
     assert_eq!(capture.bodies().len(), 4);
 
+    let before = common::turn_status_marker(&cli);
     cli.send("/goal resume --max-turns 4\r").unwrap();
     cli.expect("BUDGET_COMPLETE").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "budget complete");
     cli.send("/goal\r").unwrap();
     cli.expect("Goal · complete · 3 turns").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "goal final status");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
@@ -61,17 +68,21 @@ fn goal_repeated_failures_nudge_then_stall() {
     }));
     capture.configure_env(env.config_home());
 
+    let timeout = env.timeout();
     let mut cli = env.spawn_with_env(
         &["--permission-mode", "danger-full-access"],
         &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
     );
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
     cli.send("/goal Fix failing check\r").unwrap();
     cli.expect("STALL_REPLY_8").unwrap();
     cli.expect("Goal · stalled · Four turns with repeated failures")
         .unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "goal stalled");
     cli.send("/goal\r").unwrap();
     cli.expect("Goal · stalled · 4 turns").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "goal status");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 
@@ -101,16 +112,20 @@ fn goal_repeated_environment_failure_blocks_immediately() {
     }));
     capture.configure_env(env.config_home());
 
+    let timeout = env.timeout();
     let mut cli = env.spawn_with_env(
         &["--permission-mode", "danger-full-access"],
         &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
     );
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
     cli.send("/goal Run missing tool\r").unwrap();
     cli.expect("ENV_REPLY_4").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "goal blocked");
     cli.send("/goal\r").unwrap();
     cli.expect("Goal · blocked · 2 turns").unwrap();
     cli.expect("Repeated environment failure").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "goal status");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
     assert_eq!(capture.bodies().len(), 4);
@@ -135,16 +150,20 @@ fn run_until_stopped(
         queue.pop().unwrap()
     }));
     capture.configure_env(env.config_home());
+    let timeout = env.timeout();
     let mut cli = env.spawn_with_env(
         &["--permission-mode", "danger-full-access"],
         &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
     );
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
     cli.send(&format!("/goal {args} Investigate\r")).unwrap();
     cli.expect(r"Goal · (budget exhausted|stalled|blocked) · ")
         .unwrap_or_else(|error| panic!("{error:?}\n{}", cli.render(common::screen_contents)));
+    common::expect_turn_complete_after(&cli, &before, timeout, "goal stopped");
     cli.send("/goal\r").unwrap();
     cli.expect(r"Goal · \w+ · \d+ turns").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "goal status");
     let screen = cli.render(common::screen_contents);
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
@@ -232,11 +251,12 @@ fn resume_extends_a_spent_budget_by_its_first_step_or_as_asked() {
         }
     }));
     capture.configure_env(env.config_home());
+    let timeout = env.timeout();
     let mut cli = env.spawn_with_env(
         &["--permission-mode", "workspace-write"],
         &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
     );
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
     for (command, turns) in [
         ("/goal --max-turns 2 Keep going", 2),
         ("/goal resume", 4),
@@ -244,8 +264,10 @@ fn resume_extends_a_spent_budget_by_its_first_step_or_as_asked() {
         ("/goal resume --max-turns +3", 9),
         ("/goal resume --max-turns 10", 10),
     ] {
+        let before = common::turn_status_marker(&cli);
         cli.send(&format!("{command}\r")).unwrap();
         cli.expect("Goal · budget exhausted · ").unwrap();
+        common::expect_turn_complete_after(&cli, &before, timeout, command);
         cli.send("/goal\r").unwrap();
         cli.expect(&format!("turns {turns}/{turns}"))
             .unwrap_or_else(|error| {
@@ -254,10 +276,12 @@ fn resume_extends_a_spent_budget_by_its_first_step_or_as_asked() {
                     cli.render(common::screen_contents)
                 )
             });
+        common::expect_input_line_cleared(&cli, timeout, "goal status");
     }
     // A limit that is already spent cannot start another turn.
     cli.send("/goal resume --max-turns 10\r").unwrap();
     cli.expect("already used|must exceed|at least").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "spent limit");
     assert_eq!(capture.bodies().len(), 20);
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
@@ -307,7 +331,10 @@ fn token_and_time_limits_end_a_goal() {
         ("--max-tokens 1", "Token budget exhausted", "tokens"),
         ("--max-time 1ms", "Time budget exhausted", "time"),
     ] {
-        let (screen, ledger) = run_until_stopped(&format!("goal-{cause}"), args, |turn| {
+        let (screen, ledger) = run_until_stopped(&format!("goal-{cause}"), args, move |turn| {
+            if cause == "time" {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
             vec![tool_use(&format!("get-{turn}"), "get_goal", &json!({}))]
         });
         assert!(
@@ -336,20 +363,25 @@ fn the_default_budget_applies_in_a_session_and_to_a_resumed_command() {
         json!({"goal": {"defaultBudget": {"maxTurns": 1, "maxTokens": 987_654}}}).to_string(),
     )
     .unwrap();
+    let timeout = env.timeout();
     let mut cli = env.spawn_with_env(
         &["--permission-mode", "workspace-write"],
         &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
     );
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
     // The command's own limit replaces only the same default.
+    let before = common::turn_status_marker(&cli);
     cli.send("/goal --max-turns 2 Use the defaults\r").unwrap();
     cli.expect("Goal · budget exhausted").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "default budget");
     cli.send("/goal\r").unwrap();
     cli.expect("turns 2/2").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "goal status");
     let screen = cli.render(common::screen_contents);
     assert!(screen.contains("987654"), "{screen}");
     cli.send("/goal clear\r").unwrap();
     cli.expect("No goal").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "goal clear");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 
@@ -375,12 +407,16 @@ fn create_goal_refuses_a_zero_limit() {
         _ => text("ZERO_REFUSED"),
     }));
     capture.configure_env(env.config_home());
+    let timeout = env.timeout();
     let mut cli = env.spawn(&["--permission-mode", "workspace-write"]);
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
     cli.send("make a goal\r").unwrap();
     cli.expect("ZERO_REFUSED").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "zero refused");
     cli.send("/goal\r").unwrap();
     cli.expect("No goal").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "no goal");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let result = capture.bodies()[1]["messages"].to_string();

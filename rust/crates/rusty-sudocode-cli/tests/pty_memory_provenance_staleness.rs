@@ -64,12 +64,17 @@ fn memory_expiry_and_missing_path_staleness_checked_once_at_startup() {
     ));
     capture.configure_env(env.config_home());
 
+    let timeout = env.timeout();
     let mut cli = env.spawn(&["--permission-mode", "read-only"]);
-    cli.expect("❯").unwrap();
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
     cli.send("first turn\r").unwrap();
     cli.expect("MEM_REPLY_1").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "first turn");
+    let before = common::turn_status_marker(&cli);
     cli.send("second turn\r").unwrap();
     cli.expect("MEM_REPLY_2").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "second turn");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 
