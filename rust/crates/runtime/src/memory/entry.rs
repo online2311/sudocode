@@ -64,6 +64,10 @@ pub struct MemoryEntry {
     pub memory_type: MemoryType,
     pub body: String,
     pub path: PathBuf,
+    /// The last day on which the memory applies.
+    pub expires_at: Option<chrono::NaiveDate>,
+    /// Workspace-relative paths that the memory describes.
+    pub paths: Vec<String>,
 }
 
 /// Errors raised while parsing a memory file.
@@ -125,7 +129,10 @@ impl MemoryEntry {
         let mut name: Option<String> = None;
         let mut description: Option<String> = None;
         let mut memory_type: Option<MemoryType> = None;
+        let mut expires_at = None;
+        let mut paths = Vec::new();
         let mut in_metadata = false;
+        let mut in_paths = false;
 
         for line in &frontmatter {
             let trimmed = line.trim_end();
@@ -141,8 +148,31 @@ impl MemoryEntry {
             // memories without ever saying so.
             let key = content.to_ascii_lowercase();
 
+            if in_paths {
+                if let Some(item) = content.strip_prefix("- ") {
+                    push_paths(&mut paths, item);
+                    continue;
+                }
+                in_paths = false;
+            }
+            in_metadata &= indent > 0;
+            if indent == 0 || in_metadata {
+                if let Some(value) = key.strip_prefix("expires_at:") {
+                    // A time or a comment can follow the date.
+                    let date = value.trim().trim_start_matches(['"', '\'']);
+                    let date = date.split(|c: char| !c.is_ascii_digit() && c != '-').next();
+                    expires_at = date.and_then(|date| date.parse().ok());
+                    continue;
+                }
+                if let Some(value) = key.strip_prefix("paths:") {
+                    let value = content[content.len() - value.len()..].trim();
+                    in_paths = value.is_empty();
+                    push_paths(&mut paths, value);
+                    continue;
+                }
+            }
+
             if indent == 0 {
-                in_metadata = false;
                 if let Some(value) = key.strip_prefix("name:") {
                     let value = &content[content.len() - value.len()..];
                     name = Some(unquote(value.trim()).to_string());
@@ -178,8 +208,25 @@ impl MemoryEntry {
             memory_type: memory_type.ok_or(MemoryParseError::MissingField("metadata.type"))?,
             body,
             path: path.to_path_buf(),
+            expires_at,
+            paths,
         })
     }
+}
+
+/// Read `a`, or an inline list such as `[a, b]`.
+fn push_paths(paths: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    let items = match value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        Some(list) => list.split(',').collect(),
+        None => vec![value],
+    };
+    paths.extend(
+        items
+            .into_iter()
+            .map(|item| unquote(item).to_owned())
+            .filter(|item| !item.is_empty()),
+    );
 }
 
 fn unquote(s: &str) -> &str {

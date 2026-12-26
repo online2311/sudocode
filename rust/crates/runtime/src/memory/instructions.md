@@ -102,6 +102,7 @@ type: {{{{user, feedback, project, reference}}}}
 - Keep the name, description, and type fields in memory files up-to-date with the content
 - Organize memory semantically by topic, not chronologically
 - Update or remove memories that turn out to be wrong or outdated
+- For facts that may go stale, add optional keys: `expires_at` (`YYYY-MM-DD`; skipped after that day), `paths` (workspace-relative; marked stale when missing).
 - Do not write duplicate memories. First check if there is an existing memory you can update before writing a new one.
 
 ## When to access memories

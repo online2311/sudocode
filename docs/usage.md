@@ -374,6 +374,27 @@ uses its shell tool, retaining each package's launcher, filenames, help, and
 working-directory conventions. The catalog is frozen in the session snapshot;
 new installations appear in a new session or an explicit feature reload.
 
+### Memory that can go stale
+
+A memory file can say how long its facts hold. `expires_at` and `paths` are
+optional.
+
+```markdown
+---
+name: release-freeze
+description: No merges to main before the release
+type: project
+expires_at: 2026-12-31
+paths:
+  - docs/release.md
+---
+```
+
+After the `expires_at` day, new sessions leave out the memory and its line in
+`MEMORY.md`. If a file in `paths` no longer exists in the workspace, the memory is
+marked as stale, so the model checks it before use. Both checks run when a session
+starts. An expired project memory no longer hides a global one with the same name.
+
 ### Memory scopes
 
 Native sessions read `<project config directory>/memory/` and

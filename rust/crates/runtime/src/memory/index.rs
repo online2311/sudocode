@@ -48,6 +48,21 @@ impl ParsedIndex {
             path: None,
         }
     }
+
+    /// Drop the lines that point to `file`, which is no longer loaded.
+    pub(super) fn forget(&mut self, file: &std::path::Path) {
+        let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let points_to = |line: &str| {
+            collect_pointers(line)
+                .iter()
+                .any(|pointer| pointer.file.trim_start_matches("./") == name)
+        };
+        let kept: Vec<&str> = self.raw.lines().filter(|line| !points_to(line)).collect();
+        self.raw = kept.join("\n");
+        self.pointers = collect_pointers(&self.raw);
+    }
 }
 
 fn collect_pointers(raw: &str) -> Vec<IndexPointer> {

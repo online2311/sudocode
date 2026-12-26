@@ -78,8 +78,21 @@ impl MemoryIndex {
     /// Load memory from the given directory. Missing directory is treated
     /// as "no memory" rather than an error.
     pub fn load(memory_dir: &Path, fs: &dyn crate::fs_backend::FsBackend) -> std::io::Result<Self> {
-        let index = loader::load_index(memory_dir, fs)?;
-        let entries = loader::load_entries(memory_dir, fs)?;
+        let mut index = loader::load_index(memory_dir, fs)?;
+        let mut entries = loader::load_entries(memory_dir, fs)?;
+        // Sessions keep the prompt they start with, so both checks run once. The
+        // prompt never shows the date, which would change its cached prefix.
+        let today = chrono::Local::now().date_naive();
+        entries.retain_mut(|entry| {
+            if entry.expires_at.is_some_and(|last_day| last_day < today) {
+                if let Some(index) = &mut index {
+                    index.forget(&entry.path);
+                }
+                return false;
+            }
+            entry.paths.retain(|path| is_missing(path, fs));
+            true
+        });
         Ok(Self {
             directory: memory_dir.to_path_buf(),
             index,
@@ -247,7 +260,7 @@ type: {{{{user | feedback | project | reference}}}}
 {{{{the fact; for feedback/project add **Why:** and **How to apply:** lines}}}}
 ```
 
-A file that fails to parse is skipped silently. Bodies render up to 2,000 chars; the whole section up to 16,000.
+A file that fails to parse is skipped silently. Bodies render up to 2,000 chars; the whole section up to 16,000. Optional keys for facts that may go stale: `expires_at` (`YYYY-MM-DD`; skipped after that day), `paths` (workspace-relative; marked stale when missing).
 
 `user` = who the user is and how they work; `feedback` = corrections and confirmed approaches, with the reason; `project` = goals, constraints, deadlines not derivable from the code (use absolute dates); `reference` = pointers to external systems.
 
@@ -287,10 +300,27 @@ fn truncate_bytes(text: &str, cap: usize) -> String {
     format!("{} [truncated]", &text[..end])
 }
 
+/// Whether a workspace-relative path is gone. An unreadable one is not.
+fn is_missing(path: &str, fs: &dyn crate::fs_backend::FsBackend) -> bool {
+    !Path::new(path).is_absolute()
+        && fs
+            .working_root()
+            .and_then(|root| fs.exists(&fs.join_path(&root, path)))
+            .is_ok_and(|exists| !exists)
+}
+
 fn render_entry_block(entry: &MemoryEntry) -> String {
     let body = truncate_body(&entry.body, ENTRY_BODY_CHAR_CAP);
+    let stale_tag = if entry.paths.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " [stale: missing path {} — verify or remove]",
+            entry.paths.join(", ")
+        )
+    };
     format!(
-        "- name: {name}  type: {ty}  description: {desc}\n  source: {path}\n  body: {body}\n",
+        "- name: {name}  type: {ty}  description: {desc}{stale_tag}\n  source: {path}\n  body: {body}\n",
         name = entry.name,
         path = entry.path.display(),
         ty = entry.memory_type,
