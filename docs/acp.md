@@ -275,6 +275,14 @@ has no terminal. Selecting “Clear context & execute” continues inside the
 engine's current turn after clearing exploration history; the client does not
 need to submit a replacement prompt. No answer does not approve execution.
 
+A client replies with an `answers` array of objects. It can instead reply
+`{"outcome":"cancelled"}` to any question. `"outcome":"answered"` may accompany
+`answers`. Unknown `outcome` values are invalid.
+
+Questions from an [interview](usage.md#interview-mode-experimental) carry
+`"presentation":"interview"`. They also accept `{"outcome":"skipped"}`, which
+leaves that decision unresolved.
+
 ### Cancelling a foreground shell tool
 
 Cancelling a turn terminates the running Bash command's process group, including
@@ -892,6 +900,11 @@ no `usage`. The ACP agent implements a fixed subset of the REPL commands:
 
 Any other `/command` is answered with a one-line text hint naming the command
 and listing this table.
+
+`/grill-me [task]` is the exception. With `experimental.grillMe` enabled it is
+advertised with this table and runs as a model turn that asks the user
+[interview questions](usage.md#interview-mode-experimental). It reports `usage`
+like any prompt.
 
 **Discovery.** Right after a successful `session/new` or `session/load`
 response, the agent sends one `session/update` notification advertising the

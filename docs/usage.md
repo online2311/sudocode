@@ -994,6 +994,46 @@ from the TTL your sessions last learned from evidence, or 5m before any has;
 `/cache ttl` shows which. The advice reads the same frozen decision as
 `scode cache stats` and uses no extra model call.
 
+## Interview mode (experimental)
+
+Enable `experimental.grillMe` in settings or start the REPL with
+`SUDOCODE_EXPERIMENT_GRILL_ME=1 scode`. The experiment defaults to off.
+
+```text
+/grill-me Design file sync for two devices
+/grill-me Clarify offline edits, then write a plan for review
+/grill-me Decide how to handle conflicts, then implement the agreed behavior
+```
+
+With an existing task in the conversation, enter `/grill-me` to discuss it.
+The agent can read and search the workspace. It asks one decision at a time,
+with at least two options and one recommendation with a reason. Choose an
+option, select several when offered, or type your own answer. Press **Left**
+to skip a decision or **Esc** to cancel the interview. Questions wait for
+your answer even with `nonblockingInteractions` enabled.
+
+Each question times out 300 seconds after it appears; time spent waiting behind
+another prompt does not count. Set `SUDOCODE_GRILL_ME_TIMEOUT_SECONDS` to a value
+from 1 through 86400 to change the limit. Earlier answers stay in the
+conversation. The interview stops after three rejected requests without an
+answered or skipped question between them. These are malformed questions, calls
+to tools outside the interview, and refused handoffs. Refusing a permission
+prompt also stops it. A permission rule only blocks the matching call.
+
+The agent summarizes the decisions, constraints, open issues and acceptance
+criteria. Ask for a plan in the original command to use the usual plan review,
+or explicitly request implementation to continue under the session permissions.
+The summary offers the requested next step and defaults to stopping. Select the
+next step to confirm. Resolve skipped questions before proceeding. Interview
+plan reviews use the same timeout and require a single action response. While
+`/teamwork` or `/swarm` runs, confirmed work goes through that team and the
+interview offers no plan review. An active goal continues after the interview
+ends; use `/goal pause` first to hold it.
+
+ACP clients answer through the [question request](acp.md#question-descriptions-and-plan-approval).
+One-shot and print modes require an interactive REPL or an ACP client for this
+command.
+
 ## Teamwork and Swarm in the REPL (experimental)
 
 Both commands are off by default. Enable either or both in `settings.json`.
