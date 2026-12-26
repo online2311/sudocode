@@ -1295,15 +1295,7 @@ impl engine_core::EngineDelegate for SessionEngine {
             .session_mut()
             .repair_orphan_tool_uses()
             .map_err(|error| runtime::RuntimeError::new(error.to_string()))?;
-        {
-            let mut cached = self
-                .collaboration_store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cached.is_none() {
-                *cached = session.runtime.session().task_store().ok();
-            }
-        }
+        self.cache_collaboration_store(&session);
 
         // Pre-send auto-compaction, budgeted the way the API preflight is
         // (context window minus max output, the fixed per-request overhead, and
@@ -1865,6 +1857,16 @@ pub trait SessionLifecycle: Send + Sync + 'static {
 }
 
 impl SessionEngine {
+    fn cache_collaboration_store(&self, session: &AcpCliSession) {
+        let mut cached = self
+            .collaboration_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cached.is_none() {
+            *cached = session.runtime.session().task_store().ok();
+        }
+    }
+
     fn collaboration_tasks(&self) -> Result<runtime::session_tasks::TaskStore, String> {
         let cached = self
             .collaboration_store
