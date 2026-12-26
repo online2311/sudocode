@@ -323,6 +323,22 @@ fn only_new_findings_in_the_decision_ledger_are_progress() {
         screen.contains("Goal · budget_exhausted · 5 turns"),
         "{screen}"
     );
+
+    let (screen, _) = run_until_stopped("goal-noop-clear-reset", "--max-turns 9", move |turn| {
+        let patch = json!({
+            "clear": turn > 1,
+            "add_confirmed": ["Same fact"],
+            "add_rejected": [{"hypothesis": "Same hypothesis", "evidence": "Same evidence"}]
+        });
+        vec![
+            shell(&format!("fail-{turn}"), "exit 1"),
+            decide(format!("reset-{turn}"), &patch),
+        ]
+    });
+    assert!(
+        screen.contains("Goal · stalled · 5 turns"),
+        "clearing and re-adding identical ledger entries must not reset stall detection: {screen}"
+    );
 }
 
 #[test]
@@ -342,6 +358,12 @@ fn token_and_time_limits_end_a_goal() {
             "{screen}"
         );
         assert!(screen.contains(reason), "{screen}");
+        if cause == "time" {
+            assert!(
+                screen.contains("ms/1ms)") && !screen.contains("0s/0s"),
+                "sub-second budget must format in ms: {screen}"
+            );
+        }
         assert!(
             ledger.contains(&format!(r#""cause":"{cause}""#)),
             "{ledger}"

@@ -303,77 +303,82 @@ impl DecisionLedger {
     /// Returns whether the patch adds a confirmed or rejected entry. Open
     /// questions, removals and rewording find out nothing new.
     pub fn apply_patch(&mut self, patch: DecisionPatch) -> Result<bool, String> {
-        let mut finding = false;
-        let before = (
-            self.confirmed.clone(),
-            self.rejected.clone(),
-            self.unverified.clone(),
-        );
+        let mut next = self.clone();
         if patch.clear {
-            self.confirmed.clear();
-            self.rejected.clear();
-            self.unverified.clear();
+            next.confirmed.clear();
+            next.rejected.clear();
+            next.unverified.clear();
         }
         for needle in patch.remove {
             let needle = needle.trim();
             if needle.is_empty() {
                 continue;
             }
-            self.confirmed.retain(|item| !item.starts_with(needle));
-            self.unverified.retain(|item| !item.starts_with(needle));
-            self.rejected
+            next.confirmed.retain(|item| !item.starts_with(needle));
+            next.unverified.retain(|item| !item.starts_with(needle));
+            next.rejected
                 .retain(|item| !item.hypothesis.starts_with(needle));
         }
         for item in patch.add_confirmed {
             let item = normalize_decision_text(&item, "confirmed entry")?;
-            if !self.confirmed.iter().any(|existing| existing == &item) {
-                if self.confirmed.len() >= MAX_DECISION_ITEMS {
+            if !next.confirmed.iter().any(|existing| existing == &item) {
+                if next.confirmed.len() >= MAX_DECISION_ITEMS {
                     return Err(format!(
                         "Decision confirmed list limit reached ({MAX_DECISION_ITEMS} items)"
                     ));
                 }
-                self.confirmed.push(item);
-                finding = true;
+                next.confirmed.push(item);
             }
         }
         for item in patch.add_rejected {
             let hypothesis = normalize_decision_text(&item.hypothesis, "rejected hypothesis")?;
             let evidence = normalize_decision_text(&item.evidence, "rejected evidence")?;
-            if let Some(existing) = self
+            if let Some(existing) = next
                 .rejected
                 .iter_mut()
                 .find(|entry| entry.hypothesis == hypothesis)
             {
                 existing.evidence = evidence;
             } else {
-                if self.rejected.len() >= MAX_DECISION_ITEMS {
+                if next.rejected.len() >= MAX_DECISION_ITEMS {
                     return Err(format!(
                         "Decision rejected list limit reached ({MAX_DECISION_ITEMS} items)"
                     ));
                 }
-                self.rejected.push(RejectedHypothesis {
+                next.rejected.push(RejectedHypothesis {
                     hypothesis,
                     evidence,
                 });
-                finding = true;
             }
         }
         for item in patch.add_unverified {
             let item = normalize_decision_text(&item, "unverified entry")?;
-            if !self.unverified.iter().any(|existing| existing == &item) {
-                if self.unverified.len() >= MAX_DECISION_ITEMS {
+            if !next.unverified.iter().any(|existing| existing == &item) {
+                if next.unverified.len() >= MAX_DECISION_ITEMS {
                     return Err(format!(
                         "Decision unverified list limit reached ({MAX_DECISION_ITEMS} items)"
                     ));
                 }
-                self.unverified.push(item);
+                next.unverified.push(item);
             }
         }
-        let changed =
-            before.0 != self.confirmed || before.1 != self.rejected || before.2 != self.unverified;
+        let finding = next
+            .confirmed
+            .iter()
+            .any(|item| !self.confirmed.contains(item))
+            || next.rejected.iter().any(|item| {
+                !self
+                    .rejected
+                    .iter()
+                    .any(|prev| prev.hypothesis == item.hypothesis)
+            });
+        let changed = self.confirmed != next.confirmed
+            || self.rejected != next.rejected
+            || self.unverified != next.unverified;
         if changed {
-            self.revision = self.revision.saturating_add(1);
+            next.revision = self.revision.saturating_add(1);
         }
+        *self = next;
         Ok(finding)
     }
 
@@ -849,11 +854,11 @@ impl TaskStore {
                 return "No goal. Use /goal <objective> to start one.".into();
             };
             let mut result = format!(
-                "Goal · {} · {} turns · {} tokens · {}s\n{}",
+                "Goal · {} · {} turns · {} tokens · {}\n{}",
                 json!(goal.status).as_str().unwrap_or_default(),
                 goal.usage.turns,
                 goal.usage.tokens,
-                goal.usage.elapsed_ms / 1000,
+                goal::format_duration_ms(goal.usage.elapsed_ms),
                 spec.markdown()
             );
             let _ = write!(result, "\n{}", spec.required_checks_line());

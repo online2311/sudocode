@@ -169,9 +169,8 @@ impl Budget {
                 (
                     Limit::Time,
                     format!(
-                        "Time budget exhausted ({}s/{}s). Use /goal resume to extend.",
-                        usage.elapsed_ms / 1000,
-                        limit / 1000
+                        "Time budget exhausted ({}). Use /goal resume to extend.",
+                        format_time_budget(usage.elapsed_ms, limit)
                     ),
                 )
             })
@@ -188,12 +187,30 @@ impl Budget {
         }
         if let Some(limit) = self.max_elapsed_ms {
             parts.push(format!(
-                "time {}s/{}s",
-                usage.elapsed_ms / 1000,
-                limit / 1000
+                "time {}",
+                format_time_budget(usage.elapsed_ms, limit)
             ));
         }
         (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
+#[must_use]
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms == 0 {
+        "0s".into()
+    } else if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{}s", ms / 1_000)
+    }
+}
+
+fn format_time_budget(used_ms: u64, limit_ms: u64) -> String {
+    if limit_ms < 1_000 || limit_ms % 1_000 != 0 {
+        format!("{used_ms}ms/{limit_ms}ms")
+    } else {
+        format!("{}/{}s", format_duration_ms(used_ms), limit_ms / 1_000)
     }
 }
 
