@@ -36,6 +36,13 @@ impl CaptureServer {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        socket
+                            .set_write_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
                         let Some((req_line, body)) = read_http_request(&socket) else {
                             continue;
                         };
@@ -128,8 +135,20 @@ fn write_http(socket: &mut TcpStream, content_type: &str, body: &str) {
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = socket.write_all(resp.as_bytes());
-    let _ = socket.flush();
+    if let Err(err) = socket
+        .write_all(resp.as_bytes())
+        .and_then(|()| socket.flush())
+    {
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+            "capture write failed: {err}"
+        );
+    }
 }
 
 fn build_sse(id: &str, content: &Value, stop_reason: &str) -> String {
