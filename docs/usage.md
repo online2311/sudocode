@@ -212,6 +212,14 @@ of shell commands:
 | It says why no command can check the result. | `Goal · complete · Not verified: <reason>` |
 | Anything else, or a background agent is still working. | The goal stays active, and the model learns which command is missing, failed or out of date. |
 
+The exit code has to speak for the check. `cargo test; echo done` and
+`cargo test | tail` report success after a failed test, so they do not count
+unless they are required checks. The same goes for a check inside a loop, an `if`
+or a function, and for anything else whose exit code is unclear. If a match is the
+check, use `grep -q`. The rules read the command as Bash. Use `&&`, or run the
+check by itself. A leading `cd` to the workspace makes no difference. When the
+model starts a goal itself, its required checks have to meet these rules too.
+
 A passing command stops counting when a changed file, the task or the Git commit
 changes after the command starts. Committing only the changed files keeps it. A
 background command counts once it has exited with code 0. Work by subagents counts
@@ -1186,15 +1194,23 @@ implementation and requests independent review and verification before
 finishing.
 
 Commands in backticks in `how_to_verify` are required checks. A verifier must run
-each one exactly as written, and the run cannot finish until they pass. Write
-other conditions in plain words, for example `The title is centred`. The reviewer
-judges them. The assignment and `/teamwork status` list the `Required checks`, or
-`none`. A passing verifier's evidence in the status is the commands that passed.
+each one exactly as written, and the run cannot finish until they pass. As for
+[goals](#what-completes-a-goal), a verifier's Bash command does not count if its
+exit code can hide a failure, and its result says which command gave no evidence.
+A server can run in the background while another command checks it. Beside the
+required checks, such a command may only show text. Without required checks, or if
+a command fails, the whole check gives no evidence. Write other conditions in plain
+words, for example `The title is centred`. The reviewer judges them. The assignment
+and `/teamwork status` list the `Required checks`, or `none`. A passing verifier's
+evidence in the status is the commands that passed.
 This proves that they passed, not that they test the right thing.
 
 Every member receives the approved task beside the coordinator's brief, and
 follows the task where the two conflict. Reviewers and verifiers also get the
-list of files to check. Swarm members get the original request the same way.
+list of files to check. A reviewer can read files but not run commands, so it also
+gets the uncommitted diff of those files, the names of those without one, such as
+new files, and the names of other changed files. Swarm members get the original
+request the same way.
 
 The coordinator can add members before their turn comes. A member stays `queued`
 until the members in its `depends_on` list finish and no active member owns the

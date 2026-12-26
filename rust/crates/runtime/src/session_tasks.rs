@@ -1092,6 +1092,10 @@ impl TaskTurn {
         if matches!(command, Command::Get) {
             return self.store.command(command);
         }
+        // Nobody reviews this text, unlike a task that the user writes or accepts.
+        if let Command::Create(spec, _) = &command {
+            goal_work::check_required(spec)?;
+        }
         let proof = match &command {
             Command::Complete(claim) if self.store.read()?.tasks.ready() => {
                 Some(self.prove(claim, fs, tasks)?)

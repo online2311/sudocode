@@ -7,7 +7,7 @@ mod team;
 
 use common::TestEnv;
 use serde_json::{json, Value};
-use team::{exit, Team, APPROVE};
+use team::{exit, sh, wait_for, Team, APPROVE};
 
 const CONTRACT: &str = "Approved task for the whole run.";
 
@@ -70,7 +70,10 @@ fn members_receive_the_approved_task() {
     let other = team.runs("true");
     team.add("other", "verifier", &other, "completed");
     team.finish("failed verifier evidence");
-    let required = team.runs("test -f a.txt");
+    let results = team.env.captured_message_bodies().join("");
+    assert!(results.contains("`test -f a.txt` did not run by itself"));
+    // Models often move to the workspace first, where every call starts.
+    let required = team.runs("cd . && test -f a.txt");
     team.add("other", "verifier", &required, "completed");
     team.finish("/teamwork Verified");
     assert_eq!(team.member("other")["evidence"], "`test -f a.txt`");
@@ -109,5 +112,202 @@ fn a_swarm_member_receives_the_request() {
         "completed",
     );
     assert!(brief(&team, "BUILD_IT").contains("SPLIT_THE_PARSER"));
+    exit(team.cli);
+}
+
+/// `echo` succeeds after a failed test, so exit code 0 says nothing here.
+#[test]
+fn a_check_that_hides_its_exit_code_is_no_evidence() {
+    let env = TestEnv::new_mock("member-contract-hidden");
+    let mut team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    let report = "PARITY_SCENARIO:single_turn_text report";
+    team.add("builder", "worker", report, "completed");
+    team.check("", "false; echo exit=$?");
+    team.finish("failed verifier evidence");
+    let bodies = team.env.captured_message_bodies();
+    for part in [
+        "can hide a failure: a later command",
+        "Next, kill this check and add another",
+    ] {
+        assert!(bodies.join("").contains(part), "{part}");
+    }
+
+    // A shell that is not installed is not offered.
+    let installed = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .any(|dir| dir.join("pwsh").is_file() || dir.join("powershell").is_file());
+    let tools = bodies
+        .iter()
+        .find(|body| body.contains("Run the required foreground checks"))
+        .and_then(|body| serde_json::from_str::<Value>(body).ok())
+        .unwrap()["tools"]
+        .to_string();
+    assert!(tools.contains("\"bash\""), "{tools}");
+    assert_eq!(tools.contains("\"PowerShell\""), installed);
+
+    team.call(
+        &json!({"action": "kill", "name": "verify"}),
+        "Retired member",
+    );
+    team.check("-again", "true");
+    team.finish("/swarm Verified");
+    exit(team.cli);
+}
+
+/// A reviewer has no shell, so it cannot ask Git what changed.
+#[test]
+fn a_reviewer_receives_the_changes_it_judges() {
+    let env = TestEnv::new_mock("member-contract-diff");
+    sh(
+        env.workspace_root(),
+        "printf 'OLD_LINE\\n' > a.txt; printf 'x\\n' > notes.txt; git init -q; git add a.txt notes.txt
+         git -c user.name=t -c user.email=t@example.org -c commit.gpgsign=false commit -qm base
+         printf 'MY_PRIVATE_NOTE\\n' > notes.txt",
+    );
+    let mut team = Team::start(
+        env,
+        "teamwork",
+        "PARITY_SCENARIO:single_turn_text SPLIT_THE_PARSER",
+    );
+    let work = team.env.tool_batch_prompt(&json!([
+        {"id": "r", "name": "read_file", "input": {"path": "a.txt"}},
+        {"id": "w", "name": "write_file", "input": {"path": "a.txt", "content": "NEW_LINE\n"}},
+        {"id": "n", "name": "write_file", "input": {"path": "new.txt", "content": "n"}}
+    ]));
+    team.add("builder", "worker", &work, "completed");
+    team.add(
+        "review",
+        "reviewer",
+        &format!("REVIEW_IT {APPROVE}"),
+        "completed",
+    );
+    let reviewer = brief(&team, "REVIEW_IT");
+    for part in [
+        "-OLD_LINE",
+        "+NEW_LINE",
+        "notes.txt",
+        "not run commands",
+        "no diff here, so read them: [\\\"new.txt\\\"]",
+    ] {
+        assert!(reviewer.contains(part), "{part}: {reviewer}");
+    }
+    // Other work can be the user's own.
+    assert!(!reviewer.contains("MY_PRIVATE_NOTE"), "{reviewer}");
+    // Every tool of a member is loaded, so a search only names ones it lacks.
+    let request = team
+        .env
+        .captured_message_bodies()
+        .into_iter()
+        .find(|body| body.contains("REVIEW_IT") && body.contains(CONTRACT))
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        .unwrap();
+    let tools = request["tools"].to_string();
+    assert!(tools.contains("\"read_file\""), "{tools}");
+    assert!(!tools.contains("\"ToolSearch\""), "{tools}");
+    exit(team.cli);
+}
+
+/// The coordinator can ask for a member that started since it last looked.
+#[test]
+fn waking_a_working_member_reports_its_state() {
+    let env = TestEnv::new_mock("member-contract-wake");
+    let mut team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    let root = team.env.workspace_root().to_path_buf();
+    let slow = team.runs("touch working; until [ -e release ]; do sleep 0.05; done");
+    team.submit(&json!({"action": "add", "name": "slow", "role": "worker", "brief": slow}));
+    wait_for(&root.join("working"));
+    let agent = team.member("slow")["agent_id"].clone();
+    team.turn("PARITY_SCENARIO:single_turn_text settle");
+    team.submit(&json!({"action": "wake", "name": "slow"}));
+    team.expect("status.*working", "wake result");
+    assert_eq!(team.member("slow")["agent_id"], agent);
+    std::fs::write(root.join("release"), "").unwrap();
+    team.expect("Sub-agent worker slow: completed", "worker result");
+    let bodies = team.env.captured_message_bodies().join("");
+    assert!(!bodies.contains("no pending wake"));
+    exit(team.cli);
+}
+
+/// Looking at the work through a pipe takes nothing from the required checks.
+#[test]
+fn a_required_check_can_start_with_cd_and_stand_beside_others() {
+    let env = TestEnv::new_mock("member-contract-cd");
+    let mut team = Team::start(env, "teamwork", "PARITY_SCENARIO:single_turn_text start");
+    let required = "cd . && test -d .";
+    revise(
+        &mut team,
+        &format!("Run `{required}`."),
+        "Required checks . `cd",
+    );
+    let report = "PARITY_SCENARIO:single_turn_text report";
+    team.add("builder", "worker", report, "completed");
+    team.add("review", "reviewer", APPROVE, "completed");
+    let failing = team.runs("false");
+    team.add("verify", "verifier", &failing, "completed");
+    team.finish("failed verifier evidence");
+    let results = team.env.captured_message_bodies().join("");
+    let advice = "return it to its worker, then add a check with a new name";
+    assert!(results.contains(advice), "{results}");
+    let brief = team.env.tool_batch_prompt(&json!([
+        {"id": "look", "name": "bash", "input": {"command": "test -d / | head -3"}},
+        {"id": "run", "name": "bash", "input": {"command": required}}
+    ]));
+    team.add("verify", "verifier", &brief, "completed");
+    team.finish("/teamwork Verified");
+    assert_eq!(team.member("verify")["evidence"], "`test -d .`");
+    exit(team.cli);
+}
+
+/// The advice after a failed check has to work.
+#[test]
+fn returned_work_is_checked_under_a_new_name() {
+    let env = TestEnv::new_mock("member-contract-return");
+    let mut team = Team::start(env, "teamwork", "PARITY_SCENARIO:single_turn_text start");
+    let write = team.env.tool_batch_prompt(&json!([
+        {"id": "w", "name": "write_file", "input": {"path": "a.txt", "content": "a"}}
+    ]));
+    team.add("builder", "worker", &write, "completed");
+    team.check("", "test -f b.txt");
+    team.finish("failed verifier evidence");
+    team.call(
+        &json!({"action": "return", "name": "builder", "reason": "wrong", "scope": ["a.txt"]}),
+        "Sub-agent return worker builder: completed",
+    );
+    team.check("-again", "test -f a.txt");
+    team.finish("/teamwork Verified");
+    exit(team.cli);
+}
+
+/// A server has to stay up while another command checks it.
+#[test]
+fn a_verifier_can_check_a_server_that_it_started() {
+    let env = TestEnv::new_mock("member-contract-server");
+    let mut team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    let report = "PARITY_SCENARIO:single_turn_text report";
+    team.add("builder", "worker", report, "completed");
+    let background = |id: &str, command: &str| json!({"id": id, "name": "bash", "input": {"command": command, "run_in_background": true}});
+    let check =
+        |id: &str, command: &str| json!({"id": id, "name": "bash", "input": {"command": command}});
+    // A check that failed in the background still counts against the work.
+    let failed = team.env.tool_batch_prompt(&json!([
+        background("late", "touch ran; exit 3"),
+        check("wait", "until [ -f ran ]; do sleep 0.1; done; sleep 1"),
+        check("run", "test -d ."),
+    ]));
+    team.add("first", "verifier", &failed, "completed");
+    team.finish("failed verifier evidence");
+    let results = team.env.captured_message_bodies().join("");
+    assert!(results.contains("failed in the background"), "{results}");
+    team.call(
+        &json!({"action": "kill", "name": "first"}),
+        "Retired member",
+    );
+
+    let server = team.env.tool_batch_prompt(&json!([
+        background("up", "sleep 4 | cat"),
+        check("run", "test -d .")
+    ]));
+    team.add("second", "verifier", &server, "completed");
+    team.finish("/swarm Verified");
+    assert_eq!(team.member("second")["evidence"], "`test -d .`");
     exit(team.cli);
 }

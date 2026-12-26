@@ -12,6 +12,7 @@ use super::{State, TaskTurn};
 use crate::background_tasks::{BackgroundTaskKind, BackgroundTasks};
 use crate::collaboration::Artifacts;
 use crate::fs_backend::FsBackend;
+use crate::shell_check::{bare_command, hidden_failure};
 
 const MAX_FILES: usize = 512;
 const MAX_CHECKS: usize = 64;
@@ -83,8 +84,9 @@ impl Proof {
     }
 }
 
-fn command_digest(command: &str) -> String {
-    format!("{:x}", Sha256::digest(command.trim().as_bytes()))
+fn command_digest(command: &str, fs: &dyn FsBackend) -> String {
+    let command = bare_command(command, fs.host_workspace_root().as_deref());
+    format!("{:x}", Sha256::digest(command.as_bytes()))
 }
 
 impl Work {
@@ -109,7 +111,7 @@ impl Work {
         fs: &dyn FsBackend,
         tasks: Option<&BackgroundTasks>,
     ) -> Option<String> {
-        let digest = command_digest(command);
+        let digest = command_digest(command, fs);
         let Some(check) = self.checks.iter().find(|check| check.command == digest) else {
             return Some("has not run since this goal changed files".into());
         };
@@ -163,13 +165,16 @@ impl Work {
         if self.files.is_empty() {
             return Ok(note(None, false));
         }
-        let mut commands = spec.required_checks();
-        for command in &claim.checks {
-            if !commands.contains(command) {
-                commands.push(command.clone());
+        let root = fs.host_workspace_root();
+        let bare = |command: &String| bare_command(command, root.as_deref()).to_owned();
+        let required: Vec<_> = spec.required_checks().iter().map(bare).collect();
+        let mut commands = required.clone();
+        for command in claim.checks.iter().map(bare) {
+            if !commands.contains(&command) {
+                commands.push(command);
             }
         }
-        let advice = "The goal stays active. Run the exact command on the current files, then complete with it in `checks`. Use `unverified` with a reason only if no command can check the result.";
+        let advice = "The goal stays active. Run the exact command by itself on the current files, then complete with it in `checks`. Use `unverified` with a reason only if no command can check the result.";
         if commands.is_empty() {
             return Err(format!(
                 "This goal changed files, and no passing check was named. {advice}"
@@ -181,7 +186,12 @@ impl Work {
         let problems: Vec<_> = commands
             .iter()
             .filter_map(|command| {
-                let problem = self.problem(command, spec_id, &now, fs, tasks)?;
+                // The user approved the required ones as they are.
+                let hidden = hidden_failure(command).filter(|_| !required.contains(command));
+                let problem = match hidden {
+                    Some(reason) => format!("does not show that it passed: {reason}"),
+                    None => self.problem(command, spec_id, &now, fs, tasks)?,
+                };
                 Some(format!("`{command}` {problem}."))
             })
             .collect();
@@ -191,6 +201,18 @@ impl Work {
         let commands = quote_commands(commands.iter().map(String::as_str));
         Ok(note(Some(format!("Checked with {commands}")), true))
     }
+}
+
+/// Refuse required checks whose exit code can hide a failure.
+pub(super) fn check_required(spec: &TaskSpec) -> Result<(), String> {
+    for command in spec.required_checks() {
+        if let Some(reason) = hidden_failure(&command) {
+            return Err(format!(
+                "`{command}` in how_to_verify does not show that it passed: {reason}. Require the check by itself."
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A background command proves something only once its exit is known.
@@ -301,7 +323,7 @@ impl TaskTurn {
         let now = state.work.capture(fs).ok()?;
         Some(StartedCheck {
             goal,
-            command: command_digest(command),
+            command: command_digest(command, fs),
             spec,
             snapshot: Snapshot {
                 files: now.digest(),

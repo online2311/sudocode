@@ -5,6 +5,7 @@ use crate::experiments::{is_enabled, Experiment};
 use crate::fs_backend::FsBackend;
 use crate::run_ledger::{record_collaboration, CollaborationKind};
 use crate::session_tasks::TaskStore;
+use crate::workspace_mark::uncommitted;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -1032,8 +1033,9 @@ impl Binding {
     }
     /// What every member needs beside its brief. The coordinator writes the
     /// brief, so it alone could move the goal that the work is judged by.
-    pub fn contract(&self, name: &str) -> Result<String, String> {
-        self.update(|run| {
+    pub fn contract(&self, name: &str, fs: &dyn FsBackend) -> Result<String, String> {
+        let mut review = None;
+        let mut text = self.update(|run| {
             let member = run.members.get(name).ok_or("Unknown member")?;
             let spec = run.specs.last().ok_or("Missing task")?;
             let mut text = format!(
@@ -1047,6 +1049,7 @@ impl Binding {
                     member.files.clone()
                 };
                 let _ = write!(text, "\n\nFiles to check: {}", json!(files));
+                review = (member.role == "reviewer").then_some(files);
             }
             // A peer writes the task it offers and the names of its files.
             Ok(if run.remote.is_some() {
@@ -1054,7 +1057,15 @@ impl Binding {
             } else {
                 text
             })
-        })
+        })?;
+        // A reviewer has no shell to ask Git with.
+        let changes = review
+            .zip(fs.host_workspace_root())
+            .and_then(|(files, root)| uncommitted(&root, &files));
+        if let Some(changes) = changes {
+            let _ = write!(text, "\n{changes}");
+        }
+        Ok(text)
     }
     pub fn required_checks(&self) -> Result<Vec<String>, String> {
         self.update(|run| {

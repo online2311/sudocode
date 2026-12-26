@@ -5658,7 +5658,7 @@ fn prepare_agent_job(
         .unwrap_or_else(|| slugify_agent_name(&input.description));
     let created_at = iso8601_now();
     let system_prompt = build_agent_system_prompt(&normalized_subagent_type, fs.as_ref())?;
-    let allowed_tools = allowed_tools_for_subagent(&normalized_subagent_type);
+    let allowed_tools = usable_tools_for_subagent(&normalized_subagent_type);
 
     // Fork subagent: wrap the caller's directive with the non-negotiable
     // rules boilerplate so the child's first turn sees them exactly the
@@ -6631,6 +6631,18 @@ fn resolve_agent_model(
             "cannot inherit subagent model: parent runtime model is unavailable; supply model explicitly"
                 .to_string()
         })
+}
+
+/// Some models spend their first call on a shell that this machine lacks. A
+/// sub-agent starts with every schema loaded, so a search could only name tools
+/// that it does not have.
+fn usable_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
+    let mut tools = allowed_tools_for_subagent(subagent_type);
+    tools.remove("ToolSearch");
+    if detect_powershell_shell().is_err() {
+        tools.remove("PowerShell");
+    }
+    tools
 }
 
 fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
@@ -8188,7 +8200,12 @@ impl ToolExecutor for SubagentToolExecutor {
                 &fs,
             );
             if let Some((member, started)) = &collaboration {
-                let recorded = member.finish(started, output.as_deref(), fs.as_ref());
+                let recorded = member.finish(
+                    started,
+                    output.as_deref(),
+                    ctx.background_tasks.as_ref(),
+                    fs.as_ref(),
+                );
                 if output.is_ok() {
                     recorded.map_err(ToolError::new)?;
                 }

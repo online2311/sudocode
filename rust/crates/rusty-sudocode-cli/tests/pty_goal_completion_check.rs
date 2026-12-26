@@ -467,3 +467,76 @@ fn required_checks_are_read_from_markdown() {
     );
     session.exit();
 }
+
+/// Exit code 0 of the whole line must mean that the check passed.
+#[test]
+fn a_check_must_not_hide_a_failure() {
+    let hidden = [
+        "test -f none; echo done",
+        "test -f none | tail -1",
+        "test -f none || echo failed",
+        "test -f none && true || true",
+        "test -f none & sleep 0",
+        "find none 2>&1 | grep -E 'No such|ok'",
+        "if test -f none; then echo PASS; else echo FAIL; fi",
+        "out=$(find none 2>&1); echo \"$out\"",
+        "(test -f none; echo done)",
+        "bash -lc 'test -f none; echo done'",
+        "for f in none a.txt; do test -f $f; done",
+        "python3 - <<'X' | tail -1\nraise SystemExit(1)\nX",
+        "set -e; test -f none && echo ok; echo done",
+    ];
+    let shown = [
+        "mkdir -p d; test -d d",
+        "test -f a.txt && echo ok",
+        "echo a | grep -q a",
+        "set -o pipefail; test -f a.txt | tail -1",
+        "set -e; test -f a.txt; echo done",
+        "test -f none || test -f a.txt",
+        "test -f a.txt || exit 1; echo done",
+        "echo checking; test -f a.txt",
+        "(cd . && test -f a.txt)",
+    ];
+    let mut steps = vec![write("a.txt", "one")];
+    steps.extend(hidden.iter().chain(&shown).map(|command| bash(command)));
+    steps.extend([
+        checked(&hidden),
+        bash("cd . && test -s a.txt"),
+        checked(&[&["test -s a.txt"], &shown[..]].concat()),
+        text("GOAL_DONE"),
+    ]);
+    let mut session = Session::new("goal-hidden", steps, Vec::new());
+    session.send(
+        "/goal Create the file",
+        "Goal . complete . Checked with `test -s a.txt`",
+    );
+    let results = session.results();
+    let refused = results.matches("does not show that it passed").count();
+    assert_eq!(refused, hidden.len(), "{results}");
+    session.exit();
+}
+
+/// The user does not review the checks of a goal that the model creates.
+#[test]
+fn a_created_goal_must_not_require_a_hidden_failure() {
+    let create = |command: &str| {
+        tool(
+            "create_goal",
+            &json!({"objective": "Create the file", "how_to_verify": format!("Run `{command}`.")}),
+        )
+    };
+    let mut session = Session::new(
+        "goal-hidden-create",
+        vec![
+            create("test -f a.txt | tail -1"),
+            create("test -f a.txt"),
+            tool("update_goal", &json!({"status": "paused"})),
+            text("GOAL_READY"),
+        ],
+        Vec::new(),
+    );
+    session.send("Start a goal", "GOAL_READY");
+    session.send("/goal", "Required checks . `test -f a.txt`");
+    assert!(session.results().contains("Require the check by itself"));
+    session.exit();
+}
