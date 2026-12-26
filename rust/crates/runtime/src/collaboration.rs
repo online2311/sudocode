@@ -4,6 +4,7 @@ use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::experiments::{is_enabled_in, Experiment};
 use crate::fs_backend::FsBackend;
 use crate::run_ledger::{record_collaboration, CollaborationKind};
+use crate::session_snapshot::MAX_BYTES;
 use crate::session_tasks::TaskStore;
 use crate::workspace_mark::uncommitted;
 use serde::{Deserialize, Serialize};
@@ -927,6 +928,19 @@ impl Run {
         Ok(())
     }
 
+    /// New work and posts stop below the storage limit, so that the results of
+    /// the members and a stop can always be saved.
+    fn check_room(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_BYTES / 4 * 3 {
+            return Err(format!(
+                "The run has no room for more text. Finish it, or use {} stop and start a new one.",
+                self.mode.slash()
+            ));
+        }
+        Ok(())
+    }
+
     /// Why an accepted verdict stopped counting, for a run that has no other.
     fn outdated_verdict(&self, role: &str, observed: &Observed) -> Option<String> {
         let (name, reason) = self
@@ -1275,7 +1289,7 @@ impl Binding {
             run.check_capacity(&spec.role)?;
             let member = Member::new(spec, run.revision, run.posts.len() as u64);
             run.members.insert(spec.name.clone(), member);
-            Ok(())
+            run.check_room()
         })
     }
 
@@ -1494,13 +1508,16 @@ impl Binding {
             }
             run.admits(role, &member.paths())?;
             if !wake {
-                run.prior_checks.push((name.to_owned(), previous.clone()));
+                let mut prior = previous.clone();
+                (prior.brief, prior.artifacts) = (String::new(), None);
+                run.prior_checks.push((name.to_owned(), prior));
             }
             if role == "worker" {
                 run.revision += 1;
             }
             member.start(pid, run.revision);
             run.members.insert(name.into(), member);
+            run.check_room()?;
             Ok(checkpoint)
         })
     }
@@ -1727,6 +1744,7 @@ impl Binding {
                     text: text.into(),
                     key: key.into(),
                 });
+                run.check_room()?;
                 return Ok(receipt.to_string());
             }
             let mut since = input["since"].as_u64().unwrap_or_else(|| {
