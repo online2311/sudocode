@@ -326,9 +326,7 @@ impl Binding {
     pub fn record_write(&self, pid: &str, path: &str) -> Result<bool, String> {
         self.update(|run| {
             if run.members.values().any(|m| {
-                m.agent_id != pid
-                    && m.status == "working"
-                    && m.paths().any(|p| super::paths_overlap(p, path))
+                m.agent_id != pid && m.at_work() && m.paths().any(|p| super::paths_overlap(p, path))
             }) {
                 return Err("Another active worker owns this artifact".into());
             }

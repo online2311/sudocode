@@ -199,6 +199,49 @@ fn member_post_only_resumes_the_addressed_session() {
     assert_eq!(turns, [1, 1, 2]);
 }
 
+/// The next owner of a file starts once the killed one has really ended.
+#[cfg(unix)]
+#[test]
+fn a_killed_worker_hands_its_file_to_the_next_one() {
+    use serde_json::json;
+    let env = TestEnv::new_mock("swarm-kill");
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_EXPERIMENT_SWARM", "1")],
+    );
+    cli.set_default_timeout(Duration::from_secs(20));
+    common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
+    let started = env.workspace_root().join("started");
+    let busy = env.tool_batch_prompt(&json!([{
+        "id":"busy","name":"bash","input":{"command":"touch started; sleep 60; touch late"}
+    }]));
+    let add = env.tool_batch_prompt(&json!([{
+        "id":"add","name":"swarm",
+        "input":{"action":"add","name":"former","brief":busy,"files":["a.txt"]}
+    }]));
+    let before = common::turn_status_marker(&cli);
+    cli.send(&format!("/swarm {add}\r")).unwrap();
+    common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "add");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !started.exists() {
+        assert!(std::time::Instant::now() < deadline, "the worker never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let replace = env.tool_batch_prompt(&json!([
+        {"id":"kill","name":"swarm","input":{"action":"kill","name":"former"}},
+        {"id":"next","name":"swarm","input":{"action":"add","name":"next","files":["a.txt"],
+            "brief":"PARITY_SCENARIO:single_turn_text Take over"}}
+    ]));
+    cli.send(&format!("{replace}\r")).unwrap();
+    cli.expect("Sub-agent worker next: completed").unwrap();
+    cli.send("/swarm status\r").unwrap();
+    cli.expect(r"former \(worker\) killed . \S+ . read #0\s")
+        .unwrap();
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    assert!(!env.workspace_root().join("late").exists());
+}
+
 /// A mention counts wherever a person would read it as one.
 #[test]
 fn mentions_in_punctuation_wake_the_member_and_unknown_names_are_reported() {

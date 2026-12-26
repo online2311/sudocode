@@ -120,6 +120,9 @@ struct Member {
     /// Why the member was returned, could not start, or lacks an environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// Killed while it worked. Its last command can still change files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopping: bool,
 }
 
 /// Why a member failed when its process ended first.
@@ -165,7 +168,29 @@ impl Member {
             required: spec.required,
             return_scope: None,
             reason: None,
+            stopping: false,
         }
+    }
+
+    fn delivered(&self) -> bool {
+        matches!(self.status.as_str(), "delivered" | "waiting")
+    }
+
+    /// Whether the run cannot finish before this member's work is settled.
+    fn unresolved(&self) -> bool {
+        match self.status.as_str() {
+            "killed" => self.stopping,
+            "working" | "queued" | "environment_blocked" => true,
+            _ => {
+                (self.pending.is_some() && (self.required || self.status == "waiting"))
+                    || (self.required && !self.delivered())
+            }
+        }
+    }
+
+    /// Whether an agent may be changing files for this member.
+    fn at_work(&self) -> bool {
+        self.status == "working" || self.stopping
     }
 
     fn interrupted(&self) -> bool {
@@ -528,6 +553,7 @@ impl Run {
     /// report. Nothing restarts before the coordinator has seen what they left.
     fn interrupt(&mut self) {
         for member in self.members.values_mut() {
+            member.stopping = false;
             if member.status == "working" {
                 member.status = "failed".into();
                 member.reason = Some(INTERRUPTED.into());
@@ -539,9 +565,7 @@ impl Run {
     }
 
     fn working(&self) -> bool {
-        self.members
-            .values()
-            .any(|member| member.status == "working")
+        self.members.values().any(Member::at_work)
     }
 
     fn command(&mut self, args: &str, mut start: bool, peer_action: bool) -> Result<Reply, String> {
@@ -813,7 +837,7 @@ impl Run {
         role: &str,
         paths: &(impl Iterator<Item = &'a String> + Clone),
     ) -> Result<(), String> {
-        let working = self.members.values().filter(|m| m.status == "working");
+        let working = self.members.values().filter(|m| m.at_work());
         admits(working, role, paths)
     }
 
@@ -834,6 +858,33 @@ impl Run {
             return Err("Only a finished worker can receive a targeted return".into());
         }
         self.admits("worker", &scope.iter())
+    }
+
+    /// Note post `seq` for each member that it calls. Returns the names that call
+    /// nobody.
+    fn call_members<'a>(&mut self, actor: &str, text: &'a str, seq: u64) -> Vec<&'a str> {
+        let mut workers = self
+            .members
+            .iter_mut()
+            .filter(|(name, m)| *name != actor && m.role == "worker" && m.status != "killed")
+            .collect::<Vec<_>>();
+        for (_, member) in workers.iter_mut().filter(|(_, m)| m.any_post) {
+            member.pending = Some(seq);
+        }
+        let mut unmatched = Vec::new();
+        for target in mentions(text) {
+            let mut found = target == actor || matches!(target, "all" | "coordinator");
+            for (name, member) in &mut workers {
+                if target == "all" || target == *name {
+                    member.pending = Some(seq);
+                    found = true;
+                }
+            }
+            if !found && !unmatched.contains(&target) {
+                unmatched.push(target);
+            }
+        }
+        unmatched
     }
 
     fn permits(&self, role: &str) -> Result<(), String> {
@@ -902,22 +953,13 @@ impl Run {
                 .as_ref()
                 .is_some_and(|checked| observed.outdates(checked).is_none())
         };
-        let delivered = |m: &Member| matches!(m.status.as_str(), "delivered" | "waiting");
+        let delivered = Member::delivered;
         let has_work = self.remote.as_ref().is_some_and(peer::Remote::confirmed)
             || self
                 .members
                 .values()
                 .any(|m| m.role == "worker" && delivered(m));
-        if !has_work
-            || self.members.values().any(|m| {
-                m.status != "killed"
-                    && (matches!(
-                        m.status.as_str(),
-                        "working" | "queued" | "environment_blocked"
-                    ) || (m.pending.is_some() && (m.required || m.status == "waiting"))
-                        || (m.required && !delivered(m)))
-            })
-        {
+        if !has_work || self.members.values().any(Member::unresolved) {
             return Err(
                 "Unverified work. Resolve outstanding assignments before finishing.".into(),
             );
@@ -1073,6 +1115,9 @@ impl Run {
                 "\n{name} ({}) {} · {} · read #{}",
                 m.role, m.status, m.agent_id, m.read
             );
+            if m.stopping {
+                s.push_str(" · stopping");
+            }
             if let Some(seq) = m.pending {
                 let _ = write!(s, " · called by #{seq}");
                 if m.generation >= 64 {
@@ -1457,6 +1502,16 @@ impl Binding {
             Ok(checkpoint)
         })
     }
+    /// The agent of a killed member ended, so its files are free again.
+    pub fn member_stopped(&self, pid: &str) -> Result<(), String> {
+        self.update(|run| {
+            if let Some(member) = run.members.values_mut().find(|m| m.agent_id == pid) {
+                member.stopping = false;
+            }
+            Ok(())
+        })
+    }
+
     pub fn member_done(
         &self,
         pid: &str,
@@ -1536,7 +1591,7 @@ impl Binding {
             let mut active = run
                 .members
                 .values()
-                .filter(|m| m.status == "working")
+                .filter(|m| m.at_work())
                 .collect::<Vec<_>>();
             let mut ready = Vec::new();
             let in_order = ROLES
@@ -1602,6 +1657,7 @@ impl Binding {
                     {
                         return Err("Retry the unresolved check before retiring it".into());
                     }
+                    member.stopping |= member.status == "working";
                     member.status = "killed".into();
                     member.pending = None;
                     return Ok(member.agent_id.clone());
@@ -1658,32 +1714,7 @@ impl Binding {
                     return Err("Board capacity exceeded (256 posts, 4096 bytes each)".into());
                 }
                 let seq = run.posts.len() as u64 + 1;
-                for (name, member) in &mut run.members {
-                    if name != &actor
-                        && member.role == "worker"
-                        && member.any_post
-                        && member.status != "killed"
-                    {
-                        member.pending = Some(seq);
-                    }
-                }
-                let mut unmatched = Vec::new();
-                for target in mentions(text) {
-                    let mut found = target == actor || matches!(target, "all" | "coordinator");
-                    for (name, m) in &mut run.members {
-                        if name != &actor
-                            && m.role == "worker"
-                            && m.status != "killed"
-                            && (target == name || target == "all")
-                        {
-                            m.pending = Some(seq);
-                            found = true;
-                        }
-                    }
-                    if !found && !unmatched.contains(&target) {
-                        unmatched.push(target);
-                    }
-                }
+                let unmatched = run.call_members(&actor, text, seq);
                 let mut receipt = json!({"seq":seq});
                 if !unmatched.is_empty() {
                     receipt["unmatched"] = json!(unmatched);
