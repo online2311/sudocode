@@ -44,6 +44,39 @@ impl JsonlFile {
         &self.path
     }
 
+    #[must_use]
+    pub fn rotated_path(path: &Path, index: usize) -> PathBuf {
+        suffixed_path(path, &format!(".{index}"))
+    }
+
+    #[must_use]
+    pub fn read_files(path: &Path, retained_files: usize) -> Vec<Vec<u8>> {
+        let candidates: Vec<PathBuf> = (1..=retained_files)
+            .rev()
+            .map(|index| Self::rotated_path(path, index))
+            .chain(std::iter::once(path.to_path_buf()))
+            .collect();
+        if !candidates.iter().any(|candidate| candidate.exists()) {
+            return Vec::new();
+        }
+        let lock_path = suffixed_path(path, ".lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .or_else(|_| OpenOptions::new().read(true).open(&lock_path));
+        let _unlock = match lock_file.as_ref() {
+            Ok(file) if file.lock_shared().is_ok() => Some(Unlock(file)),
+            _ => None,
+        };
+        candidates
+            .into_iter()
+            .filter_map(|candidate| std::fs::read(candidate).ok())
+            .collect()
+    }
+
     pub fn append_json(&self, value: &impl serde::Serialize) -> io::Result<()> {
         // Serialize before taking the process lock. JSON and its delimiter
         // must travel together, including through a partial write_all.
@@ -91,22 +124,29 @@ impl JsonlFile {
     }
 
     fn rotate(&self, retained_files: usize) -> io::Result<()> {
-        match std::fs::remove_file(suffixed_path(&self.path, &format!(".{retained_files}"))) {
+        if retained_files == 0 {
+            return match std::fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
+        match std::fs::remove_file(Self::rotated_path(&self.path, retained_files)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
         for index in (1..retained_files).rev() {
             match std::fs::rename(
-                suffixed_path(&self.path, &format!(".{index}")),
-                suffixed_path(&self.path, &format!(".{}", index + 1)),
+                Self::rotated_path(&self.path, index),
+                Self::rotated_path(&self.path, index + 1),
             ) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
-        std::fs::rename(&self.path, suffixed_path(&self.path, ".1"))
+        std::fs::rename(&self.path, Self::rotated_path(&self.path, 1))
     }
 }
 

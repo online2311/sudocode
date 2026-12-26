@@ -183,3 +183,104 @@ fn structured_log_contract_preserves_event_fields() {
         assert_eq!(entry, case["expected"]);
     }
 }
+
+#[test]
+fn jsonl_file_zero_retention_removes_active_file_without_creating_dot_one() {
+    let dir = temp_log_path("zero-retention");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("events.log");
+    let file = telemetry::JsonlFile::new(
+        &path,
+        Some(telemetry::Rotation {
+            max_bytes: 16,
+            retained_files: 0,
+        }),
+    )
+    .unwrap();
+    file.append_json(&serde_json::json!({"seq": 1, "msg": "first-record"}))
+        .unwrap();
+    file.append_json(&serde_json::json!({"seq": 2, "msg": "second-record"}))
+        .unwrap();
+
+    assert!(
+        !dir.join("events.log.1").exists(),
+        "retained_files=0 must not leave a .1 backup behind"
+    );
+    assert!(
+        !dir.join("events.log.0").exists(),
+        "retained_files=0 must not leave a .0 file behind"
+    );
+    let active = std::fs::read_to_string(&path).unwrap();
+    assert!(!active.contains("\"seq\":1"), "{active}");
+    assert!(active.contains("\"seq\":2"), "{active}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jsonl_file_read_files_coordinates_rotation_lock_and_readonly_fallback() {
+    let dir = temp_log_path("read-files-lock");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 1. Missing candidate files must return empty without creating parent dirs or .lock.
+    let missing_parent = dir.join("does-not-exist");
+    let missing_file = missing_parent.join("events.log");
+    assert_eq!(
+        telemetry::JsonlFile::read_files(&missing_file, 1),
+        Vec::<Vec<u8>>::new()
+    );
+    assert!(!missing_parent.exists());
+
+    // 2. Lock-coordinated read waits for an active writer's rotation and reads both files.
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("events.log");
+    std::fs::write(&path, b"{\"seq\":1}\n").unwrap();
+    let lock_path = dir.join("events.log.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader_path = path.clone();
+    let reader = std::thread::spawn(move || {
+        tx.send(()).unwrap();
+        telemetry::JsonlFile::read_files(&reader_path, 1)
+    });
+    rx.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(40));
+
+    // Rotate while holding the writer lock; reader must see both .1 and current once unlocked.
+    let dot_one = telemetry::JsonlFile::rotated_path(&path, 1);
+    std::fs::rename(&path, &dot_one).unwrap();
+    std::fs::write(&path, b"{\"seq\":2}\n").unwrap();
+    lock_file.unlock().unwrap();
+
+    let chunks = reader.join().unwrap();
+    assert_eq!(
+        chunks,
+        vec![b"{\"seq\":1}\n".to_vec(), b"{\"seq\":2}\n".to_vec()]
+    );
+
+    // 3. Read-only directory without a .lock file falls back cleanly to unlocked reads.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_dir = dir.join("readonly");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let ro_file = ro_dir.join("events.jsonl");
+        std::fs::write(&ro_file, b"{\"seq\":9}\n").unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let ro_chunks = telemetry::JsonlFile::read_files(&ro_file, 1);
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(ro_chunks, vec![b"{\"seq\":9}\n".to_vec()]);
+        assert!(!ro_dir.join("events.jsonl.lock").exists());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

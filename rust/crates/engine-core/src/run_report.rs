@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use runtime::run_ledger::{rotated_path, CollaborationKind, RunLedgerEntry, RunLedgerEvent};
+use runtime::run_ledger::{CollaborationKind, RunLedgerEntry, RunLedgerEvent};
 use runtime::ToolFailureKind;
 use serde::Serialize;
 
@@ -62,18 +62,49 @@ fn percentage(part: u64, total: u64) -> Option<f64> {
     (total > 0).then(|| (part as f64 / total as f64) * 100.0)
 }
 
+enum LedgerRow {
+    Event(RunLedgerEvent),
+    Malformed,
+}
+
 /// Events in the order they were recorded. The writer bounds both files.
-fn load_events(path: &Path) -> (Vec<RunLedgerEvent>, u64) {
-    let mut events = Vec::new();
-    let mut malformed = 0;
-    for file in [rotated_path(path), path.to_owned()] {
-        let data = std::fs::read(file).unwrap_or_default();
+fn load_events(path: &Path, limit: Option<usize>) -> (Vec<RunLedgerEvent>, u64) {
+    let mut rows = Vec::new();
+    for data in telemetry::JsonlFile::read_files(path, 1) {
         for line in String::from_utf8_lossy(&data).lines() {
             match serde_json::from_str::<RunLedgerEntry>(line) {
-                Ok(entry) => events.push(entry.event),
+                Ok(entry) => rows.push(LedgerRow::Event(entry.event)),
                 Err(_) if line.trim().is_empty() => {}
-                Err(_) => malformed += 1,
+                Err(_) => rows.push(LedgerRow::Malformed),
             }
+        }
+    }
+    let start = match limit {
+        None => 0,
+        Some(0) => rows.len(),
+        Some(limit) => rows
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, row)| matches!(row, LedgerRow::Event(_)))
+            .nth(limit - 1)
+            .map_or_else(
+                || {
+                    let earliest_valid = rows
+                        .iter()
+                        .position(|row| matches!(row, LedgerRow::Event(_)))
+                        .unwrap_or(rows.len());
+                    earliest_valid.min(rows.len().saturating_sub(limit))
+                },
+                |(index, _)| index,
+            ),
+    };
+    let mut events = Vec::new();
+    let mut malformed = 0;
+    for row in rows.into_iter().skip(start) {
+        match row {
+            LedgerRow::Event(event) => events.push(event),
+            LedgerRow::Malformed => malformed += 1,
         }
     }
     (events, malformed)
@@ -82,10 +113,7 @@ fn load_events(path: &Path) -> (Vec<RunLedgerEvent>, u64) {
 /// Summarise the ledger at `path`, or only its latest `limit` events.
 #[must_use]
 pub fn read_report(path: &Path, limit: Option<usize>) -> RunStatsReport {
-    let (mut events, malformed_rows) = load_events(path);
-    if let Some(limit) = limit {
-        events.drain(..events.len().saturating_sub(limit));
-    }
+    let (events, malformed_rows) = load_events(path, limit);
     let mut failures = ToolFailureSummary::default();
     let mut tools: BTreeMap<&str, ToolFailureEntry> = BTreeMap::new();
     let mut goals = GoalSummary::default();

@@ -77,7 +77,7 @@ pub fn ledger_path() -> PathBuf {
 /// The file that holds the events before `path`'s.
 #[must_use]
 pub fn rotated_path(path: &Path) -> PathBuf {
-    path.with_extension("jsonl.1")
+    JsonlFile::rotated_path(path, 1)
 }
 
 fn append(sid: &str, event: RunLedgerEvent) {
