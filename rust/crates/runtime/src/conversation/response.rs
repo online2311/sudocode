@@ -188,6 +188,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     ) -> tool_execution::ToolScheduler<'a, T> {
         tool_execution::ToolScheduler::new(
             executor,
+            self.session.session_id.clone(),
             self.hook_runner.clone(),
             self.permission_policy.clone(),
             abort,
@@ -424,6 +425,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         context.external_a2a = Some(Arc::new(call.clone()));
         let mut scheduler = tool_execution::ToolScheduler::new(
             &*executor,
+            self.session.session_id.clone(),
             self.hook_runner.clone(),
             self.permission_policy.clone(),
             abort.clone(),

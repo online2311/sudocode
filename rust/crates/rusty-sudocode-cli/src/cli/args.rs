@@ -167,6 +167,11 @@ enum Cmd {
         #[command(subcommand)]
         action: CacheSub,
     },
+    /// Inspect local operational reliability stats (tool failures, goals, collaboration)
+    Run {
+        #[command(subcommand)]
+        action: RunSub,
+    },
     /// Show session state
     State,
     /// Initialize workspace
@@ -301,6 +306,19 @@ enum Cmd {
 enum CacheSub {
     /// Summarise cache reads, writes and breaks across recorded sessions
     Stats,
+}
+
+#[derive(Debug, Subcommand)]
+enum RunSub {
+    /// Summarise local tool failure kinds, goal outcomes, and collaboration events
+    Stats {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Limit aggregation to the most recent N events
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -460,6 +478,11 @@ pub(crate) enum CliAction {
     AcpManaged,
     CacheStats {
         output_format: CliOutputFormat,
+    },
+    RunStats {
+        output_format: CliOutputFormat,
+        json: bool,
+        limit: Option<usize>,
     },
     State {
         output_format: CliOutputFormat,
@@ -739,6 +762,13 @@ fn convert_cli_to_action(cli: Cli) -> Result<CliAction, String> {
             Cmd::Doctor { fix } => Ok(CliAction::Doctor { fix, output_format }),
             Cmd::Cache { action } => match action {
                 CacheSub::Stats => Ok(CliAction::CacheStats { output_format }),
+            },
+            Cmd::Run { action } => match action {
+                RunSub::Stats { json, limit } => Ok(CliAction::RunStats {
+                    output_format,
+                    json,
+                    limit,
+                }),
             },
             Cmd::State => Ok(CliAction::State { output_format }),
             Cmd::Init => Ok(CliAction::Init { output_format }),

@@ -1058,6 +1058,28 @@ from the TTL your sessions last learned from evidence, or 5m before any has;
 `/cache ttl` shows which. The advice reads the same frozen decision as
 `scode cache stats` and uses no extra model call.
 
+## Run statistics
+
+`scode run stats` summarizes how tool calls, goals and collaboration runs ended
+on this computer. Add `--json` for a script, or `--limit 500` for the latest 500
+events. The report covers:
+
+- Failed tool calls by kind: `invalid_input`, `policy_denied`,
+  `execution_failure` and `environment`. A missing command, a timeout, a killed
+  process or an unreachable MCP server is an `environment` failure. A program
+  that crashes is an `execution_failure`.
+- Goals by latest outcome, with the completion rate. A resumed goal counts once.
+- Collaboration runs, with the share verified without rework and the share that an
+  environment stopped.
+
+The events are in `cache/run-stats/events.jsonl` under the global config
+directory. They hold tool names, session IDs, outcomes and counts, without
+commands, paths, file contents or reasons. One older file is kept, and each is
+limited to about 512 KiB. Nothing is sent anywhere.
+
+`run` is a subcommand, so quote a one-line prompt that starts with that word:
+`scode "run the tests"`.
+
 ## Interview mode (experimental)
 
 Enable `experimental.grillMe` in settings or start the REPL with

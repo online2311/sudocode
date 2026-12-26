@@ -106,6 +106,7 @@ pub mod input_queue;
 mod interaction_control;
 mod interactions;
 mod requests;
+pub mod run_report;
 mod session;
 mod session_inputs;
 pub mod subagent_completion;
@@ -120,6 +121,7 @@ pub use engine_events;
 pub use engine_events::{
     EngineCommand, EngineEvent, EngineState, PromptContext, RequestId, TurnComplete,
 };
+pub use runtime::run_ledger::ledger_path as run_ledger_path;
 pub use runtime::tips::{Tip, TipPriority};
 // Cost fields accepted by the session tracer exposed through EngineApiClient.
 pub use telemetry::{UsageCost, UsageTokens};

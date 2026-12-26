@@ -232,6 +232,7 @@ Run these commands from the repository you want to work on:
 | Start the browser UI and ACP WebSocket server | `scode acp serve --port 8080` |
 | Inspect configuration | `scode config` |
 | Inspect recorded prompt-cache behavior | `scode cache stats` |
+| Inspect failed tool calls and goal outcomes | `scode run stats` |
 | Check for an update | `scode update --check` |
 
 The browser UI is at `http://localhost:8080/`; ACP WebSocket clients connect to

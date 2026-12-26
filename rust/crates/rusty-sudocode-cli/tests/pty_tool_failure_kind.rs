@@ -1,0 +1,316 @@
+//! End-to-end verification of `ToolFailureKind` across model wire payloads and ACP.
+#[path = "support/acp_pty.rs"]
+mod acp_pty;
+#[path = "support/capture_server.rs"]
+mod capture_server;
+mod common;
+
+use capture_server::CaptureServer;
+use common::TestEnv;
+use serde_json::{json, Value};
+
+fn tool_use(id: &str, name: &str, input: &Value) -> Value {
+    json!({"type": "tool_use", "id": id, "name": name, "input": input})
+}
+
+fn text(s: &str) -> Value {
+    json!({"type": "text", "text": s})
+}
+
+#[test]
+fn tool_failure_kinds_reach_model_wire_and_acp_meta() {
+    let env = TestEnv::new_mock("tool-failure-kind");
+    let capture = CaptureServer::new(Box::new(|_req, n| match n {
+        // 1: exit 127 -> environment
+        1 => tool_use(
+            "call-env",
+            "bash",
+            &json!({"command": "scode_nonexistent_cmd_xyz_12345"}),
+        ),
+        2 => text("ENV_DONE"),
+        // 3: exit 1 -> execution_failure
+        3 => tool_use("call-exec", "bash", &json!({"command": "exit 1"})),
+        4 => text("EXEC_DONE"),
+        // 5: invalid input -> invalid_input
+        5 => tool_use("call-bad", "read_file", &json!({})),
+        6 => text("BAD_DONE"),
+        // 7: denied by a permission rule -> policy_denied
+        7 => tool_use(
+            "call-deny",
+            "write_file",
+            &json!({"path": "forbidden.txt", "content": "nope"}),
+        ),
+        _ => text("DENY_DONE"),
+    }));
+    capture.configure_env(env.config_home());
+    std::fs::write(
+        env.config_home().join("settings.json"),
+        json!({"permissions": {"deny": ["write_file"]}}).to_string(),
+    )
+    .unwrap();
+
+    let mut host = acp_pty::Host::with_options(
+        &env,
+        true,
+        &[(
+            "SCODE_LOG_PATH",
+            env.workspace_root().join("acp.log").to_str().unwrap(),
+        )],
+    );
+    let mut updates: Vec<Value> = Vec::new();
+    for prompt in ["step1", "step2", "step3", "step4"] {
+        let resp = host.request(
+            "session/prompt",
+            &json!({"sessionId": host.session, "prompt": [{"type": "text", "text": prompt}]}),
+        );
+        assert_eq!(resp["stopReason"], "end_turn", "{resp}");
+        for line in host.last_read.lines() {
+            if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
+                if value["method"] == "session/update" {
+                    updates.push(value);
+                }
+            }
+        }
+    }
+    let find_kind = |call_id: &str| -> Option<Value> {
+        updates.iter().find_map(|n| {
+            let u = &n["params"]["update"];
+            (u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == call_id)
+                .then(|| u["_meta"]["sudocode"]["failureKind"].clone())
+                .filter(|v| !v.is_null())
+        })
+    };
+    assert_eq!(
+        find_kind("call-env"),
+        Some(json!("environment")),
+        "{updates:?}"
+    );
+    assert_eq!(
+        find_kind("call-exec"),
+        Some(json!("execution_failure")),
+        "{updates:?}"
+    );
+    assert_eq!(
+        find_kind("call-bad"),
+        Some(json!("invalid_input")),
+        "{updates:?}"
+    );
+    assert_eq!(
+        find_kind("call-deny"),
+        Some(json!("policy_denied")),
+        "{updates:?}"
+    );
+    host.close();
+
+    // Verify wire payloads sent to the model.
+    let bodies = capture.bodies();
+    let req2 = bodies[1]["messages"].to_string();
+    assert!(
+        req2.contains("\"failure_kind\":\"environment\"")
+            || req2.contains("\\\"failure_kind\\\": \\\"environment\\\""),
+        "{req2}"
+    );
+    let req4 = bodies[3]["messages"].to_string();
+    assert!(req4.contains("execution_failure"), "{req4}");
+    let req6 = bodies[5]["messages"].to_string();
+    assert!(req6.contains("[failure_kind=invalid_input]"), "{req6}");
+}
+
+#[test]
+fn a_read_only_session_denies_a_write() {
+    let env = TestEnv::new_mock("tool-failure-policy-denied");
+    let capture = CaptureServer::new(Box::new(|_req, n| match n {
+        1 => tool_use(
+            "call-deny",
+            "write_file",
+            &json!({"path": "blocked.txt", "content": "x"}),
+        ),
+        _ => text("DENIED_DONE"),
+    }));
+    capture.configure_env(env.config_home());
+    let mut cli = env.spawn(&["--permission-mode", "read-only"]);
+    cli.expect("❯").unwrap();
+    cli.send("try write\r").unwrap();
+    cli.expect("DENIED_DONE").unwrap();
+    let screen = cli.render(common::screen_contents);
+    assert!(screen.contains("[denied]"), "{screen}");
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    let bodies = capture.bodies();
+    let message = bodies[1]["messages"].to_string();
+    assert!(
+        message.contains("[failure_kind=policy_denied]"),
+        "{message}"
+    );
+}
+
+#[test]
+fn acp_reports_why_a_goal_stopped() {
+    let env = TestEnv::new_mock("acp-goal-stopped");
+    let capture = CaptureServer::new(Box::new(|_req, n| match n {
+        1 => tool_use(
+            "start-goal",
+            "create_goal",
+            &json!({"objective": "One turn only", "budget": {"max_turns": 1}}),
+        ),
+        _ => text("GOAL_TURN_DONE"),
+    }));
+    capture.configure_env(env.config_home());
+    let mut host = acp_pty::Host::with_options(&env, true, &[]);
+    let response = host.request(
+        "session/prompt",
+        &json!({"sessionId": host.session, "prompt": [{"type": "text", "text": "start"}]}),
+    );
+    assert_eq!(response["stopReason"], "end_turn", "{response}");
+    let goal = host
+        .last_read
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .map(|message| message["params"]["update"].clone())
+        .find(|update| update["sessionUpdate"] == "session_info_update")
+        .unwrap_or_default()["_meta"]["sudocode"]["goal"]
+        .clone();
+    assert_eq!(goal["status"], "budget_exhausted", "{}", host.last_read);
+    assert_eq!(goal["usage"]["turns"], 1, "{goal}");
+    assert!(goal["reason"].is_string(), "{goal}");
+    host.close();
+}
+
+/// Make each call in its own turn. Returns the screen and the kinds that the
+/// local record holds for them.
+fn failure_kinds(env: &TestEnv, calls: Vec<Value>, vars: &[(&str, &str)]) -> (String, Vec<Value>) {
+    let turns = calls.len();
+    let capture = CaptureServer::new(Box::new(move |_req, n| {
+        if n % 2 == 1 {
+            calls[n / 2].clone()
+        } else {
+            text(&format!("TURN_{}_DONE", n / 2))
+        }
+    }));
+    capture.configure_env(env.config_home());
+    let mut cli = env.spawn_with_env(&["--permission-mode", "danger-full-access"], vars);
+    cli.expect("❯").unwrap();
+    for turn in 1..=turns {
+        cli.send("next\r").unwrap();
+        cli.expect(&format!("TURN_{turn}_DONE"))
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", cli.render(common::screen_contents)));
+    }
+    let screen = cli.render(common::screen_contents);
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    let ledger =
+        std::fs::read_to_string(env.config_home().join("cache/run-stats/events.jsonl")).unwrap();
+    let kinds = ledger
+        .lines()
+        .map(|row| serde_json::from_str::<Value>(row).unwrap()["failure_kind"].clone())
+        .collect();
+    (screen, kinds)
+}
+
+#[test]
+fn a_timed_out_command_is_an_environment_failure() {
+    let env = TestEnv::new_mock("tool-timeout-kind");
+    let slow = json!({"command": "sleep 30", "timeout": 300});
+    let (screen, kinds) = failure_kinds(&env, vec![tool_use("slow", "bash", &slow)], &[]);
+    assert_eq!(kinds, ["environment"]);
+    assert!(screen.contains("[env]"), "{screen}");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_crash_is_the_program_and_a_kill_is_the_environment() {
+    let env = TestEnv::new_mock("tool-signal-kind");
+    let signal = |name: &str| {
+        let command = format!("kill -{name} $$");
+        tool_use(name, "bash", &json!({"command": command}))
+    };
+    let calls = vec![signal("SEGV"), signal("KILL")];
+    let (_, kinds) = failure_kinds(&env, calls, &[]);
+    assert_eq!(kinds, ["execution_failure", "environment"]);
+}
+
+#[test]
+fn a_lost_or_silent_mcp_server_is_an_environment_failure() {
+    const SERVER: &str = r#"
+import json, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if "id" not in request:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"],
+                  "capabilities": {"tools": {}}, "serverInfo": {"name": "t", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "ask", "description": "ask", "inputSchema": {"type": "object"}}]}
+    elif sys.argv[1] == "lost":
+        sys.exit(1)
+    else:
+        time.sleep(60)
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#;
+    let env = TestEnv::new_mock("mcp-failure-kind");
+    let script = env.workspace_root().join("server.py");
+    std::fs::write(&script, SERVER).unwrap();
+    let server = |mode: &str| {
+        json!({
+            "command": common::resolve_python(), "args": [script, mode], "toolCallTimeoutMs": 1500,
+        })
+    };
+    std::fs::write(
+        env.config_home().join("settings.json"),
+        json!({"mcpServers": {"lost": server("lost"), "silent": server("silent")}}).to_string(),
+    )
+    .unwrap();
+    let calls = ["lost", "silent"]
+        .map(|name| tool_use(name, &format!("mcp__{name}__ask"), &json!({})))
+        .to_vec();
+    let (screen, kinds) = failure_kinds(&env, calls, &[("SUDOCODE_ENABLE_MCP", "1")]);
+    assert_eq!(kinds, ["environment", "environment"], "{screen}");
+    assert!(screen.contains("[env]"), "{screen}");
+}
+
+#[test]
+fn a_shared_session_keeps_failure_kinds_after_resume() {
+    let env = TestEnv::new_mock("shared-failure-kind");
+    std::fs::write(
+        env.config_home().join("settings.json"),
+        json!({"experimental": {"sharedSessionHistory": true}}).to_string(),
+    )
+    .unwrap();
+    let capture = CaptureServer::new(Box::new(|_req, n| match n {
+        1 => tool_use("bad", "read_file", &json!({})),
+        2 => text("FIRST_DONE"),
+        _ => text("RESUMED_DONE"),
+    }));
+    capture.configure_env(env.config_home());
+    for (args, reply) in [
+        (&["--permission-mode", "read-only"][..], "FIRST_DONE"),
+        (
+            &["--permission-mode", "read-only", "--resume"],
+            "RESUMED_DONE",
+        ),
+    ] {
+        let mut cli = env.spawn(args);
+        // A resumed screen shows old prompts before it takes input.
+        common::expect_input_line_cleared(&cli, std::time::Duration::from_secs(30), "ready");
+        cli.send("go on\r").unwrap();
+        cli.expect(reply)
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", cli.render(common::screen_contents)));
+        cli.send("/exit\r").unwrap();
+        assert_eq!(cli.expect_eof().unwrap(), 0);
+    }
+    let bodies = capture.bodies();
+    let result = |body: &Value| {
+        let messages = body["messages"].as_array().unwrap();
+        let blocks = messages.iter().filter_map(|m| m["content"].as_array());
+        blocks
+            .flatten()
+            .find(|block| block["type"] == "tool_result")
+            .map(|block| block["content"].to_string())
+            .unwrap()
+    };
+    let before = result(&bodies[1]);
+    assert!(before.contains("[failure_kind=invalid_input]"), "{before}");
+    assert_eq!(before, result(&bodies[2]));
+}

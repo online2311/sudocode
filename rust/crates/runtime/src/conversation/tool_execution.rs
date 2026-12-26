@@ -71,6 +71,7 @@ pub(super) enum ToolUpdate {
 /// owner of transcript mutation; completion is observable before durable commit.
 pub(super) struct ToolScheduler<'a, T> {
     executor: &'a T,
+    sid: String,
     calls: Vec<Invocation>,
     pub(super) interview: Option<crate::interview::Outcome>,
     active: FuturesUnordered<LocalBoxFuture<'a, (usize, Stage)>>,
@@ -99,6 +100,7 @@ pub(super) struct ApprovedInvocation {
 impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
     pub(super) fn new(
         executor: &'a T,
+        sid: String,
         hooks: HookRunner,
         policy: PermissionPolicy,
         abort: HookAbortSignal,
@@ -106,6 +108,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
     ) -> Self {
         Self {
             executor,
+            sid,
             calls: Vec::new(),
             interview: None,
             active: FuturesUnordered::new(),
@@ -565,6 +568,13 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         };
         if context_action.is_some() {
             self.context_action = context_action;
+        }
+        if let Some(kind) = failure_kind {
+            let exit_code = serde_json::from_str::<serde_json::Value>(&output.text)
+                .ok()
+                .and_then(|value| value.get("exit_code").and_then(serde_json::Value::as_i64))
+                .and_then(|code| i32::try_from(code).ok());
+            crate::run_ledger::record_tool_failure(&self.sid, &call.name, kind, exit_code);
         }
         let mut message = output.into_message(call.id.clone(), call.name.clone(), is_error);
         if call.origin.is_some() || failure_kind.is_some() {

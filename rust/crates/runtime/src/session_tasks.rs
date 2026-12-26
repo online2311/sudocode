@@ -741,10 +741,20 @@ impl TaskStore {
         if matches!(command, Command::Get) {
             return Ok(project(&self.read()?));
         }
-        self.change(|state| {
+        let (result, completed) = self.change(|state| {
+            let complete = |state: &State| {
+                let goal = state.tasks.goal.as_ref();
+                goal.filter(|goal| goal.status == Status::Complete).cloned()
+            };
+            let before = complete(state);
             state.apply(command)?;
-            Ok(project(state))
-        })
+            let completed = complete(state).filter(|_| before.is_none());
+            Ok((project(state), completed))
+        })?;
+        if let Some(goal) = completed {
+            crate::run_ledger::record_goal_outcome(&self.sid, &goal, None);
+        }
+        Ok(result)
     }
 
     /// Keep receipt identity after a later run replaces the visible task slot.
@@ -1022,14 +1032,21 @@ impl TaskTurn {
         if matches!(command, Command::Get) {
             return self.store.command(command);
         }
-        let (view, status) = self.change(|state| {
+        let (view, status, replaced) = self.change(|state| {
             if !matches!(command, Command::Create(..)) && !state.tasks.ready() {
                 return Err("Only the user can resume a paused or pending goal".into());
             }
+            let before = state.tasks.goal.clone();
             state.apply(command)?;
+            let replaced = before.filter(|goal| state.goal_id() != Some(goal.id));
             let status = state.tasks.goal.as_ref().map(|g| g.status);
-            Ok((state.view(), status))
+            Ok((state.view(), status, replaced))
         })?;
+        // `finish` sees only the new goal, so a goal that ended earlier in this
+        // turn is recorded here.
+        if let Some(goal) = replaced.filter(|_| self.ended.load(Ordering::Acquire)) {
+            crate::run_ledger::record_goal_outcome(&self.store.sid, &goal, None);
+        }
         self.ended.store(
             status.is_some_and(|status| status != Status::Active),
             Ordering::Release,
@@ -1170,6 +1187,7 @@ impl TaskTurn {
                 goal.usage.elapsed_ms = goal.usage.elapsed_ms.saturating_add(elapsed_ms);
             }
             let was_active = goal.status == Status::Active;
+            let mut cause = None;
             let finished = summary.filter(|summary| !summary.cancelled);
             if let Some(summary) = finished {
                 let completed_todos = state.progress.as_ref().map_or(0, |p| {
@@ -1182,9 +1200,12 @@ impl TaskTurn {
                 state.stall.completed_todos = completed_todos;
                 if was_active {
                     let idle = self.ticket.is_some() && summary.tool_results.is_empty();
-                    if let Some((status, _, reason)) = judge(goal, &mut state.stall, &facts, idle) {
+                    if let Some((status, stop, reason)) =
+                        judge(goal, &mut state.stall, &facts, idle)
+                    {
                         goal.status = status;
                         goal.reason = Some(reason);
+                        cause = Some(stop);
                     }
                 }
             } else if was_active {
@@ -1192,8 +1213,8 @@ impl TaskTurn {
                 goal.reason =
                     Some("Turn failed or was interrupted. Use /goal resume to continue.".into());
             }
-            let stopped =
-                ((was_active || ended) && goal.status != Status::Active).then(|| goal.clone());
+            let stopped = ((was_active || ended) && goal.status != Status::Active)
+                .then(|| (goal.clone(), cause));
             if let Some(summary) = finished {
                 state.outcomes.push_back(Outcome {
                     turn: id.into(),
@@ -1206,11 +1227,17 @@ impl TaskTurn {
             }
             Ok(stopped)
         })?;
-        Ok(stopped.map(|goal| GoalStopped {
-            status: goal.status,
-            reason: goal.reason,
-            usage: goal.usage,
-            budget: goal.budget,
+        Ok(stopped.map(|(goal, cause)| {
+            // A paused goal has no outcome yet.
+            if goal.status != Status::Paused {
+                crate::run_ledger::record_goal_outcome(&self.store.sid, &goal, cause);
+            }
+            GoalStopped {
+                status: goal.status,
+                reason: goal.reason,
+                usage: goal.usage,
+                budget: goal.budget,
+            }
         }))
     }
 }

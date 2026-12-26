@@ -1,0 +1,411 @@
+//! Verify `/goal` budgets (`budget_exhausted`), evidence-based stall detection (`stalled`
+//! with escalation nudge), and fast `Environment` blocking (`blocked`).
+#[path = "support/capture_server.rs"]
+mod capture_server;
+mod common;
+
+use capture_server::CaptureServer;
+use common::TestEnv;
+use serde_json::{json, Value};
+
+fn tool_use(id: &str, name: &str, input: &Value) -> Value {
+    json!({"type": "tool_use", "id": id, "name": name, "input": input})
+}
+
+fn text(s: &str) -> Value {
+    json!({"type": "text", "text": s})
+}
+
+#[test]
+fn goal_budget_exhausted_then_resume_and_complete() {
+    let env = TestEnv::new_mock("goal-budget");
+    let capture = CaptureServer::new(Box::new(|_req, n| match n {
+        1 => tool_use("b1", "get_goal", &json!({})),
+        2 => text("BUDGET_TURN_1"),
+        3 => tool_use("b2", "get_goal", &json!({})),
+        4 => text("BUDGET_TURN_2"),
+        5 => tool_use("b3", "update_goal", &json!({"status": "complete"})),
+        _ => text("BUDGET_COMPLETE"),
+    }));
+    capture.configure_env(env.config_home());
+
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "workspace-write"],
+        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+    );
+    cli.expect("❯").unwrap();
+    cli.send("/goal --max-turns 2 Fix budget issue\r").unwrap();
+    cli.expect("BUDGET_TURN_2").unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · budget_exhausted · 2 turns").unwrap();
+    cli.expect("turns 2/2").unwrap();
+    assert_eq!(capture.bodies().len(), 4);
+
+    cli.send("/goal resume --max-turns 4\r").unwrap();
+    cli.expect("BUDGET_COMPLETE").unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · complete · 3 turns").unwrap();
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn goal_repeated_failures_nudge_then_stall() {
+    let env = TestEnv::new_mock("goal-evidence-stall");
+    let capture = CaptureServer::new(Box::new(|_req, n| {
+        if n % 2 == 1 {
+            tool_use(&format!("fail-{n}"), "bash", &json!({"command": "exit 1"}))
+        } else {
+            text(&format!("STALL_REPLY_{n}"))
+        }
+    }));
+    capture.configure_env(env.config_home());
+
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+    );
+    cli.expect("❯").unwrap();
+    cli.send("/goal Fix failing check\r").unwrap();
+    cli.expect("STALL_REPLY_8").unwrap();
+    cli.expect("Goal · stalled · Four turns with repeated failures")
+        .unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · stalled · 4 turns").unwrap();
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    let bodies = capture.bodies();
+    assert_eq!(bodies.len(), 8);
+    // Turn 3 (index 4) must carry the escalation warning reminder.
+    let turn3 = bodies[4]["messages"].to_string();
+    assert!(
+        turn3.contains("Stall warning"),
+        "expected stall warning on turn 3: {turn3}"
+    );
+}
+
+#[test]
+fn goal_repeated_environment_failure_blocks_immediately() {
+    let env = TestEnv::new_mock("goal-env-block");
+    let capture = CaptureServer::new(Box::new(|_req, n| {
+        if n % 2 == 1 {
+            tool_use(
+                &format!("env-{n}"),
+                "bash",
+                &json!({"command": "scode_missing_env_tool_99999"}),
+            )
+        } else {
+            text(&format!("ENV_REPLY_{n}"))
+        }
+    }));
+    capture.configure_env(env.config_home());
+
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+    );
+    cli.expect("❯").unwrap();
+    cli.send("/goal Run missing tool\r").unwrap();
+    cli.expect("ENV_REPLY_4").unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("Goal · blocked · 2 turns").unwrap();
+    cli.expect("Repeated environment failure").unwrap();
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    assert_eq!(capture.bodies().len(), 4);
+}
+
+/// Run a goal whose turns each make the calls that `calls` returns, and return
+/// the notice that ends it with the saved ledger.
+fn run_until_stopped(
+    label: &str,
+    args: &str,
+    calls: impl Fn(usize) -> Vec<Value> + Send + Sync + 'static,
+) -> (String, String) {
+    let env = TestEnv::new_mock(label);
+    let next = std::sync::Mutex::new((0_usize, Vec::<Value>::new()));
+    let capture = CaptureServer::new(Box::new(move |_req, _n| {
+        let (turn, queue) = &mut *next.lock().unwrap();
+        if queue.is_empty() {
+            *turn += 1;
+            queue.extend(calls(*turn).into_iter().rev());
+            queue.insert(0, text(&format!("TURN_{turn}_DONE")));
+        }
+        queue.pop().unwrap()
+    }));
+    capture.configure_env(env.config_home());
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+    );
+    cli.expect("❯").unwrap();
+    cli.send(&format!("/goal {args} Investigate\r")).unwrap();
+    cli.expect(r"Goal · (budget exhausted|stalled|blocked) · ")
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", cli.render(common::screen_contents)));
+    cli.send("/goal\r").unwrap();
+    cli.expect(r"Goal · \w+ · \d+ turns").unwrap();
+    let screen = cli.render(common::screen_contents);
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    let ledger =
+        std::fs::read_to_string(env.config_home().join("cache/run-stats/events.jsonl")).unwrap();
+    (screen, ledger)
+}
+
+fn shell(id: &str, command: &str) -> Value {
+    tool_use(id, "bash", &json!({"command": command}))
+}
+
+#[test]
+fn different_failures_are_progress_through_the_search_not_a_stall() {
+    let (screen, _) = run_until_stopped("goal-distinct-failures", "--max-turns 5", |turn| {
+        vec![shell(
+            &format!("call-{turn}"),
+            &format!("echo attempt {turn}; exit 1"),
+        )]
+    });
+    assert!(
+        screen.contains("Goal · budget_exhausted · 5 turns"),
+        "{screen}"
+    );
+
+    let (screen, _) = run_until_stopped("goal-distinct-missing", "--max-turns 3", |turn| {
+        vec![shell(
+            &format!("call-{turn}"),
+            &format!("scode_missing_tool_{turn}"),
+        )]
+    });
+    assert!(
+        screen.contains("Goal · budget_exhausted · 3 turns"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn an_unrelated_success_does_not_hide_a_stall() {
+    let (screen, ledger) = run_until_stopped("goal-masked-stall", "--max-turns 9", |turn| {
+        vec![
+            shell(&format!("fail-{turn}"), "exit 1"),
+            shell(&format!("ok-{turn}"), "true"),
+        ]
+    });
+    assert!(screen.contains("Goal · stalled · 4 turns"), "{screen}");
+
+    let rows: Vec<Value> = ledger
+        .lines()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect();
+    let goals: Vec<_> = rows
+        .iter()
+        .filter(|row| row["type"] == "goal_outcome")
+        .collect();
+    assert_eq!(goals.len(), 1, "one row for one goal: {ledger}");
+    assert_eq!(goals[0]["status"], "stalled");
+    assert_eq!(goals[0]["turns"], 4);
+    assert!(goals[0]["cause"].is_string());
+    assert!(rows.iter().all(|row| row["sid"].is_string()), "{ledger}");
+}
+
+#[test]
+fn the_model_reason_stays_out_of_the_ledger() {
+    let (screen, ledger) = run_until_stopped("goal-blocked-reason", "", |turn| {
+        vec![tool_use(
+            &format!("block-{turn}"),
+            "update_goal",
+            &json!({"status": "blocked", "reason": "PRIVATE_REASON_TEXT"}),
+        )]
+    });
+    assert!(screen.contains("PRIVATE_REASON_TEXT"), "{screen}");
+    assert!(!ledger.contains("PRIVATE_REASON_TEXT"), "{ledger}");
+    assert_eq!(ledger.matches("goal_outcome").count(), 1, "{ledger}");
+}
+
+#[test]
+fn resume_extends_a_spent_budget_by_its_first_step_or_as_asked() {
+    let env = TestEnv::new_mock("goal-resume-steps");
+    let capture = CaptureServer::new(Box::new(|_req, n| {
+        if n % 2 == 1 {
+            tool_use(&format!("get-{n}"), "get_goal", &json!({}))
+        } else {
+            text(&format!("STEP_REPLY_{n}"))
+        }
+    }));
+    capture.configure_env(env.config_home());
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "workspace-write"],
+        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+    );
+    cli.expect("❯").unwrap();
+    for (command, turns) in [
+        ("/goal --max-turns 2 Keep going", 2),
+        ("/goal resume", 4),
+        ("/goal resume", 6),
+        ("/goal resume --max-turns +3", 9),
+        ("/goal resume --max-turns 10", 10),
+    ] {
+        cli.send(&format!("{command}\r")).unwrap();
+        cli.expect("Goal · budget exhausted · ").unwrap();
+        cli.send("/goal\r").unwrap();
+        cli.expect(&format!("turns {turns}/{turns}"))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{command}: {error:?}\n{}",
+                    cli.render(common::screen_contents)
+                )
+            });
+    }
+    // A limit that is already spent cannot start another turn.
+    cli.send("/goal resume --max-turns 10\r").unwrap();
+    cli.expect("already used|must exceed|at least").unwrap();
+    assert_eq!(capture.bodies().len(), 20);
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn a_provider_that_repeats_call_ids_still_stalls() {
+    let (screen, _) = run_until_stopped("goal-repeated-ids", "--max-turns 9", |turn| {
+        vec![
+            shell("gemini_call_0", "exit 1"),
+            shell("gemini_call_0", &format!("echo {turn}")),
+        ]
+    });
+    assert!(screen.contains("Goal · stalled · 4 turns"), "{screen}");
+}
+
+#[test]
+fn only_new_findings_in_the_decision_ledger_are_progress() {
+    let decide = |id: String, decisions: &Value| {
+        tool_use(&id, "TodoWrite", &json!({ "decisions": decisions }))
+    };
+    let (screen, _) = run_until_stopped("goal-open-questions", "--max-turns 9", move |turn| {
+        let question = json!({"add_unverified": [format!("Question {turn}")]});
+        vec![
+            shell(&format!("fail-{turn}"), "exit 1"),
+            decide(format!("ask-{turn}"), &question),
+        ]
+    });
+    assert!(screen.contains("Goal · stalled · 4 turns"), "{screen}");
+
+    let (screen, _) = run_until_stopped("goal-findings", "--max-turns 5", move |turn| {
+        let finding = json!({"add_confirmed": [format!("Fact {turn}")]});
+        vec![
+            shell(&format!("fail-{turn}"), "exit 1"),
+            decide(format!("know-{turn}"), &finding),
+        ]
+    });
+    assert!(
+        screen.contains("Goal · budget_exhausted · 5 turns"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn token_and_time_limits_end_a_goal() {
+    for (args, reason, cause) in [
+        ("--max-tokens 1", "Token budget exhausted", "tokens"),
+        ("--max-time 1ms", "Time budget exhausted", "time"),
+    ] {
+        let (screen, ledger) = run_until_stopped(&format!("goal-{cause}"), args, |turn| {
+            vec![tool_use(&format!("get-{turn}"), "get_goal", &json!({}))]
+        });
+        assert!(
+            screen.contains("Goal · budget_exhausted · 1 turns"),
+            "{screen}"
+        );
+        assert!(screen.contains(reason), "{screen}");
+        assert!(
+            ledger.contains(&format!(r#""cause":"{cause}""#)),
+            "{ledger}"
+        );
+    }
+}
+
+#[test]
+fn the_default_budget_applies_in_a_session_and_to_a_resumed_command() {
+    let env = TestEnv::new_mock("goal-default-budget");
+    let capture = CaptureServer::new(Box::new(|_req, n| match n {
+        1 | 3 => tool_use(&format!("get-{n}"), "get_goal", &json!({})),
+        _ => text(&format!("DEFAULT_REPLY_{n}")),
+    }));
+    capture.configure_env(env.config_home());
+    let settings = env.config_home().join("settings.json");
+    std::fs::write(
+        &settings,
+        json!({"goal": {"defaultBudget": {"maxTurns": 1, "maxTokens": 987_654}}}).to_string(),
+    )
+    .unwrap();
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "workspace-write"],
+        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+    );
+    cli.expect("❯").unwrap();
+    // The command's own limit replaces only the same default.
+    cli.send("/goal --max-turns 2 Use the defaults\r").unwrap();
+    cli.expect("Goal · budget exhausted").unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("turns 2/2").unwrap();
+    let screen = cli.render(common::screen_contents);
+    assert!(screen.contains("987654"), "{screen}");
+    cli.send("/goal clear\r").unwrap();
+    cli.expect("No goal").unwrap();
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    let mut resumed = env.spawn(&["--resume", "latest", "/goal Resumed objective"]);
+    resumed.expect("turns 0/1").unwrap();
+    assert_eq!(resumed.expect_eof().unwrap(), 0);
+
+    std::fs::write(&settings, r#"{"goal": {"defaultBudget": 5}}"#).unwrap();
+    let mut broken = env.spawn(&["--resume", "latest", "/goal"]);
+    broken.expect("defaultBudget").unwrap();
+    assert_ne!(broken.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn create_goal_refuses_a_zero_limit() {
+    let env = TestEnv::new_mock("goal-zero-budget");
+    let capture = CaptureServer::new(Box::new(|_req, n| match n {
+        1 => tool_use(
+            "zero",
+            "create_goal",
+            &json!({"objective": "Never starts", "budget": {"max_turns": 0}}),
+        ),
+        _ => text("ZERO_REFUSED"),
+    }));
+    capture.configure_env(env.config_home());
+    let mut cli = env.spawn(&["--permission-mode", "workspace-write"]);
+    cli.expect("❯").unwrap();
+    cli.send("make a goal\r").unwrap();
+    cli.expect("ZERO_REFUSED").unwrap();
+    cli.send("/goal\r").unwrap();
+    cli.expect("No goal").unwrap();
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+    let result = capture.bodies()[1]["messages"].to_string();
+    assert!(
+        result.contains("[failure_kind=invalid_input] A budget limit must be at least 1"),
+        "{result}"
+    );
+}
+
+/// A turn can both finish a todo and save a finding. Neither may count again.
+#[test]
+fn progress_of_one_turn_does_not_excuse_the_next() {
+    let (screen, _) = run_until_stopped("goal-progress-once", "--max-turns 5", |turn| {
+        let mut calls = vec![shell(&format!("env-{turn}"), "scode_missing_tool_once")];
+        if turn == 1 {
+            calls.push(tool_use(
+                "both",
+                "TodoWrite",
+                &json!({
+                    "todos": [{"content": "Look", "status": "completed", "activeForm": "Looking"}],
+                    "decisions": {"add_confirmed": ["The tool is missing"]}
+                }),
+            ));
+        }
+        calls
+    });
+    assert!(screen.contains("Goal · blocked · 2 turns"), "{screen}");
+}

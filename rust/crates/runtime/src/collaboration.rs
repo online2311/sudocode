@@ -32,6 +32,11 @@ impl Mode {
             Self::Swarm => Experiment::Swarm,
         })
     }
+    /// The coordinator's tool.
+    #[must_use]
+    pub fn tool(self) -> &'static str {
+        &self.slash()[1..]
+    }
     #[must_use]
     pub fn slash(self) -> &'static str {
         match self {

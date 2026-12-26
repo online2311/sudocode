@@ -1036,6 +1036,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         CliAction::AcpManaged => run_acp_managed()?,
         CliAction::CacheStats { output_format } => run_cache_stats(output_format)?,
+        CliAction::RunStats {
+            output_format,
+            json,
+            limit,
+        } => run_stats(output_format, json, limit)?,
         CliAction::State { output_format } => run_worker_state(output_format)?,
         CliAction::Init { output_format } => run_init(output_format)?,
         // #146: dispatch pure-local introspection. Text mode uses existing
@@ -1138,6 +1143,53 @@ fn run_logout() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 use cli::doctor::{render_doctor_report, run_doctor};
+
+/// `scode run stats`: how tools, goals and collaboration runs failed here.
+fn run_stats(
+    output_format: CliOutputFormat,
+    json_flag: bool,
+    limit: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = engine_core::run_ledger_path();
+    let report = engine_core::run_report::read_report(&path, limit);
+    if json_flag || matches!(output_format, CliOutputFormat::Json) {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "run stats — {} events ({} malformed)",
+        report.total_events, report.malformed_rows
+    );
+    println!("  tool failures   {}", report.tool_failures.total);
+    for (kind, count) in &report.tool_failures.by_kind {
+        println!("    {kind:<18} {count}");
+    }
+    if let Some(pct) = report.tool_failures.environment_share_pct {
+        println!("    environment share  {pct:.1}%");
+    }
+    for entry in &report.tool_failures.top_tools {
+        println!("    top tool {:<16} {}", entry.tool, entry.total);
+    }
+    println!("  goals           {}", report.goals.total);
+    for (status, count) in &report.goals.by_status {
+        println!("    {status:<18} {count}");
+    }
+    if let Some(pct) = report.goals.completion_rate_pct {
+        println!("    completion rate    {pct:.1}%");
+    }
+    let runs = &report.collaborations;
+    println!(
+        "  collaboration   {} runs ({} verified, {} returns, {} env-blocked, {} check-failed)",
+        runs.runs, runs.verified, runs.returns, runs.environment_blocked, runs.check_failed
+    );
+    if let Some(pct) = runs.first_pass_rate_pct {
+        println!("    first-pass rate    {pct:.1}%");
+    }
+    if let Some(pct) = runs.environment_blocked_share_pct {
+        println!("    env-blocked runs   {pct:.1}%");
+    }
+    Ok(())
+}
 
 /// Starts a minimal Model Context Protocol server that exposes scode's
 /// built-in tools over stdio.
