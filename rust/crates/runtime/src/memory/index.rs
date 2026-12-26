@@ -49,20 +49,64 @@ impl ParsedIndex {
         }
     }
 
-    /// Drop the lines that point to `file`, which is no longer loaded.
+    /// Drop the lines that point to `file`, which is no longer loaded, along
+    /// with any indented continuation lines belonging to that bullet item.
     pub(super) fn forget(&mut self, file: &std::path::Path) {
         let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
             return;
         };
-        let points_to = |line: &str| {
-            collect_pointers(line)
-                .iter()
-                .any(|pointer| pointer.file.trim_start_matches("./") == name)
+        let indent_width = |line: &str| -> usize {
+            line.chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .map(|c| if c == '\t' { 4 } else { 1 })
+                .sum()
         };
-        let kept: Vec<&str> = self.raw.lines().filter(|line| !points_to(line)).collect();
+        let mut kept = Vec::new();
+        let mut skipping_indent: Option<usize> = None;
+        for line in self.raw.lines() {
+            if line.trim().is_empty() {
+                skipping_indent = None;
+                kept.push(line);
+                continue;
+            }
+            let indent = indent_width(line);
+            let pointers = collect_pointers(line);
+            if pointers
+                .iter()
+                .any(|pointer| pointer_matches_file(&pointer.file, file, name))
+            {
+                skipping_indent = Some(indent);
+                continue;
+            }
+            if let Some(base_indent) = skipping_indent {
+                if indent > base_indent && pointers.is_empty() {
+                    continue;
+                }
+                skipping_indent = None;
+            }
+            kept.push(line);
+        }
         self.raw = kept.join("\n");
         self.pointers = collect_pointers(&self.raw);
     }
+}
+
+fn pointer_matches_file(pointer_file: &str, file: &std::path::Path, name: &str) -> bool {
+    let trimmed = pointer_file.trim().trim_start_matches("./");
+    if trimmed == name {
+        return true;
+    }
+    let path = std::path::Path::new(pointer_file.trim());
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if path.is_absolute() && file.is_absolute() {
+        return path == file || path.ends_with(file) || file.ends_with(path);
+    }
+    path.file_name().and_then(|n| n.to_str()) == Some(name)
 }
 
 fn collect_pointers(raw: &str) -> Vec<IndexPointer> {

@@ -112,3 +112,148 @@ fn memory_expiry_and_missing_path_staleness_checked_once_at_startup() {
         "the index must not keep an expired memory's line: {sys1}"
     );
 }
+
+#[test]
+fn memory_confines_staleness_to_workspace_rejects_bad_expiry_and_forgets_continuations() {
+    let env = TestEnv::new_mock("memory-hardening");
+    let ws = env.workspace_root();
+    let mem_dir = ws.join(".nexus/sudocode/memory");
+    fs::create_dir_all(&mem_dir).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/present.rs"), "pub fn ok() {}\n").unwrap();
+
+    let outside_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside_dir.path(), ws.join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(
+            outside_dir.path().join("dangling_secret.txt"),
+            ws.join("escape_link"),
+        )
+        .unwrap();
+    }
+
+    // Traversal and escaping symlinks must never be flagged as missing-path oracles.
+    fs::write(
+        mem_dir.join("traversal.md"),
+        "---\nname: outside-probe\ndescription: Out of workspace probe\ntype: project\npaths:\n  - ../outside_nonexistent_probe.txt\n  - escape_dir/secret_missing.txt\n  - escape_link\n  - ./src/present.rs\n---\n\nTRAVERSAL_BODY_KEEP\n",
+    )
+    .unwrap();
+
+    // Malformed expires_at values must reject the entry instead of treating it as permanent.
+    fs::write(
+        mem_dir.join("bad_feb30.md"),
+        "---\nname: bad-feb30\ndescription: Impossible calendar date\ntype: project\nexpires_at: 2026-02-30\n---\n\nINVALID_FEB30_MUST_BE_SKIPPED\n",
+    )
+    .unwrap();
+    fs::write(
+        mem_dir.join("bad_slash.md"),
+        "---\nname: bad-slash\ndescription: Wrong date separator\ntype: project\nexpires_at: 2026/12/31\n---\n\nINVALID_SLASH_MUST_BE_SKIPPED\n",
+    )
+    .unwrap();
+    fs::write(
+        mem_dir.join("bad_word.md"),
+        "---\nname: bad-word\ndescription: Non-date word\ntype: project\nexpires_at: invalid\n---\n\nINVALID_WORD_MUST_BE_SKIPPED\n",
+    )
+    .unwrap();
+
+    // Valid quoted ISO timestamp with comment and explicit null expiry must still load.
+    fs::write(
+        mem_dir.join("valid_ts.md"),
+        "---\nname: valid-ts\ndescription: Valid timestamp expiry\ntype: project\nexpires_at: \"2099-12-31T23:59:59Z\" # end of century\n---\n\nVALID_TIMESTAMP_KEEP\n",
+    )
+    .unwrap();
+    fs::write(
+        mem_dir.join("valid_null.md"),
+        "---\nname: valid-null\ndescription: Explicit null expiry\ntype: project\nexpires_at: null\n---\n\nVALID_NULL_KEEP\n",
+    )
+    .unwrap();
+
+    // Expired entry referenced via subpath in MEMORY.md with indented continuation lines.
+    fs::write(
+        mem_dir.join("expired_subpath.md"),
+        "---\nname: expired-subpath\ndescription: Old note\ntype: project\nexpires_at: 2020-01-05\n---\n\nEXPIRED_SUBPATH_BODY\n",
+    )
+    .unwrap();
+    fs::write(
+        mem_dir.join("MEMORY.md"),
+        "- [Old](.nexus/sudocode/memory/expired_subpath.md) — EXPIRED_SUBPATH_HOOK\n  ORPHANED_CONTINUATION_DO_NOT_INJECT\n    DEEPER_CONTINUATION_DO_NOT_INJECT\n- [Valid](valid_ts.md) — VALID_TS_HOOK\n  KEPT_CONTINUATION_LINE\n",
+    )
+    .unwrap();
+
+    let capture = CaptureServer::new(Box::new(
+        |_req, _| json!({"type": "text", "text": "HARDENED_MEM_OK"}),
+    ));
+    capture.configure_env(env.config_home());
+
+    let timeout = env.timeout();
+    let mut cli = env.spawn(&["--permission-mode", "read-only"]);
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
+    cli.send("check memory\r").unwrap();
+    cli.expect("HARDENED_MEM_OK").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "check memory");
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    let sys = capture.bodies()[0]["system"].to_string();
+    assert!(sys.contains("TRAVERSAL_BODY_KEEP"), "{sys}");
+    assert!(
+        !sys.contains("outside_nonexistent_probe.txt")
+            && !sys.contains("secret_missing.txt")
+            && !sys.contains("escape_link")
+            && !sys.contains("[stale: missing path"),
+        "out-of-workspace paths and symlinks must not be probed as stale: {sys}"
+    );
+    assert!(!sys.contains("INVALID_FEB30_MUST_BE_SKIPPED"), "{sys}");
+    assert!(!sys.contains("INVALID_SLASH_MUST_BE_SKIPPED"), "{sys}");
+    assert!(!sys.contains("INVALID_WORD_MUST_BE_SKIPPED"), "{sys}");
+    assert!(sys.contains("VALID_TIMESTAMP_KEEP"), "{sys}");
+    assert!(sys.contains("VALID_NULL_KEEP"), "{sys}");
+    assert!(!sys.contains("EXPIRED_SUBPATH_BODY"), "{sys}");
+    assert!(!sys.contains("EXPIRED_SUBPATH_HOOK"), "{sys}");
+    assert!(
+        !sys.contains("ORPHANED_CONTINUATION_DO_NOT_INJECT"),
+        "{sys}"
+    );
+    assert!(!sys.contains("DEEPER_CONTINUATION_DO_NOT_INJECT"), "{sys}");
+    assert!(sys.contains("VALID_TS_HOOK"), "{sys}");
+    assert!(sys.contains("KEPT_CONTINUATION_LINE"), "{sys}");
+}
+
+#[test]
+fn file_memory_provider_uses_context_cwd_for_staleness() {
+    use runtime::memory::{FileMemoryProvider, MemoryContext, MemoryPromptVariant, MemoryProvider};
+
+    let ambient = tempfile::tempdir().unwrap();
+    let target_ws = tempfile::tempdir().unwrap();
+    let mem_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(target_ws.path().join("src")).unwrap();
+    fs::write(target_ws.path().join("src/only_in_target.rs"), "// ok\n").unwrap();
+    fs::write(
+        mem_dir.path().join("fact.md"),
+        "---\nname: target-fact\ndescription: Target workspace file\ntype: project\npaths: [src/only_in_target.rs, src/missing_in_target.rs]\n---\n\nTARGET_FACT_BODY\n",
+    )
+    .unwrap();
+
+    // Even when ambient WorkspaceRootScope points elsewhere, ctx.cwd governs staleness.
+    let _ambient_scope = runtime::WorkspaceRootScope::enter(ambient.path());
+    let ctx = MemoryContext::resolve(
+        Some(mem_dir.path()),
+        Some(target_ws.path()),
+        None,
+        MemoryPromptVariant::Compact,
+    );
+    let block = FileMemoryProvider::new(runtime::host_fs())
+        .system_prompt_block(&ctx)
+        .expect("memory prompt block");
+    assert!(block.contains("TARGET_FACT_BODY"), "{block}");
+    assert!(
+        block.contains("[stale: missing path src/missing_in_target.rs — verify or remove]"),
+        "only src/missing_in_target.rs should be marked stale: {block}"
+    );
+    assert!(
+        !block.contains("only_in_target.rs"),
+        "src/only_in_target.rs exists in ctx.cwd and must not be marked stale: {block}"
+    );
+}

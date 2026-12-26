@@ -77,6 +77,7 @@ pub enum MemoryParseError {
     UnterminatedFrontmatter,
     MissingField(&'static str),
     UnknownType(String),
+    InvalidExpiresAt(String),
 }
 
 impl fmt::Display for MemoryParseError {
@@ -88,6 +89,9 @@ impl fmt::Display for MemoryParseError {
             }
             Self::MissingField(name) => write!(f, "memory frontmatter missing field `{name}`"),
             Self::UnknownType(value) => write!(f, "unknown memory type `{value}`"),
+            Self::InvalidExpiresAt(value) => {
+                write!(f, "invalid memory `expires_at` date `{value}`")
+            }
         }
     }
 }
@@ -158,10 +162,8 @@ impl MemoryEntry {
             in_metadata &= indent > 0;
             if indent == 0 || in_metadata {
                 if let Some(value) = key.strip_prefix("expires_at:") {
-                    // A time or a comment can follow the date.
-                    let date = value.trim().trim_start_matches(['"', '\'']);
-                    let date = date.split(|c: char| !c.is_ascii_digit() && c != '-').next();
-                    expires_at = date.and_then(|date| date.parse().ok());
+                    let raw_value = &content[content.len() - value.len()..];
+                    expires_at = parse_expires_at(raw_value)?;
                     continue;
                 }
                 if let Some(value) = key.strip_prefix("paths:") {
@@ -240,6 +242,69 @@ fn unquote(s: &str) -> &str {
         }
     }
     trimmed
+}
+
+fn strip_yaml_comment(raw: &str) -> &str {
+    let mut quote: Option<u8> = None;
+    for (idx, byte) in raw.bytes().enumerate() {
+        match quote {
+            Some(q) if byte == q => quote = None,
+            Some(_) => {}
+            None if byte == b'\'' || byte == b'"' => quote = Some(byte),
+            None if byte == b'#' && (idx == 0 || raw.as_bytes()[idx - 1].is_ascii_whitespace()) => {
+                return &raw[..idx];
+            }
+            None => {}
+        }
+    }
+    raw
+}
+
+fn parse_expires_at(raw: &str) -> Result<Option<chrono::NaiveDate>, MemoryParseError> {
+    let invalid = || MemoryParseError::InvalidExpiresAt(raw.trim().to_string());
+    let uncommented = strip_yaml_comment(raw).trim();
+    if uncommented.is_empty() || uncommented.eq_ignore_ascii_case("null") || uncommented == "~" {
+        return Ok(None);
+    }
+    let unquoted = if uncommented.starts_with('"') || uncommented.starts_with('\'') {
+        let bytes = uncommented.as_bytes();
+        if bytes.len() < 2 || bytes[0] != bytes[bytes.len() - 1] {
+            return Err(invalid());
+        }
+        uncommented[1..uncommented.len() - 1].trim()
+    } else {
+        uncommented
+    };
+    if unquoted.is_empty() {
+        return Ok(None);
+    }
+    let date_part = match unquoted.find(['T', 't', ' ']) {
+        Some(idx) => {
+            let rest = unquoted[idx + 1..].trim();
+            if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_digit() {
+                return Err(invalid());
+            }
+            &unquoted[..idx]
+        }
+        None => unquoted,
+    };
+    let mut parts = date_part.split('-');
+    let valid_shape = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(y), Some(m), Some(d), None) => {
+            y.len() == 4
+                && (1..=2).contains(&m.len())
+                && (1..=2).contains(&d.len())
+                && y.bytes().all(|b| b.is_ascii_digit())
+                && m.bytes().all(|b| b.is_ascii_digit())
+                && d.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    };
+    if !valid_shape {
+        return Err(invalid());
+    }
+    let parsed = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d").map_err(|_| invalid())?;
+    Ok(Some(parsed))
 }
 
 #[cfg(test)]

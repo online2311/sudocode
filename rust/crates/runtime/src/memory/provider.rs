@@ -192,10 +192,11 @@ impl MemoryProvider for FileMemoryProvider<'_> {
         ensure_memory_dir_exists(dir, self.fs);
         // Always render, even with zero entries: the block carries the
         // auto-memory instructions telling the model where to write.
-        let index = MemoryIndex::load(dir, self.fs).unwrap_or_else(|_| MemoryIndex {
-            directory: dir.to_path_buf(),
-            ..Default::default()
-        });
+        let index = MemoryIndex::load_for_workspace(dir, self.fs, ctx.cwd.as_deref())
+            .unwrap_or_else(|_| MemoryIndex {
+                directory: dir.to_path_buf(),
+                ..Default::default()
+            });
         let legacy = ctx
             .legacy_workspace
             .as_deref()
@@ -216,7 +217,9 @@ impl MemoryProvider for FileMemoryProvider<'_> {
                     .iter()
                     .any(|index: &MemoryIndex| index.directory == extra)
             {
-                if let Ok(index) = MemoryIndex::load(extra, self.fs) {
+                if let Ok(index) =
+                    MemoryIndex::load_for_workspace(extra, self.fs, ctx.cwd.as_deref())
+                {
                     fallbacks.push(index);
                 }
             }

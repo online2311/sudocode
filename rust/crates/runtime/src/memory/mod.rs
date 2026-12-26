@@ -78,6 +78,16 @@ impl MemoryIndex {
     /// Load memory from the given directory. Missing directory is treated
     /// as "no memory" rather than an error.
     pub fn load(memory_dir: &Path, fs: &dyn crate::fs_backend::FsBackend) -> std::io::Result<Self> {
+        Self::load_for_workspace(memory_dir, fs, None)
+    }
+
+    /// Load memory from `memory_dir`, checking `paths` staleness against
+    /// `workspace_root` (or `fs.working_root()` when `None`).
+    pub fn load_for_workspace(
+        memory_dir: &Path,
+        fs: &dyn crate::fs_backend::FsBackend,
+        workspace_root: Option<&Path>,
+    ) -> std::io::Result<Self> {
         let mut index = loader::load_index(memory_dir, fs)?;
         let mut entries = loader::load_entries(memory_dir, fs)?;
         // Sessions keep the prompt they start with, so both checks run once. The
@@ -90,7 +100,9 @@ impl MemoryIndex {
                 }
                 return false;
             }
-            entry.paths.retain(|path| is_missing(path, fs));
+            entry
+                .paths
+                .retain(|path| is_missing(path, workspace_root, fs));
             true
         });
         Ok(Self {
@@ -300,13 +312,87 @@ fn truncate_bytes(text: &str, cap: usize) -> String {
     format!("{} [truncated]", &text[..end])
 }
 
-/// Whether a workspace-relative path is gone. An unreadable one is not.
-fn is_missing(path: &str, fs: &dyn crate::fs_backend::FsBackend) -> bool {
-    !Path::new(path).is_absolute()
-        && fs
-            .working_root()
-            .and_then(|root| fs.exists(&fs.join_path(&root, path)))
-            .is_ok_and(|exists| !exists)
+/// Canonicalize the deepest existing prefix of `candidate` and append any
+/// remaining lexical suffix, returning `None` if `..` pops past an ancestor.
+fn resolve_host_target_allow_missing(candidate: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let components: Vec<Component<'_>> = candidate.components().collect();
+    for split in (1..=components.len()).rev() {
+        let prefix: PathBuf = components[..split].iter().collect();
+        if let Ok(mut canonical) = std::fs::canonicalize(&prefix) {
+            for component in &components[split..] {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if !canonical.pop() {
+                            return None;
+                        }
+                    }
+                    Component::Normal(name) => canonical.push(name),
+                    Component::RootDir | Component::Prefix(_) => return None,
+                }
+            }
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+/// Whether a workspace-relative path is gone. An unreadable or out-of-workspace
+/// path is not.
+fn is_missing(
+    path: &str,
+    workspace_root: Option<&Path>,
+    fs: &dyn crate::fs_backend::FsBackend,
+) -> bool {
+    let Some(clean) = crate::collaboration::artifact_path(Path::new(path)) else {
+        return false;
+    };
+    let root = match workspace_root {
+        Some(root) => root.to_string_lossy().into_owned(),
+        None => match fs.working_root() {
+            Ok(root) => root,
+            Err(_) => return false,
+        },
+    };
+    if fs.host_workspace_root().is_some() {
+        let Ok(canonical_root) = std::fs::canonicalize(&root) else {
+            return false;
+        };
+        let mut cur = canonical_root.clone();
+        for part in clean.split('/') {
+            cur.push(part);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(_) => match std::fs::canonicalize(&cur) {
+                    Ok(resolved) => {
+                        if !resolved.starts_with(&canonical_root) {
+                            return false;
+                        }
+                        cur = resolved;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        // Dangling symlink: verify its target still resolves
+                        // inside `canonical_root` before reporting missing.
+                        let Ok(target) = std::fs::read_link(&cur) else {
+                            return false;
+                        };
+                        let joined = cur.parent().unwrap_or(&canonical_root).join(target);
+                        let Some(resolved_target) = resolve_host_target_allow_missing(&joined)
+                        else {
+                            return false;
+                        };
+                        return resolved_target.starts_with(&canonical_root);
+                    }
+                    Err(_) => return false,
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return false,
+            }
+        }
+    }
+    fs.exists(&fs.join_path(&root, &clean))
+        .is_ok_and(|exists| !exists)
 }
 
 fn render_entry_block(entry: &MemoryEntry) -> String {
