@@ -8187,18 +8187,19 @@ impl ToolExecutor for SubagentToolExecutor {
         tokio::task::spawn_blocking(move || {
             let _operation = work_operation;
             let _workspace = workspace.enter();
-            if abort.as_ref().is_some_and(HookAbortSignal::is_aborted) {
-                return Err(ToolError::new("tool cancelled before execution"));
-            }
-            let _mailbox = runtime::mailbox::MailboxScope::enter(mailbox);
-            let output = goal_work::execute(
-                enforcer.as_ref(),
-                &tool_name,
-                &value,
-                abort.as_ref(),
-                Some(&ctx),
-                &fs,
-            );
+            let output = if abort.as_ref().is_some_and(HookAbortSignal::is_aborted) {
+                Err(ToolError::new("tool cancelled before execution"))
+            } else {
+                let _mailbox = runtime::mailbox::MailboxScope::enter(mailbox);
+                goal_work::execute(
+                    enforcer.as_ref(),
+                    &tool_name,
+                    &value,
+                    abort.as_ref(),
+                    Some(&ctx),
+                    &fs,
+                )
+            };
             if let Some((member, started)) = &collaboration {
                 let recorded = member.finish(
                     started,

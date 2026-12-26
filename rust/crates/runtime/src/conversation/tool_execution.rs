@@ -573,8 +573,17 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             self.context_action = context_action;
         }
         if let Some(kind) = failure_kind {
-            let exit_code = serde_json::from_str::<serde_json::Value>(&output.text)
-                .ok()
+            let exit_code = output
+                .text
+                .trim_start()
+                .starts_with('{')
+                .then(|| {
+                    serde_json::Deserializer::from_str(&output.text)
+                        .into_iter::<serde_json::Value>()
+                        .next()
+                        .and_then(Result::ok)
+                })
+                .flatten()
                 .and_then(|value| value.get("exit_code").and_then(serde_json::Value::as_i64))
                 .and_then(|code| i32::try_from(code).ok());
             crate::run_ledger::record_tool_failure(&self.sid, &call.name, kind, exit_code);

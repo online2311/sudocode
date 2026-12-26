@@ -236,7 +236,8 @@ fn tool_result_text(
     is_error: bool,
 ) -> String {
     let kind = runtime::session_history::tool_failure_kind(message, tool_use_id).filter(|_| {
-        let shell = matches!(tool_name, "bash" | "PowerShell");
+        let shell =
+            tool_name.eq_ignore_ascii_case("bash") || tool_name.eq_ignore_ascii_case("powershell");
         is_error && !(shell && output.trim_start().starts_with('{'))
     });
     kind.map_or_else(

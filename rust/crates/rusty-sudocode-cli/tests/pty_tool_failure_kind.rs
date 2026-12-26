@@ -4,6 +4,8 @@ mod acp_pty;
 #[path = "support/capture_server.rs"]
 mod capture_server;
 mod common;
+#[path = "support/team.rs"]
+mod team;
 
 use capture_server::CaptureServer;
 use common::TestEnv;
@@ -327,4 +329,191 @@ fn a_shared_session_keeps_failure_kinds_after_resume() {
     let before = result(&bodies[1]);
     assert!(before.contains("[failure_kind=invalid_input]"), "{before}");
     assert_eq!(before, result(&bodies[2]));
+}
+
+#[test]
+fn coordinator_direct_tool_denial_records_policy_denied_in_run_stats() {
+    let env = TestEnv::new_mock("coordinator-policy-denied-kind");
+    let mut active = team::Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    let direct_write = active.env.tool_batch_prompt(&json!([
+        {
+            "id": "coord-write",
+            "name": "write_file",
+            "input": {"path": "forbidden_by_coordinator.txt", "content": "nope"}
+        }
+    ]));
+    active.turn(&direct_write);
+    let bodies = active.env.captured_message_bodies().join("\n");
+    let test_env = active.env;
+    team::exit(active.cli);
+
+    assert!(
+        bodies.contains("[failure_kind=policy_denied] Coordinator cannot use write_file"),
+        "{bodies}"
+    );
+
+    let mut stats = test_env.spawn(&["run", "stats", "--json"]);
+    stats.resize(120, 240).unwrap();
+    stats.expect("\"schema_version\": 1").unwrap();
+    assert_eq!(stats.expect_eof().unwrap(), 0);
+    let screen = stats.render(common::screen_contents);
+    let start = screen.find('{').expect("json start");
+    let end = screen.rfind('}').expect("json end");
+    let report: Value = serde_json::from_str(&screen[start..=end]).unwrap();
+    assert_eq!(
+        report["tool_failures"]["by_kind"]["policy_denied"], 1,
+        "{report}"
+    );
+    assert!(
+        report["tool_failures"]["by_kind"]["execution_failure"].is_null(),
+        "{report}"
+    );
+}
+
+#[test]
+fn hooked_shell_failure_keeps_exit_code_and_capital_bash_post_hook_preserves_json() {
+    const HOOK: &str = r#"
+import json, os, sys
+inp = json.loads(os.environ.get("HOOK_TOOL_INPUT", "{}"))
+cmd = inp.get("command", "")
+if "exit 7" in cmd:
+    print("post-hook saw failing command")
+    sys.exit(0)
+if "CAPITAL_BASH_OK" in cmd:
+    print("blocked by post hook")
+    sys.exit(2)
+"#;
+    let env = TestEnv::new_mock("hooked-shell-failure-kind");
+    let hook_script = env.workspace_root().join("post_hook.py");
+    std::fs::write(&hook_script, HOOK).unwrap();
+    let hook_cmd = format!("{} post_hook.py", common::resolve_python());
+    std::fs::write(
+        env.config_home().join("settings.json"),
+        json!({"hooks": {"PostToolUse": [hook_cmd]}}).to_string(),
+    )
+    .unwrap();
+
+    let capture = CaptureServer::new(Box::new(|_req, n| match n {
+        1 => tool_use("fail-7", "bash", &json!({"command": "exit 7"})),
+        2 => text("HOOK_EXIT_7_DONE"),
+        3 => tool_use(
+            "cap-bash",
+            "Bash",
+            &json!({"command": "echo CAPITAL_BASH_OK"}),
+        ),
+        _ => text("CAPITAL_BASH_DONE"),
+    }));
+    capture.configure_env(env.config_home());
+
+    let timeout = env.timeout();
+    let mut cli = env.spawn(&["--permission-mode", "danger-full-access"]);
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    for (prompt, expected) in [
+        ("run exit 7", "HOOK_EXIT_7_DONE"),
+        ("run capital Bash", "CAPITAL_BASH_DONE"),
+    ] {
+        let before = common::turn_status_marker(&cli);
+        cli.send(&format!("{prompt}\r")).unwrap();
+        cli.expect(expected)
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", cli.render(common::screen_contents)));
+        common::expect_turn_complete_after(&cli, &before, timeout, expected);
+    }
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    let ledger_raw =
+        std::fs::read_to_string(env.config_home().join("cache/run-stats/events.jsonl")).unwrap();
+    let entries: Vec<Value> = ledger_raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(
+        entries[0]["failure_kind"], "execution_failure",
+        "{entries:?}"
+    );
+    assert_eq!(
+        entries[0]["exit_code"], 7,
+        "hook feedback must not drop non-zero shell exit_code: {entries:?}"
+    );
+    assert_eq!(entries[1]["tool"], "bash", "{entries:?}");
+    assert_eq!(entries[1]["failure_kind"], "policy_denied", "{entries:?}");
+    assert_eq!(entries[1]["exit_code"], 0, "{entries:?}");
+
+    let bodies = capture.bodies();
+    let cap_result = bodies[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "cap-bash")
+        .expect("cap-bash tool_result");
+    assert_eq!(cap_result["is_error"], true, "{cap_result}");
+    let content = cap_result["content"]
+        .as_str()
+        .or_else(|| cap_result["content"][0]["text"].as_str())
+        .unwrap_or_else(|| panic!("expected tool_result text: {cap_result}"));
+    assert!(
+        content.trim_start().starts_with('{') && !content.contains("[failure_kind="),
+        "capital Bash JSON result must not get [failure_kind=...] prepended: {content}"
+    );
+    assert!(content.contains("blocked by post hook"), "{content}");
+}
+
+#[tokio::test]
+async fn cli_tool_executor_classifies_interview_and_mcp_errors() {
+    use runtime::{ToolDispatchContext, ToolExecutor, ToolFailureKind};
+
+    let registry = tools::GlobalToolRegistry::builtin()
+        .with_runtime_tools(vec![tools::RuntimeToolDefinition {
+            name: "ListMcpResourcesTool".into(),
+            description: Some("list".into()),
+            input_schema: json!({"type": "object"}),
+            required_permission: runtime::PermissionMode::ReadOnly,
+            is_concurrency_safe: true,
+        }])
+        .unwrap();
+    let executor = engine_host::tool_executor::CliToolExecutor::new(None, registry, None);
+
+    let unconfigured_mcp = executor
+        .execute("ListMcpResourcesTool", "{}")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unconfigured_mcp.kind(),
+        ToolFailureKind::Environment,
+        "{unconfigured_mcp}"
+    );
+
+    let ctx = ToolDispatchContext {
+        interview: true,
+        ..Default::default()
+    };
+
+    let bad_q = executor
+        .execute_with_context("AskUserQuestion", "{}", &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(bad_q.kind(), ToolFailureKind::InvalidInput, "{bad_q}");
+
+    let missing_summary = executor
+        .execute_with_context(runtime::interview::FINISH, "{}", &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing_summary.kind(),
+        ToolFailureKind::InvalidInput,
+        "{missing_summary}"
+    );
+
+    let bad_next = executor
+        .execute_with_context(
+            runtime::interview::FINISH,
+            r#"{"summary":"agreed","next":"bogus"}"#,
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_next.kind(), ToolFailureKind::InvalidInput, "{bad_next}");
 }

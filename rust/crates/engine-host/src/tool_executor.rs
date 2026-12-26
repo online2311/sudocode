@@ -83,9 +83,9 @@ impl CliToolExecutor {
                 self.external_a2a_binding().as_ref(),
                 ctx.tool_use_id.as_deref(),
             )
-            .map_err(ToolError::new)?;
+            .map_err(ToolError::policy_denied)?;
             if self.tool_registry.has_runtime_tool(tool_name) {
-                return Err(ToolError::new(
+                return Err(ToolError::policy_denied(
                     "external A2A cannot dispatch a shadowing MCP tool",
                 ));
             }
@@ -171,7 +171,7 @@ fn execute_runtime_tool_with_state(
     abort: Option<&runtime::HookAbortSignal>,
 ) -> Result<String, ToolError> {
     let Some(mcp_state) = mcp_state else {
-        return Err(ToolError::new(format!(
+        return Err(ToolError::environment(format!(
             "runtime tool `{tool_name}` is unavailable without configured MCP servers"
         )));
     };
@@ -227,38 +227,43 @@ fn execute_runtime_tool_with_state(
 
     match tool_name {
         "MCPTool" => {
-            let input: McpToolRequest = serde_json::from_value(value)
-                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
-            let qualified_name = input
-                .qualified_name
-                .or(input.tool)
-                .ok_or_else(|| ToolError::new("missing required field `qualifiedName`"))?;
+            let input: McpToolRequest = serde_json::from_value(value).map_err(|error| {
+                ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
+            })?;
+            let qualified_name = input.qualified_name.or(input.tool).ok_or_else(|| {
+                ToolError::invalid_input("missing required field `qualifiedName`")
+            })?;
             mcp_state.call_tool(&qualified_name, input.arguments)
         }
         "ListMcpResourcesTool" => {
-            let input: ListMcpResourcesRequest = serde_json::from_value(value)
-                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+            let input: ListMcpResourcesRequest =
+                serde_json::from_value(value).map_err(|error| {
+                    ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
+                })?;
             match input.server {
                 Some(server_name) => mcp_state.list_resources_for_server(&server_name),
                 None => mcp_state.list_resources_for_all_servers(),
             }
         }
         "ReadMcpResourceTool" => {
-            let input: ReadMcpResourceRequest = serde_json::from_value(value)
-                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+            let input: ReadMcpResourceRequest = serde_json::from_value(value).map_err(|error| {
+                ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
+            })?;
             mcp_state.read_resource(&input.server, &input.uri)
         }
         "ListMcpPromptsTool" => {
-            let input: ListMcpPromptsRequest = serde_json::from_value(value)
-                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+            let input: ListMcpPromptsRequest = serde_json::from_value(value).map_err(|error| {
+                ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
+            })?;
             match input.server {
                 Some(server_name) => mcp_state.list_prompts_for_server(&server_name),
                 None => mcp_state.list_prompts_for_all_servers(),
             }
         }
         "GetMcpPromptTool" => {
-            let input: GetMcpPromptRequest = serde_json::from_value(value)
-                .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+            let input: GetMcpPromptRequest = serde_json::from_value(value).map_err(|error| {
+                ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
+            })?;
             mcp_state.get_prompt(&input.server, &input.name, input.arguments)
         }
         _ => mcp_state.call_tool(tool_name, Some(value)),
@@ -364,7 +369,7 @@ impl ToolExecutor for CliToolExecutor {
         {
             binding
                 .authorize(&tools::canonicalize_tool_name(tool_name))
-                .map_err(ToolError::new)?;
+                .map_err(ToolError::policy_denied)?;
         }
         let operation = ctx
             .background_tasks
@@ -377,7 +382,7 @@ impl ToolExecutor for CliToolExecutor {
             return self.confirm_interview(input, ctx).await;
         }
         if let Some(turn) = self.managed_mcp(tool_name, input) {
-            let blocked = || ToolError::new("policy_denied");
+            let blocked = || ToolError::policy_denied("policy_denied");
             if ctx.external_a2a.is_some() || ctx.parent_assistant_message.is_none() {
                 return Err(blocked());
             }
@@ -387,7 +392,11 @@ impl ToolExecutor for CliToolExecutor {
                 .execute(tool_name, id, args, self.abort_signal.as_ref())
                 .await
                 .map(ToolOutput::text)
-                .map_err(ToolError::new);
+                .map_err(|error| match error {
+                    "policy_denied" | "disabled" => ToolError::policy_denied(error),
+                    "unavailable" | "timeout" => ToolError::environment(error),
+                    _ => ToolError::new(error),
+                });
         }
         self.execute_registered(tool_name, input, ctx, operation)
             .await
@@ -428,8 +437,9 @@ impl CliToolExecutor {
         self.check_external_tool_dispatch(&tool_name, &value, ctx)?;
 
         if ctx.interview && tool_name == "AskUserQuestion" {
-            let mut request = tools::parse_question_request(value).map_err(ToolError::new)?;
-            runtime::interview::prepare_question(&mut request).map_err(ToolError::new)?;
+            let mut request =
+                tools::parse_question_request(value).map_err(ToolError::invalid_input)?;
+            runtime::interview::prepare_question(&mut request).map_err(ToolError::invalid_input)?;
             return self.interview_question(&request, None).await;
         }
         if tool_name == "AskUserQuestion"
@@ -607,7 +617,9 @@ impl CliToolExecutor {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ToolError::new("Present a consensus summary for confirmation"))?;
+            .ok_or_else(|| {
+                ToolError::invalid_input("Present a consensus summary for confirmation")
+            })?;
         let (action, label, decision) = match args["next"].as_str() {
             Some("plan")
                 if ctx
@@ -615,7 +627,7 @@ impl CliToolExecutor {
                     .as_ref()
                     .is_some_and(|turn| turn.collaboration.is_some()) =>
             {
-                return Err(ToolError::new(
+                return Err(ToolError::invalid_input(
                     "A running team has no plan review. Use next=implement to hand the agreed work to the team, or end with the summary.",
                 ));
             }
@@ -625,7 +637,7 @@ impl CliToolExecutor {
                 "Implement under session permissions",
                 Outcome::Implement,
             ),
-            _ => return Err(ToolError::new("Expected next=plan or implement")),
+            _ => return Err(ToolError::invalid_input("Expected next=plan or implement")),
         };
         let request = QuestionPromptRequest {
             presentation: runtime::QuestionPresentation::Interview,
@@ -731,7 +743,7 @@ impl CliToolExecutor {
         value: serde_json::Value,
         ctx: &runtime::ToolDispatchContext,
     ) -> Result<String, ToolError> {
-        let request = tools::parse_question_request(value).map_err(ToolError::new)?;
+        let request = tools::parse_question_request(value).map_err(ToolError::invalid_input)?;
         if let Some(interaction) = self.submit_question(&request, ctx)? {
             return Ok(serde_json::json!({
                 "status": "pending",
