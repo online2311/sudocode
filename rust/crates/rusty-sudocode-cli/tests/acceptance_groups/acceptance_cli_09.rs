@@ -1,0 +1,60 @@
+//! Opt-in acceptance target; original individual Cargo test targets stay available.
+
+#![allow(
+    clippy::duplicate_mod,
+    reason = "Original test modules keep their own helper namespaces."
+)]
+
+#[path = "../pty_collaboration_dag_and_return.rs"]
+mod pty_collaboration_dag_and_return;
+
+#[path = "../pty_collaboration_interrupted.rs"]
+mod pty_collaboration_interrupted;
+
+#[path = "../pty_collaboration_permissions.rs"]
+mod pty_collaboration_permissions;
+
+#[path = "../pty_collaboration_resume.rs"]
+mod pty_collaboration_resume;
+
+#[path = "../pty_goal_budget_and_stall.rs"]
+mod pty_goal_budget_and_stall;
+
+#[path = "../pty_goal_completion_check.rs"]
+mod pty_goal_completion_check;
+
+#[path = "../pty_grill_me.rs"]
+mod pty_grill_me;
+
+#[path = "../pty_member_contract.rs"]
+mod pty_member_contract;
+
+#[path = "../pty_memory_provenance_staleness.rs"]
+mod pty_memory_provenance_staleness;
+
+#[path = "../pty_run_stats.rs"]
+mod pty_run_stats;
+
+#[path = "../pty_swarm.rs"]
+mod pty_swarm;
+
+#[path = "../pty_task_decision_ledger.rs"]
+mod pty_task_decision_ledger;
+
+#[path = "../pty_teamwork.rs"]
+mod pty_teamwork;
+
+#[path = "../pty_teamwork_offer.rs"]
+mod pty_teamwork_offer;
+
+#[path = "../pty_teamwork_retry.rs"]
+mod pty_teamwork_retry;
+
+#[path = "../pty_tool_failure_kind.rs"]
+mod pty_tool_failure_kind;
+
+#[path = "../pty_workspace_changes.rs"]
+mod pty_workspace_changes;
+
+#[path = "../pty_write_guard.rs"]
+mod pty_write_guard;
