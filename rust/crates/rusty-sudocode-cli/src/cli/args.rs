@@ -937,11 +937,35 @@ fn convert_cli_to_action(cli: Cli) -> Result<CliAction, String> {
 // Slash-command invocation (`scode /help`, `scode /status`)
 // ---------------------------------------------------------------------------
 
+// Local commands and one-shot validation run before engine startup installs
+// the workspace's experiment flags. Keep help available with broken settings.
+pub(crate) fn load_slash_experiments() {
+    if let Ok(settings) =
+        ConfigLoader::default_for(runtime::current_workspace_root_or_default()).load()
+    {
+        runtime::experiments::init_config_flags(settings.experiments().clone());
+    }
+}
+
+pub(crate) fn validate_noninteractive_prompt(prompt: &str) -> Result<(), String> {
+    if runtime::interview::is_command(prompt) {
+        load_slash_experiments();
+        if runtime::interview::enabled() {
+            return Err(runtime::interview::NEEDS_UI.to_owned());
+        }
+    }
+    Ok(())
+}
+
 fn parse_slash_command_invocation(args: &[String]) -> Result<CliAction, String> {
     let raw = args.join(" ");
     let output_format = CliOutputFormat::Text;
+    if runtime::interview::is_command(&raw) {
+        load_slash_experiments();
+    }
 
     match SlashCommand::parse(&raw) {
+        Ok(Some(SlashCommand::GrillMe { .. })) => Err(runtime::interview::NEEDS_UI.to_owned()),
         Ok(Some(SlashCommand::Help)) => Ok(CliAction::Help { output_format }),
         Ok(Some(SlashCommand::Agents { args })) => Ok(CliAction::Agents {
             args,
@@ -1002,6 +1026,13 @@ fn parse_resume_from_clap(
     auth_mode: Option<AuthMode>,
     reasoning_effort: Option<String>,
 ) -> Result<CliAction, String> {
+    if runtime::interview::is_command(session_str)
+        || trailing
+            .iter()
+            .any(|token| runtime::interview::is_command(token))
+    {
+        load_slash_experiments();
+    }
     let (session_path, command_tokens) = if trailing.is_empty()
         && matches!(
             session_str.to_ascii_lowercase().as_str(),

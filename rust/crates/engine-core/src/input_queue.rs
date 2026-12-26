@@ -566,14 +566,25 @@ impl<R> TurnInputCoordinator<R> {
             Some(index) => index,
             None => self.queue.len(),
         };
+        Some(self.lease(count))
+    }
+
+    /// Lease a command at the head of the queue whose text is itself the prompt,
+    /// apart from the chat behind it. It returns as a command if not committed.
+    pub fn lease_command(&mut self, is_prompt: impl FnOnce(&str) -> bool) -> Option<NextTurn> {
+        let head = self.queue.front()?;
+        (head.is_command && is_prompt(&head.input.text)).then(|| self.lease(1))
+    }
+
+    fn lease(&mut self, count: usize) -> NextTurn {
         let queued: Vec<_> = self.queue.drain(..count).collect();
         let inputs: Vec<_> = queued.into_iter().map(|item| self.steer(item)).collect();
         self.initial.extend(inputs.iter().map(|input| input.id));
-        Some(NextTurn {
+        NextTurn {
             echoes: inputs.iter().map(TurnInput::view).collect(),
             consumed: inputs.len(),
             inputs,
-        })
+        }
     }
 
     /// The slash command at the head of the queue, once every message queued

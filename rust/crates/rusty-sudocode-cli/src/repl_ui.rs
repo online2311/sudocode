@@ -111,6 +111,8 @@ const DIALPAD_MAX_OPTIONS: usize = 9;
 /// Number of visible candidates in the FuzzySelect scroll window.
 const FUZZY_WINDOW_SIZE: usize = 11;
 
+const INTERVIEW_KEYS: &str = "← Skip · Esc cancel";
+
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // iocraft REPL — replaces rustyline for interactive input
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -123,6 +125,20 @@ pub struct QuestionOptionView {
     pub recommended: bool,
     /// When true, Right arrow drills into this option (tree navigation).
     pub is_navigable: bool,
+}
+
+impl QuestionOptionView {
+    fn annotation(&self, show_description: bool) -> String {
+        let marker = if self.recommended {
+            " (recommended)"
+        } else {
+            ""
+        };
+        match self.description.as_deref() {
+            Some(text) if show_description && !text.is_empty() => format!("{marker} - {text}"),
+            _ => marker.to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +188,21 @@ pub fn multi_select_values(answer: &str) -> Option<Vec<String>> {
 }
 
 impl QuestionPromptView {
+    fn interview_owned(&self) -> bool {
+        self.is_interview()
+            || matches!(
+                self.presentation,
+                runtime::QuestionPresentation::PlanReview {
+                    interview: true,
+                    ..
+                }
+            )
+    }
+
+    fn is_interview(&self) -> bool {
+        matches!(self.presentation, runtime::QuestionPresentation::Interview)
+    }
+
     /// The earlier answer's option when there is one, else the recommended one.
     fn initial_cursor(&self) -> usize {
         self.initial_option()
@@ -314,6 +345,16 @@ enum InputSlot {
     /// Filterable list with scroll window (model picker, session switch).
     /// Auto-selected when options.len() > DIALPAD_MAX_OPTIONS.
     FuzzySelect(FuzzySelectState),
+}
+
+impl InputSlot {
+    fn question(&self) -> Option<&QuestionPromptView> {
+        match self {
+            Self::DialPad(question) => Some(question),
+            Self::FuzzySelect(state) => Some(&state.question),
+            Self::TextInput => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -460,11 +501,7 @@ impl FuzzySelectState {
             let option = &self.question.options[oi];
             let selector = if abs_vi == self.cursor { ">" } else { " " };
             let choice = ChoiceText::new(theme, support, abs_vi == self.cursor);
-            let marker = if option.recommended {
-                choice.muted(" (recommended)")
-            } else {
-                String::new()
-            };
+            let marker = choice.muted(&option.annotation(self.question.is_interview()));
             let mark = if self.question.multi_select {
                 choice_mark(self.checked.contains(&oi))
             } else {
@@ -495,6 +532,9 @@ impl FuzzySelectState {
                 .filter(|hint| !hint.is_empty())
                 .unwrap_or("no match — press Enter to use what you typed");
             lines.push(caption.muted(&format!("  {hint}")));
+        }
+        if self.question.is_interview() {
+            lines.push(caption.muted(&format!("  {INTERVIEW_KEYS}")));
         }
         lines.join("\n")
     }
@@ -979,16 +1019,6 @@ fn format_question_panel(
     for (index, option) in question.options.iter().enumerate() {
         let selector = if index == selected_index { ">" } else { " " };
         let choice = ChoiceText::new(theme, support, index == selected_index);
-        let marker = if option.recommended {
-            " (recommended)"
-        } else {
-            ""
-        };
-        let description = option
-            .description
-            .as_deref()
-            .filter(|description| !description.is_empty())
-            .map_or(String::new(), |description| format!(" - {description}"));
         let mark = if question.multi_select {
             choice_mark(checked.contains(&index))
         } else {
@@ -998,7 +1028,7 @@ fn format_question_panel(
             "{}{}{}",
             choice.prefix(&format!("{selector} [{}] {mark}", index + 1)),
             choice.body(&option.label),
-            choice.muted(&format!("{marker}{description}")),
+            choice.muted(&option.annotation(true)),
         ));
     }
     let max_digit = question.options.len().min(9);
@@ -1039,13 +1069,16 @@ fn format_question_panel(
             checked.len(),
         ));
     }
-    let arrow_hint = if question.back_value.is_none() {
+    let arrow_hint = if question.is_interview() {
+        INTERVIEW_KEYS
+    } else if question.back_value.is_none() {
         ""
     } else if question.options.iter().any(|o| o.is_navigable) {
-        "\u{2190}\u{2192} back/open \u{00b7} "
+        "\u{2190}\u{2192} back/open"
     } else {
-        "\u{2190} back \u{00b7} "
+        "\u{2190} back"
     };
+    let separator = if arrow_hint.is_empty() { "" } else { " · " };
     let custom_hint = if question.allow_custom_input {
         " \u{00b7} type to enter your own"
     } else {
@@ -1069,7 +1102,7 @@ fn format_question_panel(
         "Enter confirm"
     };
     lines.push(caption.muted(&format!(
-        "  {arrow_hint}\u{2191}\u{2193} navigate{digit_hint}{custom_hint} \u{00b7} {enter_hint}",
+        "  {arrow_hint}{separator}\u{2191}\u{2193} navigate{digit_hint}{custom_hint} \u{00b7} {enter_hint}",
     )));
     lines.join("\n")
 }
@@ -1283,7 +1316,7 @@ pub enum InputEvent {
     /// Esc: the coordinator flushes pending input, interrupts for a held
     /// message, or cancels when none is pending.
     Abort,
-    /// Ctrl+C always cancels, even with pending input.
+    /// Ctrl+C and Esc in an interview always cancel, even with pending input.
     Cancel,
     Exit,
 }
@@ -1663,6 +1696,14 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // Never persisted — the real content goes into the submitted message.
     let mut paste_store = hooks.use_state(std::collections::HashMap::<u32, String>::new);
     let mut next_paste_id = hooks.use_state(|| 1u32);
+    // The engine can retire an interview while a custom answer is being edited.
+    // Release its draft and paste placeholders before returning to chat.
+    let mut clear_interview_draft = move || {
+        dialpad_input.set(String::new());
+        dialpad_checked.set(BTreeSet::new());
+        paste_store.write().clear();
+        next_paste_id.set(1);
+    };
     let mut input_reviewable = hooks.use_state(|| true);
     let mut measurements = hooks.use_ref_default::<Measurements>();
 
@@ -1697,6 +1738,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 record_input(input_trace::ObservedInput::Key(code), frame_current);
                 let current_slot = input_slot.read().clone();
                 let interaction = focused_interaction.read().clone();
+                let question = current_slot.question();
+                let interview = question.is_some_and(QuestionPromptView::is_interview);
                 if review_shortcut(code, modifiers, reviews.get())
                     && (matches!(current_slot, InputSlot::TextInput) || interaction.is_some())
                     && tasks_for_events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).focus == TaskFocus::Input {
@@ -1723,11 +1766,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     return;
                 }
                 if code == KeyCode::Char('o') && modifiers.contains(KeyModifiers::CONTROL) {
-                    let question = match &current_slot {
-                        InputSlot::DialPad(question) => Some(question),
-                        InputSlot::FuzzySelect(state) => Some(&state.question),
-                        InputSlot::TextInput => None,
-                    };
                     if let Some(question) = question.filter(|q| q.description.is_some()) {
                         let document = prompt_text::render_document(
                             question.description.as_ref().expect("description checked"),
@@ -1950,15 +1988,19 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             fs.move_down();
                         }
                     }
-                    // ── Left / Shift+Tab — submit back_value ───────────
-                    KeyCode::Left | KeyCode::BackTab if matches!(current_slot, InputSlot::DialPad(_) | InputSlot::FuzzySelect(_)) => {
-                        let back = match &current_slot {
-                            InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => {
-                                q.back_value.clone()
+                    // An interview asks one field at a time. Only an explicit
+                    // Left press sends zero choices, even with a draft or checks.
+                    KeyCode::Left | KeyCode::BackTab if question.is_some() => {
+                        let answer = if interview {
+                            if code != KeyCode::Left || !modifiers.is_empty() || kind != KeyEventKind::Press {
+                                return;
                             }
-                            InputSlot::TextInput => None,
+                            clear_interview_draft();
+                            Some(multi_select_answer(&[]))
+                        } else {
+                            question.and_then(|q| q.back_value.clone())
                         };
-                        if let Some(val) = back {
+                        if let Some(val) = answer {
                             send_question_answer(&input_tx_for_events, val, interaction.clone());
                             if interaction.is_none() {
                                 input_slot.set(InputSlot::TextInput);
@@ -2136,9 +2178,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         }
                     }
                     KeyCode::Esc => {
-                        // The coordinator alone decides flush versus cancel;
-                        // only cancellation sends ClearQuestion back to UI.
-                        let _ = input_tx_for_events.send(InputEvent::Abort);
+                        let event = if question.is_some_and(QuestionPromptView::interview_owned) { InputEvent::Cancel } else { InputEvent::Abort };
+                        let _ = input_tx_for_events.send(event);
                     }
                     KeyCode::Tab
                         if matches!(current_slot, InputSlot::TextInput)
@@ -2422,6 +2463,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             let is_plain_input = matches!(*input_slot.read(), InputSlot::TextInput);
                             if !is_plain_input && focused_interaction.read().is_none()
                                 && only.is_none_or(|owner| owner == question_owner.get()) {
+                                if input_slot.read().question().is_some_and(QuestionPromptView::interview_owned) {
+                                    clear_interview_draft();
+                                }
                                 input_slot.set(InputSlot::TextInput);
                                 input_value.set(String::new());
                             }
@@ -2710,11 +2754,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     };
 
     // The frozen document belongs to history; both pickers retain only controls.
-    let question = match &current_input_slot {
-        InputSlot::DialPad(question) => Some(question),
-        InputSlot::FuzzySelect(state) => Some(&state.question),
-        InputSlot::TextInput => None,
-    };
+    let question = current_input_slot.question();
     // InputSlot rendering
     let (panel_text, prompt_label) = match &current_input_slot {
         InputSlot::TextInput => (None, crate::render::PROMPT_PREFIX),
@@ -2737,11 +2777,13 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .any(|item| matches!(item, PendingItem::Input { .. }));
-    // Only turn and queue state choose the keys — never typing — so the footer changes when
+    // The input owner and queue choose the keys — never typing — so the footer changes when
     // a turn starts or ends, as the rest of the screen does, and keystrokes
     // never redraw it. While queued input exists, Esc flushes it; once only a
     // sent message is held behind the turn, Esc interrupts for it.
-    let keys = if turn_active {
+    let keys = if question.is_some_and(QuestionPromptView::interview_owned) {
+        "Esc/Ctrl+C cancel"
+    } else if turn_active {
         running_input_controls(pending_input, esc_interrupts.get())
     } else if pending_input {
         "Esc flush · Enter send · ↑ edit queued"

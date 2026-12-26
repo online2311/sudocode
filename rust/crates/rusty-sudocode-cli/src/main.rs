@@ -645,7 +645,8 @@ fn classify_error_kind(message: &str) -> &'static str {
         "cli_parse"
     } else if message.contains("invalid model syntax") {
         "invalid_model_syntax"
-    } else if message.contains("is not yet implemented") {
+    } else if message.contains("is not yet implemented") || message == runtime::interview::NEEDS_UI
+    {
         "unsupported_command"
     } else if message.contains("unsupported resumed command") {
         "unsupported_resumed_command"
@@ -930,6 +931,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             allow_broad_cwd,
             auth_mode,
         } => {
+            cli::args::validate_noninteractive_prompt(&prompt)?;
             enforce_broad_cwd_policy(allow_broad_cwd, output_format)?;
             run_stale_base_preflight(base_commit.as_deref());
             // Only consume piped stdin as prompt context when the permission
@@ -1107,7 +1109,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             topic,
             output_format,
         } => print_help_topic(topic, output_format)?,
-        CliAction::Help { output_format } => print_help(output_format)?,
+        CliAction::Help { output_format } => {
+            cli::args::load_slash_experiments();
+            print_help(output_format)?;
+        }
         CliAction::Login => run_login()?,
         CliAction::Logout => run_logout()?,
         CliAction::Update {
@@ -1869,6 +1874,7 @@ fn run_resume_command(
     command: &SlashCommand,
 ) -> Result<ResumeCommandOutcome, Box<dyn std::error::Error>> {
     match command {
+        SlashCommand::GrillMe { .. } => Err(runtime::interview::NEEDS_UI.into()),
         SlashCommand::Collaboration {
             mode,
             args: Some(args),
@@ -3652,7 +3658,18 @@ fn run_repl_iocraft_dispatch(
                 );
                 // A command queued during the turn runs once the messages queued
                 // before it have; then the queue goes on.
-                let command = coord.lock().unwrap().take_command();
+                let (mut next, command) = {
+                    let mut queue = coord.lock().unwrap();
+                    let interview = queue.lease_command(|text| {
+                        runtime::interview::is_command(text) && runtime::interview::enabled()
+                    });
+                    let command = if interview.is_none() {
+                        queue.take_command()
+                    } else {
+                        None
+                    };
+                    (interview, command)
+                };
                 if let Some(command) = command {
                     show_queued_inputs(&coord, &repl_ui_cmd);
                     replay.push_back(CoordinatorEvent::Human(repl_ui::InputEvent::Submit {
@@ -3663,7 +3680,9 @@ fn run_repl_iocraft_dispatch(
                     replay.push_back(CoordinatorEvent::PumpQueue);
                     continue;
                 }
-                let mut next = coord.lock().unwrap().drain_next();
+                if next.is_none() {
+                    next = coord.lock().unwrap().drain_next();
+                }
                 if next.is_none()
                     && replay.is_empty()
                     && coord.lock().unwrap().can_start_goal()
@@ -3980,6 +3999,19 @@ fn run_repl_iocraft_dispatch(
                         }));
                         continue;
                     }
+                    // Queue interviews as commands so steering and prompt batching
+                    // cannot absorb them. The queue pump echoes the line once.
+                    let is_interview = matches!(parsed, Ok(Some(SlashCommand::GrillMe { .. })));
+                    if !is_running && is_interview {
+                        prompt_outbox.post(trimmed);
+                        let mut queue = coord.lock().unwrap();
+                        queue.resume();
+                        queue.enqueue(
+                            input_queue::QueuedInput::command(text, display).with_pasted(pasted),
+                        );
+                        replay.push_back(CoordinatorEvent::PumpQueue);
+                        continue;
+                    }
                     // A command's report follows its own `❯` line in
                     // scrollback, as a prompt's turn does. Text that is not a
                     // command (`Ok(None)`) runs as a prompt and is echoed there.
@@ -4043,6 +4075,9 @@ fn run_repl_iocraft_dispatch(
                                 continue;
                             }
                             TurnPolicy::AfterTurn => {
+                                if is_interview {
+                                    prompt_outbox.post(trimmed);
+                                }
                                 stage_turn_input(
                                     &coord,
                                     input_queue::QueuedInput::command(
@@ -5855,6 +5890,7 @@ impl LiveCli {
         command: SlashCommand,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         Ok(match command {
+            SlashCommand::GrillMe { .. } => return Err(runtime::interview::NEEDS_UI.into()),
             SlashCommand::Collaboration { .. } => {
                 return Err("Collaboration requires the interactive REPL".into())
             }

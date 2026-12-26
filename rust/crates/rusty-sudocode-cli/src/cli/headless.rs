@@ -260,6 +260,7 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
         signals = Some(Signals::install(signal_code.clone())?);
         stage = "invalid_input";
         let prompt = read_input(&options.prompt, &signal_code)?;
+        super::args::validate_noninteractive_prompt(&prompt)?;
         // Broad-directory approval is explicit, even when stdin is a terminal.
         if !options.allow_broad_cwd {
             if let Some(cwd) = super::git::detect_broad_cwd() {

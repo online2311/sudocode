@@ -177,9 +177,9 @@ const ACP_SLASH_COMMANDS: &[AcpSlashCommandSpec] = &[
 /// The ACP slash-command table (see [`ACP_SLASH_COMMANDS`]).
 #[must_use]
 pub fn acp_slash_commands() -> &'static [AcpSlashCommandSpec] {
-    static TABLES: [std::sync::OnceLock<Vec<AcpSlashCommandSpec>>; 4] =
-        [const { std::sync::OnceLock::new() }; 4];
-    let flags = collaboration_flags();
+    static TABLES: [std::sync::OnceLock<Vec<AcpSlashCommandSpec>>; SLASH_FLAG_COMBINATIONS] =
+        [const { std::sync::OnceLock::new() }; SLASH_FLAG_COMBINATIONS];
+    let flags = slash_command_flags();
     if flags == 0 {
         return ACP_SLASH_COMMANDS;
     }
@@ -187,7 +187,7 @@ pub fn acp_slash_commands() -> &'static [AcpSlashCommandSpec] {
         let mut table = ACP_SLASH_COMMANDS.to_vec();
         for spec in slash_command_specs()
             .iter()
-            .filter(|s| matches!(s.name, "teamwork" | "swarm"))
+            .filter(|s| matches!(s.name, "teamwork" | "swarm" | "grill-me"))
         {
             table.push(AcpSlashCommandSpec {
                 name: spec.name,
@@ -1367,6 +1367,9 @@ pub enum SlashCommand {
     Goal {
         args: Option<String>,
     },
+    GrillMe {
+        task: Option<String>,
+    },
     Plan {
         mode: Option<String>,
     },
@@ -1507,6 +1510,7 @@ impl SlashCommand {
             Self::Keybindings => "/keybindings",
             Self::PrivacySettings => "/privacy-settings",
             Self::Goal { .. } => "/goal",
+            Self::GrillMe { .. } => "/grill-me",
             Self::Collaboration { mode, .. } => mode.slash(),
             Self::Plan { .. } => "/plan",
             Self::Review { .. } => "/review",
@@ -1779,6 +1783,9 @@ pub fn validate_slash_command_input(
             SlashCommand::PrivacySettings
         }
         "goal" => SlashCommand::Goal { args: remainder },
+        "grill-me" if runtime::interview::enabled() && runtime::interview::is_command(trimmed) => {
+            SlashCommand::GrillMe { task: remainder }
+        }
         "teamwork" | "swarm" => {
             use runtime::collaboration::Mode;
             let mode = if command == "teamwork" {
@@ -2329,18 +2336,22 @@ pub fn render_slash_command_help_detail(name: &str) -> Option<String> {
     find_slash_command_spec(name).map(|spec| slash_command_detail_lines(spec).join("\n"))
 }
 
+const SLASH_FLAG_COMBINATIONS: usize = 1 << 3;
+
 #[must_use]
-fn collaboration_flags() -> usize {
+fn slash_command_flags() -> usize {
     use runtime::collaboration::Mode;
-    usize::from(Mode::Teamwork.enabled()) + 2 * usize::from(Mode::Swarm.enabled())
+    usize::from(Mode::Teamwork.enabled())
+        + 2 * usize::from(Mode::Swarm.enabled())
+        + 4 * usize::from(runtime::interview::enabled())
 }
 
 #[must_use]
 pub fn slash_command_specs() -> &'static [SlashCommandSpec] {
     use runtime::collaboration::Mode;
-    static SPECS: [std::sync::OnceLock<Vec<SlashCommandSpec>>; 4] =
-        [const { std::sync::OnceLock::new() }; 4];
-    let flags = collaboration_flags();
+    static SPECS: [std::sync::OnceLock<Vec<SlashCommandSpec>>; SLASH_FLAG_COMBINATIONS] =
+        [const { std::sync::OnceLock::new() }; SLASH_FLAG_COMBINATIONS];
+    let flags = slash_command_flags();
     if flags == 0 {
         return SLASH_COMMAND_SPECS;
     }
@@ -2367,6 +2378,15 @@ pub fn slash_command_specs() -> &'static [SlashCommandSpec] {
                     resume_supported: false,
                 });
             }
+        }
+        if runtime::interview::enabled() {
+            specs.push(SlashCommandSpec {
+                name: "grill-me",
+                aliases: &[],
+                summary: "Interview me to align on a plan.",
+                argument_hint: Some("[task]"),
+                resume_supported: false,
+            });
         }
         specs
     })
@@ -5259,6 +5279,7 @@ pub fn handle_slash_command(
         | SlashCommand::Keybindings
         | SlashCommand::PrivacySettings
         | SlashCommand::Goal { .. }
+        | SlashCommand::GrillMe { .. }
         | SlashCommand::Collaboration { .. }
         | SlashCommand::Plan { .. }
         | SlashCommand::Review { .. }
@@ -5897,7 +5918,8 @@ mod tests {
         for mode in optional {
             assert_eq!(help.contains(mode.slash()), mode.enabled());
         }
-        let enabled = optional.iter().filter(|mode| mode.enabled()).count();
+        let enabled = optional.iter().filter(|mode| mode.enabled()).count()
+            + usize::from(runtime::interview::enabled());
         assert_eq!(slash_command_specs().len(), 144 + enabled);
         assert!(resume_supported_slash_commands().len() >= 39);
     }
