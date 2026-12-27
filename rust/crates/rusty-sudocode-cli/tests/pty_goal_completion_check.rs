@@ -424,7 +424,7 @@ fn an_edit_through_a_link_to_the_workspace_needs_a_check() {
 #[test]
 fn required_checks_are_read_from_markdown() {
     let verify = [
-        "1. Set ```A=1``` first. A stray ` is text.",
+        "1. Run ```check_a``` first. A stray ` is text.",
         "2. The page shows ``` as text. Run `npm",
         "test`:",
         "```sh",
@@ -464,7 +464,7 @@ fn required_checks_are_read_from_markdown() {
     session.send("Start a goal", "GOAL_READY");
     session.send(
         "/goal",
-        "Required checks . `A=1`, `npm test`, `test -f a.txt -a -s a.txt`, `echo done`, `make check`, `go test ./...`,\\s+`cargo test --all`, `quoted`, `last`",
+        "Required checks . `check_a`, `npm test`, `test -f a.txt -a -s a.txt`, `echo done`, `make check`, `go test ./...`,\\s+`cargo test --all`, `quoted`, `last`",
     );
     session.exit();
 }
@@ -505,6 +505,7 @@ fn a_check_must_not_hide_a_failure() {
         "find . -maxdepth 0 -exec sh -c 'test -f none; echo done' \\;",
         "command env -i sh -c 'test -f none; echo done'",
         "echo a | xargs sh -c 'test -f none; echo done'",
+        "test -f none || test -f a.txt",
     ];
     let shown = [
         "mkdir -p d; test -d d",
@@ -512,7 +513,8 @@ fn a_check_must_not_hide_a_failure() {
         "echo a | grep -q a",
         "bash -lc 'set -o pipefail; test -f a.txt | tail -1'",
         "set -e; test -f a.txt; echo done",
-        "test -f none || test -f a.txt",
+        "[ -f none -o -f a.txt ]",
+        "bash -Oo extglob pipefail -c 'test -f a.txt | tail -1'",
         "test -f a.txt || exit 1; echo done",
         "echo checking; test -f a.txt",
         "(cd . && test -f a.txt)",
@@ -536,6 +538,9 @@ fn a_check_must_not_hide_a_failure() {
         text("GOAL_DONE"),
     ]);
     let mut session = Session::new("goal-hidden", steps, Vec::new());
+    session
+        .cli
+        .set_default_timeout(std::time::Duration::from_secs(30));
     session.send(
         "/goal Create the file",
         "Goal . complete . Checked with `test -s a.txt`",
