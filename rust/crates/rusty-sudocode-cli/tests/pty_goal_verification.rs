@@ -159,7 +159,7 @@ fn shell_check_rejects_masking_bypasses_and_accepts_set_and_output_redirects() {
                 "how_to_verify": "Run `set -o pipefail && test -f a.txt 2>&1 | tee test.log` and `set -e && test -f a.txt`."
             }),
         ),
-        complete(json!({"reason": "Top-level pipefail required check accepted"})),
+        tool("update_goal", &json!({"status": "paused"})),
         text("PIPEFAIL_CREATE_OK"),
         write("a.txt", "one"),
         write("run_tests.sh", "true\n"),
@@ -174,6 +174,8 @@ fn shell_check_rejects_masking_bypasses_and_accepts_set_and_output_redirects() {
     let mut session = Session::new("goal-shell-bypasses", steps);
     session.send("Create pipefail goal", "PIPEFAIL_CREATE_OK");
     common::expect_input_line_cleared(&session.cli, common::DEFAULT_TIMEOUT, "after pipefail goal");
+    session.send("/goal clear", "No goal");
+    common::expect_input_line_cleared(&session.cli, common::DEFAULT_TIMEOUT, "after clear");
     session.send(
         "/goal Verify shell check rules",
         "Goal · complete · Checked with",

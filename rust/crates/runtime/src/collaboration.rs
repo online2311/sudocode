@@ -360,6 +360,7 @@ pub struct Binding {
 }
 
 pub struct Reply {
+    pub run_id: Uuid,
     pub message: String,
     pub prompt: Option<String>,
     pub cancel: Vec<String>,
@@ -491,21 +492,7 @@ impl TaskStore {
         };
         self.update_run(|slot| {
             if start {
-                if let Some(current) = slot.as_ref().filter(|r| r.busy()) {
-                    let action = if current.phase == Phase::Stopped {
-                        "abandon"
-                    } else {
-                        "stop"
-                    };
-                    return Err(format!(
-                        "Active run {}. Use {} status or {action}",
-                        current.id,
-                        current.mode.slash()
-                    ));
-                }
-                if is_enabled_in(self.workspace(), Experiment::CoordinatorMode) {
-                    return Err("Disable the process-wide coordinatorMode before starting a session coordinator".into());
-                }
+                self.start_guard(slot)?;
                 let mut run = task(mode, args)?;
                 if run.peer.is_some() {
                     run.remote = Some(peer::Remote::outgoing());
@@ -521,7 +508,11 @@ impl TaskStore {
                 let owner = self.collaboration_owner()?;
                 if let Some(previous) = &run.owner {
                     self.check_collaboration_owner(previous, terminal_cleanup)?;
-                    if previous != &owner && !terminal_cleanup && run.working() {
+                    if previous != &owner && terminal_cleanup {
+                        for member in run.members.values_mut() {
+                            member.stopping = false;
+                        }
+                    } else if previous != &owner && run.working() {
                         if args != "resume" {
                             return Err(format!("The process that ran the active members ended. Use {0} resume to continue without them, or {0} stop.", mode.slash()));
                         }
@@ -555,6 +546,79 @@ impl TaskStore {
                 }
             }
             Ok(reply)
+        })
+    }
+
+    fn start_guard(&self, slot: &mut Option<Run>) -> Result<(), String> {
+        if let Some(current) = slot.as_mut() {
+            self.clear_retired_stopping(current)?;
+            if current.phase == Phase::Stopped && current.members.values().any(|m| m.stopping) {
+                return Err(format!(
+                    "Stopped run {} still has finishing members. Wait for them to end or check {} status.",
+                    current.id,
+                    current.mode.slash()
+                ));
+            }
+        }
+        if let Some(current) = slot.as_ref().filter(|r| r.busy()) {
+            let action = if current.phase == Phase::Stopped {
+                "abandon"
+            } else {
+                "stop"
+            };
+            return Err(format!(
+                "Active run {}. Use {} status or {action}",
+                current.id,
+                current.mode.slash()
+            ));
+        }
+        if is_enabled_in(self.workspace(), Experiment::CoordinatorMode) {
+            return Err(
+                "Disable the process-wide coordinatorMode before starting a session coordinator"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_retired_stopping(&self, run: &mut Run) -> Result<(), String> {
+        if run.phase == Phase::Stopped
+            && run.members.values().any(|m| m.stopping)
+            && self.collaboration_owner_retired(run.owner.as_ref())?
+        {
+            for member in run.members.values_mut() {
+                member.stopping = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record whether members belonging to `run_id` still have in-flight agent
+    /// tasks after the run entered `Phase::Stopped`.
+    pub fn set_stopped_members_stopping(
+        &self,
+        run_id: Uuid,
+        pids: &[String],
+        stopping: bool,
+    ) -> Result<(), String> {
+        self.update_run(|slot| {
+            let Some(run) = slot
+                .as_mut()
+                .filter(|r| r.id == run_id && r.phase == Phase::Stopped)
+            else {
+                return Ok(());
+            };
+            for member in run.members.values_mut() {
+                let matches = pids.iter().any(|pid| {
+                    !pid.is_empty()
+                        && (member.agent_id == *pid
+                            || member.past_agent_ids.iter().any(|past| past == pid))
+                });
+                if matches {
+                    member.stopping = stopping;
+                }
+            }
+            Ok(())
         })
     }
 }
@@ -647,6 +711,7 @@ impl Run {
                 self.phase = Phase::Stopped;
                 for member in self.members.values_mut() {
                     cancel.extend(member.all_agent_ids());
+                    member.stopping = false;
                     match member.status.as_str() {
                         "working" | "queued" | "blocked" => member.status = "stopped".into(),
                         _ => {}
@@ -682,23 +747,12 @@ impl Run {
         if let Some(hint) = self.peer_hint() {
             message.push_str(hint);
         }
-        if self.phase == Phase::Interview
-            && !self
-                .remote
-                .as_ref()
-                .is_some_and(peer::Remote::cancel_requested)
-        {
-            let _ = write!(message, "\nReview this assignment: {}", self.request);
-            if self.remote.as_ref().is_some_and(peer::Remote::incoming) {
-                message.push_str("\nUse /teamwork accept or /teamwork decline.");
-            } else {
-                let _ = write!(message, "\nUse /teamwork approve {} to dispatch, /teamwork spec <JSON> to revise, or /teamwork stop.", self.specs.len());
-            }
-        }
+        self.append_review_prompt(&mut message);
         if args == "board" || args.starts_with("board ") {
             message.push_str(&self.board_page(args)?);
         }
         Ok(Reply {
+            run_id: self.id,
             message,
             prompt: start.then(|| {
                 // The lead-in keeps a request such as `/grill-me …` from running
@@ -711,6 +765,33 @@ impl Run {
             }),
             cancel,
         })
+    }
+
+    fn append_review_prompt(&self, message: &mut String) {
+        if self.phase != Phase::Interview
+            || self
+                .remote
+                .as_ref()
+                .is_some_and(peer::Remote::cancel_requested)
+        {
+            return;
+        }
+        let _ = write!(message, "\nReview this assignment: {}", self.request);
+        if self.remote.as_ref().is_some_and(peer::Remote::incoming) {
+            message.push_str("\nUse /teamwork accept or /teamwork decline.");
+        } else if self.remote.is_some() {
+            let _ = write!(
+                message,
+                "\nUse /teamwork approve {} to dispatch, or /teamwork stop.",
+                self.specs.len()
+            );
+        } else {
+            let _ = write!(
+                message,
+                "\nUse /teamwork approve {} to dispatch, /teamwork spec <JSON> to revise, or /teamwork stop.",
+                self.specs.len()
+            );
+        }
     }
 
     fn peer_hint(&self) -> Option<&'static str> {
@@ -999,21 +1080,21 @@ impl Run {
     /// Why an accepted verdict stopped counting, for a run that has no other.
     fn outdated_verdict(&self, role: &str, observed: &Observed) -> Option<String> {
         let covered_by_other = |path: &str, now: Option<&Option<String>>| {
-            let Some(digest) = now else {
-                return false;
-            };
+            let target = now.and_then(Option::as_deref);
             let key = path_key(path);
             self.members.values().any(|other| {
                 other.role == "reviewer"
                     && other.status != "killed"
                     && other.delivered()
                     && other.evidence.is_some()
-                    && other.files.iter().any(|file| path_key(file) == key)
+                    && other.files.iter().any(|file| path_within(file, path))
                     && other.artifacts.as_ref().is_some_and(|a| {
                         !observed.head_moved(a)
                             && a.digests()
                                 .iter()
-                                .any(|(p, d)| path_key(p) == key && d == digest)
+                                .find(|(p, _)| path_key(p) == key)
+                                .and_then(|(_, d)| d.as_deref())
+                                == target
                     })
             })
         };
@@ -1074,15 +1155,18 @@ impl Run {
                 .any(|m| delivered(m) && m.files.is_empty() && m.evidence.is_some() && holds(m));
             let reviewed = |path: &str, digest: &Option<String>| {
                 let key = path_key(path);
+                let target = digest.as_deref();
                 reviewers.iter().any(|m| {
                     delivered(m)
                         && m.evidence.is_some()
-                        && m.files.iter().any(|file| path_key(file) == key)
+                        && m.files.iter().any(|file| path_within(file, path))
                         && m.artifacts.as_ref().is_some_and(|a| {
                             !observed.head_moved(a)
                                 && a.digests()
                                     .iter()
-                                    .any(|(p, d)| path_key(p) == key && d == digest)
+                                    .find(|(p, _)| path_key(p) == key)
+                                    .and_then(|(_, d)| d.as_deref())
+                                    == target
                         })
                 })
             };
@@ -1100,10 +1184,14 @@ impl Run {
                 })
             };
             let files = observed.artifacts.digests();
+            let deleted_in_declared_dir = self.deleted_in_declared_dirs(files);
             let scoped_review_valid = files.iter().any(|(path, digest)| reviewed(path, digest))
                 && files.iter().all(|(path, digest)| {
                     reviewed(path, digest) || (digest.is_none() && only_planned(path))
-                });
+                })
+                && deleted_in_declared_dir
+                    .values()
+                    .all(|path| reviewed(path, &None));
             if !full_reviewer_valid && !scoped_review_valid {
                 return Err(self.outdated_verdict("reviewer", observed).unwrap_or_else(|| format!(
                     "Missing or failed reviewer evidence for revision {}. Address findings and recheck.",
@@ -1133,10 +1221,44 @@ impl Run {
         Ok(())
     }
 
+    fn deleted_in_declared_dirs(
+        &self,
+        files: &BTreeMap<String, Option<String>>,
+    ) -> BTreeMap<String, &str> {
+        let current_keys: std::collections::BTreeSet<String> = files
+            .keys()
+            .map(|path| path_key(path).into_owned())
+            .collect();
+        let mut deleted = BTreeMap::<String, &str>::new();
+        for member in self.members.values() {
+            let Some(artifacts) = &member.artifacts else {
+                continue;
+            };
+            for (path, digest) in artifacts.digests() {
+                if digest.is_none() {
+                    continue;
+                }
+                let key = path_key(path);
+                if current_keys.contains(key.as_ref()) {
+                    continue;
+                }
+                let within_declared = self.members.values().any(|owner| {
+                    owner.status != "killed"
+                        && owner.files.iter().any(|decl| path_within(decl, path))
+                });
+                if within_declared {
+                    deleted.entry(key.into_owned()).or_insert(path.as_str());
+                }
+            }
+        }
+        deleted
+    }
+
     #[must_use]
     pub(crate) fn busy(&self) -> bool {
         self.active()
             || self.pending_delivery()
+            || self.members.values().any(|m| m.stopping)
             || self
                 .remote
                 .as_ref()
@@ -1301,11 +1423,18 @@ impl Binding {
             );
             if member.role != "worker" {
                 let files: Vec<_> = if member.files.is_empty() {
-                    let mut all: std::collections::BTreeSet<String> =
-                        run.deliverables().into_keys().collect();
-                    if let Some(remote) = run.remote.as_ref().filter(|r| r.confirmed()) {
-                        all.extend(remote.files().cloned());
+                    let mut by_key = BTreeMap::<String, String>::new();
+                    for path in run.deliverables().into_keys() {
+                        by_key.entry(path_key(&path).into_owned()).or_insert(path);
                     }
+                    if let Some(remote) = run.remote.as_ref().filter(|r| r.confirmed()) {
+                        for path in remote.files() {
+                            by_key
+                                .entry(path_key(path).into_owned())
+                                .or_insert_with(|| path.clone());
+                        }
+                    }
+                    let all: std::collections::BTreeSet<String> = by_key.into_values().collect();
                     all.into_iter().collect()
                 } else {
                     member.files.clone()

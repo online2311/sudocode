@@ -8,7 +8,7 @@ pub(crate) fn parse(text: &str) -> Vec<String> {
     let mut paragraph = String::new();
     let mut lines = text.lines().map(|line| match line.trim() {
         ">" => "",
-        line => line.strip_prefix("> ").unwrap_or(line),
+        line => line.strip_prefix("> ").map_or(line, str::trim_start),
     });
     while let Some(line) = lines.next() {
         let item = list_item(line);

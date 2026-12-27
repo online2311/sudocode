@@ -172,7 +172,9 @@ pub use file_ops::{
     GrepSearchInput, GrepSearchOutput, ReadFileOutput, StructuredPatchHunk, TextFilePayload,
     WriteFileOutput,
 };
-pub use file_redirect::{get_drafts_dir, is_in_drafts, redirect_to_drafts, DRAFTS_DIR_NAME};
+pub use file_redirect::{
+    get_drafts_dir, is_in_drafts, is_in_drafts_with, redirect_to_drafts, DRAFTS_DIR_NAME,
+};
 pub use file_tracker::{CleanupResult, CleanupStrategy, FileOp, TurnFileTracker};
 pub use file_views::FileViews;
 pub use fs_backend::ManagedRoot;

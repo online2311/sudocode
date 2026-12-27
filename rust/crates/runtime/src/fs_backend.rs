@@ -8,7 +8,7 @@
 //! for simplicity. Hot paths (tool-facing `file_ops`) take `&dyn FsBackend`
 //! to avoid the Arc overhead.
 
-use std::io;
+use std::io::{self, Read as _};
 use std::sync::Arc;
 
 use crate::workspace_root::current_workspace_root;
@@ -22,6 +22,7 @@ use kernel::kernel::syscall::ReaddirOpts;
 use kernel::kernel::{Kernel, KernelError, OperationContext, StatResult};
 use kernel::meta_store::{DT_LINK, DT_STREAM};
 use kernel::Permission;
+use sha2::{Digest, Sha256};
 
 mod conditional_content;
 mod record_log;
@@ -500,6 +501,104 @@ pub fn host_fs() -> &'static (dyn FsBackend + 'static) {
 pub fn host_fs_arc() -> &'static Arc<dyn FsBackend> {
     static HOST: std::sync::OnceLock<Arc<dyn FsBackend>> = std::sync::OnceLock::new();
     HOST.get_or_init(|| Arc::new(StdFsBackend))
+}
+
+const FINGERPRINT_CHUNK_BYTES: usize = 64 * 1024;
+const READ_HEAD_CHUNK_BYTES: usize = 8 * 1024;
+const MAX_READ_HEAD_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Bounded content fingerprint of a path, used to detect whether a file
+/// changed across a tool call without buffering unbounded bytes in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileFingerprint {
+    /// The path does not exist.
+    Missing,
+    /// SHA-256 digest of a regular file within the configured size limit.
+    Digest([u8; 32]),
+    /// The file exceeded the configured size limit (`u64` bytes reported or observed).
+    TooLarge(u64),
+}
+
+/// Compute a bounded streaming SHA-256 [`FileFingerprint`] for `path`.
+///
+/// Checks [`FsBackend::stat`] before opening the file so backends whose
+/// [`FsBackend::open_snapshot`] materializes full objects never allocate past
+/// `max_bytes`. Streams in 64 KiB chunks, retries `EINTR`, and returns
+/// [`FileFingerprint::TooLarge`] if the file grows beyond `max_bytes` while
+/// reading. Returns `None` for non-regular entries (directories, FIFOs,
+/// sockets) or non-`NotFound` I/O errors.
+#[must_use]
+pub fn file_fingerprint(fs: &dyn FsBackend, path: &str, max_bytes: u64) -> Option<FileFingerprint> {
+    let meta = match fs.stat(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Some(FileFingerprint::Missing);
+        }
+        Err(_) => return None,
+    };
+    if !meta.is_file || meta.is_dir {
+        return None;
+    }
+    if meta.len > max_bytes {
+        return Some(FileFingerprint::TooLarge(meta.len));
+    }
+    let mut reader = match fs.open_snapshot(path) {
+        Ok(reader) => reader,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Some(FileFingerprint::Missing);
+        }
+        Err(_) => return None,
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; FINGERPRINT_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        if total > max_bytes {
+            return Some(FileFingerprint::TooLarge(total));
+        }
+        hasher.update(&buf[..read]);
+    }
+    Some(FileFingerprint::Digest(hasher.finalize().into()))
+}
+
+/// Read up to `max_bytes` from the start of a regular file and decode lossily
+/// as UTF-8.
+///
+/// Rejects missing paths, non-regular entries, and files larger than 10 MiB
+/// before calling [`FsBackend::open_snapshot`] so non-streaming VFS backends
+/// never load huge objects into memory. Retries `EINTR` during reads.
+#[must_use]
+pub fn read_head_lossy(fs: &dyn FsBackend, path: &str, max_bytes: usize) -> Option<String> {
+    let meta = fs.stat(path).ok()?;
+    if !meta.is_file || meta.is_dir || meta.len > MAX_READ_HEAD_FILE_BYTES {
+        return None;
+    }
+    if max_bytes == 0 {
+        return Some(String::new());
+    }
+    let mut reader = fs.open_snapshot(path).ok()?;
+    let cap = max_bytes
+        .min(usize::try_from(meta.len).unwrap_or(max_bytes))
+        .min(FINGERPRINT_CHUNK_BYTES);
+    let mut bytes = Vec::with_capacity(cap);
+    let mut chunk = [0u8; READ_HEAD_CHUNK_BYTES];
+    while bytes.len() < max_bytes {
+        let to_read = (max_bytes - bytes.len()).min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// On unix this is the identity — a host path already *is* a VFS path. On

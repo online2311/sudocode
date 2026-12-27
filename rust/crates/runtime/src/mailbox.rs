@@ -992,6 +992,19 @@ impl Mailbox {
         )
     }
 
+    fn parse_assignment_owner(
+        data: &[u8],
+        sender: &str,
+        run: uuid::Uuid,
+    ) -> Result<AssignmentOwner, String> {
+        let (peer, id, owner): (String, uuid::Uuid, AssignmentOwner) =
+            serde_json::from_slice(data).map_err(|e| e.to_string())?;
+        if peer != sender || id != run {
+            return Err("Invalid teamwork binding".into());
+        }
+        Ok(owner)
+    }
+
     pub(crate) fn assignment_owner(
         &self,
         sender: &str,
@@ -1003,12 +1016,7 @@ impl Mailbox {
             return Ok(None);
         }
         let data = fs.read(&path).map_err(|e| e.to_string())?;
-        let (peer, id, owner): (String, uuid::Uuid, AssignmentOwner) =
-            serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-        if peer != sender || id != run {
-            return Err("Invalid teamwork binding".into());
-        }
-        Ok(Some(owner))
+        Self::parse_assignment_owner(&data, sender, run).map(Some)
     }
 
     /// Publish completion only after the receiving session snapshot is durable.
@@ -1061,6 +1069,62 @@ impl Mailbox {
         Ok(self
             .assignment_owner(sender, run)?
             .is_some_and(|actual| actual.sid == owner.sid))
+    }
+
+    /// Atomically take over an un-receipted binding whose recorded session was deleted
+    /// so only one live session can emit a terminal `Event::Decline`.
+    pub(crate) fn claim_deleted_assignment(
+        &self,
+        sender: &str,
+        run: uuid::Uuid,
+        deleted_owner: &AssignmentOwner,
+        new_owner: &AssignmentOwner,
+    ) -> Result<bool, String> {
+        use crate::fs_backend::WriteOutcome;
+        let fs = self.backend.resolve()?;
+        let path = self.assignment_path(sender, run);
+        let receipt = format!("{path}.received");
+        let bytes = serde_json::to_vec(&(sender, run, new_owner)).map_err(|e| e.to_string())?;
+        if fs.fenced_locks() {
+            let _lock = fs
+                .try_lock(&format!("{path}.lock"), 30_000)
+                .map_err(|e| e.to_string())?
+                .ok_or("Teamwork claim busy")?;
+            if fs.exists(&receipt).map_err(|e| e.to_string())?
+                || !fs.exists(&path).map_err(|e| e.to_string())?
+            {
+                return Ok(false);
+            }
+            let data = fs.read(&path).map_err(|e| e.to_string())?;
+            let actual = Self::parse_assignment_owner(&data, sender, run)?;
+            if actual.sid != deleted_owner.sid {
+                return Ok(false);
+            }
+            fs.write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(true)
+        } else {
+            let Some((data, version)) = fs.read_versioned(&path).map_err(|e| e.to_string())? else {
+                return Ok(false);
+            };
+            if fs.exists(&receipt).map_err(|e| e.to_string())? {
+                return Ok(false);
+            }
+            let actual = Self::parse_assignment_owner(&data, sender, run)?;
+            if actual.sid != deleted_owner.sid {
+                return Ok(false);
+            }
+            match fs
+                .write_if_version(&path, Some(&version), &bytes)
+                .map_err(|e| e.to_string())?
+            {
+                WriteOutcome::Committed(_) => Ok(true),
+                WriteOutcome::Conflict { .. } => Ok(false),
+                WriteOutcome::Unknown => Ok(new_owner.sid != deleted_owner.sid
+                    && self
+                        .assignment_owner(sender, run)?
+                        .is_some_and(|cur| cur.sid == new_owner.sid)),
+            }
+        }
     }
 
     /// Index the conversation under BOTH agents, then create the transcript.

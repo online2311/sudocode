@@ -642,40 +642,28 @@ impl BackgroundTasks {
         if !registry.tasks.contains_key(id) {
             return Err(format!("Task {id} is no longer available"));
         }
-        let mut ids = vec![id.to_string()];
-        let mut index = 0;
-        while index < ids.len() {
-            let parent = &ids[index];
-            let children: Vec<_> = registry
-                .tasks
-                .values()
-                .filter(|record| record.task.parent_id.as_deref() == Some(parent.as_str()))
-                .map(|record| record.task.id.clone())
-                .collect();
-            for child in children {
-                if !ids.contains(&child) {
-                    ids.push(child);
-                }
-            }
-            index += 1;
-        }
-        let mut signals = Vec::new();
-        for id in ids {
-            let Some(record) = registry.tasks.get_mut(&id) else {
-                continue;
-            };
-            if record.task.status.is_active() {
-                record.task.status = BackgroundTaskStatus::Stopping;
-                signals.push(record.abort.clone());
-                let event = BackgroundTaskEvent::Updated(record.task.clone());
-                registry.emit(event);
-            }
-        }
+        let signals = stop_tree_locked(&mut registry, id);
         drop(registry);
         for signal in signals {
             signal.abort();
         }
         Ok(())
+    }
+
+    /// Stop `root_id` (if still active) and every active descendant registered
+    /// under it, even when `root_id` itself is already absent from the registry.
+    pub fn stop_tree(&self, root_id: &str) -> bool {
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let signals = stop_tree_locked(&mut registry, root_id);
+        drop(registry);
+        let stopped = !signals.is_empty();
+        for signal in signals {
+            signal.abort();
+        }
+        stopped
     }
 
     /// Signal close immediately, including producers that register while the turn drains.
@@ -703,6 +691,39 @@ impl BackgroundTasks {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+fn stop_tree_locked(registry: &mut Registry, root_id: &str) -> Vec<HookAbortSignal> {
+    let mut ids = vec![root_id.to_string()];
+    let mut index = 0;
+    while index < ids.len() {
+        let parent = &ids[index];
+        let children: Vec<_> = registry
+            .tasks
+            .values()
+            .filter(|record| record.task.parent_id.as_deref() == Some(parent.as_str()))
+            .map(|record| record.task.id.clone())
+            .collect();
+        for child in children {
+            if !ids.contains(&child) {
+                ids.push(child);
+            }
+        }
+        index += 1;
+    }
+    let mut signals = Vec::new();
+    for id in ids {
+        let Some(record) = registry.tasks.get_mut(&id) else {
+            continue;
+        };
+        if record.task.status.is_active() {
+            record.task.status = BackgroundTaskStatus::Stopping;
+            signals.push(record.abort.clone());
+            let event = BackgroundTaskEvent::Updated(record.task.clone());
+            registry.emit(event);
+        }
+    }
+    signals
 }
 
 fn truncate_tail(text: &mut String) {

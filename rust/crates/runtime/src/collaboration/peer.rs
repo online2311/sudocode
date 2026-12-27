@@ -5,7 +5,11 @@ use super::evidence::{Artifacts, Deliverables};
 use super::{workspace, Mode, Phase, Run, TaskStore};
 use crate::fs_backend::FsBackend;
 use crate::session_tasks::Intake;
-use crate::{agent_mailbox::MailboxEnvelope, mailbox::Mailbox, turn_input::InputDelivery};
+use crate::{
+    agent_mailbox::MailboxEnvelope,
+    mailbox::{AssignmentOwner, Mailbox},
+    turn_input::InputDelivery,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -363,9 +367,23 @@ impl TaskStore {
             || has_control(&payload.text)
         {
             if payload.event == Event::Assign
+                && mailbox
+                    .assignment_owner(&envelope.from, payload.run)?
+                    .is_none()
                 && !mailbox.assignment_receipt(&envelope.from, payload.run, false)?
             {
-                return self.decline(payload.run, mailbox, &envelope.from, "Invalid assignment");
+                return match self.decline(
+                    payload.run,
+                    mailbox,
+                    &envelope.from,
+                    "Invalid assignment",
+                    None,
+                ) {
+                    Err(error) if error == "Teamwork offer pending in another session" => {
+                        Ok("Invalid teamwork payload".into())
+                    }
+                    other => other,
+                };
             }
             return Ok("Invalid teamwork payload".into());
         }
@@ -423,7 +441,13 @@ impl TaskStore {
         }
         if let Some(owner) = elsewhere {
             if !self.owner_exists(owner)? {
-                return self.decline(payload.run, mailbox, sender, "Session was deleted");
+                return self.decline(
+                    payload.run,
+                    mailbox,
+                    sender,
+                    "Session was deleted",
+                    Some(owner),
+                );
             }
             return Err(format!(
                 "Teamwork offer pending. Resume session {}",
@@ -431,11 +455,14 @@ impl TaskStore {
             ));
         }
         if owner.is_none() && !Mode::Teamwork.enabled_in(self.workspace()) {
-            return self.decline(payload.run, mailbox, sender, "Teamwork is disabled");
+            return self.decline(payload.run, mailbox, sender, "Teamwork is disabled", None);
         }
         let intake = self.receive_offer(payload.run, |slot| {
             if slot.as_ref().is_some_and(|r| r.id == payload.run) {
                 return Ok(Intake::Settled("Duplicate teamwork offer".into()));
+            }
+            if let Some(current) = slot.as_mut() {
+                self.clear_retired_stopping(current)?;
             }
             if slot.as_ref().is_some_and(Run::busy) {
                 return Ok(Intake::Declined("Session has another assignment"));
@@ -467,7 +494,7 @@ impl TaskStore {
                 mailbox.assignment_receipt(sender, payload.run, true)?;
                 Ok(message)
             }
-            Intake::Declined(reason) => self.decline(payload.run, mailbox, sender, reason),
+            Intake::Declined(reason) => self.decline(payload.run, mailbox, sender, reason, None),
         }
     }
 
@@ -481,10 +508,32 @@ impl TaskStore {
         mailbox: &Mailbox,
         sender: &str,
         reason: &str,
+        deleted_owner: Option<&AssignmentOwner>,
     ) -> Result<String, String> {
+        let claim = match deleted_owner {
+            Some(deleted) => {
+                mailbox.claim_deleted_assignment(sender, run, deleted, &self.assignment_owner())
+            }
+            None => mailbox.claim_assignment(sender, run, &self.assignment_owner()),
+        };
+        match claim {
+            Ok(true) => {}
+            Ok(false) => {
+                if mailbox.assignment_receipt(sender, run, false)? {
+                    return Ok("Duplicate teamwork offer bound to another session".into());
+                }
+                return Err("Teamwork offer pending in another session".into());
+            }
+            Err(error) if error == "Teamwork claim busy" => {
+                if mailbox.assignment_receipt(sender, run, false)? {
+                    return Ok("Duplicate teamwork offer bound to another session".into());
+                }
+                return Err("Teamwork offer pending in another session".into());
+            }
+            Err(error) => return Err(error),
+        }
         Payload::new(run, Uuid::new_v4(), Event::Decline, reason.to_owned())
             .send(mailbox, sender)?;
-        mailbox.claim_assignment(sender, run, &self.assignment_owner())?;
         mailbox.assignment_receipt(sender, run, true)?;
         Ok(format!("Declined teamwork offer from {sender}. {reason}"))
     }
@@ -579,7 +628,7 @@ impl Run {
         let basis = self.basis(remote);
         if remote.state == State::Review {
             let files = remote.delivery_files(fs)?;
-            Artifacts::capture(fs, self.revision, Deliverables::new(), Some(files))?;
+            Artifacts::capture_files(fs, self.revision, Deliverables::new(), Some(files))?;
             return Ok(Some(Delivery {
                 basis,
                 files: files.clone(),
@@ -593,7 +642,8 @@ impl Run {
         {
             return Err("Resolve unfinished workers before delivering".into());
         }
-        let files = Artifacts::capture(fs, self.revision, self.deliverables(), None)?.into_files();
+        let files =
+            Artifacts::capture_files(fs, self.revision, self.deliverables(), None)?.into_files();
         if files.is_empty() {
             return Err("Missing peer artifacts. Declare a worker file before delivery; use progress for text updates.".into());
         }
