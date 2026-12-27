@@ -2429,6 +2429,7 @@ where
             self.turn_inputs = policy.inbox;
         }
         self.api_client.set_interview(None);
+        self.api_client.set_collaboration(None);
         if summary.is_err() {
             self.finish_current_turn_tracking();
         }
@@ -2462,11 +2463,12 @@ where
         }
         if let Some(turn) = task_turn {
             let stopped = turn
-                .finish(
+                .finish_async(
                     &turn_id,
                     summary.as_ref().ok().filter(|_| !input_reconciled),
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 )
+                .await
                 .map_err(RuntimeError::new)?;
             if let (Some(goal), Some(observer)) = (stopped, observer) {
                 observer.on_goal_stopped(&goal);

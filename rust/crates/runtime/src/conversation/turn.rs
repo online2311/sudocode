@@ -105,6 +105,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 self.dispatch_ready_members(&mut observer, &mut prompter)
                     .await?;
             }
+            if self.hook_abort_signal.is_aborted() {
+                self.finalize_cancelled_turn(Vec::new());
+                return Ok(self.cancelled_turn_state(&mut state));
+            }
             self.api_client
                 .set_interview(interview.as_ref().map(|policy| policy.phase));
             state.compaction.in_interview = interview.is_some();
@@ -228,7 +232,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     .map_err(|error| RuntimeError::new(error.to_string()))?;
                 state.assistant_messages.push(message);
                 if let Some(observer) = observer.as_deref_mut() {
+                    observer.on_response_block_start(false);
                     observer.on_text_delta(&text);
+                    observer.on_message_stop();
+                    observer.on_response_committed();
                 }
                 return Ok(true);
             }
@@ -236,7 +243,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         Ok(false)
     }
 
-    fn inject_turn_context(
+    async fn inject_turn_context(
         &mut self,
         blocks: Vec<ContentBlock>,
         echoes: &[crate::turn_input::InputEcho],
@@ -249,8 +256,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         });
         let reminder = if self.session.persistence_path().is_some() {
             let store = self.session.task_store().map_err(RuntimeError::new)?;
-            let (turn, reminder) =
-                crate::session_tasks::TaskTurn::begin(store, ticket).map_err(RuntimeError::new)?;
+            let (turn, reminder) = crate::session_tasks::TaskTurn::begin_async(store, ticket)
+                .await
+                .map_err(RuntimeError::new)?;
             self.task_turn = Some(turn);
             reminder
         } else {
@@ -306,7 +314,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 _ => None,
             })
             .unwrap_or_default();
-        let blocks = self.inject_turn_context(blocks, &echoes)?;
+        let blocks = self.inject_turn_context(blocks, &echoes).await?;
 
         if self.session.compaction.is_some() {
             if let Err(error) = self.run_session_health_probe().await {

@@ -578,7 +578,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         };
         if self.context.as_ref().is_some_and(|ctx| ctx.interview)
             && matches!(
-                call.name.as_str(),
+                crate::tool_names::canonicalize_tool_name(&call.name).as_str(),
                 "AskUserQuestion" | crate::interview::FINISH | "write_plan"
             )
         {
