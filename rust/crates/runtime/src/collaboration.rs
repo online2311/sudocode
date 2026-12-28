@@ -15,6 +15,7 @@ use std::path::Path;
 use uuid::Uuid;
 mod draft;
 mod evidence;
+mod exact;
 mod findings;
 mod peer;
 mod reader;
@@ -24,7 +25,7 @@ mod stall;
 mod wake;
 mod workspace;
 pub(crate) use draft::is_draft_prompt;
-pub use draft::InterviewStart;
+pub use draft::{check_question, InterviewStart};
 pub use evidence::Artifacts;
 use evidence::Observed;
 pub use goal::quote_commands;
@@ -335,7 +336,7 @@ impl Member {
 /// The start of an objective on one line, so that it cannot imitate another
 /// line of the status.
 fn title(text: &str) -> String {
-    let words = text.split(|c: char| c.is_whitespace() || c.is_control());
+    let words = text.split_whitespace().map(exact::without_hidden);
     let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
     words.join(" ").chars().take(80).collect()
 }
@@ -471,6 +472,9 @@ pub struct Binding {
 pub struct Reply {
     pub message: String,
     pub prompt: Option<String>,
+    /// The user's own request, if the team starts from it although no interview
+    /// drafted it. Images that it names are not in the conversation yet.
+    pub request: Option<String>,
     /// A new assignment to clarify first, if the host can ask the user.
     pub interview: Option<InterviewStart>,
     pub cancel: Vec<String>,
@@ -532,6 +536,7 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
             peer = Some(name.to_owned());
         }
     }
+    let text = exact::without_tags(text);
     if text.is_empty() || text.len() > 16384 {
         return Err(format!("Usage: {} <task> (1-16384 bytes)", mode.slash()));
     }
@@ -544,14 +549,14 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
         } else {
             Phase::Running
         },
-        request: text.into(),
+        request: text.clone(),
         specs: vec![goal::TaskSpec {
-            objective: text.into(),
+            objective: text.clone(),
             ..Default::default()
         }],
         peer,
         remote: None,
-        title: title(text),
+        title: title(&text),
         revision: 0,
         members: BTreeMap::new(),
         prior_checks: Vec::new(),
@@ -687,7 +692,7 @@ impl TaskStore {
                 // A host that starts the interview shows its message instead.
                 reply.message.insert_str(
                     0,
-                    "This client cannot ask questions, so the draft is unchanged. Use /teamwork spec <JSON> to replace a field, or /teamwork stop and start again.\n",
+                    "This client cannot ask questions, so the draft is unchanged. Use `/teamwork spec <JSON>` to replace a field, or /teamwork stop and start again.\n",
                 );
             }
             if !run.ignored.is_empty() {
@@ -730,6 +735,12 @@ impl Run {
         self.check_spec_room()?;
         let patch: goal::TaskSpec = serde_json::from_str(patch)
             .map_err(|e| format!("Expected a TaskSpec JSON object: {e}"))?;
+        let patch = goal::TaskSpec {
+            objective: exact::without_tags(&patch.objective),
+            context: exact::without_tags(&patch.context),
+            constraints: exact::without_tags(&patch.constraints),
+            how_to_verify: exact::without_tags(&patch.how_to_verify),
+        };
         // A patch of a drafted task keeps the user's original request.
         let (previous, original) = self.current_draft();
         let next = previous.overlay(&patch)?;
@@ -795,6 +806,7 @@ impl Run {
 
     fn command(&mut self, args: &str, mut start: bool, peer_action: bool) -> Result<Reply, String> {
         let mut cancel = Vec::new();
+        let mut request = None;
         let args = if self.mode == Mode::Teamwork {
             if let Some(patch) = args.strip_prefix("spec ") {
                 self.revise(patch)?;
@@ -847,6 +859,9 @@ impl Run {
             "approve" if self.mode == Mode::Teamwork && self.phase == Phase::Interview => {
                 self.phase = Phase::Running;
                 start = true;
+                if self.current_draft().1.is_none() {
+                    request = self.specs.first().map(|spec| spec.objective.clone());
+                }
             }
             "approve" => return Err("No pending teamwork approval".into()),
             "resume" if self.phase == Phase::Running => {
@@ -881,6 +896,7 @@ impl Run {
                     format!("Task: {}", self.request)
                 }
             }),
+            request,
             interview: None,
             cancel,
         })
@@ -898,24 +914,31 @@ impl Run {
                 .as_ref()
                 .is_some_and(peer::Remote::cancel_requested)
         {
-            let _ = write!(message, "\nReview this assignment: {}", self.request);
+            // Unindented text after a blank line ends any list, in which the
+            // block would be ordinary text.
+            let _ = write!(
+                message,
+                "\n\nReview this assignment:\n\n{}",
+                exact::code_block(&self.request)
+            );
             // The text above can contain such a line as well. What the run
             // enforces comes last, directly before the choices.
             if let Some(spec) = self.specs.last() {
                 let _ = write!(message, "\n\n{}", spec.required_checks_line());
             }
             if self.remote.as_ref().is_some_and(peer::Remote::incoming) {
-                message.push_str("\nUse /teamwork accept or /teamwork decline.");
+                message.push_str("\n\nUse /teamwork accept or /teamwork decline.");
             } else {
                 let correct = if self.remote.is_none() {
-                    "/teamwork revise <text> to correct it, "
+                    "`/teamwork revise <text>` to correct it, "
                 } else {
                     ""
                 };
-                let _ = write!(message, "\nUse /teamwork approve {} to dispatch, {correct}/teamwork spec <JSON> to replace a field, or /teamwork stop.", self.specs.len());
+                // Markdown hides a placeholder outside a code span.
+                let _ = write!(message, "\n\nUse /teamwork approve {} to dispatch, {correct}`/teamwork spec <JSON>` to replace a field, or /teamwork stop.", self.specs.len());
             }
         }
-        message
+        exact::reveal(&message)
     }
 
     fn peer_hint(&self) -> Option<&'static str> {
@@ -928,7 +951,7 @@ impl Run {
                 Some("\nPeer requested cancellation. Use /teamwork stop to acknowledge.")
             }
             Phase::Verified if remote.executing() => Some(
-                "\nUse /teamwork deliver <summary> to send the verified result, or /teamwork stop.",
+                "\nUse `/teamwork deliver <summary>` to send the verified result, or /teamwork stop.",
             ),
             Phase::Verified if remote.awaiting_reply() => {
                 Some("\nPeer requested cancellation. Use /teamwork stop to acknowledge.")
@@ -1311,12 +1334,12 @@ impl Run {
             "{} {:?} · {} · revision {} · {}",
             self.mode.slash(),
             self.phase,
-            self.title,
+            goal::code_span(&self.title),
             self.revision,
             self.id
         );
         if let Some(reason) = &self.unreadable {
-            let _ = write!(s, "\n{reason}");
+            let _ = write!(s, "\n{}", exact::line(reason));
         }
         if self.mode == Mode::Teamwork {
             let _ = write!(s, " · spec {}", self.specs.len());
@@ -1327,7 +1350,7 @@ impl Run {
             }
         }
         if let Some(peer) = &self.peer {
-            let _ = write!(s, "\nPeer {peer}");
+            let _ = write!(s, "\nPeer {}", goal::code_span(peer));
             if let Some(remote) = &self.remote {
                 let _ = write!(s, " · {}", remote.status());
             }
@@ -1379,7 +1402,7 @@ impl Run {
             }
             let waits = self.blocked_by(m).or_else(|| self.held_up(m));
             if let Some(reason) = waits.as_ref().or(m.reason.as_ref()) {
-                let _ = write!(s, " · {reason}");
+                let _ = write!(s, " · {}", exact::line(reason));
             }
             if !m.depends_on.is_empty() {
                 let _ = write!(s, " · depends_on {}", m.depends_on.join(","));
@@ -1391,7 +1414,7 @@ impl Run {
                 }
             }
             if !paths.is_empty() {
-                let _ = write!(s, " · {}", paths.join(", "));
+                let _ = write!(s, " · {}", exact::line(&paths.join(", ")));
             }
         }
         s

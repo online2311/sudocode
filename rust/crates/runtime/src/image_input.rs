@@ -236,35 +236,59 @@ pub fn turn_input_blocks(
     }
 }
 
-/// Resolve explicit CLI image references, including quoted paths containing
-/// spaces. Ordinary @mentions remain text. Called only for user input.
-pub fn prompt_blocks(text: impl Into<String>, fs: &dyn FsBackend) -> io::Result<Vec<ContentBlock>> {
+/// The paths of explicit CLI image references, including quoted paths containing
+/// spaces. Ordinary @mentions remain text.
+fn image_references(text: &str) -> Vec<&str> {
     static REFERENCES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = REFERENCES.get_or_init(|| {
         regex::Regex::new(r#"(?:^|\s)@(?:"([^"]+)"|'([^']+)'|([^\s]+))"#)
             .expect("constant image reference regex")
     });
-    let text = text.into();
-    let mut images = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for capture in pattern.captures_iter(&text) {
+    let mut paths = Vec::new();
+    for capture in pattern.captures_iter(text) {
         let path = capture
             .get(1)
             .or_else(|| capture.get(2))
             .or_else(|| capture.get(3))
             .expect("path capture")
             .as_str();
-        if !is_image_path(path) || !seen.insert(path.to_owned()) {
-            continue;
+        if is_image_path(path) && !paths.contains(&path) {
+            paths.push(path);
         }
-        let image = read_image(fs, path)?;
-        images.push(ContentBlock::Image {
-            data: image.data,
-            mime_type: image.mime_type,
-        });
     }
+    paths
+}
+
+fn image_block(fs: &dyn FsBackend, path: &str) -> io::Result<ContentBlock> {
+    let image = read_image(fs, path)?;
+    Ok(ContentBlock::Image {
+        data: image.data,
+        mime_type: image.mime_type,
+    })
+}
+
+/// Resolve the image references of a prompt. Called only for user input.
+pub fn prompt_blocks(text: impl Into<String>, fs: &dyn FsBackend) -> io::Result<Vec<ContentBlock>> {
+    let text = text.into();
+    let images = image_references(&text)
+        .into_iter()
+        .map(|path| image_block(fs, path))
+        .collect::<io::Result<Vec<_>>>()?;
     let mut blocks = Vec::with_capacity(1 + images.len());
     blocks.push(ContentBlock::Text { text });
     blocks.extend(images);
     Ok(blocks)
+}
+
+/// The images that a typed command names, for the prompt that the engine wrote
+/// for it. That prompt can repeat what a model or a peer wrote, so its own
+/// references stay text. A reference that cannot be read also stays text, and
+/// `Err` tells the user why.
+pub fn command_images(line: &str, fs: &dyn FsBackend) -> Vec<Result<ContentBlock, String>> {
+    image_references(line)
+        .into_iter()
+        .map(|path| {
+            image_block(fs, path).map_err(|error| format!("Image {path} is not attached. {error}"))
+        })
+        .collect()
 }

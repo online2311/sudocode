@@ -683,6 +683,8 @@ impl CliToolExecutor {
             if !draft.assignment.draftable() {
                 return Ok(superseded_draft());
             }
+            runtime::collaboration::check_question(&request.fields[0].prompt)
+                .map_err(ToolError::invalid_input)?;
             request.fields[0].custom_input_hint = Some(format!(
                 "type your own answer, or \"{SKIP_REST}\" to see the draft now"
             ));

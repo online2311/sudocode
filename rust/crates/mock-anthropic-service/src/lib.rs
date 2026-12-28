@@ -108,6 +108,7 @@ pub struct CapturedRequest {
 pub struct MockAnthropicService {
     base_url: String,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    rejected: Arc<Mutex<Vec<CapturedRequest>>>,
     model_catalog: Arc<Mutex<Option<Value>>>,
     shutdown: Option<oneshot::Sender<()>>,
     join_handle: JoinHandle<()>,
@@ -126,6 +127,8 @@ impl MockAnthropicService {
         let catalog_state = Arc::clone(&model_catalog);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         let request_state = Arc::clone(&requests);
+        let rejected = Arc::new(Mutex::new(Vec::new()));
+        let rejected_state = Arc::clone(&rejected);
 
         let join_handle = tokio::spawn(async move {
             loop {
@@ -136,9 +139,16 @@ impl MockAnthropicService {
                             break;
                         };
                         let request_state = Arc::clone(&request_state);
+                        let rejected_state = Arc::clone(&rejected_state);
                         let catalog_state = Arc::clone(&catalog_state);
                         tokio::spawn(async move {
-                            let _ = handle_connection(socket, request_state, catalog_state).await;
+                            let _ = handle_connection(
+                                socket,
+                                request_state,
+                                rejected_state,
+                                catalog_state,
+                            )
+                            .await;
                         });
                     }
                 }
@@ -148,6 +158,7 @@ impl MockAnthropicService {
         Ok(Self {
             base_url: format!("http://{address}"),
             requests,
+            rejected,
             model_catalog,
             shutdown: Some(shutdown_tx),
             join_handle,
@@ -166,6 +177,12 @@ impl MockAnthropicService {
 
     pub async fn captured_requests(&self) -> Vec<CapturedRequest> {
         self.requests.lock().await.clone()
+    }
+
+    /// Inference requests without a scenario marker, which got an error. A test
+    /// that expects no request at all has to look here as well.
+    pub async fn rejected_requests(&self) -> Vec<CapturedRequest> {
+        self.rejected.lock().await.clone()
     }
 }
 
@@ -530,6 +547,7 @@ const SSE_RESPONSE_HEADERS: &[u8] =
 async fn handle_connection(
     mut socket: tokio::net::TcpStream,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    rejected: Arc<Mutex<Vec<CapturedRequest>>>,
     model_catalog: Arc<Mutex<Option<Value>>>,
 ) -> io::Result<()> {
     let (method, path, headers, raw_body) = read_http_request(&mut socket).await?;
@@ -575,24 +593,27 @@ async fn handle_connection(
         socket.write_all(response.as_bytes()).await?;
         return Ok(());
     }
+    let mut captured = CapturedRequest {
+        method,
+        path,
+        headers,
+        scenario: String::new(),
+        stream: request.stream,
+        raw_body,
+    };
     let Some(scenario) = detect_scenario(&request) else {
         // A malformed fixture is a non-retryable request error, not a dropped
         // connection that makes clients spend minutes retrying transport I/O.
+        rejected.lock().await.push(captured);
         let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"missing parity scenario"}}"#;
         let response = http_response("400 Bad Request", "application/json", body, &[]);
         socket.write_all(response.as_bytes()).await?;
         return Ok(());
     };
 
-    let path_for_count = path.clone();
-    requests.lock().await.push(CapturedRequest {
-        method,
-        path,
-        headers,
-        scenario: scenario.name().to_string(),
-        stream: request.stream,
-        raw_body,
-    });
+    let path_for_count = captured.path.clone();
+    captured.scenario = scenario.name().to_string();
+    requests.lock().await.push(captured);
 
     if scenario == Scenario::ToolConcurrency
         && pending_concurrency_calls(&request).is_empty()

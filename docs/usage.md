@@ -1194,8 +1194,14 @@ The interview ends with a draft of the task and its `Required checks`. It is sav
 as the next version of the assignment and also holds your original request. The
 draft starts nothing. Review it and enter the displayed command, for example
 `/teamwork approve 2`, to dispatch it. The last `Required checks` line, directly
-above the choices, is the one that the run enforces. During the interview the agent
-can only read and search files, ask you and submit the draft.
+above the choices, is the one that the run enforces. The task is shown exactly as it
+is, without rendering Markdown. In the REPL, every row of it is indented by four spaces,
+and the choices are not. The title and the checks are shown exactly as well. Characters
+that would hide or reorder text are removed from the draft, and shown as codes such as
+`\u{202e}` in what you or a peer wrote. Unicode tag characters outside a flag emoji are
+removed there too, so that they reach no member.
+During the interview the agent can only read and search files, ask you and submit the
+draft.
 
 To correct the draft in words, enter `/teamwork revise Use CSV instead`. This runs
 an interview turn with the same limits, which applies your correction and saves a
@@ -1203,6 +1209,11 @@ new draft as the next version. The draft keeps your original request and all you
 corrections. If the correction is cancelled or fails, the earlier draft still waits
 for approval. The command works only for a local assignment that awaits approval.
 To start a task that begins with this word, use `/teamwork -- revise …`.
+
+An image that you name with `@path` in a `/teamwork` or `/swarm` command is attached
+to the turn that the command starts. If the file cannot be read, its path stays text and
+one line names it and the reason. Paths in a draft or in a peer's task stay text. If your
+request was not interviewed, the REPL attaches its images when you approve it.
 
 Press **Esc** to end the interview. If it is cancelled, times out, fails, cannot
 begin or ends without a draft, your original request still waits for approval, also
@@ -1422,7 +1433,8 @@ Use `/teamwork status` or `/swarm status` to inspect the phase and members.
 If a coordinator turn ends, nobody is at work and the run is not finished, one line
 names the reason, for example a failed worker that holds its files or a missing
 check. It appears again only after the state of the run changed. It does not appear
-while the run has no members. Use
+while the run has no members, after a cancelled or failed turn, or once the rework
+limit stopped the run. Use
 `/teamwork resume` or `/swarm resume` to continue. `/teamwork stop` and
 `/swarm stop` end the run and request cancellation of working members.
 

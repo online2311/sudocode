@@ -2,7 +2,7 @@
 //! foreground human input can start it.
 use crate::collaboration::{is_draft_prompt, Binding};
 use crate::session_tasks::TaskStore;
-use crate::{experiments, ContentBlock, RuntimeObserver, Session};
+use crate::{experiments, ContentBlock, ConversationMessage, RuntimeObserver, Session};
 
 pub const NEEDS_UI: &str =
     "/grill-me requires an interactive terminal or an ACP client supporting questions";
@@ -135,6 +135,40 @@ pub fn skips_rest(answer: &str) -> bool {
 pub fn undrafted(blocks: &[ContentBlock], tasks: &TaskStore) -> Option<String> {
     let text = prompt_text(blocks).filter(|text| is_draft_prompt(text))?;
     Some(tasks.interview(text)?.undrafted())
+}
+
+/// What goes between the text of a turn and the view of its draft. A client can
+/// append both to one Markdown document. There a comment or another HTML block
+/// that the model left open hides everything up to its own end mark.
+pub(crate) fn separator(turn: &[ConversationMessage]) -> String {
+    const HTML: [(&str, &str); 8] = [
+        ("<!--", "-->"),
+        ("<![cdata[", "]]>"),
+        ("<?", "?>"),
+        ("<pre", "</pre>"),
+        ("<script", "</script>"),
+        ("<style", "</style>"),
+        ("<textarea", "</textarea>"),
+        ("<!", ">"),
+    ];
+    let blocks = turn.iter().flat_map(|message| &message.blocks);
+    let texts = blocks.filter_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    let text = texts.collect::<String>().to_ascii_lowercase();
+    let mut open = None;
+    for line in text.lines() {
+        open = open.or_else(|| {
+            let mut html = HTML.iter();
+            html.find(|(start, _)| line.trim_start().starts_with(start))
+        });
+        open = open.filter(|(_, end)| !line.contains(end));
+    }
+    match open {
+        Some((_, end)) => format!("\n\n{end}\n\n"),
+        None => "\n\n".into(),
+    }
 }
 
 impl Interview {

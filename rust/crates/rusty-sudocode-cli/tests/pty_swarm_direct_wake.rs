@@ -665,7 +665,7 @@ fn unknown_start_parameters_are_named() {
     common::expect_input_line_cleared(&cli, env.timeout(), "ready");
     let mut team = Team::attach(env, cli, "teamwork");
     team.cli.send("/teamwork [WIP] tidy up\r").unwrap();
-    team.expect("Review this assignment: .*WIP.* tidy up", "the task");
+    team.expect(r"Review this assignment:\s+.*WIP.* tidy up", "the task");
     let screen = team.cli.render(common::screen_contents);
     assert!(screen.contains("/teamwork [WIP] tidy up"), "{screen}");
     assert!(!screen.contains("Ignored unknown"), "{screen}");

@@ -50,7 +50,8 @@ impl TaskSpec {
         if checks.is_empty() {
             return "Required checks · none".into();
         }
-        format!("Required checks · `{}`", checks.join("`, `"))
+        let checks: Vec<_> = checks.iter().map(|check| code_span(check)).collect();
+        format!("Required checks · {}", checks.join(", "))
     }
 
     #[must_use]
@@ -87,13 +88,26 @@ impl TaskSpec {
     }
 }
 
+/// `text` as one Markdown code span, which shows it exactly. No run of backticks
+/// in the text is as long as the mark around it, so nothing in it ends the span.
+#[must_use]
+pub fn code_span(text: &str) -> String {
+    let text = text.replace(['\n', '\r'], " ");
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let mark = "`".repeat(longest + 1);
+    // Markdown drops one space on both sides.
+    let edge = [' ', '`'];
+    let pads = text.is_empty() || text.starts_with(edge) || text.ends_with(edge);
+    let pad = if pads { " " } else { "" };
+    format!("{mark}{pad}{text}{pad}{mark}")
+}
+
 /// Commands as one short line for a person, each named once.
 pub fn quote_commands<'a>(commands: impl IntoIterator<Item = &'a str>) -> String {
     const LIMIT: usize = 200;
     let mut names: Vec<String> = Vec::new();
     for command in commands {
-        let command = command.replace(char::is_control, " ");
-        let name = format!("`{}`", command.trim());
+        let name = code_span(command.replace(char::is_control, " ").trim());
         if !names.contains(&name) {
             names.push(name);
         }

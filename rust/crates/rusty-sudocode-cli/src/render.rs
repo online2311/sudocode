@@ -504,9 +504,36 @@ impl TableState {
 /// paragraph the way GitHub / CC render it.
 const TOP_LEVEL_LIST_INDENT: usize = 2;
 
+/// What makes a line part of an indented code block.
+const CODE_INDENT: &str = "    ";
+
+/// `text` for a terminal without rendering it as Markdown. Every row of an
+/// indented block keeps its indentation, also where a long line wraps.
+pub(crate) fn wrap_indented(text: &str) -> String {
+    let width = query_terminal_width().saturating_sub(CODE_INDENT.len());
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        match line.strip_prefix(CODE_INDENT) {
+            Some(code) => {
+                let mut styled = StyledText::default();
+                styled.plain(code);
+                let wrapped = text_layout::wrap_words(&styled, width);
+                rows.extend(
+                    wrapped
+                        .iter()
+                        .map(|row| format!("{CODE_INDENT}{}", row.text)),
+                );
+            }
+            None => rows.push(line.to_owned()),
+        }
+    }
+    rows.join("\n")
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 struct RenderState {
     code_block_complete: bool,
+    code_is_indented: bool,
     base_style: ContentStyle,
     inline_styles: Vec<ContentStyle>,
     quote: usize,
@@ -934,6 +961,7 @@ impl TerminalRenderer {
             Event::Start(Tag::Item) => self.start_item(state, output),
             Event::Start(Tag::CodeBlock(kind)) => {
                 *in_code_block = true;
+                state.code_is_indented = matches!(kind, CodeBlockKind::Indented);
                 *code_language = match kind {
                     CodeBlockKind::Indented => String::from("text"),
                     CodeBlockKind::Fenced(lang) => lang.to_string(),
@@ -1247,7 +1275,24 @@ impl TerminalRenderer {
                 offset += line.len() + 1;
             }
         } else {
-            output.append(&self.highlight_styled(code_buffer, code_language));
+            let code = self.highlight_styled(code_buffer, code_language);
+            if state.code_is_indented {
+                // Plain text rather than source, so break it between words. Its
+                // indentation tells every row from the text around the block.
+                let width = state.max_width.saturating_sub(CODE_INDENT.len());
+                let rows = text_layout::wrap_words(&code, width);
+                for (index, row) in rows.iter().enumerate() {
+                    if index > 0 {
+                        output.plain("\n");
+                    }
+                    if !row.text.is_empty() {
+                        output.plain(CODE_INDENT);
+                    }
+                    output.append(row);
+                }
+            } else {
+                output.append(&code);
+            }
         }
         if !output.text.ends_with('\n') {
             output.plain("\n");

@@ -53,6 +53,15 @@ pub fn wait_for(path: &Path) {
     }
 }
 
+pub fn saved_run(env: &TestEnv) -> Value {
+    let sessions = env.workspace_root().join(".scode/sessions");
+    let path = common::find_session_transcript(&sessions)
+        .unwrap()
+        .with_extension("tasks.json");
+    let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    state["collaboration"].clone()
+}
+
 pub fn exit(mut cli: PtySession) {
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
@@ -156,12 +165,7 @@ impl Team {
 
     /// The saved run.
     pub fn run(&self) -> Value {
-        let sessions = self.env.workspace_root().join(".scode/sessions");
-        let path = common::find_session_transcript(&sessions)
-            .unwrap()
-            .with_extension("tasks.json");
-        let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        state["collaboration"].clone()
+        saved_run(&self.env)
     }
 
     pub fn wait_for_status(&self, name: &str, status: &str) {

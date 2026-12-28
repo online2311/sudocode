@@ -3821,7 +3821,7 @@ fn run_repl_iocraft_dispatch(
                         if msg.kind == runtime::collaboration::PEER_KIND {
                             match ttl_lifecycle.receive_assignment(&msg, &peer.mailbox()) {
                                 Ok(message) => {
-                                    repl_output.println(&message);
+                                    repl_output.println(&render::wrap_indented(&message));
                                     let _ = ack.send(());
                                 }
                                 Err(message) => repl_output.println(&message),
@@ -4177,7 +4177,7 @@ fn run_repl_iocraft_dispatch(
                                 .collaboration_command(mode, args.as_deref().unwrap_or_default())
                             {
                                 Ok(response) => {
-                                    repl_output.println(&response.message);
+                                    repl_output.println(&render::wrap_indented(&response.message));
                                     if let Some(prompt) = response.prompt {
                                         let input = input_queue::QueuedInput::<()>::command(
                                             prompt,
@@ -4194,9 +4194,19 @@ fn run_repl_iocraft_dispatch(
                                         queue.resume();
                                         queue.start_turn();
                                         drop(queue);
+                                        let mut images = Vec::new();
+                                        for image in runtime::image_input::command_images(
+                                            response.request.as_deref().unwrap_or(trimmed),
+                                            &runtime::StdFsBackend,
+                                        ) {
+                                            match image {
+                                                Ok(image) => images.push(image),
+                                                Err(reason) => repl_output.println(&reason),
+                                            }
+                                        }
                                         runner_handle = Some(spawn_iocraft_turn(
                                             Arc::clone(&cli_shared),
-                                            ReplWork::Prompt(next),
+                                            ReplWork::Command(next, images),
                                             repl_output.clone(),
                                             repl_ui_cmd.clone(),
                                             repl_spinner.clone(),
@@ -4657,6 +4667,9 @@ fn deliver_steering_inputs(
 
 enum ReplWork {
     Prompt(input_queue::NextTurn),
+    /// The prompt that the engine wrote for a command, and the images that the
+    /// command itself names.
+    Command(input_queue::NextTurn, Vec<runtime::ContentBlock>),
     Compact,
 }
 
@@ -4992,10 +5005,18 @@ enum TurnRequest<'a> {
     Prompt {
         input: &'a str,
         shown: &'a [engine_events::InputView],
-        /// Preserve the attachment policy and original identity of queued inputs.
-        inputs: Option<&'a [engine_events::TurnInput]>,
+        origin: PromptOrigin<'a>,
     },
     Compact,
+}
+
+/// Where a prompt comes from decides which images it can attach.
+enum PromptOrigin<'a> {
+    Typed,
+    /// Preserve the attachment policy and original identity of queued inputs.
+    Inputs(&'a [engine_events::TurnInput]),
+    /// Written by the engine for a command that names these images.
+    Command(&'a [runtime::ContentBlock]),
 }
 
 impl LiveCli {
@@ -5311,10 +5332,10 @@ impl LiveCli {
             TurnRequest::Prompt {
                 input,
                 shown,
-                inputs,
+                origin,
             } => {
-                let blocks = match inputs {
-                    Some(inputs) => inputs
+                let blocks = match origin {
+                    PromptOrigin::Inputs(inputs) => inputs
                         .iter()
                         .map(|input| {
                             runtime::image_input::turn_input_blocks(input, &runtime::StdFsBackend)
@@ -5323,7 +5344,15 @@ impl LiveCli {
                         .into_iter()
                         .flatten()
                         .collect(),
-                    None => runtime::image_input::prompt_blocks(*input, &runtime::StdFsBackend)?,
+                    PromptOrigin::Typed => {
+                        runtime::image_input::prompt_blocks(*input, &runtime::StdFsBackend)?
+                    }
+                    PromptOrigin::Command(images) => {
+                        let text = (*input).to_owned();
+                        let mut blocks = vec![runtime::ContentBlock::Text { text }];
+                        blocks.extend(images.iter().cloned());
+                        blocks
+                    }
                 };
                 EngineCommand::Prompt {
                     blocks,
@@ -5595,7 +5624,7 @@ impl LiveCli {
             &TurnRequest::Prompt {
                 input,
                 shown: &[],
-                inputs: None,
+                origin: PromptOrigin::Typed,
             },
             TurnPresentation {
                 spinner_ref: Some(&spinner_ref),
@@ -5751,7 +5780,7 @@ impl LiveCli {
         spinner_state: &render::activity::ActivityState,
     ) -> Result<ReplTurnOutcome, Box<dyn std::error::Error>> {
         let input = match work {
-            ReplWork::Prompt(next) => next
+            ReplWork::Prompt(next) | ReplWork::Command(next, _) => next
                 .inputs
                 .iter()
                 .map(|input| input.text.as_str())
@@ -5762,11 +5791,14 @@ impl LiveCli {
         ui.begin_turn();
         let turn_start = Instant::now();
         let (request, token_budget) = match work {
-            ReplWork::Prompt(next) => (
+            ReplWork::Prompt(next) | ReplWork::Command(next, _) => (
                 TurnRequest::Prompt {
                     input: &input,
                     shown: &next.echoes,
-                    inputs: Some(&next.inputs),
+                    origin: match work {
+                        ReplWork::Command(_, images) => PromptOrigin::Command(images),
+                        _ => PromptOrigin::Inputs(&next.inputs),
+                    },
                 },
                 crate::render::parse_token_budget(&input),
             ),
@@ -5865,7 +5897,7 @@ impl LiveCli {
             &TurnRequest::Prompt {
                 input,
                 shown: &[],
-                inputs: None,
+                origin: PromptOrigin::Typed,
             },
             TurnPresentation {
                 spinner_ref: None,

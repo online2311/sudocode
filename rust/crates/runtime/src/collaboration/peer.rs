@@ -2,7 +2,7 @@
 //! A transport receipt advances the mailbox only after durable intake. It
 //! never grants permission to run tools, verify work, or stop a peer.
 use super::evidence::{Artifacts, Deliverables};
-use super::{workspace, Member, Mode, Phase, Run, TaskStore};
+use super::{exact, workspace, Member, Mode, Phase, Run, TaskStore};
 use crate::fs_backend::FsBackend;
 use crate::session_tasks::Intake;
 use crate::{agent_mailbox::MailboxEnvelope, mailbox::Mailbox, turn_input::InputDelivery};
@@ -174,11 +174,11 @@ impl Remote {
         }
         if let Some(text) = &self.result {
             label.push_str(" · ");
-            label.push_str(text);
+            label.push_str(&goal::code_span(&exact::line(text)));
         }
         for path in self.files.keys() {
             label.push_str("\nArtifact: ");
-            label.push_str(path);
+            label.push_str(&exact::line(path));
         }
         label
     }
@@ -346,9 +346,10 @@ impl TaskStore {
         {
             return Ok("Unsupported teamwork offer".into());
         }
-        let Ok(payload) = serde_json::from_str::<Payload>(&envelope.body) else {
+        let Ok(mut payload) = serde_json::from_str::<Payload>(&envelope.body) else {
             return Ok("Invalid teamwork event".into());
         };
+        payload.text = exact::without_tags(&payload.text);
         if envelope.request_id.as_deref() != Some(&payload.run.to_string())
             || payload.assignment_id != payload.run
             || payload.spec_revision != 1
@@ -454,11 +455,7 @@ impl TaskStore {
                 verified_sender: verified,
                 ..Remote::outgoing()
             });
-            let message = format!(
-                "{}\n{}\nUse /teamwork accept or /teamwork decline",
-                run.status(),
-                run.request
-            );
+            let message = run.approval_view();
             *slot = Some(run);
             Ok(Intake::Settled(message))
         })?;

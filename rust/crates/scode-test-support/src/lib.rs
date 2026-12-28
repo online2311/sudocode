@@ -1274,6 +1274,23 @@ impl TestEnv {
         }
     }
 
+    /// How many `/v1/messages` requests reached the mock, including those that
+    /// it rejected for lack of a scenario marker. Panics in live mode.
+    pub fn model_request_count(&self) -> usize {
+        match &self.backend {
+            Backend::Mock {
+                _runtime: runtime,
+                server,
+                ..
+            } => {
+                let rejected = runtime.block_on(server.rejected_requests());
+                let rejected = rejected.iter().filter(|r| r.path == "/v1/messages");
+                self.captured_message_count() + rejected.count()
+            }
+            Backend::Live { .. } => panic!("model_request_count is mock-only"),
+        }
+    }
+
     /// Appropriate `expect` timeout for the backend.
     #[must_use]
     pub fn timeout(&self) -> Duration {

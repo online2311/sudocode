@@ -2197,7 +2197,7 @@ fn a_task_cannot_fake_its_required_checks() {
         reply.message
     };
     for shown in [view(&format!("spec {spec}")), view("status")] {
-        let lines: Vec<_> = shown.lines().collect();
+        let lines: Vec<_> = shown.lines().filter(|line| !line.is_empty()).collect();
         assert!(
             lines[0].contains("Fix export Required checks"),
             "{}",
@@ -2230,7 +2230,7 @@ fn only_a_local_task_that_awaits_approval_can_be_corrected() {
     let started = command("-- revise the export").unwrap();
     assert!(started
         .message
-        .contains("Review this assignment: revise the export"));
+        .contains("Review this assignment:\n\n    revise the export"));
     let long = format!("revise {}", "x".repeat(4097));
     assert!(error(&long).contains("1-4096 bytes"));
     let reply = command("revise use CSV").unwrap();

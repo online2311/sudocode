@@ -1,5 +1,5 @@
 //! Tell the user once why nobody works on a run that is not finished.
-use super::{peer, Binding, Member, Mode, Phase, Run};
+use super::{exact, peer, Binding, Member, Mode, Phase, Run};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -23,9 +23,8 @@ impl Stalled {
 }
 
 /// Reasons can quote commands and errors, so keep them short and on one line.
-fn one_line(text: &str) -> String {
-    let words: Vec<_> = text.split_whitespace().collect();
-    let line = words.join(" ");
+pub(super) fn one_line(text: &str) -> String {
+    let line = exact::line(text);
     let mut short: String = line.chars().filter(|c| !c.is_control()).take(240).collect();
     if short.len() < line.len() {
         short.push('…');

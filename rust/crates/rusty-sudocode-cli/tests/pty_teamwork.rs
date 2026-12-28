@@ -42,7 +42,7 @@ fn a_retried_offer_cannot_move_to_a_new_session() {
         cli.send("/exit\r").unwrap();
         assert_eq!(cli.expect_eof().unwrap(), 0);
     }
-    assert_eq!(env.captured_message_bodies().len(), 1, "only the interview");
+    assert_eq!(env.model_request_count(), 1, "only the interview");
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn interrupted_intake_preserves_the_offer_for_its_original_session() {
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.with_extension("tasks.json")).unwrap()).unwrap();
     assert_eq!(saved["teamwork_receipts"], serde_json::json!([run]));
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), 0);
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn disabled_stop_supersedes_pending_offer_and_accepts_only_bound_receipt() {
     }
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), 0);
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn reply_survives_wrong_session_and_delivery_crossing_stop() {
     interview_without_a_draft(&env, &mut owner, &task);
     owner.send("/exit\r").unwrap();
     assert_eq!(owner.expect_eof().unwrap(), 0);
-    assert_eq!(env.captured_message_bodies().len(), 1, "only the interview");
+    assert_eq!(env.model_request_count(), 1, "only the interview");
 }
 
 /// Start `task` with a model that only answers in words, so the request itself
@@ -328,7 +328,7 @@ fn two_peers_require_acceptance_and_local_verification() {
     worker
         .expect("/teamwork accept or /teamwork decline")
         .unwrap();
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), 0);
     let before = common::turn_status_marker(&worker);
     worker.send("/teamwork accept\r").unwrap();
     lead.expect("Accepted").unwrap();
@@ -449,7 +449,7 @@ fn revised_checks_require_fresh_approval_and_exact_foreground_commands() {
     cli.expect("/teamwork approve 2").unwrap();
     cli.send("/teamwork approve 1\r").unwrap();
     cli.expect("Outdated approval").unwrap();
-    assert_eq!(env.captured_message_bodies().len(), 1, "only the interview");
+    assert_eq!(env.model_request_count(), 1, "only the interview");
     let before = common::turn_status_marker(&cli);
     cli.send("/teamwork approve 2\r").unwrap();
     common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "revised task");
@@ -489,7 +489,6 @@ fn settings_enabled_collaboration_works_across_non_repl_cli_paths() {
     let mut cli = env.spawn_with_env(&[], clear_env);
     cli.set_default_timeout(Duration::from_secs(20));
     common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
-    // The mock records only requests with a scenario.
     let task = env.prompt("inspect parser", "single_turn_text");
     interview_without_a_draft(&env, &mut cli, &task);
     cli.send("/exit\r").unwrap();
@@ -502,7 +501,7 @@ fn settings_enabled_collaboration_works_across_non_repl_cli_paths() {
         let mut status = env.spawn_with_env(args, clear_env);
         status.set_default_timeout(Duration::from_secs(20));
         status
-            .expect(&format!("Review this assignment: {task}"))
+            .expect(&format!(r"Review this assignment:\s+{task}"))
             .unwrap();
         assert_eq!(status.expect_eof().unwrap(), 0);
     }
@@ -542,7 +541,7 @@ fn settings_enabled_collaboration_works_across_non_repl_cli_paths() {
             .unwrap();
         assert_ne!(print.expect_eof().unwrap(), 0);
     }
-    assert_eq!(env.captured_message_bodies().len(), 1, "only the interview");
+    assert_eq!(env.model_request_count(), 1, "only the interview");
 }
 
 #[path = "support/capture_server.rs"]

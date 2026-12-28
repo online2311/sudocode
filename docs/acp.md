@@ -920,7 +920,8 @@ scode sends a `session_info_update` with `_meta.sudocode.collaboration`:
  "resume": "/swarm resume"}
 ```
 
-It is sent once for each state of the run, but not while the run has no members. A
+It is sent once for each state of the run, but not while the run has no members, after
+a cancelled or failed turn, or once the rework limit stopped the run. A
 prompt with the `resume` command continues the run.
 
 scode checks this only when a turn ends, and not while a member still works or its

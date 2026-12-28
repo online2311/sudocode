@@ -2476,7 +2476,11 @@ where
             // Cancelled, failed or ended without a draft.
             if let (Some(assignment), Some(observer)) = (policy.assignment, observer.as_deref_mut())
             {
-                observer.on_text_delta(&format!("\n\n{}", assignment.undrafted()));
+                let turn = summary
+                    .as_ref()
+                    .map(|turn| turn.assistant_messages.as_slice());
+                let separator = crate::interview::separator(turn.unwrap_or_default());
+                observer.on_text_delta(&format!("{separator}{}", assignment.undrafted()));
             }
         }
         self.api_client.set_interview(None);

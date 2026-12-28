@@ -219,7 +219,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 self.turn_inputs = std::mem::take(&mut policy.inbox);
                 *interview = None;
             }
-            crate::interview::Transition::Stop(text) => {
+            crate::interview::Transition::Stop(mut text) => {
+                if policy.phase == crate::interview::Phase::Draft {
+                    text.insert_str(0, &crate::interview::separator(&state.assistant_messages));
+                }
                 let message =
                     ConversationMessage::assistant(vec![ContentBlock::Text { text: text.clone() }]);
                 self.session

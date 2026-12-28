@@ -96,9 +96,9 @@ fn a_command_word_alone_does_not_start_a_run() {
     }
     cli.send("/swarm status\r").unwrap();
     cli.expect("No /swarm run").unwrap();
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), 0);
     cli.send("/teamwork -- deliver\r").unwrap();
-    cli.expect("Review this assignment: deliver").unwrap();
+    cli.expect(r"Review this assignment:\s+deliver").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }

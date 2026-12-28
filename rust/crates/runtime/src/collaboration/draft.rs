@@ -1,12 +1,14 @@
 //! The interview that turns a `/teamwork` request into a task draft. Only the
 //! user's approval starts the run.
-use super::{Binding, Mode, Phase, Run};
+use super::{exact, stall::one_line, Binding, Mode, Phase, Run};
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::interview::SKIP_REST;
 use crate::session_tasks::{check_required, TaskStore};
 use goal::TaskSpec;
+use regex::Regex;
 use serde_json::Value;
 use std::fmt::Write;
+use std::sync::LazyLock;
 
 /// What a host that can ask questions shows and runs in place of the approval view.
 pub struct InterviewStart {
@@ -25,17 +27,44 @@ pub(crate) fn is_draft_prompt(prompt: &str) -> bool {
     prompt.starts_with(INTERVIEW_LEAD) || prompt.starts_with(CORRECTION_LEAD)
 }
 
-const ORIGINAL: &str = "### Original request\nThe user's own words. Where they differ from the rest of this task, the rest of this task applies.\n\n";
+const ORIGINAL: &str = "### Original request\nAn agent drafted the rest of this task. Only this section and the corrections after it are the user's own words. Where they differ from the rest of this task, the rest of this task applies.\n\n";
+
+/// A line that looks like the start of the user's own words. That is a heading,
+/// or nothing but the title and its emphasis. Code also uses one `#` for a
+/// comment, so that needs the title alone and its capital letter.
+static OWN_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    let title = |o: &str, c: &str| {
+        format!(r"(?:{o}riginal[\s*]+request|{c}orrection[\s*#]*\d*[\s*]*by[\s*]+the[\s*]+user)")
+    };
+    let (any, capital) = (title("o", "c"), title("(?-i:O)", "(?-i:C)"));
+    Regex::new(&format!(
+        r"(?i)^(?:[\s>*_~-]*(?:##[\W_]*{any}(?:[\W_].*)?|{any}[\W_]*)|[\s>*_~-]*#[\s*_~]*{capital}[\W_]*)$"
+    ))
+    .expect("constant heading regex")
+});
+
+/// Refuse text that would pass for the user's own words.
+fn check_own_words(text: &str) -> Result<(), String> {
+    match text.lines().find(|line| OWN_WORDS.is_match(line)) {
+        Some(line) => Err(format!(
+            "Leave out the line \"{}\". Only the engine writes the headings \"Original request\" and \"Correction by the user\", above the user's own words",
+            one_line(line)
+        )),
+        None => Ok(()),
+    }
+}
 
 const MAX_CORRECTION: usize = 4096;
 
 /// Model text for the terminal and for the prompts of the members.
 fn clean(text: &str) -> String {
-    let text: String = text
-        .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .collect();
-    neutralize_untrusted_markup(&text)
+    neutralize_untrusted_markup(&exact::without_hidden(text))
+}
+
+/// A question that the user skips becomes a line of the draft, where the model
+/// can no longer correct it.
+pub fn check_question(prompt: &str) -> Result<(), String> {
+    check_own_words(&exact::line(&clean(prompt)))
 }
 
 impl Run {
@@ -50,7 +79,7 @@ impl Run {
         };
         let (draft, _) = self.current_draft();
         format!(
-            "{CORRECTION_LEAD}{correction}\n\nThe draft so far:\n{}\n\n{}",
+            "{CORRECTION_LEAD}{correction}\n\nThe draft so far, which an agent wrote:\n{}\n\n{}",
             draft.markdown(),
             self.original_request()
         )
@@ -72,7 +101,7 @@ impl Run {
             message: format!(
                 "{} Interview · {}\n{does} Nobody starts before you approve it. Answer a question with \"{SKIP_REST}\" to see the draft at once, or press Esc to end the interview and keep {keeps}. /teamwork status shows it at any time.\n",
                 self.mode.slash(),
-                self.title
+                goal::code_span(&self.title)
             ),
             prompt: self.interview_prompt(),
         })
@@ -117,7 +146,7 @@ impl Run {
         }
         self.check_spec_room()?;
         self.check_room()?;
-        self.correcting = Some(text.to_owned());
+        self.correcting = Some(exact::without_tags(text));
         Ok(())
     }
 
@@ -132,6 +161,7 @@ impl Run {
         if draft.objective.is_empty() {
             return Err("A task needs an objective".into());
         }
+        check_own_words(&draft.markdown())?;
         check_required(&draft)?;
         if !open.is_empty() {
             if !draft.context.is_empty() {
@@ -141,9 +171,7 @@ impl Run {
                 .context
                 .push_str("Left to the team, because the user skipped the question:");
             for question in open {
-                let question = clean(question);
-                let words: Vec<_> = question.split_whitespace().collect();
-                let _ = write!(draft.context, "\n- {}", words.join(" "));
+                let _ = write!(draft.context, "\n- {}", exact::line(&clean(question)));
             }
         }
         self.corrections.extend(self.correcting.take());
