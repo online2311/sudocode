@@ -142,7 +142,7 @@ fn a_member_that_never_ran_holds_nothing() {
     enqueue(&binding, "same", "worker", &["a.txt"]);
     binding.fail_launch(&lost, "no model").unwrap();
     assert_eq!(binding.ready_members().unwrap(), ["same"]);
-    binding.fail_queued("same", "no model").unwrap();
+    kill(&binding, "same");
     enqueue(&binding, "third", "worker", &["a.txt"]);
     assert_eq!(binding.ready_members().unwrap(), ["third"]);
 }
@@ -919,10 +919,11 @@ fn a_called_member_starts_once_and_only_when_nothing_holds_it() {
     done(&binding, &idle, None);
     let poster = start(&binding, "poster", "worker", &["b.txt"]);
     let first = post(&binding, &poster, "@idle one");
-    assert_eq!(binding.called_members(first).unwrap(), ["idle"]);
+    assert_eq!(binding.called_since(first).unwrap()[0].name, "idle");
     // An earlier call does not count for a later post of somebody else.
     let other = post(&binding, &poster, "@nobody two");
-    assert_eq!(binding.called_members(other).unwrap(), [""; 0]);
+    assert_eq!(binding.called_since(other).unwrap(), []);
+    assert_eq!(binding.ready_members().unwrap(), ["idle"]);
 
     let barrier = std::sync::Barrier::new(8);
     let won = std::thread::scope(|scope| {
@@ -945,34 +946,180 @@ fn a_called_member_starts_once_and_only_when_nothing_holds_it() {
 
     // A failed worker holds the file of the called one.
     let owner = start(&binding, "owner", "worker", &[]);
-    let seq = post(&binding, &owner, "@idle three");
+    post(&binding, &owner, "@idle three");
     assert!(binding.record_write(&owner, "a.txt").is_ok());
     binding.member_done(&owner, None, None).unwrap();
-    assert_eq!(binding.called_members(seq).unwrap(), [""; 0]);
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
     assert!(wake(&binding, "idle", "pid-held").is_err());
     kill(&binding, "owner");
-    assert_eq!(binding.called_members(seq).unwrap(), ["idle"]);
+    assert_eq!(binding.ready_members().unwrap(), ["idle"]);
 }
 
+/// Nobody retries it by itself, so one evaluation costs one attempt.
 #[test]
-fn a_failed_direct_launch_keeps_the_call_within_the_budget() {
+fn a_failed_launch_gives_the_place_back_a_few_times() {
     let (_dir, store, binding) = swarm();
     let idle = start(&binding, "idle", "worker", &[]);
     done(&binding, &idle, None);
-    let poster = start(&binding, "poster", "worker", &["b.txt"]);
+    enqueue(&binding, "new", "worker", &["b.txt"]);
+    let poster = start(&binding, "poster", "worker", &["c.txt"]);
     let seq = post(&binding, &poster, "@idle look");
-    // The first generation ran, and 63 more may start.
-    for attempt in 0..63 {
-        assert_eq!(binding.called_members(seq).unwrap(), ["idle"], "{attempt}");
+    for attempt in 0..3 {
+        assert_eq!(binding.ready_members().unwrap(), ["idle", "new"]);
         let pid = format!("pid-lost-{attempt}");
         let checkpoint = wake(&binding, "idle", &pid).unwrap();
         assert_eq!(checkpoint.as_deref(), Some(idle.as_str()));
-        binding.release_call(&pid).unwrap();
+        binding.release_launch(&pid, "no model").unwrap();
         assert_eq!(binding.member_agent_ids("idle").unwrap(), [idle.as_str()]);
+        let pid = format!("pid-new-{attempt}");
+        binding.activate_queued("new", &pid).unwrap();
+        binding.release_launch(&pid, "no model").unwrap();
     }
-    assert_eq!(binding.called_members(seq).unwrap(), [""; 0]);
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    let report = status(&store);
+    assert!(report.contains("idle (worker) waiting"), "{report}");
+    assert!(report.contains("new (worker) failed"), "{report}");
+    let calls = binding.called_since(seq).unwrap();
+    assert_eq!(calls.len(), 1);
+    let reason = calls[0].reason.as_deref().unwrap();
+    assert!(reason.contains("3 launches failed") && reason.contains("no model"));
+
+    for name in ["idle", "new"] {
+        give_back(&binding, name, &format!("pid-{name}-back"), "a.txt").unwrap();
+        done(&binding, &format!("pid-{name}-back"), None);
+    }
+    // The call is older than the new checkpoint, but nobody read it.
+    assert_eq!(binding.ready_members().unwrap(), ["idle"]);
+}
+
+/// Otherwise the member would look busy until the process ends.
+#[test]
+fn a_claim_that_could_not_be_released_is_released_later() {
+    let (dir, _store, binding) = swarm();
+    done(&binding, &start(&binding, "idle", "worker", &[]), None);
+    enqueue(&binding, "new", "worker", &["b.txt"]);
+    let poster = start(&binding, "poster", "worker", &["c.txt"]);
+    post(&binding, &poster, "@idle look");
+    wake(&binding, "idle", "pid-lost").unwrap();
+    binding.activate_queued("new", "pid-new").unwrap();
+
+    let saved = dir.path().join("session.tasks.json");
+    let aside = dir.path().join("aside");
+    std::fs::rename(&saved, &aside).unwrap();
+    std::fs::create_dir(&saved).unwrap();
+    assert!(binding.release_launch("pid-lost", "no model").is_err());
+    assert!(binding.fail_launch("pid-new", "no model").is_err());
+    assert!(binding.ready_members().is_err());
+    std::fs::remove_dir(&saved).unwrap();
+    std::fs::rename(&aside, &saved).unwrap();
+
+    assert_eq!(binding.describe("idle").unwrap()["status"], "working");
+    assert_eq!(binding.ready_members().unwrap(), ["idle"]);
+    assert_eq!(binding.describe("new").unwrap()["status"], "failed");
+    // It is done once, and never to a later claim.
+    wake(&binding, "idle", "pid-idle-2").unwrap();
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+}
+
+#[test]
+fn a_member_that_was_woken_too_often_refuses_a_call() {
+    let (_dir, store, binding) = swarm();
+    done(&binding, &start(&binding, "idle", "worker", &[]), None);
+    let poster = start(&binding, "poster", "worker", &["b.txt"]);
+    // The first generation ran, and 63 more may start.
+    for attempt in 0..63 {
+        post(&binding, &poster, &format!("@idle {attempt}"));
+        let pid = format!("pid-idle-{attempt}");
+        wake(&binding, "idle", &pid).unwrap();
+        done(&binding, &pid, None);
+    }
+    let seq = post(&binding, &poster, "@idle once more");
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
     assert!(wake(&binding, "idle", "pid-more").is_err());
-    assert!(status(&store).contains("called by #1 · wake budget exhausted"));
+    let calls = binding.called_since(seq).unwrap();
+    assert!(calls[0].refused, "{calls:?}");
+    assert!(status(&store).contains("called by #64 · wake budget exhausted"));
+}
+
+#[test]
+fn a_call_says_what_each_member_waits_for() {
+    let (_dir, _store, binding) = swarm();
+    done(
+        &binding,
+        &start(&binding, "idle", "worker", &["a.txt"]),
+        None,
+    );
+    start(&binding, "busy", "worker", &["b.txt"]);
+    let lost = start(&binding, "lost", "worker", &["c.txt"]);
+    binding.member_done(&lost, None, None).unwrap();
+    binding
+        .enqueue(&NewMember {
+            name: "next".into(),
+            role: "worker".into(),
+            brief: "Do it".into(),
+            files: Vec::new(),
+            depends_on: vec!["busy".into()],
+            required: true,
+        })
+        .unwrap();
+    let poster = start(&binding, "poster", "worker", &["d.txt"]);
+    let seq = post(&binding, &poster, "@all look");
+    let reasons: BTreeMap<_, _> = binding
+        .called_since(seq)
+        .unwrap()
+        .into_iter()
+        .map(|call| {
+            assert!(!call.refused);
+            (call.name, call.reason)
+        })
+        .collect();
+    assert_eq!(reasons["idle"], None);
+    for (name, part) in [
+        ("busy", "at work"),
+        ("lost", "Return it to continue"),
+        ("next", "waits for busy"),
+    ] {
+        let reason = reasons[name].as_deref().unwrap();
+        assert!(reason.contains(part), "{name}: {reason}");
+    }
+}
+
+/// Requests between Teamwork members use this. No board shows them.
+#[test]
+fn new_work_starts_a_delivered_teamwork_worker_once() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    let binding = &work.binding;
+    let shown = |state: &str| {
+        let report = work.store.collaborate(Mode::Teamwork, "status").unwrap();
+        assert!(report.message.contains(state), "{}", report.message);
+    };
+    shown("on-a (worker) delivered");
+    assert_eq!(binding.describe("on-a").unwrap()["status"], "delivered");
+    assert!(binding.call_worker("nobody").is_err());
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+
+    binding.call_worker("on-a").unwrap();
+    shown("has new work");
+    assert_eq!(binding.ready_members().unwrap(), ["on-a"]);
+    wake(binding, "on-a", "pid-lost").unwrap();
+    binding.release_launch("pid-lost", "no model").unwrap();
+    assert_eq!(binding.ready_members().unwrap(), ["on-a"]);
+
+    wake(binding, "on-a", "pid-again").unwrap();
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    // This generation may not see what arrives while it runs.
+    binding.call_worker("on-a").unwrap();
+    done(binding, "pid-again", None);
+    assert_eq!(binding.ready_members().unwrap(), ["on-a"]);
+    let finish = binding.manage("finish", &json!({}), &StdFsBackend);
+    assert!(finish.unwrap_err().contains("outstanding assignments"));
+
+    // What a failed generation took is not done either.
+    wake(binding, "on-a", "pid-failed").unwrap();
+    binding.member_done("pid-failed", None, None).unwrap();
+    give_back(binding, "on-a", "pid-back", "a.rs").unwrap();
+    done(binding, "pid-back", None);
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
 }
 
 /// The launch asks for its actor after the session knows the agent.
@@ -982,12 +1129,13 @@ fn a_stop_between_reservation_and_registration_ends_the_launch() {
     let idle = start(&binding, "idle", "worker", &[]);
     done(&binding, &idle, None);
     let poster = start(&binding, "poster", "worker", &["b.txt"]);
-    let seq = post(&binding, &poster, "@idle look");
+    post(&binding, &poster, "@idle look");
     wake(&binding, "idle", "pid-late").unwrap();
     assert_eq!(binding.actor("pid-late").unwrap(), "idle");
     store.collaborate(Mode::Swarm, "stop").unwrap();
     assert!(binding.actor("pid-late").is_err());
-    assert!(binding.called_members(seq).is_err());
+    assert!(binding.release_launch("pid-late", "stopped").is_err());
+    assert!(binding.ready_members().is_err());
     assert!(wake(&binding, "idle", "pid-after").is_err());
 }
 
@@ -1005,19 +1153,20 @@ fn members_start_outside_a_turn_only_with_a_known_and_ordered_mode() {
     let tasks = BackgroundTasks::default();
     let child = tasks.for_agent("poster");
     assert_eq!(child.permission_mode(), None);
+    assert!(child.outside_turn().is_err());
     let mode = Arc::new(Mutex::new(DangerFullAccess));
     tasks.bind_permission_mode(Arc::clone(&mode));
     assert_eq!(child.permission_mode(), Some(DangerFullAccess));
     *mode.lock().unwrap() = ReadOnly;
     assert_eq!(child.permission_mode(), Some(ReadOnly));
 
-    assert!(child.admits_outside_turn());
+    assert_eq!(child.outside_turn(), Ok(ReadOnly));
     let epoch = tasks.begin_pause();
-    assert!(!child.admits_outside_turn());
+    assert_eq!(child.outside_turn(), Err("The user controls the tools now"));
     tasks.resume_operations(epoch).unwrap();
-    assert!(child.admits_outside_turn());
+    assert_eq!(child.outside_turn(), Ok(ReadOnly));
     tasks.begin_shutdown();
-    assert!(!child.admits_outside_turn());
+    assert_eq!(child.outside_turn(), Err("The session is closing"));
 }
 
 #[test]

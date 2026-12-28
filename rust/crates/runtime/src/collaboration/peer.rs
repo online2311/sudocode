@@ -2,7 +2,7 @@
 //! A transport receipt advances the mailbox only after durable intake. It
 //! never grants permission to run tools, verify work, or stop a peer.
 use super::evidence::{Artifacts, Deliverables};
-use super::{workspace, Mode, Phase, Run, TaskStore};
+use super::{workspace, Member, Mode, Phase, Run, TaskStore};
 use crate::fs_backend::FsBackend;
 use crate::session_tasks::Intake;
 use crate::{agent_mailbox::MailboxEnvelope, mailbox::Mailbox, turn_input::InputDelivery};
@@ -586,13 +586,7 @@ impl Run {
                 workspace: remote.workspace.clone(),
             }));
         }
-        if self
-            .members
-            .values()
-            .any(|m| m.role == "worker" && !matches!(m.status.as_str(), "killed" | "delivered"))
-        {
-            return Err("Resolve unfinished workers before delivering".into());
-        }
+        self.check_workers_done()?;
         let files = Artifacts::capture(fs, self.revision, self.deliverables(), None)?.into_files();
         if files.is_empty() {
             return Err("Missing peer artifacts. Declare a worker file before delivery; use progress for text updates.".into());
@@ -609,6 +603,19 @@ impl Run {
         }))
     }
 
+    /// A result goes to the peer only when no worker has anything left to do.
+    fn check_workers_done(&self) -> Result<(), String> {
+        let done = |m: &Member| m.status == "killed" || (m.delivered() && !m.has_work());
+        if self
+            .members
+            .values()
+            .any(|m| m.role == "worker" && !done(m))
+        {
+            return Err("Resolve unfinished workers before delivering".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn accept_delivery(
         &mut self,
         args: &str,
@@ -621,6 +628,10 @@ impl Run {
         let delivery = delivery?
             .filter(|delivery| delivery.basis == basis)
             .ok_or("The run changed while its files were checked. Repeat the command")?;
+        // Work for a delivered worker does not change what was checked above.
+        if remote.state == State::Executing {
+            self.check_workers_done()?;
+        }
         if let Some(remote) = &mut self.remote {
             remote.files = delivery.files;
             remote.workspace = delivery.workspace;

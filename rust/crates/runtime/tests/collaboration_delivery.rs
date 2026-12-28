@@ -162,6 +162,25 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
             &runtime::fs_backend::StdFsBackend,
         )
         .unwrap();
+    // A delivered worker gets new work while Git answers.
+    for file in ["asked", "answer"] {
+        std::fs::remove_file(shim.join(file)).unwrap();
+    }
+    let delivery = deliver();
+    wait_for(&shim.join("asked"));
+    binding.call_worker("a").unwrap();
+    std::fs::write(shim.join("answer"), "").unwrap();
+    for delivery in [delivery, deliver()] {
+        let error = delivery.join().unwrap().map(|r| r.message).unwrap_err();
+        assert!(error.contains("Resolve unfinished workers"), "{error}");
+    }
+    let brief = binding.assignment("a").unwrap().brief;
+    binding
+        .reserve("a", "worker", "pid-a2", &brief, &[], true)
+        .unwrap();
+    binding
+        .member_done("pid-a2", Some("pid-a2".into()), None)
+        .unwrap();
     let delivered = deliver().join().unwrap().map(|r| r.message).unwrap();
     assert!(delivered.contains("Delivered"), "{delivered}");
 }

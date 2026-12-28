@@ -398,23 +398,33 @@ impl BackgroundTasks {
         Some(mode)
     }
 
-    /// Whether a child may start now although no turn runs. A client that
-    /// records completions only accepts children of an admitted turn.
-    #[must_use]
-    pub fn admits_outside_turn(&self) -> bool {
-        let stopped = {
+    /// The session's permission mode for a child that starts now although no
+    /// turn runs, or why this host cannot start one.
+    pub fn outside_turn(&self) -> Result<PermissionMode, &'static str> {
+        {
             let registry = self
                 .registry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            registry.paused || registry.closing
-        };
-        !stopped
-            && self
-                .completion
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_none()
+            if registry.closing {
+                return Err("The session is closing");
+            }
+            if registry.paused {
+                return Err("The user controls the tools now");
+            }
+        }
+        // A client that records completions only accepts children of an
+        // admitted turn.
+        let recorded = self
+            .completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if recorded {
+            return Err("This client starts members only in a coordinator turn");
+        }
+        self.permission_mode()
+            .ok_or("The session has no permission mode for it")
     }
 
     #[must_use]

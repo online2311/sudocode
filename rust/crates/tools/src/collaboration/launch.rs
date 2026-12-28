@@ -2,87 +2,212 @@
 //! launch leaves no job behind.
 use super::super::{
     agent_session_path, agent_store_dir, from_value, make_agent_id, prepare_unregistered_agent_job,
-    spawn_agent_job_on, spawn_prepared_agent, AgentJob, PreparedAgent,
+    spawn_agent_job_on, spawn_prepared_agent, AgentJob, PreparedAgent, FINITE_TASK_MODE,
 };
 use super::{Assignment, Binding, FsBackend, Mode, NewMember, PermissionMode, ToolDispatchContext};
-use runtime::{
-    background_tasks::BackgroundTasks, shell_check::bare_command, PermissionPromptSink, Session,
-    SubagentSink, WorkspaceRootHandoff,
-};
+use runtime::{shell_check::bare_command, ConversationMessage, Session, WorkspaceRootHandoff};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 
-/// What members get from their session. A member that another one calls belongs
-/// to the session as well, and not to its caller.
+/// What members get from the turn that dispatched them. A member that another
+/// one starts belongs to the session as well, and not to its starter.
 #[derive(Clone)]
 pub(super) struct Route {
-    sink: Option<SubagentSink>,
-    tasks: Option<BackgroundTasks>,
-    permission_sink: Option<PermissionPromptSink>,
+    /// The settings and sinks of that turn, without the turn itself.
+    settings: ToolDispatchContext,
     /// A member's own runtime ends with its turn and waits for its tasks.
     runtime: tokio::runtime::Handle,
     workspace: WorkspaceRootHandoff,
 }
 
 impl Route {
-    /// The routes of the coordinator turn that `ctx` belongs to.
+    /// The route of the coordinator turn that `ctx` belongs to.
     fn of(ctx: &ToolDispatchContext) -> Result<Self, String> {
+        let model = ctx.parent_assistant_message.as_ref().map(|turn| {
+            let mut message = ConversationMessage::assistant(Vec::new());
+            message.model.clone_from(&turn.model);
+            message
+        });
         Ok(Self {
-            sink: ctx.subagent_sink.clone(),
-            tasks: ctx.background_tasks.clone(),
-            permission_sink: ctx.permission_sink.clone(),
+            settings: ToolDispatchContext {
+                goal_turn: ctx.goal_turn().cloned(),
+                parent_assistant_message: model,
+                parent_reasoning_effort: ctx.parent_reasoning_effort.clone(),
+                parent_routing_session_id: ctx.parent_routing_session_id.clone(),
+                parent_requires_model_mount: ctx.parent_requires_model_mount,
+                subagent_sink: ctx.subagent_sink.clone(),
+                background_tasks: ctx.background_tasks.clone(),
+                permission_sink: ctx.permission_sink.clone(),
+                ..ToolDispatchContext::default()
+            },
             runtime: tokio::runtime::Handle::try_current()
                 .map_err(|_| "no tokio runtime available for spawning agent")?,
             workspace: WorkspaceRootHandoff::capture(),
         })
     }
 
-    /// The lower of the caller's mode and the session's mode now. `None` if no
+    /// The lower of the starter's mode and the session's mode now, or why no
     /// member may start outside a coordinator turn.
-    fn direct_mode(&self, caller: Option<PermissionMode>) -> Option<PermissionMode> {
-        let tasks = self.tasks.as_ref()?;
+    fn outside_turn(
+        &self,
+        starter: Option<PermissionMode>,
+    ) -> Result<PermissionMode, &'static str> {
+        if FINITE_TASK_MODE.load(Ordering::SeqCst) {
+            return Err("This process ends with the coordinator's turn");
+        }
+        let tasks = self.settings.background_tasks.as_ref();
         let session = tasks
-            .admits_outside_turn()
-            .then(|| tasks.permission_mode())??;
-        caller?.lower(session)
+            .ok_or("The session cannot stop a member that starts now")?
+            .outside_turn()?;
+        starter
+            .and_then(|mode| mode.lower(session))
+            .ok_or("The permission mode of the starter cannot be compared with the session's")
     }
 }
 
-impl Assignment {
-    /// Start the waiting members that post `seq` of this member calls. Every
-    /// other call stays pending for the next coordinator turn.
-    pub(super) fn wake_called(
-        &self,
-        seq: u64,
-        ctx: &ToolDispatchContext,
-        fs: &Arc<dyn FsBackend>,
-    ) -> Vec<Value> {
-        let route = &self.route;
-        if route.direct_mode(ctx.parent_permission_mode).is_none() {
-            return Vec::new();
-        }
-        let _workspace = route.workspace.enter();
-        let call = ctx.tool_use_id.as_deref().unwrap_or_default();
-        let called = self.binding.called_members(seq).unwrap_or_default();
-        let start = |name: String| {
+/// Who starts members.
+pub(super) enum Starter<'a> {
+    /// The coordinator, in its turn.
+    Coordinator(&'a ToolDispatchContext),
+    /// A member with this permission mode, at any time.
+    Member(&'a Assignment, Option<PermissionMode>),
+}
+
+/// What an evaluation of the members did.
+#[derive(Default)]
+pub(super) struct Started {
+    /// The name and agent ID of each member that started.
+    pub members: Vec<(String, String)>,
+    /// The name of each member whose launch failed, and why.
+    failed: Vec<(String, String)>,
+    /// Why the host starts nobody now.
+    host: Option<&'static str>,
+}
+
+/// Start every member that can run now, workers first. Board posts, saved
+/// results and other new work all end here. A member that cannot start keeps
+/// its place for the next evaluation.
+pub(super) fn start_ready(
+    binding: &Binding,
+    starter: &Starter,
+    fs: &Arc<dyn FsBackend>,
+) -> Started {
+    let mut outcome = Started::default();
+    let (mut ctx, direct) = match starter {
+        Starter::Coordinator(ctx) => ((*ctx).clone(), None),
+        Starter::Member(member, mode) => {
+            outcome.host = member.route.outside_turn(*mode).err();
+            let settings = member.route.settings.clone();
             let ctx = ToolDispatchContext {
-                tool_use_id: Some(format!("{}:{call}:{name}", self.pid)),
-                subagent_sink: route.sink.clone(),
-                background_tasks: route.tasks.clone(),
-                permission_sink: route.permission_sink.clone(),
-                progress_sink: None,
-                ..ctx.clone()
+                parent_permission_mode: *mode,
+                ..settings
             };
-            let member = self.binding.assignment(&name).ok()?;
-            let launch = Launch {
-                direct: Some(route),
-                ..Launch::new(&self.binding, &member, member.title(), &ctx, fs)
-            };
-            let started: Value = serde_json::from_str(&launch.wake().ok()?).ok()?;
-            Some(json!({"name":name,"status":started["status"],"pid":started["agentId"]}))
+            (ctx, Some(&member.route))
+        }
+    };
+    if outcome.host.is_some() {
+        return outcome;
+    }
+    let _workspace = direct.map(|route| route.workspace.enter());
+    let call = ctx.tool_use_id.take();
+    let ready = binding.ready_members().unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not look for members to start");
+        Vec::new()
+    });
+    for (index, name) in ready.into_iter().enumerate() {
+        // The session knows a job by the call that started it. Without an ID of
+        // its own, a stop would not reach the job.
+        ctx.tool_use_id = match (starter, &call) {
+            (Starter::Member(member, _), _) => {
+                Some(format!("{}:{}:{name}", member.pid, make_agent_id()))
+            }
+            (_, Some(call)) if index > 0 => Some(format!("{call}:{name}")),
+            _ => call.clone(),
         };
-        called.into_iter().filter_map(start).collect()
+        match start_member(binding, &name, &ctx, direct, fs) {
+            Ok(text) => {
+                let job: Value = serde_json::from_str(&text).unwrap_or_default();
+                // Otherwise somebody else took the member first.
+                if let ("running", Some(pid)) = (
+                    job["status"].as_str().unwrap_or_default(),
+                    job["agentId"].as_str(),
+                ) {
+                    outcome.members.push((name, pid.to_owned()));
+                }
+            }
+            Err(error) => outcome.failed.push((name, error)),
+        }
+    }
+    outcome
+}
+
+impl Started {
+    /// What became of everybody who started or whom post `seq` calls.
+    pub(super) fn receipts(&self, binding: &Binding, seq: u64) -> Vec<Value> {
+        let running = self
+            .members
+            .iter()
+            .map(|(name, pid)| json!({"name":name,"pid":pid,"status":"running"}));
+        let failed = self
+            .failed
+            .iter()
+            .map(|(name, error)| json!({"name":name,"status":"refused","reason":error}));
+        let called = binding.called_since(seq).unwrap_or_default();
+        let settled = |name: &str| {
+            let mut settled = self.members.iter().chain(&self.failed);
+            settled.any(|(known, _)| known == name)
+        };
+        let others = called
+            .into_iter()
+            .filter(|call| !settled(&call.name))
+            .map(|call| {
+                let status = if call.refused { "refused" } else { "queued" };
+                let host = self.host.unwrap_or("It could not start now");
+                let reason = call
+                    .reason
+                    .unwrap_or_else(|| format!("{host}. It starts in a later coordinator turn."));
+                json!({"name":call.name,"status":status,"reason":reason})
+            });
+        running.chain(failed).chain(others).collect()
+    }
+}
+
+/// Start a queued member, or continue a waiting one that has new work.
+/// `direct` is the session's route when no coordinator turn starts it. Returns
+/// the job, or the member as it is if somebody else took it first.
+pub(super) fn start_member(
+    binding: &Binding,
+    name: &str,
+    ctx: &ToolDispatchContext,
+    direct: Option<&Route>,
+    fs: &Arc<dyn FsBackend>,
+) -> Result<String, String> {
+    let member = binding.assignment(name)?;
+    let launch = Launch {
+        direct,
+        ..Launch::new(binding, &member, member.title(), ctx, fs)
+    };
+    if direct.is_some() && member.role == "verifier" {
+        // Its own turn would do this for a check that it starts.
+        if let Some(turn) = &ctx.goal_turn {
+            let _ = turn.reset_verification();
+        }
+    }
+    let queued = binding.is_queued(name);
+    let claimed = std::cell::Cell::new(false);
+    let claim = |pid: &str| {
+        let checkpoint = if queued {
+            binding.activate_queued(name, pid).map(|()| None)
+        } else {
+            binding.reserve(name, &member.role, pid, &member.brief, &[], true)
+        }?;
+        claimed.set(true);
+        Ok(checkpoint)
+    };
+    match launch.start(claim, Binding::release_launch) {
+        Err(_) if !claimed.get() => Ok(binding.describe(name)?.to_string()),
+        started => started,
     }
 }
 
@@ -132,7 +257,7 @@ pub(super) struct Launch<'a> {
     title: String,
     ctx: &'a ToolDispatchContext,
     fs: &'a Arc<dyn FsBackend>,
-    /// The session's routes when another member calls this one, outside a
+    /// The session's route when another member starts this one, outside a
     /// coordinator turn.
     direct: Option<&'a Route>,
     returned: Option<Returned<'a>>,
@@ -164,20 +289,13 @@ impl<'a> Launch<'a> {
         }
     }
 
-    /// Continue a waiting worker that has unread calls.
-    pub(super) fn wake(&self) -> Result<String, String> {
-        let NewMember { name, role, .. } = self.member;
-        self.start(|pid| {
-            self.binding
-                .reserve(name, role, pid, &self.member.brief, &[], true)
-        })
-    }
-
     /// Launch the agent. `claim` assigns it the work and may return the
-    /// checkpoint of an earlier session to continue.
+    /// checkpoint of an earlier session to continue. `undo` gets the reason if
+    /// the agent never ran.
     pub(super) fn start(
         &self,
         claim: impl FnOnce(&str) -> Result<Option<String>, String>,
+        undo: impl FnOnce(&Binding, &str, &str) -> Result<(), String>,
     ) -> Result<String, String> {
         let route = self
             .direct
@@ -196,11 +314,11 @@ impl<'a> Launch<'a> {
         match launched {
             Ok(manifest) => serde_json::to_string(&manifest).map_err(|e| e.to_string()),
             Err(error) => {
-                let _ = if self.direct.is_some() {
-                    self.binding.release_call(&pid)
-                } else {
-                    self.binding.fail_launch(&pid, &error)
-                };
+                let member = &self.member.name;
+                tracing::warn!(member, %error, "could not start a member");
+                if let Err(error) = undo(self.binding, &pid, &error) {
+                    tracing::warn!(member, %error, "could not release the claim of a member");
+                }
                 Err(error)
             }
         }
@@ -225,7 +343,15 @@ impl<'a> Launch<'a> {
                 (saved, brief)
             }
             None => match saved? {
-                Some(saved) => (Some(saved), "Read the board with swarm_read_board and handle pending mentions. Files may have changed since your last turn, so read them again before you rely on them.".to_owned()),
+                Some(saved) => {
+                    let work = match self.binding.mode {
+                        Mode::Teamwork => "There is new work for you after your result.",
+                        Mode::Swarm => {
+                            "Read the board with swarm_read_board and handle pending mentions."
+                        }
+                    };
+                    (Some(saved), format!("{work} Files may have changed since your last turn, so read them again before you rely on them."))
+                }
                 None => (None, self.member.brief.clone()),
             },
         };
@@ -334,10 +460,10 @@ impl<'a> Launch<'a> {
         // the registered agent.
         self.binding.actor(&job.manifest.agent_id)?;
         if direct {
-            let mode = route.direct_mode(self.ctx.parent_permission_mode);
-            job.permission_mode = mode
-                .filter(|_| !job.abort_signal.is_aborted())
-                .ok_or("The session no longer starts members outside a coordinator turn")?;
+            job.permission_mode = route.outside_turn(self.ctx.parent_permission_mode)?;
+            if job.abort_signal.is_aborted() {
+                return Err("The session stopped this member before it started".into());
+            }
             if let Some(link) = &job.subagent {
                 link.emit_started(&job.manifest);
             }

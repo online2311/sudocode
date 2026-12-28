@@ -56,6 +56,7 @@ impl Run {
                     m.status,
                     m.generation,
                     m.pending,
+                    m.work.new,
                     m.evidence.is_some()
                 ])
             })
@@ -89,22 +90,27 @@ impl Run {
             return format!("Member {name} failed{}.", why(m));
         }
         let ready: Vec<_> = self
-            .ready(|_| true)
+            .ready()
             .into_iter()
-            .map(|name| match self.members[&name].pending {
-                Some(seq) => format!("{name} (called by #{seq})"),
-                None => name,
+            .map(|name| {
+                let member = &self.members[&name];
+                match (&member.reason, member.pending) {
+                    (Some(reason), _) => format!("{name} ({reason})"),
+                    (None, Some(seq)) => format!("{name} (called by #{seq})"),
+                    (None, None) => name,
+                }
             })
             .collect();
         if !ready.is_empty() {
             return format!("Ready but not started: {}.", ready.join(", "));
         }
-        let called = self
-            .members
-            .iter()
-            .find_map(|(name, m)| Some((name, m.pending.filter(|_| m.status == "waiting")?)));
-        if let Some((name, seq)) = called {
-            return format!("Worker {name} cannot answer the call in #{seq}.");
+        if let Some((name, m)) = find(&|m| m.status == "waiting" && m.has_work()) {
+            return match m.pending {
+                Some(seq) => {
+                    format!("Worker {name} cannot answer the call in #{seq}{}.", why(m))
+                }
+                None => format!("Worker {name} cannot start its new work{}.", why(m)),
+            };
         }
         if let Some((name, _)) = find(&|m| m.status == "queued") {
             return format!("Member {name} is queued and cannot start.");

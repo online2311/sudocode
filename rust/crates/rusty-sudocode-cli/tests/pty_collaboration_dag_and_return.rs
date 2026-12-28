@@ -332,8 +332,8 @@ fn members_queue_behind_dependencies_and_file_conflicts_then_start() {
     std::fs::write(env.workspace_root().join("go"), "").unwrap();
     wait_status(&env, &cli, "check", "delivered");
     let members = members(&env);
-    assert_eq!(members["down"]["status"], "delivered");
-    assert_eq!(members["same"]["status"], "delivered");
+    assert_eq!(members["down"]["status"], "waiting");
+    assert_eq!(members["same"]["status"], "waiting");
     assert!(members["check"]["evidence"].is_string(), "{members:#}");
     exit(cli);
 }
@@ -376,7 +376,7 @@ fn retiring_a_member_blocks_or_releases_its_dependents() {
         "kill-may",
         &json!({"action":"kill","name":"may"}),
     );
-    wait_status(&env, &cli, "free", "delivered");
+    wait_status(&env, &cli, "free", "waiting");
     request(
         &env,
         &mut cli,
@@ -401,7 +401,7 @@ fn a_repaired_environment_releases_blocked_dependents() {
         "code",
         &json!({"action":"add","name":"code","files":["a.txt"],"brief":write(&env, "a.txt")}),
     );
-    wait_status(&env, &cli, "code", "delivered");
+    wait_status(&env, &cli, "code", "waiting");
     let check =
         json!({"action":"add","name":"check","role":"verifier","brief":shell(&env, "./probe")});
     request(&env, &mut cli, "check", &check);
@@ -416,7 +416,7 @@ fn a_repaired_environment_releases_blocked_dependents() {
 
     probe(&env);
     request(&env, &mut cli, "recheck", &check);
-    wait_status(&env, &cli, "next", "delivered");
+    wait_status(&env, &cli, "next", "waiting");
     assert_eq!(members(&env)["check"]["status"], "delivered");
     exit(cli);
 }
@@ -448,7 +448,7 @@ fn queued_members_survive_a_restart_and_use_the_current_permissions() {
     let before = common::turn_status_marker(&resumed);
     resumed.send("/teamwork resume\r").unwrap();
     common::expect_turn_complete_after(&resumed, &before, TIMEOUT, "resume");
-    wait_status(&env, &resumed, "down", "delivered");
+    wait_status(&env, &resumed, "down", "waiting");
     assert!(!env.workspace_root().join("down.txt").exists());
     exit(resumed);
 }
@@ -571,7 +571,7 @@ fn findings_outweigh_an_earlier_approval_of_the_same_files() {
         input["action"] = json!("add");
         input["name"] = json!(name);
         request(&env, &mut cli, name, &input);
-        wait_status(&env, &cli, name, "delivered");
+        wait_status(&env, &cli, name, finished(&input));
     }
     for approval in ["ok", "ok-d"] {
         assert!(members(&env)[approval]["evidence"].is_string());
@@ -600,7 +600,7 @@ fn a_returned_worker_holds_only_the_files_it_corrects() {
         "one",
         &json!({"action":"add","name":"one","files":["a.txt","b.txt"],"brief":both}),
     );
-    wait_status(&env, &cli, "one", "delivered");
+    wait_status(&env, &cli, "one", "waiting");
     let slow = shell(&env, "while [ ! -f go ]; do sleep 0.1; done");
     request(
         &env,
@@ -616,7 +616,7 @@ fn a_returned_worker_holds_only_the_files_it_corrects() {
         "free",
         &json!({"action":"add","name":"free","files":["b.txt"],"brief":write(&env, "b.txt")}),
     );
-    wait_status(&env, &cli, "free", "delivered");
+    wait_status(&env, &cli, "free", "waiting");
     request(
         &env,
         &mut cli,
@@ -625,7 +625,7 @@ fn a_returned_worker_holds_only_the_files_it_corrects() {
     );
     wait_status(&env, &cli, "taken", "queued");
     std::fs::write(env.workspace_root().join("go"), "").unwrap();
-    wait_status(&env, &cli, "taken", "delivered");
+    wait_status(&env, &cli, "taken", "waiting");
     exit(cli);
 }
 
@@ -639,7 +639,7 @@ fn a_real_failure_is_not_hidden_by_a_missing_command() {
         "code",
         &json!({"action":"add","name":"code","files":["a.txt"],"brief":write(&env, "a.txt")}),
     );
-    wait_status(&env, &cli, "code", "delivered");
+    wait_status(&env, &cli, "code", "waiting");
     let checks = env.tool_batch_prompt(&json!([
         {"id": "c1", "name": "bash", "input": {"command": "scode_missing_checker_42"}},
         {"id": "c2", "name": "bash", "input": {"command": "grep -q expected a.txt"}}
@@ -703,9 +703,9 @@ fn an_acp_client_with_durable_completions_can_start_a_queued_member() {
     prompt(&mut host, &add);
     wait("down", "queued");
     std::fs::write(env.workspace_root().join("go"), "").unwrap();
-    wait("up", "delivered");
+    wait("up", "waiting");
     prompt(&mut host, "PARITY_SCENARIO:single_turn_text continue");
-    wait("down", "delivered");
+    wait("down", "waiting");
     assert!(env.workspace_root().join("down.txt").exists());
     host.close();
 }
@@ -715,7 +715,16 @@ fn add(env: &TestEnv, cli: &mut PtySession, name: &str, mut input: serde_json::V
     input["action"] = json!("add");
     input["name"] = json!(name);
     request(env, cli, name, &input);
-    wait_status(env, cli, name, "delivered");
+    wait_status(env, cli, name, finished(&input));
+}
+
+/// The saved state of a member that reported. A worker can continue.
+fn finished(input: &serde_json::Value) -> &'static str {
+    if input["role"].is_null() {
+        "waiting"
+    } else {
+        "delivered"
+    }
 }
 
 #[test]
@@ -878,7 +887,7 @@ fn curdir_paths_normalize_and_parent_child_directories_conflict() {
             "brief": write(&env, "dir/other.txt")
         }),
     );
-    wait_status(&env, &cli, "intruder", "delivered");
+    wait_status(&env, &cli, "intruder", "waiting");
     assert!(
         !env.workspace_root().join("dir/other.txt").exists(),
         "write inside active parent directory claim must be denied"
@@ -891,7 +900,7 @@ fn curdir_paths_normalize_and_parent_child_directories_conflict() {
         &json!({"action": "kill", "name": "parent"}),
     );
     std::fs::write(env.workspace_root().join("go"), "").unwrap();
-    wait_status(&env, &cli, "child", "delivered");
+    wait_status(&env, &cli, "child", "waiting");
     assert!(env.workspace_root().join("dir/file.txt").exists());
     exit(cli);
 }

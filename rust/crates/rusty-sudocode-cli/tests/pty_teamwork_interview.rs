@@ -211,7 +211,7 @@ fn an_answer_shapes_the_draft_that_the_members_receive() {
     team.expect("Outdated approval", "approval of the request");
 
     team.cli.send("/teamwork approve 2\r").unwrap();
-    team.wait_for_status("builder", "delivered");
+    team.wait_for_status("builder", "waiting");
     let member = server
         .bodies()
         .iter()
@@ -382,7 +382,7 @@ fn a_cancelled_interview_keeps_the_request_after_a_restart() {
     assert_original_waits(&team, REQUEST);
     assert_eq!(interviews(&server).len(), 1);
     team.cli.send("/teamwork approve 1\r").unwrap();
-    team.wait_for_status("builder", "delivered");
+    team.wait_for_status("builder", "waiting");
     common::expect_input_line_cleared(&team.cli, TIMEOUT, "approved run");
     exit(team.cli);
 }
@@ -509,7 +509,7 @@ fn a_draft_is_corrected_in_words() {
     team.cli.send("/teamwork approve 3\r").unwrap();
     team.expect("Outdated approval", "earlier draft");
     team.cli.send("/teamwork approve 4\r").unwrap();
-    team.wait_for_status("builder", "delivered");
+    team.wait_for_status("builder", "waiting");
     common::expect_input_line_cleared(&team.cli, TIMEOUT, "approved run");
     assert!(server
         .bodies()
@@ -613,7 +613,7 @@ fn skipped_and_peer_starts_are_not_interviewed() {
     team.cli
         .send("/teamwork [skip-interview] Write the report\r")
         .unwrap();
-    team.wait_for_status("builder", "delivered");
+    team.wait_for_status("builder", "waiting");
     assert_eq!(team.run()["specs"].as_array().unwrap().len(), 1);
     assert_eq!(interviews(&server), Vec::<Value>::new());
     common::expect_input_line_cleared(&team.cli, TIMEOUT, "started run");

@@ -6195,12 +6195,8 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, String> {
     if let Err(error) =
         persist_agent_session(&job.manifest, conv_runtime.session(), job.fs.as_ref())
     {
-        if job
-            .collaboration
-            .as_ref()
-            .is_some_and(|a| a.binding.mode == runtime::collaboration::Mode::Swarm)
-        {
-            return Err(format!("Failed to save swarm checkpoint: {error}"));
+        if job.collaboration.is_some() {
+            return Err(format!("Failed to save the member's checkpoint: {error}"));
         }
         eprintln!("sudocode: failed to persist agent session: {error}");
     }

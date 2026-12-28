@@ -23,6 +23,9 @@ mod pty_collaboration_resume;
 #[path = "../pty_collaboration_rework.rs"]
 mod pty_collaboration_rework;
 
+#[path = "../pty_collaboration_schedule.rs"]
+mod pty_collaboration_schedule;
+
 #[path = "../pty_experimental_gating.rs"]
 mod pty_experimental_gating;
 

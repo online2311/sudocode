@@ -32,7 +32,7 @@ pub use peer::{check_peer, PEER_KIND};
 pub use reader::PageSlot;
 pub(crate) use record::directory as records;
 pub use stall::Stalled;
-pub use wake::EarlierWork;
+pub use wake::{EarlierWork, Waiting};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
@@ -123,6 +123,8 @@ struct Member {
     // A contiguous page of reads commits only with the child checkpoint.
     staged_read: Option<u64>,
     pending: Option<u64>,
+    #[serde(default)]
+    work: wake::Work,
     any_post: bool,
     generation: u32,
     checkpoint: Option<String>,
@@ -146,6 +148,9 @@ struct Member {
     /// Generations whose agent never ran.
     #[serde(default)]
     failed_launches: u32,
+    /// Launches that failed since this member last ran.
+    #[serde(default)]
+    lost_launches: u32,
     /// Scopes of the returns that this worker worked on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     returned_for: Vec<String>,
@@ -190,6 +195,7 @@ impl Member {
             read,
             staged_read: None,
             pending: None,
+            work: wake::Work::default(),
             any_post: false,
             generation: 0,
             checkpoint: None,
@@ -201,6 +207,7 @@ impl Member {
             stopping: false,
             held: None,
             failed_launches: 0,
+            lost_launches: 0,
             returned_for: Vec::new(),
             findings: None,
         }
@@ -227,7 +234,7 @@ impl Member {
             "killed" => self.stopping,
             "working" | "queued" | "environment_blocked" => true,
             _ => {
-                (self.pending.is_some() && (self.required || self.status == "waiting"))
+                (self.has_work() && (self.required || self.status == "waiting"))
                     || (self.required && !self.delivered())
             }
         }
@@ -253,6 +260,8 @@ impl Member {
     fn fail(&mut self) {
         self.status = "failed".into();
         self.staged_read = None;
+        self.work.keep();
+        self.lost_launches = 0;
         let scope = self.end_return();
         if self.role == "worker" {
             self.held = Some(scope.unwrap_or_default());
@@ -291,6 +300,7 @@ impl Member {
         self.evidence = None;
         self.return_scope = None;
         self.reason = None;
+        self.work.take();
     }
 
     fn all_agent_ids(&self) -> Vec<String> {
@@ -1088,8 +1098,7 @@ impl Run {
 
     /// The failed worker that a member waits for.
     fn held_up(&self, member: &Member) -> Option<String> {
-        let waits =
-            member.status == "queued" || (member.status == "waiting" && member.pending.is_some());
+        let waits = member.status == "queued" || (member.status == "waiting" && member.has_work());
         let holds = || self.check_holds(&member.role, &member.paths()).err();
         waits.then(holds).flatten()
     }
@@ -1328,7 +1337,10 @@ impl Run {
             let _ = write!(
                 s,
                 "\n{name} ({}) {} · {} · read #{}",
-                m.role, m.status, m.agent_id, m.read
+                m.role,
+                self.shown_status(m),
+                m.agent_id,
+                m.read
             );
             if m.stopping {
                 s.push_str(" · stopping");
@@ -1341,6 +1353,9 @@ impl Run {
                 if m.generation >= 64 {
                     s.push_str(" · wake budget exhausted");
                 }
+            }
+            if m.work.new {
+                s.push_str(" · has new work");
             }
             if m.role != "worker" && matches!(m.status.as_str(), "delivered" | "waiting") {
                 // Only a review of named files outlives the revision it saw.
@@ -1591,58 +1606,18 @@ impl Binding {
         })
     }
 
-    /// Record a synchronous launch failure while preserving any prior checkpoint.
-    pub fn fail_launch(&self, pid: &str, reason: &str) -> Result<(), String> {
-        self.update(|run| {
-            let member = run
-                .members
-                .values_mut()
-                .find(|m| m.agent_id == pid && m.status == "working")
-                .ok_or("Stale member generation")?;
-            // Nothing ran, so this neither adds nor ends a hold on its files.
-            member.status = "failed".into();
-            member.failed_launches += 1;
-            member.return_scope = None;
-            member.staged_read = None;
-            member.reason = Some(reason.chars().take(200).collect());
-            Ok(())
-        })
-    }
-
-    /// Record that a member could not start although its turn had come, so that
-    /// nothing waits for it. Work that began meanwhile only keeps it in the queue.
-    pub fn fail_queued(&self, name: &str, reason: &str) -> Result<(), String> {
-        self.update(|run| {
-            let ready = run
-                .members
-                .get(name)
-                .is_some_and(|m| run.can_start(m).is_ok());
-            if let Some(member) = run.members.get_mut(name).filter(|_| ready) {
-                member.status = "failed".into();
-                member.reason = Some(reason.chars().take(200).collect());
-            }
-            Ok(())
-        })
-    }
-
     /// One member's current state, for the reply to the coordinator.
     pub fn describe(&self, name: &str) -> Result<Value, String> {
         self.update(|run| {
             let member = run.members.get(name).ok_or("Unknown member")?;
-            let mut view = json!({"member":name,"status":member.status});
+            let mut view = json!({"member":name,"status":run.shown_status(member)});
             if !member.agent_id.is_empty() {
                 view["agentId"] = json!(member.agent_id);
             }
             if !member.depends_on.is_empty() {
                 view["depends_on"] = json!(member.depends_on);
             }
-            let waits = matches!(member.status.as_str(), "queued" | "waiting");
-            let reason = run
-                .blocked_by(member)
-                .or_else(|| run.limit().filter(|_| waits))
-                .or_else(|| run.held_up(member))
-                .or_else(|| member.reason.clone());
-            if let Some(reason) = reason {
+            if let Some(reason) = run.waits_for(member) {
                 view["reason"] = json!(reason);
             }
             Ok(view)
@@ -1739,10 +1714,11 @@ impl Binding {
                 if role != "worker"
                     || member.status != "waiting"
                     || member.role != role
-                    || member.pending.is_none()
+                    || !member.has_work()
                 {
                     return Err("Member has no pending wake".into());
                 }
+                member.check_launches()?;
                 checkpoint = Some(
                     member
                         .checkpoint
@@ -1839,7 +1815,7 @@ impl Binding {
             let completed = checkpoint.is_some();
             m.reason = None;
             if let Some(saved) = checkpoint {
-                m.status = if run.mode == Mode::Swarm && role == "worker" {
+                m.status = if role == "worker" {
                     "waiting"
                 } else {
                     "delivered"
@@ -1847,13 +1823,15 @@ impl Binding {
                 .into();
                 m.end_return();
                 m.held = None;
+                m.work.taken = false;
+                m.lost_launches = 0;
                 m.checkpoint = Some(saved);
                 if let Some(read) = m.staged_read.take() {
                     m.read = read;
                 }
                 // A post racing the checkpoint is either here or will update
                 // pending after us. Only acknowledge a contiguous saved page.
-                if run.mode == Mode::Swarm && role == "worker" {
+                if role == "worker" {
                     m.pending = reader::pending_post(&run.post_index, name, m.read, m.any_post);
                 }
             } else {
@@ -1886,7 +1864,7 @@ impl Binding {
                 run.check_limit().map(|()| None)
             }
             Some(member) if member.brief == brief && member.role == role => Ok(Some(
-                json!({"member":name,"status":member.status,"existing_agent":member.agent_id})
+                json!({"member":name,"status":run.shown_status(member),"existing_agent":member.agent_id})
                     .to_string(),
             )),
             Some(_) => Err("Member name already reserved".into()),
@@ -1908,12 +1886,6 @@ impl Binding {
         self.update(|run| Ok(run.limit()))
     }
 
-    /// Queued members that can all start now, and waiting ones that can all be
-    /// woken. Launching one that would be refused leaves a failed job behind, so
-    /// conflicting members stay as they are. Checks come after the work.
-    pub fn ready_members(&self) -> Result<Vec<String>, String> {
-        self.update(|run| Ok(run.ready(|_| true)))
-    }
     pub fn assignment(&self, name: &str) -> Result<NewMember, String> {
         self.update(|run| {
             run.members
@@ -1963,6 +1935,7 @@ impl Binding {
                     member.stopping |= member.status == "working";
                     member.status = "killed".into();
                     member.pending = None;
+                    member.work = wake::Work::default();
                     return Ok(member.agent_id.clone());
                 }
                 "finish" => {

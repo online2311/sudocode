@@ -113,7 +113,7 @@ fn a_failed_worker_keeps_its_file_from_the_next_one() {
         "other",
         &json!({"files": ["b.txt"], "brief": other}),
     );
-    team.wait_for_status("other", "delivered");
+    team.wait_for_status("other", "waiting");
     let check = team.runs("grep -q whole a.txt");
     add(
         &mut team,
@@ -133,7 +133,7 @@ fn a_failed_worker_keeps_its_file_from_the_next_one() {
         &json!({"action": "kill", "name": "owner"}),
         "Retired member",
     );
-    team.wait_for_status("heir", "delivered");
+    team.wait_for_status("heir", "waiting");
     team.wait_for_status("verify", "delivered");
     assert!(team.member("verify")["evidence"].is_string());
     exit(team.cli);
@@ -245,7 +245,7 @@ fn reviewers_and_one_verifier_run_together() {
     }
     assert_eq!(team.member("later")["status"], "queued");
     std::fs::write(root.join("reviewed"), "").unwrap();
-    team.wait_for_status("later", "delivered");
+    team.wait_for_status("later", "waiting");
     exit(team.cli);
 }
 

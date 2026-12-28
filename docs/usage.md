@@ -1251,10 +1251,24 @@ until the members in its `depends_on` list finish and no active member owns the
 same files. A check that reports problems has also finished. Reviews and checks
 also wait for active work to end. Then several reviewers and one verifier can run
 at the same time. A second verifier waits, and no worker starts while a check
-runs. The next coordinator turn starts a ready
-member with the session's current permissions and model. A finished member
-starts such a turn in the REPL. Swarm members can also
-[wake each other](#swarm) without a coordinator turn. If a required member fails or is retired, its
+runs. Once the result of a member is saved, every member that can run now starts,
+also while the coordinator does something else. It gets the lower of two permission
+modes: that of the finished member and the session's current mode. If the result
+cannot be saved, the member has failed and starts nobody. A coordinator turn starts
+ready members too, with the session's current permissions and model.
+
+ACP clients that record sub-agent completions start members only in a coordinator
+turn. A session that is paused or closing starts nobody, and neither does a finished member if one of the two modes is
+`prompt` and the other is not. The members then stay `queued` until a later
+coordinator turn.
+
+A member whose agent cannot start goes back to its place, and `/teamwork status`
+shows the reason. The next start is tried when something else happens, not in a
+loop. After three failed starts in a row, the member waits until the coordinator
+returns it. A finished Teamwork worker keeps its session and can get new work.
+`/teamwork status` still shows it as `delivered`.
+
+If a required member fails or is retired, its
 dependents become `blocked`, and `/teamwork status` names the cause. They wait
 again when that member is returned or its check is retried. A worker added with
 `required: false` can fail without blocking its dependents.
@@ -1367,11 +1381,15 @@ waiting worker at once, even while the caller goes on working. The started worke
 belongs to the session. It keeps running if its caller is stopped, and
 `/swarm stop` ends it. It gets the lower of two permission modes: the caller's
 mode and the session's current mode. If you switch the session to read-only, a
-worker that is called afterwards cannot change files. A worker that cannot start
-yet keeps its call, for example while a check runs or a failed worker holds its
-files. The next coordinator turn then starts it. This also applies if one of the
-two modes is `prompt` and the other is not, and to ACP clients that record
-sub-agent completions.
+worker that is called afterwards cannot change files.
+
+The caller learns what became of its call. `running` means that the worker
+started. `queued` names what it waits for, for example its own current work, a
+check, or a failed worker that holds its files. It keeps the call and starts with
+the next saved result or coordinator turn that finds it ready. `refused` means
+that its agent could not start or that it was woken too often, with the reason.
+After a failed start it keeps the call as well. ACP clients that start members only
+in a coordinator turn report `queued`.
 
 The coordinator requests a verifier to run a shell check before finishing.
 A reviewer is optional. If there is one, its findings block the finish until the

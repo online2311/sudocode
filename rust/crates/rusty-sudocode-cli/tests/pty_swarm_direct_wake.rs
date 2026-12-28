@@ -390,6 +390,10 @@ fn a_client_with_durable_completions_starts_a_called_member_in_its_next_turn() {
     assert_eq!(tasks()["post_index"][0]["actor"], "poster");
     assert_eq!(wait("idle", 1)["pending"], 1);
     assert_eq!(outcomes(&root), ["completed"; 2]);
+    let told = env.captured_message_bodies().concat();
+    for part in [r#"\"status\":\"queued\""#, "only in a coordinator turn"] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
 
     prompt(&mut host, SETTLE);
     wait("idle", 2);
@@ -503,7 +507,16 @@ fn a_returned_worker_that_never_ran_is_told_so() {
     std::fs::rename(&store, &aside).unwrap();
     std::fs::write(&store, "").unwrap();
     team.submit(&json!({"action": "kill", "name": "owner"}));
-    team.wait_for_status("heir", "failed");
+    // It keeps its place in the queue until its launches fail too often.
+    wait_until("the first launch", &team, || {
+        team.member("heir")["failed_launches"] == 1
+    });
+    assert_eq!(team.member("heir")["status"], "queued");
+    while team.member("heir")["status"] == "queued" {
+        team.turn(SETTLE);
+    }
+    assert_eq!(team.member("heir")["status"], "failed");
+    assert_eq!(team.member("heir")["failed_launches"], 3);
     assert_eq!(
         team.member("heir")["generation"],
         team.member("heir")["failed_launches"]

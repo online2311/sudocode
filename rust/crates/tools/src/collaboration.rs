@@ -1,6 +1,6 @@
 //! Collaboration uses the normal background job and permission path.
 use super::{agent_session_path, agent_store_dir, from_value, AgentJob, ToolSpec};
-use launch::{Launch, Returned};
+use launch::{start_member, start_ready, Launch, Returned, Starter};
 use runtime::{
     background_tasks::BackgroundTasks,
     collaboration::{artifact_path, field, quote_commands, Binding, Mode, NewMember},
@@ -204,7 +204,9 @@ impl Assignment {
         }
         let mut receipt: Value =
             serde_json::from_str(&output).map_err(|error| ToolError::new(error.to_string()))?;
-        let wakes = self.wake_called(receipt["seq"].as_u64().unwrap_or(u64::MAX), ctx, fs);
+        let seq = receipt["seq"].as_u64().unwrap_or(u64::MAX);
+        let starter = Starter::Member(self, ctx.parent_permission_mode);
+        let wakes = start_ready(&self.binding, &starter, fs).receipts(&self.binding, seq);
         if !wakes.is_empty() {
             receipt["wakes"] = json!(wakes);
         }
@@ -501,7 +503,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
         for (name, description, schema) in [
             (
                 "swarm_post_message",
-                "Post a message. Mention @name to request action. In the result, `wakes` lists the members that this post started and `unmatched` the mentions that reach no worker.",
+                "Post a message. Mention @name to request action. In the result, `wakes` lists each member that this post started or calls: `running`, `queued` with what it waits for, or `refused` with the reason. `unmatched` lists the mentions that reach no worker.",
                 json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
             ),
             (
@@ -559,34 +561,12 @@ fn board(
         return Ok(output);
     }
     let mut receipt: Value = serde_json::from_str(&output).map_err(|e| e.to_string())?;
-    let mut wakes = Vec::new();
-    for name in binding.ready_members()? {
-        let mut wake_context = ctx.clone();
-        if !wakes.is_empty() {
-            wake_context.tool_use_id = Some(format!(
-                "{}:{name}",
-                ctx.tool_use_id.as_deref().unwrap_or_default()
-            ));
-        }
-        match wake(binding, &name, &wake_context, fs) {
-            Ok(result) => {
-                let worker: Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
-                // Another call can start or claim the member first.
-                if worker["status"] == "running" {
-                    receipt["status"] = json!("running");
-                }
-                let mut entry = json!({"name":name,"status":worker["status"]});
-                for (key, value) in [("pid", &worker["agentId"]), ("reason", &worker["reason"])] {
-                    if !value.is_null() {
-                        entry[key] = value.clone();
-                    }
-                }
-                wakes.push(entry);
-            }
-            Err(error) => wakes.push(json!({"name":name,"error":error})),
-        }
+    let seq = receipt["seq"].as_u64().unwrap_or(u64::MAX);
+    let started = start_ready(binding, &Starter::Coordinator(ctx), fs);
+    if !started.members.is_empty() {
+        receipt["status"] = json!("running");
     }
-    receipt["wakes"] = json!(wakes);
+    receipt["wakes"] = json!(started.receipts(binding, seq));
     Ok(receipt.to_string())
 }
 
@@ -787,15 +767,13 @@ fn add(
         return Ok(existing);
     }
     if binding.assignment(name).is_ok() {
-        return Launch::new(binding, &member, member.title(), ctx, fs)
-            .start(|pid| binding.reserve(name, role, pid, brief, &member.files, false));
+        return Launch::new(binding, &member, member.title(), ctx, fs).start(
+            |pid| binding.reserve(name, role, pid, brief, &member.files, false),
+            Binding::fail_launch,
+        );
     }
     binding.enqueue(&member)?;
-    // The turn loop starts the members that have to wait.
-    if !binding.ready_members()?.contains(name) {
-        return Ok(binding.describe(name)?.to_string());
-    }
-    let started = start_queued(binding, &member, ctx, fs);
+    let started = wake(binding, name, ctx, fs);
     if started.is_err() {
         // The coordinator sees this error, so it may add the name again.
         binding.withdraw(name)?;
@@ -803,36 +781,19 @@ fn add(
     started
 }
 
-fn start_queued(
-    binding: &Binding,
-    member: &NewMember,
-    ctx: &ToolDispatchContext,
-    fs: &Arc<dyn FsBackend>,
-) -> Result<String, String> {
-    Launch::new(binding, member, member.title(), ctx, fs).start(|pid| {
-        binding.activate_queued(&member.name, pid)?;
-        Ok(None)
-    })
-}
-
-/// Start a queued member, or continue a waiting one that has unread mentions.
+/// Start a ready member in the coordinator's turn.
 fn wake(
     binding: &Binding,
     name: &str,
     ctx: &ToolDispatchContext,
     fs: &Arc<dyn FsBackend>,
 ) -> Result<String, String> {
-    let member = binding.assignment(name)?;
-    // The turn loop can start a member after the coordinator last looked, and a
-    // launch that is refused leaves a failed job behind.
+    // The turn loop or another member can start it after the coordinator last
+    // looked, and a launch that is refused leaves a failed job behind.
     if !binding.ready_members()?.iter().any(|ready| ready == name) {
         return Ok(binding.describe(name)?.to_string());
     }
-    if binding.is_queued(name) {
-        return start_queued(binding, &member, ctx, fs)
-            .inspect_err(|error| drop(binding.fail_queued(name, error)));
-    }
-    Launch::new(binding, &member, member.title(), ctx, fs).wake()
+    start_member(binding, name, ctx, None, fs)
 }
 
 fn return_work(
@@ -856,11 +817,14 @@ fn return_work(
         ran: earlier.ran,
     };
     let launch = Launch::new(binding, &member, title, ctx, fs).returning(returned);
-    launch.start(|pid| {
-        binding.prepare_return(name, reason, &scope, pid)?;
-        // Read after the claim. No other agent of this worker can save now.
-        Ok(binding.earlier_work(name)?.checkpoint)
-    })
+    launch.start(
+        |pid| {
+            binding.prepare_return(name, reason, &scope, pid)?;
+            // Read after the claim. No other agent of this worker can save now.
+            Ok(binding.earlier_work(name)?.checkpoint)
+        },
+        Binding::fail_launch,
+    )
 }
 
 pub(super) fn append_note(text: String, note: Option<&str>) -> String {
@@ -878,6 +842,7 @@ pub(super) fn complete(
         return (outcome, None);
     };
     let (outcome, mut notes) = settle(job, a, outcome);
+    let saved = outcome.is_ok() && !job.abort_signal.is_aborted();
     let tasks = job.subagent.as_ref().and_then(|s| s.tasks.as_ref());
     let pids = a
         .binding
@@ -885,6 +850,19 @@ pub(super) fn complete(
         .unwrap_or_else(|_| vec![a.pid.clone()]);
     if !has_active_child_tasks(tasks, &pids) {
         let _ = a.binding.member_stopped(&a.pid);
+    }
+    // This job still counts as active, so the session is never idle between the
+    // two members.
+    if saved {
+        let starter = Starter::Member(a, Some(job.permission_mode));
+        let members = start_ready(&a.binding, &starter, &job.fs).members;
+        if !members.is_empty() {
+            let names: Vec<_> = members.into_iter().map(|(name, _)| name).collect();
+            notes.push(format!(
+                "Members started by this result: {}.",
+                names.join(", ")
+            ));
+        }
     }
     let blocked = a.binding.blocked_dependents(&a.pid).unwrap_or_default();
     if !blocked.is_empty() {
