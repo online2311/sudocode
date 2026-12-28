@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read as _};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -426,6 +426,7 @@ enum ShellSnapshotKind {
 #[derive(Clone, Debug)]
 pub struct WorkspaceShellDiff {
     kind: ShellSnapshotKind,
+    excluded_prefixes: Vec<String>,
 }
 
 impl WorkspaceShellDiff {
@@ -434,7 +435,8 @@ impl WorkspaceShellDiff {
     #[must_use]
     pub fn capture(fs: &dyn FsBackend) -> Option<Self> {
         let root = fs.host_workspace_root()?;
-        if let Some(status) = git_status_entries(&root) {
+        let excluded_prefixes = runtime_excluded_prefixes(&root);
+        if let Some(status) = git_status_entries(&root, &excluded_prefixes) {
             let entries = status
                 .into_keys()
                 .map(|rel| {
@@ -450,10 +452,12 @@ impl WorkspaceShellDiff {
             let head = Mark::capture(&root).map(|mark| mark.head);
             return Some(Self {
                 kind: ShellSnapshotKind::Git(GitShellSnapshot { head, entries }),
+                excluded_prefixes,
             });
         }
         Some(Self {
-            kind: ShellSnapshotKind::Walk(walk_workspace(&root)),
+            kind: ShellSnapshotKind::Walk(walk_workspace(&root, &excluded_prefixes)),
+            excluded_prefixes,
         })
     }
 
@@ -465,8 +469,12 @@ impl WorkspaceShellDiff {
             return Vec::new();
         };
         match &self.kind {
-            ShellSnapshotKind::Git(before) => git_changed_paths(&root, before),
-            ShellSnapshotKind::Walk(before) => walk_changed_paths(&root, before),
+            ShellSnapshotKind::Git(before) => {
+                git_changed_paths(&root, before, &self.excluded_prefixes)
+            }
+            ShellSnapshotKind::Walk(before) => {
+                walk_changed_paths(&root, before, &self.excluded_prefixes)
+            }
         }
     }
 }
@@ -478,7 +486,8 @@ impl WorkspaceShellDiff {
 /// Returns `None` outside a Git work tree.
 #[must_use]
 pub fn other_dirty_digest(root: &Path, covered_keys: &BTreeSet<String>) -> Option<String> {
-    let entries = git_status_entries(root)?;
+    let excluded_prefixes = runtime_excluded_prefixes(root);
+    let entries = git_status_entries(root, &excluded_prefixes)?;
     let mut hasher = Sha256::new();
     hasher.update(b"workspace-other-dirty-v1\0");
     for (rel, status) in entries {
@@ -498,10 +507,149 @@ pub fn other_dirty_digest(root: &Path, covered_keys: &BTreeSet<String>) -> Optio
     Some(format!("{:x}", hasher.finalize()))
 }
 
-fn is_internal_runtime_path(rel: &str) -> bool {
-    rel.split('/').next().is_some_and(|segment| {
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root()
+                    && !matches!(out.components().next(), Some(Component::Prefix(_)))
+                {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn absolutize_lexical(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    let joined = if path.is_relative() {
+        match cwd {
+            Some(base) => base.join(path),
+            None => path.to_path_buf(),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    lexical_normalize(&joined)
+}
+
+fn canonicalize_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut tail = Vec::new();
+    let is_existing_symlink = loop {
+        if let Ok(meta) = std::fs::symlink_metadata(existing) {
+            break meta.file_type().is_symlink();
+        }
+        tail.push(existing.file_name()?);
+        existing = existing.parent()?;
+    };
+    if tail.is_empty() && is_existing_symlink {
+        tail.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
+    let mut resolved = std::fs::canonicalize(existing).ok()?;
+    for name in tail.into_iter().rev() {
+        resolved.push(name);
+    }
+    Some(resolved)
+}
+
+fn components_equal(left: Component<'_>, right: Component<'_>) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        match (left, right) {
+            (Component::Normal(a), Component::Normal(b)) => match (a.to_str(), b.to_str()) {
+                (Some(a), Some(b)) => {
+                    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+                }
+                _ => a == b,
+            },
+            (Component::Prefix(a), Component::Prefix(b)) => a
+                .as_os_str()
+                .to_str()
+                .zip(b.as_os_str().to_str())
+                .map_or_else(|| a == b, |(a, b)| a.eq_ignore_ascii_case(b)),
+            _ => left == right,
+        }
+    } else {
+        left == right
+    }
+}
+
+fn strip_prefix_components(base: &Path, candidate: &Path) -> Option<String> {
+    let mut base_parts = base.components();
+    let mut cand_parts = candidate.components();
+    for base_part in &mut base_parts {
+        let cand_part = cand_parts.next()?;
+        if !components_equal(base_part, cand_part) {
+            return None;
+        }
+    }
+    let mut rel = Vec::new();
+    for part in cand_parts {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(name) => rel.push(name.to_str()?),
+            _ => return None,
+        }
+    }
+    (!rel.is_empty()).then(|| rel.join("/"))
+}
+
+fn relative_strict_descendant(root: &Path, candidate: &Path) -> Option<String> {
+    let cwd = std::env::current_dir().ok();
+    let lex_root = absolutize_lexical(root, cwd.as_deref());
+    let lex_candidate = absolutize_lexical(candidate, cwd.as_deref());
+    if let (Ok(canon_root), Some(canon_candidate)) = (
+        std::fs::canonicalize(&lex_root),
+        canonicalize_with_missing_tail(&lex_candidate),
+    ) {
+        return strip_prefix_components(&canon_root, &canon_candidate);
+    }
+    strip_prefix_components(&lex_root, &lex_candidate)
+}
+
+fn runtime_excluded_prefixes(root: &Path) -> Vec<String> {
+    let mut prefixes: Vec<String> = Vec::new();
+    let mut push_candidate = |candidate: &Path| {
+        let Some(rel) = relative_strict_descendant(root, candidate) else {
+            return;
+        };
+        if prefixes
+            .iter()
+            .any(|existing| crate::collaboration::path_within(existing, &rel))
+        {
+            return;
+        }
+        prefixes.retain(|existing| !crate::collaboration::path_within(&rel, existing));
+        prefixes.push(rel);
+    };
+    let config_home = crate::config::default_config_home();
+    push_candidate(&config_home);
+    if let Some(home) = crate::user_paths::home_dir() {
+        push_candidate(&home.join(".nexus"));
+    }
+    prefixes
+}
+
+fn is_internal_runtime_path(rel: &str, excluded_prefixes: &[String]) -> bool {
+    let rel = rel.trim_end_matches('/');
+    if rel.is_empty() {
+        return false;
+    }
+    if rel.split('/').next().is_some_and(|segment| {
         segment.eq_ignore_ascii_case(".scode") || segment.eq_ignore_ascii_case(".sudocode-agents")
-    })
+    }) {
+        return true;
+    }
+    excluded_prefixes
+        .iter()
+        .any(|prefix| crate::collaboration::path_within(prefix, rel))
 }
 
 fn should_skip_non_git_dir(name: &str) -> bool {
@@ -510,7 +658,10 @@ fn should_skip_non_git_dir(name: &str) -> bool {
         .any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
-fn git_status_entries(root: &Path) -> Option<BTreeMap<String, [u8; 2]>> {
+fn git_status_entries(
+    root: &Path,
+    excluded_prefixes: &[String],
+) -> Option<BTreeMap<String, [u8; 2]>> {
     let prefix = output(root, &["rev-parse", "--show-prefix"])?;
     let prefix = prefix
         .strip_suffix("\r\n")
@@ -545,7 +696,7 @@ fn git_status_entries(root: &Path) -> Option<BTreeMap<String, [u8; 2]>> {
             continue;
         };
         let rel = rel.trim_end_matches('/');
-        if rel.is_empty() || is_internal_runtime_path(rel) {
+        if rel.is_empty() || is_internal_runtime_path(rel, excluded_prefixes) {
             continue;
         }
         entries.insert(rel.to_owned(), status);
@@ -579,8 +730,12 @@ fn tracked_files_at_commit(root: &Path, commit: &str) -> Option<Vec<String>> {
     )
 }
 
-fn git_changed_paths(root: &Path, before: &GitShellSnapshot) -> Vec<String> {
-    let Some(after_status) = git_status_entries(root) else {
+fn git_changed_paths(
+    root: &Path,
+    before: &GitShellSnapshot,
+    excluded_prefixes: &[String],
+) -> Vec<String> {
+    let Some(after_status) = git_status_entries(root, excluded_prefixes) else {
         return Vec::new();
     };
     let mut changed = BTreeSet::new();
@@ -618,7 +773,9 @@ fn git_changed_paths(root: &Path, before: &GitShellSnapshot) -> Vec<String> {
         };
         if let Some(files) = committed {
             for file in files {
-                if !is_internal_runtime_path(&file) && !before.entries.contains_key(&file) {
+                if !is_internal_runtime_path(&file, excluded_prefixes)
+                    && !before.entries.contains_key(&file)
+                {
                     changed.insert(file);
                 }
             }
@@ -627,7 +784,7 @@ fn git_changed_paths(root: &Path, before: &GitShellSnapshot) -> Vec<String> {
     changed.into_iter().collect()
 }
 
-fn walk_workspace(root: &Path) -> WalkShellSnapshot {
+fn walk_workspace(root: &Path, excluded_prefixes: &[String]) -> WalkShellSnapshot {
     let mut entries = BTreeMap::new();
     let mut truncated = false;
     let mut hash_budget = MAX_WALK_HASH_BYTES;
@@ -659,7 +816,7 @@ fn walk_workspace(root: &Path) -> WalkShellSnapshot {
             } else {
                 format!("{prefix}/{name}")
             };
-            if is_internal_runtime_path(&rel) {
+            if is_internal_runtime_path(&rel, excluded_prefixes) {
                 continue;
             }
             if meta.file_type().is_dir() {
@@ -724,8 +881,12 @@ fn walk_entry_changed(
     }
 }
 
-fn walk_changed_paths(root: &Path, before: &WalkShellSnapshot) -> Vec<String> {
-    let after = walk_workspace(root);
+fn walk_changed_paths(
+    root: &Path,
+    before: &WalkShellSnapshot,
+    excluded_prefixes: &[String],
+) -> Vec<String> {
+    let after = walk_workspace(root, excluded_prefixes);
     let mut changed = BTreeSet::new();
     for (rel, after_fp) in &after.entries {
         let is_changed = before
