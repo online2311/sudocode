@@ -400,7 +400,11 @@ fn four_rounds_without_progress_stop_until_the_user_resumes() {
     team.expect(LIMIT, "the limit survives a restart");
     assert_eq!(team.run()["phase"], "Running");
     team.turn("/teamwork resume");
-    give_back(&mut team, TEXT);
+    // Only a changed file ends what the checks found.
+    let correction = team.env.tool_batch_prompt(&json!([
+        {"id": "w", "name": "write_file", "input": {"path": "a.txt", "content": "fixed"}}
+    ]));
+    give_back(&mut team, &correction);
     team.check("-fixed", "true");
     team.finish("/teamwork Verified");
     exit(team.cli);

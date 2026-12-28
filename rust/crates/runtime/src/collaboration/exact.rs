@@ -10,7 +10,7 @@ const FLAG: &str = r"\x{1F3F4}\x{E0067}\x{E0062}(?:\x{E0065}\x{E006E}\x{E0067}|\
 /// text around them. A joiner or an emoji selector directly after a visible
 /// character stays, because scripts and emoji need it.
 static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
-    const SET: &str = r"\p{DI}\p{Zl}\p{Zp}\x{FFF9}-\x{FFFB}";
+    const SET: &str = r"\p{DI}\p{Zl}\p{Zp}\x{FFF9}-\x{FFFB}\x{2800}\x{13430}-\x{1343F}";
     Regex::new(&format!(
         r"(?P<visible>{FLAG}|[^\p{{ASCII}}\p{{Cc}}{SET}](?:\x{{FE0F}}?\x{{200D}}|[\x{{FE0F}}\x{{200C}}]))|[{SET}]|[\p{{Cc}}--[\n\t]]"
     ))
@@ -43,13 +43,13 @@ pub(super) fn without_hidden(text: &str) -> String {
 }
 
 /// `text` with every hidden character written out, such as `\u{202e}`.
-pub(super) fn reveal(text: &str) -> String {
+pub(crate) fn reveal(text: &str) -> String {
     replace(&HIDDEN, text, |hidden| hidden.escape_unicode().to_string())
 }
 
 /// `text` on one line, so that it cannot start a list, a comment or anything
 /// else that Markdown finds at the start of a line.
-pub(super) fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

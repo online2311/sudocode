@@ -259,15 +259,26 @@ impl Run {
             .or_else(|| member.reason.clone())
     }
 
-    /// The paused member that a queued one depends on. Nothing starts before
-    /// the user or the coordinator acts.
+    /// The paused member that a queued one depends on, also through others that
+    /// are queued. Nothing starts before the user or the coordinator acts.
     pub(super) fn awaits_pause(&self, member: &Member) -> Option<String> {
-        let mut upstream = member.depends_on.iter();
-        let paused = |name: &&String| self.members.get(*name).is_some_and(Member::paused);
-        let name = upstream
-            .find(paused)
-            .filter(|_| member.status == "queued")?;
-        Some(format!("It waits for {name}, which is paused."))
+        let mut seen = std::collections::BTreeSet::new();
+        let mut waiting = vec![member];
+        while let Some(member) = waiting.pop() {
+            if member.status != "queued" {
+                continue;
+            }
+            for name in &member.depends_on {
+                match self.members.get(name) {
+                    Some(m) if m.paused() => {
+                        return Some(format!("It waits for {name}, which is paused."));
+                    }
+                    Some(m) if seen.insert(name) => waiting.push(m),
+                    _ => {}
+                }
+            }
+        }
+        None
     }
 
     fn waiting(&self, name: &str, member: &Member) -> Waiting {

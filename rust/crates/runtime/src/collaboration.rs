@@ -15,7 +15,7 @@ use std::path::Path;
 use uuid::Uuid;
 mod draft;
 mod evidence;
-mod exact;
+pub(crate) mod exact;
 mod findings;
 mod pause;
 mod peer;
@@ -165,7 +165,7 @@ struct Member {
     /// The revision at which this worker delivered last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivered_revision: Option<u64>,
-    /// The latest problems that this reviewer reported.
+    /// The latest problems that this check reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     findings: Option<findings::Findings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +241,15 @@ impl Member {
             }
         }
         scope
+    }
+
+    /// Its role at the start of a sentence.
+    fn title(&self) -> &'static str {
+        match self.role.as_str() {
+            "worker" => "Worker",
+            "reviewer" => "Reviewer",
+            _ => "Verifier",
+        }
     }
 
     fn delivered(&self) -> bool {
@@ -490,8 +499,8 @@ pub struct Binding {
 pub struct Reply {
     pub message: String,
     pub prompt: Option<String>,
-    /// The user's own request, if the team starts from it although no interview
-    /// drafted it. Images that it names are not in the conversation yet.
+    /// The approved task, if no interview drafted it. Every word is the user's
+    /// own, and the images that it names are not in the conversation yet.
     pub request: Option<String>,
     /// A new assignment to clarify first, if the host can ask the user.
     pub interview: Option<InterviewStart>,
@@ -884,7 +893,7 @@ impl Run {
                 self.phase = Phase::Running;
                 start = true;
                 if self.current_draft().1.is_none() {
-                    request = self.specs.first().map(|spec| spec.objective.clone());
+                    request = Some(self.request.clone());
                 }
             }
             "approve" => return Err("No pending teamwork approval".into()),
@@ -948,7 +957,8 @@ impl Run {
             // The text above can contain such a line as well. What the run
             // enforces comes last, directly before the choices.
             if let Some(spec) = self.specs.last() {
-                let _ = write!(message, "\n\n{}", spec.required_checks_line());
+                // As a list item, its wrapped rows do not start where a choice does.
+                let _ = write!(message, "\n\n- {}", spec.required_checks_line());
             }
             if self.remote.as_ref().is_some_and(peer::Remote::incoming) {
                 message.push_str("\n\nUse /teamwork accept or /teamwork decline.");
@@ -1306,14 +1316,18 @@ impl Run {
             );
         }
         self.check_reviews(observed)?;
+        self.check_findings("verifier", observed)?;
         let verifiers: Vec<&Member> = self
             .members
             .values()
             .filter(|m| m.role == "verifier" && m.status != "killed")
             .collect();
-        let has_current_verifier_failure = verifiers
-            .iter()
-            .any(|m| m.revision == self.revision && (!delivered(m) || m.evidence.is_none()));
+        // Findings count by the content that they judged, as above.
+        let has_current_verifier_failure = verifiers.iter().any(|m| {
+            m.revision == self.revision
+                && m.findings.is_none()
+                && (!delivered(m) || m.evidence.is_none())
+        });
         let has_assembly_verifier = verifiers
             .iter()
             .any(|m| delivered(m) && m.evidence.is_some() && holds(m));
@@ -1928,9 +1942,7 @@ impl Binding {
             if role != "worker" && completed {
                 let (name, files) = (name.clone(), m.files.clone());
                 run.count_check(&role, &files, !failed);
-                if role == "reviewer" {
-                    run.judge(&name);
-                }
+                run.judge(&name);
             }
             Ok(failed.then_some(role))
         });

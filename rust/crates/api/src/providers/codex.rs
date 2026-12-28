@@ -690,7 +690,7 @@ impl StreamState {
                 }
             }
 
-            "error" => return Err(crate::sse::responses_error(&json)),
+            "error" => return Err(crate::sse::stream_error(&json)),
 
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let resp = json.get("response").unwrap_or(&json);

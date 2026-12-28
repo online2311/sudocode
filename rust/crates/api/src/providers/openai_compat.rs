@@ -1460,7 +1460,7 @@ impl ResponsesStreamState {
                     }
                 }
             }
-            "error" => return Err(crate::sse::responses_error(&json)),
+            "error" => return Err(crate::sse::stream_error(&json)),
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let resp = json.get("response").unwrap_or(&json);
                 if let Some(u) = resp.get("usage") {
@@ -2712,29 +2712,8 @@ fn parse_sse_frame(frame: &str, provider: &str, model: &str) -> Result<ChatSseFr
     // HTTP error status. Surface the error message directly rather than letting
     // ChatCompletionChunk deserialization fail with a cryptic 'missing field' error.
     if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&payload) {
-        if let Some(err_obj) = raw.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("provider returned an error in stream")
-                .to_string();
-            let code = err_obj
-                .get("code")
-                .and_then(serde_json::Value::as_u64)
-                .map(|c| c as u16);
-            let status = reqwest::StatusCode::from_u16(code.unwrap_or(400))
-                .unwrap_or(reqwest::StatusCode::BAD_REQUEST);
-            let error = ApiError::Api {
-                status,
-                error_type: ProviderErrorBody::kind_from_json(err_obj),
-                message: Some(msg),
-                request_id: None,
-                body: payload.clone(),
-                retryable: false,
-                suggested_action: suggested_action_for_status(status),
-                retry_after: None,
-            };
-            return Err(crate::quota::classify(error, &raw));
+        if !raw["error"].is_null() {
+            return Err(crate::sse::stream_error(&raw));
         }
     }
     serde_json::from_str::<ChatCompletionChunk>(&payload)
@@ -2813,7 +2792,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
 
 /// Generate a suggested user action based on the HTTP status code and error context.
 /// This provides actionable guidance when API requests fail.
-fn suggested_action_for_status(status: reqwest::StatusCode) -> Option<String> {
+pub(crate) fn suggested_action_for_status(status: reqwest::StatusCode) -> Option<String> {
     match status.as_u16() {
         401 => Some("Check API key is set correctly and has not expired".to_string()),
         403 => Some("Verify API key has required permissions for this operation".to_string()),

@@ -53,9 +53,16 @@ impl Run {
         let otherwise = if !self.unanswered(name) || member.findings_ended() {
             "Otherwise kill it.".to_owned()
         } else if member.has_findings() {
-            format!("Its findings are open, so it cannot be retired before they end. To go on without it, return the work to its worker, let a reviewer with a new name approve the corrected files, then kill {name}.")
+            let checked = member.checked_files();
+            // A check that covers less does not end them.
+            let files = match member.files.len() {
+                0 => "Omit files, so that it checks all deliverables.".to_owned(),
+                1 => format!("Give it the same file: {checked}."),
+                _ => format!("Give it every file that {name} checked, corrected or not: {checked}. If all of them were corrected, several {role}s can share them."),
+            };
+            format!("Its findings are open, so it cannot be retired before they end. To go on without it, return the work to its worker, then add a {role} with a new name. {files} Once the corrected work is approved, kill {name}.")
         } else {
-            format!("Its earlier result did not approve this work, so it cannot be retired before the work changes. To go on without it, return the work to its worker, then kill {name} and add a {role} with a new name.")
+            format!("Its earlier attempt gave no result for this work, so it cannot be retired before the work is returned to its worker. To go on without it, do that, then kill {name} and add a {role} with a new name.")
         };
         Some(format!(
             "The {role} {name} is paused{keeps}: {why}. Once that is resolved, {again}. {otherwise}"

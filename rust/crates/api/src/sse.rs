@@ -727,24 +727,28 @@ fn decode_error(raw: &serde_json::Value, body: &str, anthropic_stream: bool) -> 
     Some(crate::quota::classify(error, raw))
 }
 
-/// The error of an `error` event in a Responses stream. The HTTP stream puts its
-/// `code` and `message` at the top level. The `WebSocket` form, which gateways
-/// also send, nests them in `error` and can add the HTTP `status`. Without one,
-/// the documented codes and types give it. An error that names neither is not
-/// known to come from the request, so it counts as temporary.
-pub(crate) fn responses_error(event: &serde_json::Value) -> ApiError {
-    let error = match event.get("error").filter(|error| error.is_object()) {
-        Some(error) => error.clone(),
-        None => serde_json::json!({"code": event["code"], "message": event["message"]}),
+/// The error that a stream of an `OpenAI` format reports after its HTTP status
+/// was sent. A Responses stream over HTTP puts its `code` and `message` at the top
+/// level. Its `WebSocket` form, which gateways also send, and a chat stream nest
+/// them in `error`. The HTTP status can be beside them or be the `code`. Without
+/// one, the documented codes and types give it. An error that names neither is
+/// not known to come from the request, so it counts as temporary.
+pub(crate) fn stream_error(event: &serde_json::Value) -> ApiError {
+    let error = match &event["error"] {
+        error if error.is_object() => error.clone(),
+        // Some gateways send only a text.
+        text if text.is_string() => serde_json::json!({ "message": text }),
+        _ => serde_json::json!({"code": event["code"], "message": event["message"]}),
     };
     let raw = serde_json::json!({ "error": error });
     let error = &raw["error"];
     let text = |field: &str| error[field].as_str().map(str::to_owned);
     let kind = text("code").or_else(|| text("type"));
-    let status = event["status"]
-        .as_u64()
-        .and_then(|status| u16::try_from(status).ok())
-        .and_then(|status| reqwest::StatusCode::from_u16(status).ok())
+    let status = [&event["status"], &error["code"]]
+        .into_iter()
+        .filter_map(|status| u16::try_from(status.as_u64()?).ok())
+        .filter_map(|status| reqwest::StatusCode::from_u16(status).ok())
+        .find(|status| status.is_client_error() || status.is_server_error())
         .unwrap_or_else(|| {
             let is = |names: &[&str]| {
                 let fields = [&error["code"], &error["type"]];
@@ -770,7 +774,7 @@ pub(crate) fn responses_error(event: &serde_json::Value) -> ApiError {
         request_id: None,
         body: crate::error::truncate_body_snippet(&event.to_string(), 500),
         retryable: crate::error::is_retryable_http_status(status.as_u16()),
-        suggested_action: None,
+        suggested_action: crate::providers::openai_compat::suggested_action_for_status(status),
         retry_after: None,
     };
     crate::quota::classify(error, &raw)
@@ -782,7 +786,7 @@ pub(crate) fn failed_response(event_type: &str, response: &serde_json::Value) ->
     if event_type != "response.failed" && !response["error"].is_object() {
         return None;
     }
-    let error = responses_error(response);
+    let error = stream_error(response);
     let refusal = runtime::compaction_scope::is_active()
         && !error.is_retryable()
         && error.exhausted_quota().is_none();

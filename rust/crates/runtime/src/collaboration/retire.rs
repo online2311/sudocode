@@ -2,9 +2,9 @@
 use super::{pause::PAUSED, wake, Member, Mode, Run};
 
 impl Run {
-    /// Whether the check `name` still needs an answer: it reported findings, or
-    /// an attempt at this work ended without an approval. A later attempt that
-    /// ends without a result answers neither.
+    /// Whether the check `name` still needs an answer: it has findings, or an
+    /// attempt at this work ended without a result. A later attempt that ends
+    /// without one answers neither.
     pub(super) fn unanswered(&self, name: &str) -> bool {
         let open = |attempt: &Member| {
             attempt.revision == self.revision
@@ -35,7 +35,7 @@ impl Run {
                 PAUSED if member.findings_ended() => {}
                 PAUSED => return Err(pause.unwrap_or_default()),
                 _ if member.findings.is_some() => {
-                    return Err(format!("Reviewer {name} needs no retiring. Its findings stay on record, so that rejected content cannot come back. They do not block finish once a new reviewer approved corrected work. If they do not hold, retry the same check with a revised brief."));
+                    return Err(format!("{} {name} needs no retiring. Its findings stay on record, so that rejected content cannot come back. They do not block finish once a new {} approved corrected work. If they do not hold, retry the same check with a revised brief.", member.title(), member.role));
                 }
                 _ => return Err("Retry the unresolved check before retiring it".into()),
             }

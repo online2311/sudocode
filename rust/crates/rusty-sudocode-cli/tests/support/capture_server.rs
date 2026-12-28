@@ -153,7 +153,8 @@ fn write_http(socket: &mut TcpStream, content_type: &str, body: &str) {
     }
 }
 
-/// A responder answers with one block, or with an array of them.
+/// A responder answers with one block, or with an array of them. An error ends the
+/// response after the blocks before it.
 fn blocks_of(content: &Value) -> &[Value] {
     content
         .as_array()
@@ -183,9 +184,6 @@ fn content_block(index: usize, block: &Value) -> String {
 }
 
 fn build_sse(id: &str, content: &Value, stop_reason: &str) -> String {
-    if content["type"] == "error" {
-        return format!("event: error\ndata: {content}\n\n");
-    }
     let msg_start = json!({
         "type": "message_start",
         "message": {
@@ -194,11 +192,22 @@ fn build_sse(id: &str, content: &Value, stop_reason: &str) -> String {
             "usage": {"input_tokens": 100, "output_tokens": 1}
         }
     });
-    let blocks: String = blocks_of(content)
+    let all = blocks_of(content);
+    let error = all.iter().position(|block| block["type"] == "error");
+    if error == Some(0) {
+        return format!("event: error\ndata: {}\n\n", all[0]);
+    }
+    let blocks: String = all[..error.unwrap_or(all.len())]
         .iter()
         .enumerate()
         .map(|(index, block)| content_block(index, block))
         .collect();
+    if let Some(error) = error {
+        return format!(
+            "event: message_start\ndata: {msg_start}\n\n{blocks}event: error\ndata: {}\n\n",
+            all[error]
+        );
+    }
     let msg_delta = json!({
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": null},

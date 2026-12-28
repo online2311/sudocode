@@ -507,24 +507,25 @@ const TOP_LEVEL_LIST_INDENT: usize = 2;
 /// What makes a line part of an indented code block.
 const CODE_INDENT: &str = "    ";
 
-/// `text` for a terminal without rendering it as Markdown. Every row of an
-/// indented block keeps its indentation, also where a long line wraps.
+/// `text` for a terminal without rendering it as Markdown. Where a long line of
+/// an indented block or a list item wraps, its next rows stay indented.
 pub(crate) fn wrap_indented(text: &str) -> String {
     let width = query_terminal_width().saturating_sub(CODE_INDENT.len());
     let mut rows = Vec::new();
     for line in text.lines() {
-        match line.strip_prefix(CODE_INDENT) {
-            Some(code) => {
-                let mut styled = StyledText::default();
-                styled.plain(code);
-                let wrapped = text_layout::wrap_words(&styled, width);
-                rows.extend(
-                    wrapped
-                        .iter()
-                        .map(|row| format!("{CODE_INDENT}{}", row.text)),
-                );
-            }
-            None => rows.push(line.to_owned()),
+        let (content, first, next) = if let Some(code) = line.strip_prefix(CODE_INDENT) {
+            (code, CODE_INDENT, CODE_INDENT)
+        } else if let Some(item) = line.strip_prefix("- ") {
+            (item, "- ", "  ")
+        } else {
+            rows.push(line.to_owned());
+            continue;
+        };
+        let mut styled = StyledText::default();
+        styled.plain(content);
+        for (index, row) in text_layout::wrap_words(&styled, width).iter().enumerate() {
+            let indent = if index == 0 { first } else { next };
+            rows.push(format!("{indent}{}", row.text));
         }
     }
     rows.join("\n")

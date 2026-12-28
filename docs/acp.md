@@ -292,6 +292,8 @@ declares that it answers them. Set
 A non-hosted server repeats the key in its `initialize` response. Without it,
 `/teamwork <task>` shows the request for approval and runs no model turn, and
 `/teamwork revise <text>` leaves the draft unchanged and names the alternatives.
+Then nothing reads the image blocks of `/teamwork <task>`, and they are lost when the
+user approves it. Send them with `/teamwork [skip-interview] <task>`, or in a later prompt.
 The `customInputHint` of these questions offers the answer `skip the rest`. An
 answer with this `value` skips the question and all later ones.
 `/grill-me` does not need this capability.
@@ -1005,6 +1007,11 @@ Three experimental commands join this table when enabled in `settings.json` or
   `/teamwork <task>` and `/teamwork revise <text>` run an interview turn that ends
   with a task draft, if the client
   [answers interview questions](#question-descriptions-and-plan-approval).
+  The view of a task to approve arrives as an ordinary `agent_message_chunk` in
+  Markdown, sometimes directly after text of the model. The user decides by what it
+  shows. So a client that renders raw HTML must not do so in this message. The model
+  could open an element such as `<details>` or `<div hidden>`, which the engine does not
+  close.
   Spec previews and management subcommands (`status`, `stop`, `abandon`,
   `/swarm board [since [limit]]`, `/teamwork spec <JSON>`) return 0-usage status
   replies. Peer delegation (`--peer`) is rejected in ACP with

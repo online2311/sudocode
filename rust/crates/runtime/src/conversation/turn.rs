@@ -134,6 +134,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     &mut prompter,
                 )
                 .await;
+            if let Some(policy) = interview {
+                policy.hear(&response.events);
+            }
             let assistant = match self
                 .resolve_turn_assistant(&mut response, final_answer, &mut state, &mut observer)
                 .await?
@@ -224,7 +227,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             }
             crate::interview::Transition::Stop(mut text) => {
                 if policy.phase == crate::interview::Phase::Draft {
-                    text.insert_str(0, &crate::interview::separator(&state.assistant_messages));
+                    text.insert_str(0, policy.separator());
                 }
                 let message =
                     ConversationMessage::assistant(vec![ContentBlock::Text { text: text.clone() }]);

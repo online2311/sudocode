@@ -2511,14 +2511,11 @@ where
         };
         let interviewed = interview.is_some();
         if let Some(policy) = interview {
+            let separator = policy.separator();
             self.turn_inputs = policy.inbox;
             // Cancelled, failed or ended without a draft.
             if let (Some(assignment), Some(observer)) = (policy.assignment, observer.as_deref_mut())
             {
-                let turn = summary
-                    .as_ref()
-                    .map(|turn| turn.assistant_messages.as_slice());
-                let separator = crate::interview::separator(turn.unwrap_or_default());
                 observer.on_text_delta(&format!("{separator}{}", assignment.undrafted()));
             }
         }

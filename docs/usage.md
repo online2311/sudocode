@@ -1196,10 +1196,11 @@ draft starts nothing. Review it and enter the displayed command, for example
 `/teamwork approve 2`, to dispatch it. The last `Required checks` line, directly
 above the choices, is the one that the run enforces. The task is shown exactly as it
 is, without rendering Markdown. In the REPL, every row of it is indented by four spaces,
-and the choices are not. The title and the checks are shown exactly as well. Characters
-that would hide or reorder text are removed from the draft, and shown as codes such as
-`\u{202e}` in what you or a peer wrote. Unicode tag characters outside a flag emoji are
-removed there too, so that they reach no member.
+and the choices are not. A long line of checks also continues indented.
+The title and the checks are shown exactly as well. Characters that would hide or reorder
+text are removed from the draft. In what you or a peer wrote, the view shows them as codes
+such as `\u{202e}`, but the members receive the characters themselves. Only Unicode tag
+characters outside a flag emoji are removed there too, so they reach no member.
 During the interview the agent can only read and search files, ask you and submit the
 draft.
 
@@ -1213,7 +1214,11 @@ To start a task that begins with this word, use `/teamwork -- revise …`.
 An image that you name with `@path` in a `/teamwork` or `/swarm` command is attached
 to the turn that the command starts. If the file cannot be read, its path stays text and
 one line names it and the reason. Paths in a draft or in a peer's task stay text. If your
-request was not interviewed, the REPL attaches its images when you approve it.
+request was not interviewed, the REPL attaches the images that the approved task names when
+you approve it. Elsewhere such an approval attaches none. Images of an earlier prompt are
+lost if no interview ran, both the image blocks of an [ACP client](acp.md) and the images of
+a headless run that starts and approves the task in two calls. Name the files again in a
+later prompt, or start with `[skip-interview]`.
 
 Press **Esc** to end the interview. If it is cancelled, times out, fails, cannot
 begin or ends without a draft, your original request still waits for approval, also
@@ -1303,16 +1308,19 @@ paused, whether or not the member is required. When quota is available again, or
 after you switch the session to another model, send `/teamwork resume` or
 `/swarm resume`. That confirms it to the coordinator, which then returns the
 worker or adds the same check again. It can also retire the member. Nothing else
-starts a paused member, and members that depend on it say in the status that they
-wait for it. Ordinary rate limiting only delays a member.
+starts a paused member. Members that depend on it, directly or through other queued
+members, say in the status that they wait for it. Ordinary rate limiting only delays a member.
 
-A pause does not answer what a Teamwork check found before it. A reviewer with
-findings cannot be retired until they end, also after the work has changed. Another
-check that did not approve the work cannot be retired before the work changes. To
-go on without the paused check, the coordinator returns the work to its worker. For
-a reviewer with findings, a reviewer with a new name then approves the corrected
-files. After that the coordinator retires the paused check. `finish` names these
-steps.
+A pause does not answer what a Teamwork check found before it. A reviewer or
+verifier that ended without an approval cannot be retired until its findings end, and
+it does not matter how often work was assigned since. To go on without the paused
+check, the coordinator returns the work to its worker. A check of the same role with a
+new name then has to approve the corrected work. It needs every file that the paused
+check covers, also those that were not corrected, or no file list if the paused check
+has none. If every file was corrected, several checks can share them. After that the
+coordinator retires the paused check. A check whose earlier attempt broke off without
+a result has no findings. It can be retired once the work was returned to its worker.
+`finish` names these steps.
 
 To let another model take over instead, configure `providerFallbacks` in
 `settings.json`:
@@ -1381,8 +1389,15 @@ the reviewer. In Teamwork it never retires a reviewer that has findings, because
 the run must remember the rejected content. Such a reviewer does not block `finish`
 once the work is corrected and approved. If the retry of a check hangs or cannot run,
 the coordinator can stop it. The check is then `failed`, its earlier result still
-counts and it can be retried. This also applies to a verifier that did not approve
-the present work. `finish` names each reviewer with open findings and its files.
+counts and it can be retried. `finish` names each check with open findings and its
+files.
+
+The same rules apply to a verifier that failed or gave no evidence, except that only
+another verifier can end its findings. A worker that is returned and changes nothing,
+or that cannot start, does not end them. A command can also fail for a reason that is
+no deliverable, such as an undeclared file or a service. Then no change ends the
+findings, and the coordinator adds the same verifier again with a revised brief. They
+end when it passes. A verifier that only lacks its environment gives no verdict.
 
 Rework has a limit. A round is a check that failed, changed work, and a check that
 failed again. Here a check is a review or a verification, and several failed

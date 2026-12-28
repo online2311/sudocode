@@ -281,6 +281,59 @@ async fn a_temporary_failure_in_a_stream_is_retried() {
     }
 }
 
+/// A chat stream has no error event, only an object in place of a chunk.
+#[tokio::test]
+async fn a_chat_stream_uses_the_same_error_table() {
+    for (status, retried, error) in [
+        (
+            "429",
+            true,
+            json!({"code": "rate_limit_exceeded", "message": "x"}),
+        ),
+        (
+            "503",
+            true,
+            json!({"code": "server_is_overloaded", "message": "x"}),
+        ),
+        ("500", true, json!({"type": "server_error", "message": "x"})),
+        ("500", true, json!("x")),
+        ("429", true, json!({"code": 429, "message": "x"})),
+        (
+            "503",
+            true,
+            json!({"code": 503, "type": "invalid_request_error"}),
+        ),
+        ("401", false, json!({"code": 401, "message": "x"})),
+        (
+            "400",
+            false,
+            json!({"code": "invalid_prompt", "message": "x"}),
+        ),
+        // No HTTP status, so the type decides.
+        (
+            "400",
+            false,
+            json!({"code": 20, "type": "invalid_request_error"}),
+        ),
+    ] {
+        let chat = format!("data: {}\n\n", json!({ "error": error }));
+        let mut streams = vec![(ApiFormat::OpenAiCompletions, chat)];
+        if error.is_object() {
+            let event = json!({"type": "error", "error": error});
+            streams.push((ApiFormat::OpenAiResponses, error_event(&event)));
+        }
+        for (format, stream) in streams {
+            let failed = response("200 OK", SSE, &stream);
+            let (base_url, requests) = serve(failed.clone(), failed).await;
+            let error = stream_error(ProviderKind::OpenAi, format, "test", &base_url).await;
+            assert_eq!(error.is_retryable(), retried, "{stream}: {error}");
+            assert!(error.to_string().contains(status), "{stream}: {error}");
+            let expected = if retried { 2 } else { 1 };
+            assert_eq!(requests.load(Ordering::SeqCst), expected, "{stream}");
+        }
+    }
+}
+
 /// A failure that is no quota either must not end a turn as an empty answer.
 #[tokio::test]
 async fn an_error_event_is_never_an_answer() {

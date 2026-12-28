@@ -275,12 +275,26 @@ fn returned_work_is_checked_under_a_new_name() {
     team.add("builder", "worker", &write, "completed");
     team.check("", "test -f b.txt");
     team.finish("failed verifier evidence");
-    team.call(
-        &json!({"action": "return", "name": "builder", "reason": "wrong", "scope": ["a.txt"]}),
-        "Sub-agent return worker builder: completed",
-    );
-    team.check("-again", "test -f a.txt");
-    team.finish("/teamwork Verified");
+    let correction = team.env.tool_batch_prompt(&json!([
+        {"id": "r", "name": "read_file", "input": {"path": "a.txt"}},
+        {"id": "w", "name": "write_file", "input": {"path": "a.txt", "content": "b"}}
+    ]));
+    // A delivery without a change leaves the failed check open.
+    for (suffix, reason, shown) in [
+        (
+            "-unchanged",
+            "PARITY_SCENARIO:single_turn_text report",
+            "failed verifier evidence",
+        ),
+        ("-again", correction.as_str(), "/teamwork Verified"),
+    ] {
+        team.call(
+            &json!({"action": "return", "name": "builder", "reason": reason, "scope": ["a.txt"]}),
+            "Sub-agent return worker builder: completed",
+        );
+        team.check(suffix, "test -f a.txt");
+        team.finish(shown);
+    }
     exit(team.cli);
 }
 

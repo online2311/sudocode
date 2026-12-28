@@ -270,15 +270,10 @@ fn a_pause_does_not_answer_what_a_check_found() {
     team.add("builder", "worker", &work, "completed");
 
     let verify = team.runs("grep -q whole part.txt");
-    let changes = "so it cannot be retired before the work changes";
-    for (name, role, pass, refusal) in [
-        (
-            "review",
-            "reviewer",
-            APPROVE,
-            "so it cannot be retired before they end",
-        ),
-        ("verify", "verifier", verify.as_str(), changes),
+    let refusal = "Its findings are open, so it cannot be retired before they end";
+    for (name, role, pass) in [
+        ("review", "reviewer", APPROVE),
+        ("verify", "verifier", verify.as_str()),
     ] {
         // This answer is no approval.
         team.add(name, role, REPORT, "completed");
@@ -592,6 +587,17 @@ fn an_acp_client_sees_a_paused_member_as_paused() {
 /// and the summary of its answer are one job, so the user hears of it once.
 #[test]
 fn a_headless_agent_reports_its_switch_once() {
+    headless_switch(None, "quota exhausted");
+}
+
+/// The summary asks the busy model again, which is no second switch.
+#[test]
+fn a_headless_agent_reports_a_busy_model_once() {
+    headless_switch(Some(busy()), "temporarily unavailable");
+}
+
+/// `error` is what the model answers instead of having no quota left.
+fn headless_switch(error: Option<Value>, reason: &str) {
     let env = TestEnv::new_mock("quota-headless");
     std::fs::write(
         env.config_home().join("settings.json"),
@@ -599,7 +605,11 @@ fn a_headless_agent_reports_its_switch_once() {
     )
     .unwrap();
     let quota = Quota::new(&env);
-    quota.exhaust();
+    let exhausted = error.is_none();
+    match error {
+        Some(error) => std::fs::write(&quota.now, json!({ (MODEL): error }).to_string()).unwrap(),
+        None => quota.exhaust(),
+    }
     // The answer of the agent repeats this file, so its summary has a fixture.
     std::fs::write(
         env.workspace_root().join("fixture.txt"),
@@ -625,14 +635,22 @@ fn a_headless_agent_reports_its_switch_once() {
     let code = cli.expect_eof().unwrap();
     let screen = cli.render(common::screen_contents);
     assert_eq!(code, 0, "{screen}");
-    let switch = format!("model {MODEL} → {FALLBACK}: quota exhausted ({NO_AMOUNTS})");
+    let switch = format!("model {MODEL} → {FALLBACK}: {reason}");
     assert_eq!(screen.matches(&switch).count(), 1, "{screen}");
+    assert_eq!(screen.contains(NO_AMOUNTS), exhausted, "{screen}");
     let summary = requests(&env).pop().unwrap()["messages"][0].to_string();
     assert!(
         summary.contains("Summarize this agent's output"),
         "{summary}"
     );
-    assert_eq!(asked(&env), [MODEL, FALLBACK, FALLBACK, FALLBACK]);
+    let asked = asked(&env);
+    if exhausted {
+        assert_eq!(asked, [MODEL, FALLBACK, FALLBACK, FALLBACK]);
+    } else {
+        // The fallback only helps out, so each request tries the model first.
+        let last = asked.iter().rposition(|model| model == MODEL).unwrap();
+        assert_eq!(asked[last + 1..], [FALLBACK], "{asked:?}");
+    }
 }
 
 #[test]

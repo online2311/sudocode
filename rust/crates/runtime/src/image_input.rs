@@ -5,6 +5,7 @@ use std::path::Path;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use crate::collaboration::exact;
 use crate::{ContentBlock, ConversationMessage, FsBackend, ToolError};
 
 const MAX_SOURCE_BYTES: u64 = 20 * 1024 * 1024;
@@ -288,7 +289,11 @@ pub fn command_images(line: &str, fs: &dyn FsBackend) -> Vec<Result<ContentBlock
     image_references(line)
         .into_iter()
         .map(|path| {
-            image_block(fs, path).map_err(|error| format!("Image {path} is not attached. {error}"))
+            image_block(fs, path).map_err(|error| {
+                exact::reveal(&exact::line(&format!(
+                    "Image {path} is not attached. {error}"
+                )))
+            })
         })
         .collect()
 }

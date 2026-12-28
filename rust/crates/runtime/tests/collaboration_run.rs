@@ -198,6 +198,15 @@ fn a_paused_worker_keeps_its_files_and_unread_calls() {
     let expected = "It waits for first, which is paused.";
     assert_eq!(after["reason"], expected);
     assert!(status(&store).contains(expected));
+    // One that is at work does not hide the paused one.
+    start(&binding, "busy", "worker", &["d.txt"]);
+    let last = NewMember {
+        name: "last".into(),
+        depends_on: vec!["after".into(), "busy".into()],
+        ..binding.assignment("after").unwrap()
+    };
+    binding.enqueue(&last).unwrap();
+    assert_eq!(binding.describe("last").unwrap()["reason"], expected);
     let refused = binding.activate_queued("same", "pid-same").unwrap_err();
     assert!(refused.contains("Worker first is paused"), "{refused}");
     let report = status(&store);
@@ -1879,8 +1888,12 @@ impl Work {
     }
 
     fn assert_open(&self, reviewer: &str) {
+        self.assert_open_for("Reviewer", reviewer);
+    }
+
+    fn assert_open_for(&self, role: &str, name: &str) {
         let refused = self.finish().unwrap_err();
-        let expected = format!("Reviewer {reviewer} has open findings on");
+        let expected = format!("{role} {name} has open findings on");
         assert!(refused.contains(&expected), "{refused}");
         assert!(refused.contains("Return the work"), "{refused}");
     }
@@ -2214,7 +2227,6 @@ fn a_stopped_retry_keeps_the_findings_and_can_be_retried() {
     work.finish().unwrap();
 }
 
-/// Without findings nothing is lost, and a swarm may always retire a check.
 /// An attempt without a result answers nothing, however it ends.
 #[test]
 fn no_way_to_end_a_retry_drops_what_the_check_found() {
@@ -2240,7 +2252,7 @@ fn no_way_to_end_a_retry_drops_what_the_check_found() {
                 let refused = kill(&work).unwrap_err();
                 assert_eq!(refused, note);
                 assert!(refused.contains("cannot be retired before"), "{refused}");
-                assert!(refused.contains("then kill critic"), "{refused}");
+                assert!(refused.contains("is approved, kill critic"), "{refused}");
                 assert!(work.finish().unwrap_err().contains(&note));
             } else {
                 let blocked = work.binding.member_environment_blocked("pid-2", "no tool");
@@ -2261,11 +2273,9 @@ fn no_way_to_end_a_retry_drops_what_the_check_found() {
             retry("pid-4", "And again");
             pause(&work.binding, "pid-4");
             work.correct("a.rs", "second");
-            if role == "reviewer" {
-                assert!(kill(&work)
-                    .unwrap_err()
-                    .contains("cannot be retired before"));
-            }
+            assert!(kill(&work)
+                .unwrap_err()
+                .contains("cannot be retired before"));
             work.approve("late", "reviewer", &["a.rs"]);
             work.approve("verify-2", "verifier", &[]);
             assert!(work.finish().unwrap_err().contains("Otherwise kill it."));
@@ -2275,6 +2285,151 @@ fn no_way_to_end_a_retry_drops_what_the_check_found() {
     }
 }
 
+/// The run counts work that was assigned, which says nothing about its content.
+#[test]
+fn a_failed_verifier_stays_until_what_it_judged_changes() {
+    for (mode, lost) in [
+        (Mode::Teamwork, false),
+        (Mode::Teamwork, true),
+        (Mode::Swarm, false),
+    ] {
+        for files in [&["a.rs"][..], &[]] {
+            let work = Work::delivered(mode, &["a.rs", "c.rs"]);
+            done(
+                &work.binding,
+                &work.check("critic", "verifier", files),
+                None,
+            );
+            if lost {
+                // Nobody works on it.
+                give_back(&work.binding, "on-a", "pid-lost", "a.rs").unwrap();
+                work.binding.fail_launch("pid-lost", "no model").unwrap();
+                work.assert_kept("critic");
+            }
+            work.correct("a.rs", "first");
+            work.approve("review", "reviewer", &[]);
+            work.approve("again", "verifier", &[]);
+            work.assert_open_for("Verifier", "critic");
+            if mode == Mode::Swarm {
+                kill(&work.binding, "critic");
+                work.finish().unwrap();
+                continue;
+            }
+            work.assert_kept("critic");
+
+            work.correct("a.rs", "second");
+            work.approve("review-2", "reviewer", &[]);
+            // This one says nothing about the file that failed.
+            work.approve("elsewhere", "verifier", &["c.rs"]);
+            work.assert_open_for("Verifier", "critic");
+            work.approve("again-2", "verifier", &[]);
+            work.assert_kept("critic");
+            // The rejected content must not come back.
+            work.write("a.rs", "first");
+            assert!(work.finish().is_err());
+            work.write("a.rs", "second");
+            work.finish().unwrap();
+        }
+    }
+}
+
+/// The verdict can be wrong, or depend on something that is no deliverable.
+#[test]
+fn a_retry_that_passes_ends_what_a_verifier_found() {
+    for revised in [false, true] {
+        let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+        done(&work.binding, &work.check("critic", "verifier", &[]), None);
+        if revised {
+            work.correct("a.rs", "first");
+        }
+        work.approve("review", "reviewer", &[]);
+        let refused = work.finish().unwrap_err();
+        let way_out = "depend on anything but the declared files, add the same verifier again";
+        assert!(refused.contains(way_out), "{refused}");
+        let retry = |pid: &str, brief: &str| {
+            let retry = &work.binding;
+            retry
+                .reserve("critic", "verifier", pid, brief, &[], false)
+                .unwrap();
+        };
+        // Without an answer nothing ends.
+        retry("pid-blocked", "Run it again");
+        work.binding
+            .member_environment_blocked("pid-blocked", "no tool")
+            .unwrap();
+        kill(&work.binding, "critic");
+        assert!(work.finish().is_err());
+        retry("pid-passes", "Run it once more");
+        work.judge("pid-passes");
+        done(&work.binding, "pid-passes", Some("ok"));
+        work.finish().unwrap();
+    }
+}
+
+/// It never ran a check, so it found nothing.
+#[test]
+fn a_verifier_without_its_environment_gives_no_verdict() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    let blocked = work.check("critic", "verifier", &[]);
+    work.binding
+        .member_environment_blocked(&blocked, "no tool")
+        .unwrap();
+    kill(&work.binding, "critic");
+    assert_eq!(work.binding.describe("critic").unwrap()["status"], "killed");
+    work.approve("review", "reviewer", &[]);
+    work.approve("verify", "verifier", &[]);
+    work.finish().unwrap();
+}
+
+/// Do exactly what the refusal says, and nothing more.
+#[test]
+fn the_advice_for_a_paused_check_with_findings_leads_to_the_end() {
+    for role in ["reviewer", "verifier"] {
+        for (files, shared) in [
+            (&["a.rs", "c.rs"][..], false),
+            (&["a.rs", "c.rs"], true),
+            (&[], false),
+        ] {
+            let work = Work::delivered(Mode::Teamwork, &["a.rs", "c.rs"]);
+            done(&work.binding, &work.check("critic", role, files), None);
+            let judged: Vec<_> = files.iter().map(ToString::to_string).collect();
+            work.binding
+                .reserve("critic", role, "pid-2", "Look again", &judged, false)
+                .unwrap();
+            pause(&work.binding, "pid-2");
+            work.correct("a.rs", "second");
+            // Only what was corrected is not enough.
+            work.approve("part", role, &["a.rs"]);
+            let advice = work.finish().unwrap_err();
+            let named: &[&str] = if advice.contains("Omit files, so that it checks all") {
+                &[]
+            } else {
+                let all = "every file that critic checked, corrected or not: \"a.rs\", \"c.rs\"";
+                assert!(advice.contains(all), "{advice}");
+                &["a.rs", "c.rs"]
+            };
+            assert_eq!(named, files, "{advice}");
+            if shared {
+                assert!(advice.contains("If all of them were corrected, several"));
+                work.correct("c.rs", "second");
+                for file in named {
+                    assert!(!work.finish().unwrap_err().contains("Otherwise kill it."));
+                    work.approve(&format!("new-{}", owner(file)), role, &[file]);
+                }
+            } else {
+                work.approve("new", role, named);
+            }
+            assert!(work.finish().unwrap_err().contains("Otherwise kill it."));
+            kill(&work.binding, "critic");
+            // The run needs the other role as well.
+            let other = ["verifier", "reviewer"][usize::from(role == "verifier")];
+            work.approve("other", other, &[]);
+            work.finish().unwrap();
+        }
+    }
+}
+
+/// Without findings nothing is lost, and a swarm may always retire a check.
 #[test]
 fn a_running_check_without_open_findings_is_retired() {
     for (mode, findings) in [(Mode::Teamwork, false), (Mode::Swarm, true)] {
@@ -2532,7 +2687,7 @@ fn a_task_cannot_fake_its_required_checks() {
         );
         assert!(!lines[0].contains('\u{1b}'), "{}", lines[0]);
         let last = lines[lines.len() - 2..].to_vec();
-        assert_eq!(last[0], "Required checks \u{b7} none", "{shown}");
+        assert_eq!(last[0], "- Required checks \u{b7} none", "{shown}");
         assert!(last[1].contains("/teamwork approve 2"), "{shown}");
         assert!(last[1].contains("/teamwork revise <text>"), "{shown}");
     }

@@ -2,7 +2,7 @@
 //! foreground human input can start it.
 use crate::collaboration::{is_draft_prompt, Binding};
 use crate::session_tasks::TaskStore;
-use crate::{experiments, ContentBlock, ConversationMessage, RuntimeObserver, Session};
+use crate::{experiments, AssistantEvent, ContentBlock, RuntimeObserver, Session};
 
 pub const NEEDS_UI: &str =
     "/grill-me requires an interactive terminal or an ACP client supporting questions";
@@ -97,6 +97,8 @@ pub(crate) struct Interview {
     /// Whether the user skipped all remaining questions.
     skips_rest: bool,
     failures: u8,
+    /// What the model wrote in this turn, also in a response that failed.
+    written: String,
 }
 
 /// What a tool call needs to save the draft.
@@ -137,39 +139,11 @@ pub fn undrafted(blocks: &[ContentBlock], tasks: &TaskStore) -> Option<String> {
     Some(tasks.interview(text)?.undrafted())
 }
 
-/// What goes between the text of a turn and the view of its draft. A client can
-/// append both to one Markdown document. There a comment or another HTML block
-/// that the model left open hides everything up to its own end mark.
-pub(crate) fn separator(turn: &[ConversationMessage]) -> String {
-    const HTML: [(&str, &str); 8] = [
-        ("<!--", "-->"),
-        ("<![cdata[", "]]>"),
-        ("<?", "?>"),
-        ("<pre", "</pre>"),
-        ("<script", "</script>"),
-        ("<style", "</style>"),
-        ("<textarea", "</textarea>"),
-        ("<!", ">"),
-    ];
-    let blocks = turn.iter().flat_map(|message| &message.blocks);
-    let texts = blocks.filter_map(|block| match block {
-        ContentBlock::Text { text } => Some(text.as_str()),
-        _ => None,
-    });
-    let text = texts.collect::<String>().to_ascii_lowercase();
-    let mut open = None;
-    for line in text.lines() {
-        open = open.or_else(|| {
-            let mut html = HTML.iter();
-            html.find(|(start, _)| line.trim_start().starts_with(start))
-        });
-        open = open.filter(|(_, end)| !line.contains(end));
-    }
-    match open {
-        Some((_, end)) => format!("\n\n{end}\n\n"),
-        None => "\n\n".into(),
-    }
-}
+/// Starts of the HTML blocks that hide everything up to their own end mark.
+const HTML_STARTS: [&str; 6] = ["<!", "<?", "<pre", "<script", "<style", "<textarea"];
+/// The end marks of all of them on one line. Where nothing is open, the line
+/// starts nothing and hides nothing.
+const HTML_ENDS: &str = "\n\n--></pre></script></style></textarea>?>]]>\n\n";
 
 impl Interview {
     /// An error means that the assignment no longer waits. Its prompt must not
@@ -207,7 +181,27 @@ impl Interview {
             skipped: Vec::new(),
             skips_rest: false,
             failures: 0,
+            written: String::new(),
         }))
+    }
+
+    pub fn hear(&mut self, response: &[AssistantEvent]) {
+        for event in response {
+            if let AssistantEvent::TextDelta(text) = event {
+                self.written.push_str(&text.to_ascii_lowercase());
+            }
+        }
+    }
+
+    /// What goes between the text of the model and the view of the task. A client
+    /// can append both to one Markdown document. Which block is open there takes
+    /// a whole parser to tell, so any sign of one ends every kind.
+    pub fn separator(&self) -> &'static str {
+        if HTML_STARTS.iter().any(|start| self.written.contains(start)) {
+            HTML_ENDS
+        } else {
+            "\n\n"
+        }
     }
 
     pub fn can_finish(&self) -> bool {

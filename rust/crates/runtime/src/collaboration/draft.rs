@@ -30,15 +30,22 @@ pub(crate) fn is_draft_prompt(prompt: &str) -> bool {
 const ORIGINAL: &str = "### Original request\nAn agent drafted the rest of this task. Only this section and the corrections after it are the user's own words. Where they differ from the rest of this task, the rest of this task applies.\n\n";
 
 /// A line that looks like the start of the user's own words. That is a heading,
-/// or nothing but the title and its emphasis. Code also uses one `#` for a
-/// comment, so that needs the title alone and its capital letter.
+/// also in a list, or nothing but the title and its markup. Code also uses one
+/// `#` for a comment and `original_request` for a name. So one `#` needs the
+/// capital letter and no further words, and only a heading can do without spaces.
 static OWN_WORDS: LazyLock<Regex> = LazyLock::new(|| {
-    let title = |o: &str, c: &str| {
-        format!(r"(?:{o}riginal[\s*]+request|{c}orrection[\s*#]*\d*[\s*]*by[\s*]+the[\s*]+user)")
+    let title = |o: &str, c: &str, gap: &str| {
+        format!(r"(?:{o}riginal{gap}request|{c}orrection[\W_]*\d*[\W_]*by{gap}the{gap}user)")
     };
-    let (any, capital) = (title("o", "c"), title("(?-i:O)", "(?-i:C)"));
+    let spaced = r"[\W_]*\s[\W_]*";
+    let heading = title("o", "c", r"[\W_]+");
+    let alone = title("o", "c", spaced);
+    let capital = title("(?-i:O)", "(?-i:C)", spaced);
     Regex::new(&format!(
-        r"(?i)^(?:[\s>*_~-]*(?:##[\W_]*{any}(?:[\W_].*)?|{any}[\W_]*)|[\s>*_~-]*#[\s*_~]*{capital}[\W_]*)$"
+        r"(?ix)^(?:[\s>*_~`+-]|\d+[.)]\s)*
+        (?:\#\#[\W_]*{heading}(?:[\W_].*)?
+        |\#[\s*_~`]*{capital}(?:[\s_]*|[\s_]*[^\w\s].*)
+        |{alone}[\W_]*)$"
     ))
     .expect("constant heading regex")
 });

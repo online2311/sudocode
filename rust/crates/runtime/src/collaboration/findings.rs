@@ -1,5 +1,5 @@
-//! Findings of a reviewer stay open for the content that they judged. An
-//! approval of the same content does not outweigh them, whichever came first.
+//! Findings of a check stay open for the content that they judged. An approval
+//! of the same content does not outweigh them, whichever came first.
 use super::{path_key, Artifacts, Binding, Member, Mode, Observed, Run};
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::fs_backend::FsBackend;
@@ -8,7 +8,10 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-/// What a reviewer judged when it reported problems.
+/// What a check judged when it ended without an approval.
+///
+/// Only a check of the same role can end them. The rules below name reviewers and
+/// are the same for verifiers.
 ///
 /// Findings are free text, so the run cannot tell which of several files they
 /// mean. They end once one reviewer approves everything that they cover, after
@@ -109,7 +112,16 @@ impl Member {
         findings.filter(|_| self.has_findings() && self.files.is_empty())
     }
 
-    /// Whether this reviewer only remembers which content must not come back.
+    /// The files that this check covers, for a sentence.
+    pub(super) fn checked_files(&self) -> String {
+        if self.files.is_empty() {
+            "all deliverables".to_owned()
+        } else {
+            quote_files(&self.files)
+        }
+    }
+
+    /// Whether this check only remembers which content must not come back.
     pub(super) fn findings_ended(&self) -> bool {
         self.findings.as_ref().is_some_and(|f| f.ended)
     }
@@ -208,7 +220,7 @@ impl Binding {
 }
 
 impl Run {
-    /// Record what the review by `name` that just finished means for findings.
+    /// Record what the check `name` that just finished means for findings.
     pub(super) fn judge(&mut self, name: &str) {
         let revision = self.revision;
         let deliveries: Vec<_> = self
@@ -242,7 +254,7 @@ impl Run {
         let approvals: Vec<_> = self
             .members
             .values()
-            .filter(|m| m.role == "reviewer" && m.delivered() && m.evidence.is_some())
+            .filter(|m| m.role == review.role && m.delivered() && m.evidence.is_some())
             .cloned()
             .collect();
         let approved = |file: &String| {
@@ -251,7 +263,7 @@ impl Run {
                 artifacts.is_some_and(|a| a.digest_of(file) == checked.digest_of(file))
             })
         };
-        for other in self.members.values_mut() {
+        for other in self.members.values_mut().filter(|m| m.role == review.role) {
             let unscoped = other.files.is_empty();
             let Some(findings) = other.findings.as_mut().filter(|f| !f.ended) else {
                 continue;
@@ -277,37 +289,51 @@ impl Run {
         }
     }
 
-    /// Refuse to finish while findings are open for the present content.
-    fn check_findings(&self, observed: &Observed) -> Result<(), String> {
+    /// Refuse to finish while findings of a `role` are open for the present
+    /// content.
+    pub(super) fn check_findings(&self, role: &str, observed: &Observed) -> Result<(), String> {
+        let verifies = role == "verifier";
         let open: Vec<_> = self
             .members
             .iter()
             .filter(|(_, m)| {
-                m.status != "killed"
+                m.role == role
+                    && m.status != "killed"
                     && m.findings.as_ref().is_some_and(|findings| {
-                        // `finish` wants an approval of new content anyway.
+                        // `finish` wants a review of new content anyway, but
+                        // only one verifier, which can cover other files.
                         findings.judged_in(&observed.artifacts)
-                            || (m.files.is_empty() && !findings.ended)
+                            || ((m.files.is_empty() || verifies) && !findings.ended)
                     })
             })
             .map(|(name, m)| {
-                let files = if m.files.is_empty() {
-                    "all deliverables".to_owned()
-                } else {
-                    quote_files(&m.files)
-                };
-                format!("Reviewer {name} has open findings on {files}.")
+                let files = m.checked_files();
+                format!("{} {name} has open findings on {files}.", m.title())
             })
             .collect();
         if open.is_empty() {
             return Ok(());
         }
         let otherwise = match self.mode {
-            Mode::Teamwork => "add the same reviewer again with the same files and a revised brief",
-            Mode::Swarm => "kill that reviewer",
+            Mode::Teamwork => {
+                format!("add the same {role} again with the same files and a revised brief")
+            }
+            Mode::Swarm => format!("kill that {role}"),
+        };
+        // A command can fail for a reason that no digest shows.
+        let doubt = if verifies {
+            "do not hold or depend on anything but the declared files"
+        } else {
+            "do not hold or concern files that no member declared"
+        };
+        // A verifier without evidence did not always find a problem.
+        let missing = if verifies {
+            "Missing or failed verifier evidence. "
+        } else {
+            ""
         };
         Err(format!(
-            "{} Return the work to its worker. Then add a reviewer with a new name that checks all of these files, or omit files to check all deliverables. If the findings do not hold or concern files that no member declared, {otherwise}.",
+            "{missing}{} Return the work to its worker. Then add a {role} with a new name that checks all of these files, or omit files to check all deliverables. If the findings {doubt}, {otherwise}.",
             open.join(" ")
         ))
     }
@@ -323,7 +349,7 @@ impl Run {
         if self.mode == Mode::Swarm && reviewers.is_empty() {
             return Ok(());
         }
-        self.check_findings(observed)?;
+        self.check_findings("reviewer", observed)?;
         let missing = || {
             format!(
                 "Missing or failed reviewer evidence for revision {}. Address findings and recheck.",

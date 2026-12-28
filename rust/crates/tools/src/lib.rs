@@ -4565,8 +4565,8 @@ struct AgentJob {
     /// config as the parent, regardless of CWD changes.
     sudocode_config: SudoCodeConfig,
     fallback_config: ProviderFallbackConfig,
-    /// Not asked again for the rest of this job, also not for its summary.
-    exhausted: ExhaustedRoutes,
+    /// Which models this job and its summary ask.
+    routes: SharedRoutes,
     /// Tool rounds per turn before the subagent winds down and answers.
     step_budget: u32,
     /// Auth mode captured at spawn time so the subagent uses the same
@@ -5830,7 +5830,7 @@ fn prepare_unregistered_agent_job(
         allowed_tools,
         sudocode_config,
         fallback_config,
-        exhausted: ExhaustedRoutes::default(),
+        routes: SharedRoutes::default(),
         step_budget,
         auth_mode,
         inherited_messages,
@@ -6461,7 +6461,7 @@ fn run_agent_summarizer(job: &AgentJob, final_text: &str) -> Result<String, Stri
             .clone()
             .with_conversation_session(&session.session_id),
     )
-    .sharing_exhausted(Arc::clone(&job.exhausted))
+    .sharing_routes(Arc::clone(&job.routes))
     .on_model_switch(model_switch_reporter(job));
     let permission_policy = agent_permission_policy(job.permission_mode);
     let tool_executor = SubagentToolExecutor::new(empty_tools);
@@ -6648,7 +6648,7 @@ fn build_agent_runtime(
             .clone()
             .with_conversation_session(&session.session_id),
     )
-    .sharing_exhausted(Arc::clone(&job.exhausted))
+    .sharing_routes(Arc::clone(&job.routes))
     .on_model_switch(model_switch_reporter(job));
     let permission_policy = agent_permission_policy(job.permission_mode);
     // ConversationRuntime authorizes every child call against the inherited
@@ -7746,10 +7746,18 @@ impl Route {
     }
 }
 
-/// Models that ran out of quota during one agent job.
-type ExhaustedRoutes = Arc<Mutex<Vec<Route>>>;
+/// What one agent job learned about its models. All its clients share it.
+#[derive(Default)]
+struct JobRoutes {
+    /// Models that ran out of quota.
+    exhausted: Vec<Route>,
+    /// The model that the user knows to answer after the latest switch.
+    serving: Option<Route>,
+}
 
-fn lock_routes(routes: &ExhaustedRoutes) -> std::sync::MutexGuard<'_, Vec<Route>> {
+type SharedRoutes = Arc<Mutex<JobRoutes>>;
+
+fn lock_routes(routes: &SharedRoutes) -> std::sync::MutexGuard<'_, JobRoutes> {
     routes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7833,7 +7841,7 @@ pub(crate) struct ProviderRuntimeClient {
     serving: Option<Route>,
     /// Set when `serving` has no quota left and no other model answered yet.
     serving_usage: Option<runtime::QuotaUsage>,
-    exhausted: ExhaustedRoutes,
+    routes: SharedRoutes,
     on_model_switch: Option<ModelSwitchReporter>,
     allowed_tools: BTreeSet<String>,
     tool_definitions: std::sync::OnceLock<Vec<ToolDefinition>>,
@@ -7869,18 +7877,22 @@ impl ProviderRuntimeClient {
         self
     }
 
-    /// Leave out the models that `exhausted` names, and add those that turn out
-    /// to have no quota left.
-    fn sharing_exhausted(mut self, exhausted: ExhaustedRoutes) -> Self {
-        let known = lock_routes(&exhausted).clone();
-        self.chain.retain(|entry| !known.contains(&entry.route()));
-        self.serving = self.chain.first().map(ProviderEntry::route);
-        self.exhausted = exhausted;
+    /// Leave out the models that have no quota left, and take over which one
+    /// the user knows to answer.
+    fn sharing_routes(mut self, routes: SharedRoutes) -> Self {
+        let known = lock_routes(&routes);
+        self.chain
+            .retain(|entry| !known.exhausted.contains(&entry.route()));
+        let serving = known.serving.clone();
+        drop(known);
+        self.serving = serving.or_else(|| self.chain.first().map(ProviderEntry::route));
+        self.routes = routes;
         self
     }
 
     /// Tell the user that `to` answers instead of the model that did so far.
     fn report_switch(&mut self, to: &Route, reason: SwitchReason) {
+        lock_routes(&self.routes).serving = Some(to.clone());
         let Some(from) = self.serving.replace(to.clone()) else {
             return;
         };
@@ -7898,7 +7910,7 @@ impl ProviderRuntimeClient {
     /// Returns where the chain continues, or `None` if no model is left.
     fn drop_exhausted(&mut self, index: usize, usage: &runtime::QuotaUsage) -> Option<usize> {
         let exhausted = self.chain[index].route();
-        lock_routes(&self.exhausted).push(exhausted.clone());
+        lock_routes(&self.routes).exhausted.push(exhausted.clone());
         // A fallback that never answered is no news to the user.
         if self.serving.as_ref() == Some(&exhausted) {
             self.serving_usage = Some(usage.clone());
@@ -7946,7 +7958,7 @@ impl ProviderRuntimeClient {
         Ok(Self {
             serving: chain.first().map(ProviderEntry::route),
             serving_usage: None,
-            exhausted: ExhaustedRoutes::default(),
+            routes: SharedRoutes::default(),
             chain,
             on_model_switch: None,
             allowed_tools,
@@ -10170,7 +10182,7 @@ mod tests {
             chain: Vec::new(),
             serving: None,
             serving_usage: None,
-            exhausted: super::ExhaustedRoutes::default(),
+            routes: super::SharedRoutes::default(),
             on_model_switch: None,
             allowed_tools: BTreeSet::new(),
             tool_definitions: std::sync::OnceLock::new(),

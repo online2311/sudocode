@@ -62,7 +62,7 @@ fn retry_only_resolves_the_named_check() {
         &mut cli,
         "retire",
         &json!({"action":"kill","name":"second"}),
-        "Retry the unresolved check",
+        "Verifier second needs no retiring",
     );
     call(
         &env,
@@ -293,16 +293,19 @@ fn retry_cannot_change_role_files_or_revision() {
     let failing =
         env.tool_batch_prompt(&json!([{"id":"fails","name":"bash","input":{"command":"false"}}]));
     add(&env, &mut cli, "smoke", "verifier", &failing, "smoke");
+    add(&env, &mut cli, "passed", "verifier", &check(&env), "passed");
     add(&env, &mut cli, "repair", "worker", TEXT, "repair");
     call(
         &env,
         &mut cli,
         "change-revision",
-        &json!({"action":"add","name":"smoke","role":"verifier","brief":check(&env)}),
+        &json!({"action":"add","name":"passed","role":"verifier","brief":check(&env)}),
         "Member name already reserved",
     );
-    // Findings stay open after other work, so their reviewer may look again.
+    // Findings stay open after other work, so their check may look again.
     add(&env, &mut cli, "audit", "reviewer", APPROVE, "audit-again");
+    let verify = check(&env);
+    add(&env, &mut cli, "smoke", "verifier", &verify, "smoke-again");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
