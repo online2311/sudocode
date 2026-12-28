@@ -1093,17 +1093,16 @@ fn only_images_that_the_user_names_are_attached() {
 /// attaches the images that the approved task still names.
 #[test]
 fn an_approval_without_an_interview_attaches_the_images_of_the_user() {
-    let env = TestEnv::new_mock("interview-images-approve");
-    image_fixture::write_fixture_png(&env.workspace_root().join("logo.png"));
-    image_fixture::write_fixture_png(&env.workspace_root().join("other.png"));
-    let server = model(&env, vec![]);
-    let tools = ["--allowedTools", "read_file,teamwork"];
-    let mut team = open(env, &tools, &[TEAMWORK]);
-    for (patch, images) in [
-        (json!({"objective": "Use text only"}), 0),
-        (json!({"context": "Like @other.png"}), 2),
+    for (name, patch, images) in [
+        ("text", json!({"objective": "Use text only"}), 0),
+        ("image", json!({"context": "Like @other.png"}), 2),
     ] {
-        let before = server.bodies().len();
+        let env = TestEnv::new_mock(&format!("interview-approve-{name}"));
+        image_fixture::write_fixture_png(&env.workspace_root().join("logo.png"));
+        image_fixture::write_fixture_png(&env.workspace_root().join("other.png"));
+        let server = model(&env, vec![]);
+        let tools = ["--allowedTools", "read_file,teamwork"];
+        let mut team = open(env, &tools, &[TEAMWORK]);
         team.cli
             .send("/teamwork Add @logo.png to the header\r")
             .unwrap();
@@ -1113,18 +1112,10 @@ fn an_approval_without_an_interview_attaches_the_images_of_the_user() {
         let turn = common::turn_status_marker(&team.cli);
         team.cli.send("/teamwork approve 2\r").unwrap();
         common::expect_turn_complete_after(&team.cli, &turn, TIMEOUT, "approved run");
-        // The result of the member of the stopped run can start a turn before this
-        // one. Only the turn of the approved run offers the tool.
-        let bodies = server.bodies();
-        let mut turns = bodies[before..].iter();
-        let approved = turns.find(|b| b["tools"].to_string().contains("\"teamwork\""));
-        assert_eq!(new_images(approved.unwrap()), images, "{patch}");
-        team.cli.send("/teamwork stop\r").unwrap();
-        team.expect("/teamwork Stopped", "stop");
-        common::expect_input_line_cleared(&team.cli, TIMEOUT, "stopped");
+        assert_eq!(new_images(&server.bodies()[0]), images, "{patch}");
+        assert_eq!(interviews(&server), Vec::<Value>::new());
+        exit(team.cli);
     }
-    assert_eq!(interviews(&server), Vec::<Value>::new());
-    exit(team.cli);
 }
 
 #[test]
