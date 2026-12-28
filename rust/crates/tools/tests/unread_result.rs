@@ -15,8 +15,8 @@ fn context(store: &TaskStore) -> ToolDispatchContext {
 }
 
 /// Models use both names.
-fn read(name: &str, context: &ToolDispatchContext) -> String {
-    let input = json!({name: "one", "block": false});
+fn read(name: &str, block: bool, context: &ToolDispatchContext) -> String {
+    let input = json!({name: "one", "block": block});
     tools::GlobalToolRegistry::builtin()
         .execute_with_abort_and_context("pid_output", &input, None, Some(context))
         .unwrap()
@@ -28,7 +28,20 @@ fn reminder(store: &TaskStore) -> String {
 
 #[test]
 fn a_result_is_read_once_pid_output_returned_it() {
-    let dir = std::env::temp_dir().join(format!("unread-result-{}", std::process::id()));
+    // An agent that is stopped while its result is summarised ends as cancelled.
+    for (status, block) in [
+        ("completed", false),
+        ("cancelled", false),
+        ("cancelled", true),
+    ] {
+        read_result(status, block);
+    }
+}
+
+/// This process has not run the agent, as after a restart.
+fn read_result(status: &str, block: bool) {
+    let name = format!("unread-result-{}-{status}-{block}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
     let agents = dir.join("agents");
     std::fs::create_dir_all(&agents).unwrap();
     std::env::set_var("SUDOCODE_AGENT_STORE", &agents);
@@ -57,8 +70,8 @@ fn a_result_is_read_once_pid_output_returned_it() {
         .member_done("one", Some("one".into()), None)
         .unwrap();
     let manifest = json!({
-        "agentId": "one", "name": "one", "description": "one", "status": "completed",
-        "outputFile": "", "manifestFile": "", "createdAt": "", "derivedState": "completed",
+        "agentId": "one", "name": "one", "description": "one", "status": status,
+        "outputFile": "", "manifestFile": "", "createdAt": "", "derivedState": status,
         "result": "It works.",
     });
     std::fs::write(agents.join("one.json"), manifest.to_string()).unwrap();
@@ -69,12 +82,12 @@ fn a_result_is_read_once_pid_output_returned_it() {
     let lock = dir.join("session.writer.lock");
     std::fs::remove_file(&lock).unwrap();
     std::fs::create_dir(&lock).unwrap();
-    let output = read("pid", &turn);
+    let output = read("pid", block, &turn);
     std::fs::remove_dir(&lock).unwrap();
     assert!(output.contains("It works."));
     assert!(reminder(&store).contains(UNREAD));
 
-    assert!(read("task_id", &context(&store)).contains("It works."));
+    assert!(read("task_id", block, &context(&store)).contains("It works."));
     assert!(!reminder(&store).contains(UNREAD));
     std::fs::remove_dir_all(&dir).unwrap();
 }

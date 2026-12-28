@@ -16,7 +16,7 @@ use runtime::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 mod handoff;
 mod launch;
 mod takeover;
@@ -541,7 +541,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
         for (name, description, schema) in [
             (
                 "swarm_post_message",
-                "Post a message. Mention @name only for a worker that has to act, and say what it has to do and what you expect. A mention never starts a reviewer or verifier. Mention @coordinator only for the final delivery, a blocker, a decision, or if no worker has to act next. Write a name without @ if nobody has to act. Use @all only for rules, decisions or interface changes that concern everyone. Refer to a post with #seq and do not repeat it. Do not answer a confirmation or thanks. In a final post, write [done] and one sentence after the mention. If you need an answer, use handoff instead. In the result, `wakes` lists what became of each call: `running`, `queued` with the reason, or `refused` with the reason. `unmatched` lists the mentions that reach nobody.",
+                POST.as_str(),
                 json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
             ),
             (
@@ -551,7 +551,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
             ),
             (
                 "swarm_wait",
-                "Yield this turn when caught up. By default only a mention wakes a waiting member. The coordinator first gets every post that it has not read.",
+                "Yield this turn when caught up. A mention wakes a waiting worker or the coordinator, and with mentions_only=false any post of somebody else does. Requests wake them too, and results wake the coordinator. Posts never wake a reviewer or verifier. The coordinator first gets every post that it has not read, and its wait for any post ends once it reads a new one.",
                 json!({"type":"object","properties":{"since":{"type":"integer"},"mentions_only":{"type":"boolean"}}}),
             ),
         ] {
@@ -564,6 +564,13 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
         }
     }
 }
+
+static POST: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "Post a message. {} If you need an answer, use handoff instead. In the result, `wakes` lists what became of each call: `running`, `queued` with the reason, or `refused` with the reason. `unmatched` lists the mentions that reach nobody.",
+        Mode::Swarm.conventions()
+    )
+});
 
 pub(super) fn dispatch(
     tool: &str,
@@ -741,12 +748,15 @@ fn kill(
     if await_member_end(tasks.as_ref(), &pids, Some(deadline)) {
         // If this cannot be saved, the next saved change frees the files.
         let _ = binding.member_stopped(&latest);
+        // Its agent still counted as at work when it ended.
+        binding.call_for_results(tasks.as_ref());
         return Ok(ended);
     }
     let binding = binding.clone();
     std::thread::spawn(move || {
         while !await_member_end(tasks.as_ref(), &pids, None) {}
         let _ = binding.member_stopped(&latest);
+        binding.call_for_results(tasks.as_ref());
     });
     Ok(format!(
         "{ended}. Its last command has not ended yet, so its files stay reserved until then"
@@ -919,7 +929,7 @@ pub(super) fn complete(job: &AgentJob, outcome: Result<String, AgentFailure>) ->
             ));
         }
     }
-    let merged = a.binding.merge_result(&a.pid, waits);
+    let merged = a.binding.merge_result(&a.pid, waits, tasks);
     if let Some(tasks) = tasks {
         if waits == Some(ResultWaits::InQueue) && !merged {
             tasks.result_queued(&a.binding, &a.pid);

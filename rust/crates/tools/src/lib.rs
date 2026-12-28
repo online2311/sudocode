@@ -507,7 +507,7 @@ fn read_manifest_from_store(agent_id: &str, fs: &dyn FsBackend) -> Result<AgentO
     })?;
     if matches!(
         manifest.status.as_str(),
-        "completed" | "failed" | PAUSED_AGENT_STATUS
+        "completed" | "failed" | "cancelled" | PAUSED_AGENT_STATUS
     ) {
         Ok(manifest)
     } else {
@@ -6125,8 +6125,15 @@ fn run_spawned_agent_job(job: AgentJob) {
         })
     }))
     .unwrap_or_else(|_| Err(String::from("sub-agent thread panicked").into()));
-    // The merge was decided for the result, not for a failure to report it.
+    let tasks = job.subagent.as_ref().and_then(|link| link.tasks.as_ref());
+    // The merge was decided for the result, not for a failure to report it. The
+    // failure gets a turn, and after that the result no longer counts as unread.
     let merged = completed.merged && outcome.is_ok();
+    if completed.merged && !merged {
+        if let Some((run, tasks)) = job.collaboration.as_ref().zip(tasks) {
+            tasks.result_queued(&run.binding, &job.manifest.agent_id);
+        }
+    }
     let _ = persist_agent_outcome(&job.manifest, outcome, &job.abort_signal, job.fs.as_ref());
     if let Some(link) = &job.subagent {
         link.emit_end(
@@ -6138,6 +6145,9 @@ fn run_spawned_agent_job(job: AgentJob) {
     }
     // Signal the completion registry so TaskOutput(agent_id, block=true) callers unblock.
     notify_agent_completion(&job.manifest, job.fs.as_ref());
+    if let Some(run) = job.collaboration.as_ref().filter(|_| merged) {
+        run.binding.call_for_results(tasks);
+    }
 }
 
 /// Re-read the persisted manifest and notify the global completion registry.

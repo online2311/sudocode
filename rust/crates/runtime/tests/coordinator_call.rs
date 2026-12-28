@@ -1,12 +1,14 @@
 //! Calls of the coordinator between the run that keeps them and the session that
 //! gives them a turn.
-use runtime::background_tasks::BackgroundTasks;
+use runtime::background_tasks::{
+    BackgroundTask, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTasks,
+};
 use runtime::collaboration::{Binding, Called, Handoff, Mode, NewMember, ResultWaits};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::StdFsBackend;
 use runtime::session_tasks::{TaskStore, TaskTurn};
 use runtime::turn_input::Brings;
-use runtime::{Session, ToolDispatchContext};
+use runtime::{HookAbortSignal, Session, ToolDispatchContext};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -111,7 +113,8 @@ impl Place {
 
     /// Whether the coordinator hears of the end of `pid`.
     fn reports(&self, pid: &str) -> bool {
-        !self.binding.merge_result(pid, self.tasks.result_waits())
+        let waits = self.tasks.result_waits();
+        !self.binding.merge_result(pid, waits, Some(&self.tasks))
     }
 
     fn take(&self) -> Called {
@@ -202,6 +205,30 @@ fn a_waiting_coordinator_is_called_by_its_name_and_by_all() {
     assert_eq!(page["messages"].as_array().unwrap().len(), 3);
 }
 
+/// While the coordinator waits for any post, one without a mention is a call like
+/// others.
+#[test]
+fn any_post_calls_a_coordinator_that_waits_for_it() {
+    let place = Place::new(&["one", "two"]);
+    let wait = |input: Value| {
+        let context = place.context("wait");
+        let page = place.binding.board(None, "swarm_wait", &input, &context);
+        assert_eq!(page.unwrap(), r#"{"parked":true,"since":0}"#);
+    };
+    wait(json!({"mentions_only": false}));
+    place.post("", "a note of its own");
+    assert!(!place.tasks.has_call());
+    let receipt = place.post("one", "It works.");
+    assert_eq!(receipt["wakes"][0]["reason"], NOW);
+    assert_eq!(place.take().posts, [2]);
+    assert_eq!(place.post("one", "It works."), json!({"seq": 2}));
+    assert!(!place.tasks.has_call());
+    assert!(place.status().contains("read #0 · unread calls #2"));
+    // Its sender ends, which is no other news.
+    place.done("one");
+    assert!(!place.reports("one"));
+}
+
 #[test]
 fn a_request_calls_the_coordinator_until_it_is_settled() {
     let place = Place::new(&["one", "two"]);
@@ -240,6 +267,24 @@ fn a_call_brings_the_result_of_its_sender_along() {
     place.post("three", "@coordinator [done] It works too.");
     place.done("three");
     assert!(place.reports("three"), "nobody is at work any more");
+
+    // The present turn gets the call, and the results follow it at once.
+    place.tasks.set_turn_running(true);
+    assert!(!place.reports("three"));
+    place.binding.call_for_results(Some(&place.tasks));
+    let called = place.take();
+    assert_eq!(called.posts, [1, 2]);
+    let results = "Results that you have not read: one (pid one), three (pid three). Read";
+    assert!(called.prompt.contains(results), "{}", called.prompt);
+
+    // This turn has the call already.
+    let place = Place::new(&["one"]);
+    place.tasks.set_turn_running(true);
+    place.post("one", "@coordinator [done] It works.");
+    let called = place.take();
+    place.tasks.taken(&Brings::Calls(called.id));
+    place.done("one");
+    assert!(place.reports("one"));
 
     // A failure is news.
     let place = Place::new(&["one", "two"]);
@@ -365,6 +410,35 @@ fn unread_results_call_once_after_the_last_result() {
     place.binding.call_for_results(Some(&place.tasks));
     place.binding.result_read("one").unwrap();
     assert_eq!(place.tasks.take_call(), None);
+}
+
+/// A result is saved before it is written, for example because its summary takes
+/// long. The coordinator is told once, when it can read all of them.
+#[test]
+fn unread_results_call_once_all_of_them_are_written() {
+    let place = Place::new(&["one", "two"]);
+    for pid in ["one", "two"] {
+        let task = BackgroundTask::new(pid.into(), BackgroundTaskKind::Agent, pid.into());
+        place.tasks.register(task, HookAbortSignal::new());
+        place.post(pid, "@coordinator [done] It works.");
+    }
+    place.tasks.set_turn_running(true);
+    place.done("one");
+    assert!(!place.reports("one"));
+    place.done("two");
+    assert!(!place.reports("two"));
+    let written = |pid: &str| {
+        let done = |task: &mut BackgroundTask| task.status = BackgroundTaskStatus::Completed;
+        place.tasks.update(pid, done);
+        place.binding.call_for_results(Some(&place.tasks));
+    };
+    assert_eq!(place.take().posts, [1, 2]);
+    written("two");
+    assert!(!place.tasks.has_call(), "one still writes");
+    written("one");
+    let display = "Call for the coordinator: result of one (pid one), result of two (pid two)";
+    assert_eq!(place.take().display, display);
+    assert!(!place.tasks.has_call());
 }
 
 /// Reviewers and verifiers end like workers.
@@ -541,7 +615,7 @@ fn a_result_that_waits_in_the_run_is_not_noted_twice() {
     let kept = place.binding.with_result(waits);
     kept.member_done("one", Some("one".into()), None).unwrap();
     place.tasks.set_sink(|_| {});
-    assert!(!place.binding.merge_result("one", waits));
+    assert!(!place.binding.merge_result("one", waits, Some(&place.tasks)));
     let (_, reminder) = bind(&place.store);
     let unread = "you have not read their results: one (pid one). Read";
     assert!(reminder.contains(unread), "{reminder}");

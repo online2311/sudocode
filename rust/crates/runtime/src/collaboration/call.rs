@@ -1,6 +1,6 @@
 //! What waits for the coordinator: calls on the board, requests and the results
 //! of members that no turn brought to it.
-use super::reader::{unread_calls, COORDINATOR};
+use super::reader::COORDINATOR;
 use super::{Binding, Member, Mode, Phase, Run, ENDED};
 use crate::background_tasks::{BackgroundTasks, Event};
 use crate::session_tasks::TaskStore;
@@ -52,7 +52,8 @@ impl Run {
         }
         let read = self.read_position(COORDINATOR);
         let _ = write!(status, "\n{COORDINATOR} read #{read}");
-        let calls: Vec<_> = unread_calls(&self.post_index, read)
+        let calls: Vec<_> = self
+            .coordinator_calls()
             .map(|(seq, _)| format!("#{seq}"))
             .collect();
         if !calls.is_empty() {
@@ -143,7 +144,9 @@ impl Binding {
             return Ok(None);
         }
         let (mut posts, mut from, mut requests) = (Vec::new(), Vec::new(), Vec::new());
-        for (seq, actor) in unread_calls(&run.post_index, run.read_position(COORDINATOR)) {
+        // Whether a post calls was decided when it was written. Its sender knows
+        // the answer, also if the coordinator has read on since.
+        for (seq, actor) in run.unread_posts() {
             if events.contains(&Event::Post(seq)) {
                 posts.push(seq);
                 from.push(format!("#{seq} from @{actor}"));
@@ -210,9 +213,17 @@ impl Binding {
     /// The agent `pid` has ended, and its result `waits`. Returns true if that
     /// needs no turn, because the coordinator still has to deal with a call of that
     /// agent. The run then keeps the result as unread. If nobody is at work any
-    /// more, no later result would continue the run.
+    /// more, no later result would continue the run. So this one is then only merged
+    /// if a call still reaches the present turn. In any case `call_for_results`
+    /// follows once the result can be read.
     #[must_use]
-    pub fn merge_result(&self, pid: &str, waits: Option<ResultWaits>) -> bool {
+    pub fn merge_result(
+        &self,
+        pid: &str,
+        waits: Option<ResultWaits>,
+        tasks: Option<&BackgroundTasks>,
+    ) -> bool {
+        let follows = tasks.is_some_and(BackgroundTasks::call_reaches_turn);
         if waits != Some(ResultWaits::InQueue) {
             return false;
         }
@@ -222,11 +233,10 @@ impl Binding {
             let Some(name) = ended.map(|(name, _)| name.clone()) else {
                 return Ok(false);
             };
-            let read = run.read_position(COORDINATOR);
-            let calls = unread_calls(&run.post_index, read).any(|(_, actor)| actor == name);
+            let calls = run.coordinator_calls().any(|(_, actor)| actor == name);
             let merged = (calls || run.awaits_answer_to(&name))
                 && run.phase == Phase::Running
-                && run.working()
+                && (follows || run.working())
                 && run.limit().is_none()
                 && !run.leaves_request(&name);
             if let Some(member) = run.members.get_mut(&name).filter(|_| merged) {
@@ -269,9 +279,10 @@ impl Binding {
         Some(outcome)
     }
 
-    /// The coordinator has read a result by itself, so no turn follows for that.
-    /// If nobody is at work any more, nothing else would tell it of the results
-    /// that it has not read.
+    /// The coordinator has read a result by itself, or one was merged with a call,
+    /// so no turn follows for that. If nobody is at work any more, nothing else
+    /// would tell it of the results that it has not read. While an agent still
+    /// writes its result, that one is about to tell it.
     pub fn call_for_results(&self, tasks: Option<&BackgroundTasks>) {
         let Some(tasks) = tasks.filter(|tasks| tasks.starts_turns()) else {
             return;
@@ -280,6 +291,11 @@ impl Binding {
         let Some(run) = run.filter(|run| run.limit().is_none()) else {
             return;
         };
+        let writes = |pid: &str| tasks.get(pid).is_some_and(|task| task.status.is_active());
+        let mut agents = run.members.values().map(|m| m.agent_id.as_str());
+        if agents.any(writes) || run.unread_agents().any(|(_, pid)| writes(pid)) {
+            return;
+        }
         for (_, pid) in run.unread_agents() {
             tasks.call_coordinator(self, Event::Result(pid.to_owned()));
         }

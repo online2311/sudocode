@@ -55,8 +55,10 @@ impl Post {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Reader {
     read: u64,
-    /// Its last wait asked for any new post and not only for a call.
-    any_post: bool,
+    /// Where it was when it last waited, if that was for any new post and not only
+    /// for a call. The wait is over once it has read on from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    any_post_from: Option<u64>,
 }
 
 /// A page on its way to the reader.
@@ -161,6 +163,24 @@ impl Run {
         self.members
             .get(actor)
             .map_or(self.coordinator.read, |m| m.staged_read.unwrap_or(m.read))
+    }
+
+    /// The posts that call the coordinator and that it has not read, with their
+    /// senders. While it waits for any post, each one of a member calls it.
+    pub(super) fn coordinator_calls(&self) -> impl Iterator<Item = (u64, &str)> {
+        let read = self.read_position(COORDINATOR);
+        let any_post = self.coordinator.any_post_from == Some(read);
+        let unread = self.post_index.iter().filter(move |post| post.seq > read);
+        unread
+            .filter(move |post| post.calls(COORDINATOR) || (any_post && post.actor != COORDINATOR))
+            .map(|post| (post.seq, post.actor.as_str()))
+    }
+
+    /// The posts that the coordinator has not read, with their senders.
+    pub(super) fn unread_posts(&self) -> impl Iterator<Item = (u64, &str)> {
+        let read = self.read_position(COORDINATOR);
+        let unread = self.post_index.iter().filter(move |post| post.seq > read);
+        unread.map(|post| (post.seq, post.actor.as_str()))
     }
 
     /// A run of an earlier version kept the texts of its board in the snapshot.
@@ -372,7 +392,7 @@ impl Binding {
     ) -> Result<String, String> {
         let call = Call::of(ctx)?;
         self.check_record()?;
-        let mut calls_coordinator = None;
+        let mut calls_coordinator = false;
         let mut receipt = self.update(|run| {
             let actor = run.participant(pid)?;
             let event = run.event(&actor, &call, "post", json!({ "text": text }));
@@ -396,12 +416,12 @@ impl Binding {
                 calls,
                 event,
             };
-            calls_coordinator = post.calls(COORDINATOR).then_some(seq);
             run.post_index.push(post);
+            calls_coordinator = run.coordinator_calls().any(|(call, _)| call == seq);
             run.check_room()?;
             Ok(receipt)
         })?;
-        if let Some(seq) = calls_coordinator.filter(|_| pid.is_some()) {
+        if let Some(seq) = receipt["seq"].as_u64().filter(|_| calls_coordinator) {
             let tasks = ctx.background_tasks.as_ref();
             if let Some(reason) = self.call_coordinator(Event::Post(seq), tasks) {
                 receipt["wakes"] =
@@ -426,7 +446,7 @@ impl Binding {
                 let any_post = input["mentions_only"].as_bool() == Some(false);
                 match run.members.get_mut(&actor) {
                     Some(member) => member.any_post = any_post,
-                    None => run.coordinator.any_post = any_post,
+                    None => run.coordinator.any_post_from = any_post.then_some(read),
                 }
                 // Nobody may be at work who could wake the coordinator later, so
                 // it waits only once it has read what the others posted.
@@ -516,14 +536,6 @@ pub(super) fn pending_post(posts: &[Post], name: &str, read: u64, any_post: bool
         .take_while(|post| post.seq > read)
         .find(|post| post.calls(name) || (any_post && post.actor != name))
         .map(|post| post.seq)
-}
-
-/// The posts behind `read` that call the coordinator, with their senders.
-pub(super) fn unread_calls(posts: &[Post], read: u64) -> impl Iterator<Item = (u64, &str)> {
-    let unread = posts.iter().filter(move |post| post.seq > read);
-    unread
-        .filter(|post| post.calls(COORDINATOR))
-        .map(|post| (post.seq, post.actor.as_str()))
 }
 
 /// The names that `text` calls with `@`, outside of code.

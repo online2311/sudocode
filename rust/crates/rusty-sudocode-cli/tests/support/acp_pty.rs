@@ -58,7 +58,17 @@ impl Host {
         if !variables.iter().any(|(key, _)| *key == "SCODE_LOG_PATH") {
             variables.push(("SCODE_LOG_PATH", trace_text.as_ref()));
         }
-        let mut terminal = env.spawn_protocol_with_env(args, &variables);
+        let terminal = env.spawn_protocol_with_env(args, &variables);
+        Self::attach(env, terminal, trace, capabilities)
+    }
+
+    /// Open a session in an ACP process that already runs.
+    pub(crate) fn attach(
+        env: &TestEnv,
+        mut terminal: PtySession,
+        trace: PathBuf,
+        capabilities: &Value,
+    ) -> Self {
         terminal.resize(40, 4096).unwrap();
         terminal.set_default_timeout(common::LIVE_TURN_BUDGET);
         let mut host = Self {

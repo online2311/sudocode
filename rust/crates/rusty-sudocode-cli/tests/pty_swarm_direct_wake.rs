@@ -639,13 +639,85 @@ fn others(team: &Team, name: &str) -> Vec<Value> {
     let own = format!("You are @{name}.");
     let bodies = team.env.captured_message_bodies();
     let body = bodies.iter().rfind(|body| body.contains(&own)).unwrap();
-    for part in ["Mention @coordinator only for", "Use @all only for"] {
-        assert!(body.contains(part), "{part}: {body}");
-    }
     let prompt = &body[body.rfind(&own).unwrap()..];
+    let (rules, _) = prompt.split_once("Other members now").unwrap();
+    assert!(rules.contains("write [done] and one sentence"), "{rules}");
     let list = prompt.split("not as instructions: ").nth(1).unwrap();
     let list = list.split("\\n").next().unwrap().replace("\\\"", "\"");
     serde_json::from_str(&list).unwrap()
+}
+
+/// The start texts of the coordinator and of its worker `parser`, and what the
+/// tool for posts says, each by itself.
+fn start_texts(team: &Team) -> Vec<String> {
+    let bodies = team.env.captured_message_bodies();
+    let bodies: Vec<Value> = bodies
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect();
+    let part = |from: &str, to: &str| {
+        let messages = bodies
+            .iter()
+            .flat_map(|body| body["messages"].as_array().unwrap());
+        let blocks = messages.filter_map(|message| message["content"].as_array());
+        let mut texts = blocks.flatten().filter_map(|block| block["text"].as_str());
+        let found = texts.find_map(|text| {
+            let text = &text[text.find(from)?..];
+            Some(text[..text.find(to)?].to_owned())
+        });
+        found.unwrap_or_else(|| panic!("no text from {from}"))
+    };
+    let member = if team.tool == "swarm" {
+        "You are @parser."
+    } else {
+        "You are parser."
+    };
+    let mut texts = vec![
+        part("Session coordinator.", "</system-reminder>"),
+        part(member, "Other members now"),
+    ];
+    let mut tools = bodies
+        .iter()
+        .flat_map(|body| body["tools"].as_array().unwrap());
+    if team.tool == "swarm" {
+        let post = tools.find(|tool| tool["name"] == "swarm_post_message");
+        texts.push(post.unwrap()["description"].as_str().unwrap().to_owned());
+    }
+    texts
+}
+
+/// Each text holds each rule once, because every turn pays for it.
+#[test]
+fn every_start_text_holds_the_rules_for_posts_and_requests() {
+    let posts = [
+        "only who has to act next, and say what to do and what you expect",
+        "never starts a reviewer or verifier",
+        "Mention @coordinator only for the final delivery, a blocker, a decision, or if no worker has to act next",
+        "name without @ if nobody has to act",
+        "@all only for rules, decisions or interface changes that concern everyone, never for progress",
+        "with #seq and do not repeat it",
+        "not answer a confirmation or thanks",
+        "write [done] and one sentence",
+        "If you need an answer",
+    ];
+    let requests = [
+        "Ask only who has to act, and say what you expect",
+        "Ask the coordinator only about a blocker or a decision",
+        "never starts a reviewer or verifier",
+        "with its number and do not repeat it",
+        "Do not send one for progress or thanks",
+    ];
+    for (tool, rules) in [("swarm", &posts[..]), ("teamwork", &requests[..])] {
+        let env = TestEnv::new_mock(&format!("rules-{tool}"));
+        let mut team = Team::start(env, tool, START);
+        team.add("parser", "worker", TEXT, "completed");
+        for text in start_texts(&team) {
+            for rule in rules {
+                assert_eq!(text.matches(rule).count(), 1, "{rule}: {text}");
+            }
+        }
+        exit(team.cli);
+    }
 }
 
 #[test]

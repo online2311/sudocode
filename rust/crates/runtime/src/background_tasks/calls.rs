@@ -30,6 +30,7 @@ pub(super) struct Calls {
     /// The agents whose results wait for a turn, with their runs. Until then the
     /// run keeps each one, because a closing session loses its inputs.
     queued: BTreeMap<String, Binding>,
+    turn_runs: bool,
     /// The session that goes on here, once it is another one than at first.
     session: Option<String>,
     /// The agents and the IDs of calls whose inputs belong to a session that was
@@ -123,6 +124,17 @@ impl BackgroundTasks {
     pub fn has_call(&self) -> bool {
         let registry = self.registry();
         !registry.paused && registry.returning == 0 && !registry.calls.raised.is_empty()
+    }
+
+    /// A turn of the coordinator begins or ends.
+    pub fn set_turn_running(&self, running: bool) {
+        self.registry().calls.turn_runs = running;
+    }
+
+    /// Whether the present turn still gets a call.
+    pub(crate) fn call_reaches_turn(&self) -> bool {
+        let calls = &self.registry().calls;
+        calls.turn_runs && calls.is_due()
     }
 
     /// Take the calls so far as one input. `None` if the coordinator has dealt

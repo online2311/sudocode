@@ -17,13 +17,23 @@ const START: &str = "PARITY_SCENARIO:single_turn_text start";
 const STALLED: &str = "nobody is at work";
 const CALL: &str = "Board posts that call you: #1 from @caller. Read the board with swarm_read_board. Then decide. If you have already dealt with this, end your turn.";
 const RESULT: &str = "<task-notification>";
+/// Begins the input that names results without their texts.
+const NOTE: &str = "Results that you have not read";
 
 /// Ends blocked commands even if an assertion fails first.
 struct ReleaseOnDrop(PathBuf);
 
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        for name in ["post", "ask", "end", "end-again", "end-other", "end-lead"] {
+        for name in [
+            "post",
+            "ask",
+            "end",
+            "end-again",
+            "end-other",
+            "end-lead",
+            "gate",
+        ] {
             let _ = std::fs::write(self.0.join(name), "");
         }
     }
@@ -32,6 +42,21 @@ impl Drop for ReleaseOnDrop {
 fn block(marker: &str, release: &str) -> Value {
     let command = format!("touch {marker}; until [ -e {release} ]; do sleep 0.05; done");
     json!({"id": marker, "name": "bash", "input": {"command": command}})
+}
+
+/// A tool of the coordinator that touches `busy` and ends with `end-lead`. The
+/// session has to start after this.
+fn look(env: &TestEnv) -> String {
+    let hook = "[ \"$HOOK_TOOL_NAME\" != glob_search ] || { touch busy; until [ -e end-lead ]; do sleep 0.05; done; }";
+    let settings = json!({"hooks": {"PreToolUse": [hook]}});
+    let config = env.workspace_root().join(".nexus/sudocode");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("settings.json"), settings.to_string()).unwrap();
+    env.tool_batch_prompt(&json!([look_call()]))
+}
+
+fn look_call() -> Value {
+    json!({"id": "look", "name": "glob_search", "input": {"pattern": "*.none"}})
 }
 
 fn post(text: &str) -> Value {
@@ -167,6 +192,206 @@ fn a_call_and_the_result_of_its_sender_are_one_input() {
     assert!(result.contains("other"), "{result}");
     assert_eq!(inputs(&team.env, RESULT).len(), 1);
     assert_eq!(inputs(&team.env, CALL).len(), 1);
+    exit(team.cli);
+}
+
+/// Run one call of the coordinator in a turn. A turn that starts by itself then
+/// runs the calls that `script.json` holds at that time.
+fn lead(team: &mut Team, id: &str, tool: &str, input: &Value) {
+    let script = team.env.workspace_root().join("script.json");
+    let calls = json!([{"id": id, "name": tool, "input": input}]);
+    std::fs::write(&script, calls.to_string()).unwrap();
+    let batch = format!("TOOL_BATCH:{}", json!({"calls_path": script}));
+    let batch = team.env.prompt(&batch, "tool_concurrency");
+    team.turn(&batch);
+}
+
+#[test]
+fn a_coordinator_that_waits_for_any_post_gets_the_next_one() {
+    let news = |id: &str, text: &str| {
+        let input = json!({ "text": text });
+        json!({"id": id, "name": "swarm_post_message", "input": input})
+    };
+    let calls = [
+        news("first", "The lexer works."),
+        block("posted", "ask"),
+        news("second", "The parser works."),
+        block("asked", "end"),
+        news("third", "The printer works."),
+    ];
+    let (mut team, place) = start("coordinator-wake-any-post", &calls);
+    let any = json!({"mentions_only": false});
+    lead(&mut team, "any", "swarm_wait", &any);
+    // The next wait takes the place of that one.
+    lead(&mut team, "mention", "swarm_wait", &json!({}));
+    release(&place, "post");
+    wait_for(&place.0.join("posted"));
+
+    // It gets what came meanwhile, and then waits for the next post.
+    lead(&mut team, "news", "swarm_wait", &any);
+    let parked = r#"{\"parked\":true,\"since\":0}"#;
+    for wait in ["any", "mention"] {
+        assert!(result_of(&team.env, wait).contains(parked), "{wait}");
+    }
+    assert!(result_of(&team.env, "news").contains("The lexer works."));
+    lead(&mut team, "again", "swarm_wait", &any);
+    let script = json!([{"id": "read", "name": "swarm_read_board", "input": {}}]);
+    std::fs::write(place.0.join("script.json"), script.to_string()).unwrap();
+    release(&place, "ask");
+    let told = wait_for_input(&team, "Board posts that call you: #2 from @caller.");
+    assert!(told.contains("swarm_read_board"), "{told}");
+    until("the reading", || {
+        let bodies = team.env.captured_message_bodies().concat();
+        bodies.contains(r#""tool_use_id":"read""#)
+    });
+    assert!(result_of(&team.env, "read").contains("The parser works."));
+    wait_for(&place.0.join("asked"));
+    // The wait is over, because a turn has read that post.
+    release(&place, "end");
+    team.wait_for_status("caller", "waiting");
+    for (id, wakes) in [("first", false), ("second", true), ("third", false)] {
+        let receipt = result_of(&team.env, id);
+        assert_eq!(receipt.contains("wakes"), wakes, "{id}: {receipt}");
+    }
+    wait_for_input(&team, RESULT);
+    assert_eq!(inputs(&team.env, "Board posts that call you").len(), 1);
+    exit(team.cli);
+}
+
+/// A tool of the coordinator runs, so both wait. Nobody is at work after the
+/// result.
+#[test]
+fn a_call_and_the_last_result_reach_a_busy_coordinator_together() {
+    let env = TestEnv::new_mock("coordinator-wake-last");
+    let look = look(&env);
+    let calls = [post("@coordinator [done] The parser works.")];
+    let (mut team, place) = start_in(env, &calls);
+    team.cli.send(&format!("{look}\r")).unwrap();
+    wait_for(&place.0.join("busy"));
+    release(&place, "post");
+    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    until("the result", || {
+        let screen = team.cli.render(common::screen_contents);
+        screen.contains("1 new result")
+    });
+    assert_eq!(inputs(&team.env, CALL).len(), 0);
+    release(&place, "end-lead");
+    team.expect(STALLED, "the notice");
+    let bodies = team.env.captured_message_bodies();
+    let told: Vec<_> = bodies.iter().filter(|body| body.contains(CALL)).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    let results = "Results that you have not read: caller";
+    assert!(told[0].contains(results), "{told:?}");
+    assert_eq!(inputs(&team.env, RESULT).len(), 0);
+    exit(team.cli);
+}
+
+/// A run whose worker `caller` posts a call once the file `post` exists. The
+/// summary of its result then lasts until `gate` exists.
+fn start_with_a_long_summary(env: TestEnv) -> (Team, ReleaseOnDrop) {
+    let place = ReleaseOnDrop(env.workspace_root().to_path_buf());
+    // The result repeats this text, so the summary request waits at the gate.
+    let stuck = json!([{"id": "x", "name": "none", "input": {"a": 1},
+        "stream_wait_for": place.0.join("gate"), "stream_pause_at": "arguments"}]);
+    let fixture = format!("TOOL_BATCH:{stuck} PARITY_SCENARIO:tool_concurrency");
+    std::fs::write(place.0.join("fixture.txt"), fixture).unwrap();
+    let cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[
+            ("SUDOCODE_EXPERIMENT_SWARM", "1"),
+            ("SUDOCODE_AGENT_SUMMARY_THRESHOLD_CHARS", "60"),
+        ],
+    );
+    let mut team = Team::attach(env, cli, "swarm");
+    common::expect_input_line_cleared(&team.cli, Duration::from_secs(20), "ready");
+    team.turn(&format!("/swarm {START}"));
+    let calls = json!([
+        block("ready", "post"),
+        post("@coordinator [done] It works.")
+    ]);
+    add(&mut team, "caller", &calls);
+    wait_for(&place.0.join("ready"));
+    // This is the work of the caller after its first result.
+    let next = post("@caller PARITY_SCENARIO:read_file_roundtrip now");
+    add(&mut team, "other", &json!([next]));
+    wait_for_input(&team, RESULT);
+    team.turn(START);
+    (team, place)
+}
+
+/// The result is saved in the run before its summary, but nobody can read it yet.
+#[test]
+fn a_result_is_named_once_its_summary_is_written() {
+    let env = TestEnv::new_mock("coordinator-wake-summary");
+    let look = look(&env);
+    let (mut team, place) = start_with_a_long_summary(env);
+    team.cli.send(&format!("{look}\r")).unwrap();
+    wait_for(&place.0.join("busy"));
+    release(&place, "post");
+    wait_for(&place.0.join("gate.ready"));
+    let before = common::turn_status_marker(&team.cli);
+    release(&place, "end-lead");
+    let limit = Duration::from_secs(20);
+    common::expect_turn_complete_after(&team.cli, &before, limit, "the turn with the call");
+    let bodies = team.env.captured_message_bodies().concat();
+    assert!(bodies.contains("Board posts that call you: #2 from @caller."));
+    // The first result of the caller has a turn of its own, as it works again.
+    until("the first result", || inputs(&team.env, RESULT).len() == 2);
+    team.turn(START);
+    assert_eq!(inputs(&team.env, NOTE).len(), 0);
+    let screen = team.cli.render(common::screen_contents);
+    assert!(!screen.contains(STALLED), "{screen}");
+
+    release(&place, "gate");
+    let told = wait_for_input(&team, NOTE);
+    let pid = team.member("caller")["agent_id"].clone();
+    let pid = pid.as_str().unwrap();
+    assert!(told.contains(&format!("caller (pid {pid})")), "{told}");
+    let manifest = place.0.join(format!(".sudocode-agents/{pid}.json"));
+    let manifest: Value = serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+    assert_eq!(manifest["status"], "completed", "{manifest}");
+    team.expect(STALLED, "the notice");
+    assert_eq!(inputs(&team.env, NOTE).len(), 1);
+    assert_eq!(inputs(&team.env, RESULT).len(), 2);
+    exit(team.cli);
+}
+
+/// The other result waited for that of the caller, which nobody writes any more.
+#[test]
+fn a_result_is_named_once_the_last_writer_is_killed() {
+    let env = TestEnv::new_mock("coordinator-wake-killed-writer");
+    look(&env);
+    let (mut team, place) = start_with_a_long_summary(env);
+    let calls = json!([
+        block("done-ready", "ask"),
+        post("@coordinator [done] Done.")
+    ]);
+    add(&mut team, "done", &calls);
+    wait_for(&place.0.join("done-ready"));
+    let kill = json!({"action": "kill", "name": "caller"});
+    let kill = json!([look_call(), {"id": "kill", "name": "swarm", "input": kill}]);
+    let kill = team.env.tool_batch_prompt(&kill);
+    team.cli.send(&format!("{kill}\r")).unwrap();
+    wait_for(&place.0.join("busy"));
+    release(&place, "post");
+    wait_for(&place.0.join("gate.ready"));
+    release(&place, "ask");
+    wait_until_unread(&team, "done");
+    let pid = team.member("done")["agent_id"].clone();
+    let pid = pid.as_str().unwrap();
+    let manifest = place.0.join(format!(".sudocode-agents/{pid}.json"));
+    until("the end of the other worker", || {
+        let manifest = std::fs::read_to_string(&manifest).unwrap();
+        manifest.contains(r#""status": "completed""#)
+    });
+    assert_eq!(inputs(&team.env, NOTE).len(), 0);
+
+    release(&place, "end-lead");
+    let told = wait_for_input(&team, NOTE);
+    assert!(told.contains(&format!("done (pid {pid})")), "{told}");
+    assert_eq!(team.member("caller")["status"], "killed");
+    team.expect(STALLED, "the notice");
+    assert_eq!(inputs(&team.env, NOTE).len(), 1);
     exit(team.cli);
 }
 
@@ -494,7 +719,10 @@ impl Hosted {
     }
 
     fn with_capabilities(name: &str, capabilities: &Value) -> Self {
-        let env = TestEnv::new_mock(name);
+        Self::start_in(TestEnv::new_mock(name), capabilities)
+    }
+
+    fn start_in(env: TestEnv, capabilities: &Value) -> Self {
         let place = ReleaseOnDrop(env.workspace_root().to_path_buf());
         let script = place.0.join("script.json");
         let calls = json!([
@@ -592,6 +820,48 @@ impl Hosted {
     }
 }
 
+#[test]
+fn a_call_starts_a_turn_in_an_idle_client() {
+    let mut run = Hosted::start("coordinator-wake-client-idle");
+    release(&run.place, "post");
+    until("the call", || !inputs(&run.env, CALL).is_empty());
+    // Only a new turn begins with this.
+    let told = inputs(&run.env, CALL).remove(0);
+    assert!(told.contains("Session coordinator."), "{told}");
+    wait_for(&run.place.0.join("posted"));
+    assert_eq!(run.host.idle()["pending"], json!([]));
+    assert_eq!(
+        saved_run(&run.env)["members"]["caller"]["status"],
+        "working"
+    );
+    assert_eq!(inputs(&run.env, CALL).len(), 1);
+    run.host.close();
+}
+
+#[test]
+fn a_call_reaches_the_running_turn_of_a_client() {
+    let mut run = Hosted::start("coordinator-wake-client-busy");
+    run.add("other", &json!([block("other", "end-other")]));
+    wait_for(&run.place.0.join("other"));
+    run.lead_turn("other");
+    release(&run.place, "post");
+    run.wait_for_pending("Call for the coordinator: #1 from @caller");
+    assert_eq!(inputs(&run.env, CALL).len(), 0);
+    release(&run.place, "end-other");
+    until("the call", || !inputs(&run.env, CALL).is_empty());
+    // It follows the result that the turn waited for.
+    assert_eq!(inputs(&run.env, CALL), [CALL]);
+    let bodies = run.env.captured_message_bodies();
+    let body = bodies.iter().find(|body| body.contains(CALL)).unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let before = &messages[messages.len() - 2]["content"][0];
+    assert_eq!(before["tool_use_id"], "lead", "{before}");
+    assert_eq!(run.host.idle()["pending"], json!([]));
+    assert_eq!(inputs(&run.env, CALL).len(), 1);
+    run.host.close();
+}
+
 /// A call that waits for the running turn when the user takes control.
 #[test]
 fn a_call_waits_until_the_user_returns_the_tools() {
@@ -601,13 +871,116 @@ fn a_call_waits_until_the_user_returns_the_tools() {
     run.wait_for_pending("Call for the coordinator: #1 from @caller");
 
     let back = run.take_control();
+    // The caller must not end before a turn has the call.
+    let work = json!([block("again", "end")]);
+    std::fs::write(&run.script, work.to_string()).unwrap();
     run.host.idle();
     assert_eq!(inputs(&run.env, CALL).len(), 0);
     run.host.request("_sudocode/session/resume_tools", &back);
     until("the call", || !inputs(&run.env, CALL).is_empty());
+    release(&run.place, "end");
     until("the result", || !inputs(&run.env, RESULT).is_empty());
     run.host.idle();
     assert_eq!(inputs(&run.env, CALL).len(), 1);
+    run.host.close();
+}
+
+/// The last member ends before the takeover, or at once when it continues.
+#[test]
+fn a_call_and_the_last_result_come_once_after_the_return() {
+    for ended in [true, false] {
+        let env = TestEnv::new_mock("coordinator-wake-both");
+        let look = look(&env);
+        let mut run = Hosted::start_in(env, &json!({}));
+        if ended {
+            run.host.submit("look", &look, "queue");
+            wait_for(&run.place.0.join("busy"));
+            release(&run.place, "end");
+        } else {
+            run.lead_turn("caller");
+        }
+        release(&run.place, "post");
+        run.wait_for_pending("Call for the coordinator: #1 from @caller");
+        if ended {
+            run.wait_for_pending("Call for the coordinator: result of caller");
+        }
+        let back = run.take_control();
+        run.host.idle();
+        let bodies = run.env.captured_message_bodies().concat();
+        assert!(!bodies.contains(CALL) && !bodies.contains(NOTE));
+        // A turn that starts by itself runs the calls of the last one again.
+        release(&run.place, "end-lead");
+
+        run.host.request("_sudocode/session/resume_tools", &back);
+        let count = |env: &TestEnv| {
+            let bodies = env.captured_message_bodies();
+            let last = bodies
+                .iter()
+                .rfind(|body| body.contains("Session coordinator."));
+            let last = last.unwrap();
+            let results = last.matches(NOTE).count() + last.matches("completed</status>").count();
+            (last.matches(CALL).count(), results)
+        };
+        until("the call and the result", || count(&run.env) == (1, 1));
+        run.host.idle();
+        run.turn("look around");
+        assert_eq!(count(&run.env), (1, 1), "ended: {ended}");
+        run.host.close();
+    }
+}
+
+/// Nobody reads the errors of this client, so the report that the full result
+/// could not be saved panics. The failure gets a turn, which has then read it.
+#[cfg(unix)]
+#[test]
+fn a_result_that_cannot_be_reported_does_not_stay_unread() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = TestEnv::new_mock("coordinator-wake-no-report");
+    let place = ReleaseOnDrop(env.workspace_root().to_path_buf());
+    let client = place.0.join("client.sh");
+    let scode = common::scode_bin();
+    let script = format!(
+        "#!/bin/sh\nstty -echo\nmkfifo errors\nexec 3<>errors 2>errors 3>&-\nexec '{}' \"$@\"\n",
+        scode.display()
+    );
+    std::fs::write(&client, script).unwrap();
+    std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let auth = env.backend_args();
+    let mut args: Vec<_> = auth.iter().map(String::as_str).collect();
+    args.extend(["--dangerously-skip-permissions", "acp"]);
+    let vars = [
+        ("SUDOCODE_EXPERIMENT_SWARM", "1"),
+        ("SUDOCODE_AGENT_SUMMARY_THRESHOLD_CHARS", "1"),
+    ];
+    let terminal = env.spawn_binary_with_env(&client, &args, &vars);
+    let trace = place.0.join("acp-requests.jsonl");
+    let mut host = Host::attach(&env, terminal, trace, &json!({}));
+    host.submit("start", &format!("/swarm {START}"), "queue");
+    host.idle();
+    let mut run = Hosted {
+        script: place.0.join("script.json"),
+        env,
+        host,
+        place,
+    };
+    run.add("other", &json!([block("other", "end-other")]));
+    let calls = json!([block("ready", "post"), post("@coordinator which one?")]);
+    run.add("caller", &calls);
+    wait_for(&run.place.0.join("ready"));
+    let member = |run: &Hosted| saved_run(&run.env)["members"]["caller"].clone();
+    let pid = member(&run)["agent_id"].clone();
+    // The full result cannot be saved in the place of a directory.
+    let full = format!(".sudocode-agents/{}.full.md", pid.as_str().unwrap());
+    std::fs::create_dir(run.place.0.join(full)).unwrap();
+
+    release(&run.place, "post");
+    until("the failure", || !inputs(&run.env, RESULT).is_empty());
+    let told = inputs(&run.env, RESULT).remove(0);
+    assert!(told.contains("sub-agent thread panicked"), "{told}");
+    run.host.idle();
+    let caller = member(&run);
+    assert_eq!(caller["status"], "waiting", "{caller}");
+    assert!(caller["unread_results"].is_null(), "{caller}");
     run.host.close();
 }
 

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use runtime::background_tasks::BackgroundTasks;
 use runtime::collaboration::{Binding, Handoff, Mode, NewMember};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::{
@@ -946,6 +947,51 @@ fn a_page_counts_once_its_result_is_saved() {
     assert_eq!(*fs.0.lock().unwrap(), None, "no result was written");
     assert_eq!(read_one(load(&path, &fs), "resume").unwrap(), ["two"]);
     assert_eq!(read_one(load(&path, &fs), "resume").unwrap(), ["three"]);
+}
+
+/// The post is written when the page exists but is not confirmed. Its sender
+/// learns that it calls the coordinator, so that has to stay true.
+#[test]
+fn a_post_beside_the_page_of_a_wait_still_calls_the_coordinator() {
+    let (_dir, path) = workspace();
+    let fs = Interrupted::default();
+    let session = load(&path, &fs);
+    let binding = bind(&session, "split the work");
+    let member = NewMember {
+        name: "helper".into(),
+        role: "worker".into(),
+        brief: "Do it".into(),
+        files: vec!["helper.rs".into()],
+        depends_on: Vec::new(),
+        required: true,
+    };
+    binding.enqueue(&member).unwrap();
+    binding.activate_queued("helper", "helper").unwrap();
+    let tasks = BackgroundTasks::default();
+    tasks.set_sink(|_| {});
+    let news = {
+        let (binding, tasks) = (binding.clone(), tasks.clone());
+        move |text: &str| {
+            let mut context = call(&response());
+            context.background_tasks = Some(tasks.clone());
+            let input = json!({ "text": text });
+            let receipt = binding.board(Some("helper"), "swarm_post_message", &input, &context);
+            receipt.unwrap()
+        }
+    };
+    assert!(!news("one").contains("wakes"));
+    *fs.1.during.lock().unwrap() = Some(Box::new(move || {
+        assert!(news("two").contains("wakes"));
+    }));
+    let wait = calls(&[("swarm_wait", json!({"mentions_only": false}))]);
+    let (mut runtime, _) = coordinator(session, Board(binding), vec![Ok(wait), Ok(done())]);
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    executor
+        .block_on(runtime.run_turn("wait for news", None, None))
+        .unwrap();
+    assert_eq!(read_position(&path), 1);
+    let called = tasks.take_call().expect("the call was dropped");
+    assert_eq!(called.posts, [2]);
 }
 
 /// Reads the board on a thread of its own, as the real dispatcher does.

@@ -1543,12 +1543,20 @@ their return. If you cancel a turn while other inputs wait, a call waits behind 
 until you go on. Nobody is called once the run is stopped, finished or at its rework
 limit.
 
+Other posts of members start no turn, unless the coordinator waits for any post with
+`swarm_wait(mentions_only=false)`. Then every post of a member is such a call, until the
+coordinator has read a new post or waits again without this.
+
 If the caller delivers its result before the coordinator has read the post or taken up
 the request, and others are still at work, that starts no second turn. The coordinator
 is told in its next turn that it has not read this result. An answer still waits for the
-coordinator after it has read it, until it confirms the answer or asks again. In all
-other cases the result starts a turn as usual, for example if the coordinator has dealt
-with the call, if nobody else is at work, or if the caller failed.
+coordinator after it has read it, until it confirms the answer or asks again. If nobody
+else is at work and no turn has the call yet, for example because a tool of the
+coordinator still runs, the same turn gets the call and a note that names this result. If
+a member still writes its result, for example a summary of it, the note comes once no
+member does. In all other cases the result starts a turn as usual, for example if the
+coordinator has dealt with the call, if a turn has it and nobody else is at work, or if
+the caller failed.
 
 If the coordinator then reads the last result by itself, for example because its turn
 waited for that member, no result follows any more. It gets one more input that names
@@ -1592,6 +1600,10 @@ In both modes, the workers and the coordinator can ask each other something that
 has to be answered. They use the tool `handoff` for this. A post on the Swarm board
 only informs or calls somebody, but a request holds the run open: `finish` refuses
 while one is not settled, and names its number, who waits and who has to act.
+
+In Teamwork, which has no board, both are told to ask only who has to act, to ask the
+coordinator only about a blocker or a decision, and to send no request for progress or
+thanks.
 
 A request goes to one worker or to the coordinator. A worker that has delivered
 continues its own session with the question, as described for `@name` above. A busy

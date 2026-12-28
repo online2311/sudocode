@@ -1138,6 +1138,7 @@ fn spawn_turn_worker(
             }
         }
         table.close_turn(&sink);
+        tasks.set_turn_running(false);
         if let Some(inbox) = inbox {
             let unapplied = inbox.finish();
             if !unapplied.is_empty() {
@@ -1186,6 +1187,7 @@ async fn run_one_turn(
         inbox.begin();
     }
     evt_tx.completions.reserve_turn();
+    tasks.set_turn_running(true);
     if let Some(state) = evt_tx.inputs.reserve_turn() {
         let _ = evt_tx.send(EngineEvent::InputState(state));
     }
