@@ -461,7 +461,12 @@ impl SessionDriver {
         let driver = subagents
             .and_then(|route| route.completion_delivery())
             .or(existing)
-            .unwrap_or_else(|| Self::new(EngineSession::deferred(Arc::default()), session_id));
+            .unwrap_or_else(|| {
+                Self::new(
+                    EngineSession::deferred_in(Arc::default(), engine.settings_root()),
+                    session_id,
+                )
+            });
         *driver
             .abort
             .lock()

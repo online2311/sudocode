@@ -6516,17 +6516,15 @@ async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
     };
     check_queued(&grill_receipt);
 
-    // 2. Both `flush` and `flush_or_cancel` during an active turn must leave /grill-me queued.
-    for action in ["flush", "flush_or_cancel"] {
-        let (_, flushed) = client
-            .send_request(
-                "_sudocode/session/input",
-                json!({"sessionId": sid, "action": action}),
-            )
-            .await;
-        assert_eq!(flushed["result"]["cancelled"], false, "{flushed}");
-        check_queued(&flushed);
-    }
+    // 2. `flush` during an active turn must leave /grill-me queued without cancelling.
+    let (_, flushed) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({"sessionId": sid, "action": "flush"}),
+        )
+        .await;
+    assert_eq!(flushed["result"]["cancelled"], false, "{flushed}");
+    check_queued(&flushed);
 
     // 3. Queue [before-second-grill, grill-queued, after-second-grill] behind grill-steered
     //    so drain_next must stop BEFORE grill-queued and lease_command must stop BEFORE trailing items.
@@ -6563,8 +6561,111 @@ async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
     // 4. Collaboration command via _sudocode/session/input commits its receipt and runs cleanly.
     verify_acp_collaboration_input_turn(&mut client, &server, &sid, requests.len()).await;
 
+    // 5. `flush_or_cancel` with only /grill-me queued cancels the active turn, pauses with
+    //    /grill-me still queued, and resumes it on a subsequent idle `flush_or_cancel`.
+    verify_acp_flush_or_cancel_with_queued_grill(&mut client, &server, &workspace, &sid).await;
+
     client.shutdown().await;
     workspace.cleanup();
+}
+
+#[cfg(unix)]
+async fn verify_acp_flush_or_cancel_with_queued_grill(
+    client: &mut AcpTestClient,
+    server: &MockAnthropicService,
+    workspace: &TestWorkspace,
+    sid: &str,
+) {
+    let is_turn_complete = |m: &Value| {
+        m["method"] == "_sudocode/session/input_update"
+            && m["params"]["update"]["kind"] == "turn_complete"
+    };
+    fs::write(
+        workspace.root.join("hold-cancel.sh"),
+        "printf started > cancel-turn-started\nwhile [ ! -f release-cancel-turn ]; do sleep 0.05; done\nprintf done\n",
+    )
+    .unwrap();
+    let cancel_batch =
+        json!([{"id":"hold-cancel-1","name":"Bash","input":{"command":"sh hold-cancel.sh"}}]);
+    let (_, cancel_started) = submit_acp_session_input(
+        client,
+        sid,
+        "turn-cancel",
+        "steer",
+        format!("{SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{cancel_batch}"),
+    )
+    .await;
+    assert!(cancel_started.get("error").is_none(), "{cancel_started}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !workspace.root.join("cancel-turn-started").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancel turn shell did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, grill_cancel_receipt) = submit_acp_session_input(
+        client,
+        sid,
+        "grill-cancel",
+        "steer",
+        format!("/grill-me {SCENARIO_PREFIX}single_turn_text CANCEL_GRILL"),
+    )
+    .await;
+    let check_cancel_queued = |resp: &Value| {
+        let item = resp["result"]["state"]["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["clientId"] == "grill-cancel")
+            .expect("grill-cancel pending");
+        assert_eq!(item["delivery"], "queue", "{resp}");
+    };
+    check_cancel_queued(&grill_cancel_receipt);
+    let (cancel_events, cancelled) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({"sessionId": sid, "action": "flush_or_cancel"}),
+        )
+        .await;
+    assert_eq!(cancelled["result"]["cancelled"], true, "{cancelled}");
+    check_cancel_queued(&cancelled);
+    if !cancel_events.iter().any(is_turn_complete) {
+        let _ = client
+            .recv_until(RECV_TIMEOUT, is_turn_complete)
+            .await
+            .expect("missing turn_complete for cancelled turn");
+    }
+    let (_, paused) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({"sessionId": sid, "action": "snapshot"}),
+        )
+        .await;
+    assert_eq!(paused["result"]["state"]["running"], false, "{paused}");
+    assert_eq!(paused["result"]["state"]["paused"], true, "{paused}");
+    check_cancel_queued(&paused);
+    let (resume_events, resumed) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({"sessionId": sid, "action": "flush_or_cancel"}),
+        )
+        .await;
+    assert_eq!(resumed["result"]["cancelled"], false, "{resumed}");
+    if !resume_events.iter().any(is_turn_complete) {
+        let _ = client
+            .recv_until(RECV_TIMEOUT, is_turn_complete)
+            .await
+            .expect("missing turn_complete for resumed /grill-me");
+    }
+    assert!(
+        server
+            .captured_requests()
+            .await
+            .iter()
+            .any(|req| req.raw_body.contains("CANCEL_GRILL")),
+        "idle flush_or_cancel did not resume queued /grill-me"
+    );
 }
 
 #[cfg(unix)]
