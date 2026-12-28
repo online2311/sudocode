@@ -11,6 +11,7 @@ const DESCRIPTION: &str = "Ask a member of this run, or the coordinator, somethi
 - `reply` answers a request to you, and `reject` says why you cannot. Both need `request_id`, `revision` and `text`.
 - `resolve` confirms an answer to your own request: `request_id` and `revision`. You cannot confirm your own answer. The coordinator can confirm for a member that is done or cannot go on, and then says in `text` how it checked the answer.
 - The coordinator can give every open request to another worker, or take it with to=coordinator and answer it. After 8 rounds, only the coordinator can do that, and a new request takes the place of the old one.
+- `waive` asks the user to drop a request that is not needed any more: `request_id`, `revision` and the reason in `text`. Only the coordinator can use it. The user decides, so do not ask first, and do not repeat it after a refusal. It replaces no review or check.
 - `pending` lists the open requests that concern you, with their texts. In each, `you` says what you have to do.
 - `history` lists all events of your requests, or of one with `request_id`.
 - `members` lists who works on what. Filter with `name`, `role` or `file`, for example to find who has a file now.
@@ -23,7 +24,7 @@ pub(super) fn spec() -> ToolSpec {
         input_schema: json!({
             "type":"object",
             "properties":{
-                "action":{"type":"string","enum":["request","reply","reject","resolve","pending","history","members"]},
+                "action":{"type":"string","enum":["request","reply","reject","resolve","waive","pending","history","members"]},
                 "to":{"type":"string","description":"The exact name of a worker, or `coordinator`. With `request_id`, it gives the request to another one."},
                 "text":{"type":"string","description":"The question, the answer or the reason, up to 4096 bytes. Refer to files and posts instead of copying them."},
                 "request_id":{"type":"string","description":"For example R1."},

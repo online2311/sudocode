@@ -472,6 +472,9 @@ impl CliToolExecutor {
             return self.handle_write_plan(&value, ctx).await;
         }
 
+        // Whatever the input says, only this answer of the user lets a request go.
+        let waiver = self.ask_to_waive(&tool_name, &value, ctx).await?;
+
         let is_mcp_tool = self.tool_registry.has_runtime_tool(&tool_name);
         let output_name = tool_name.clone();
         let output = if tool_name == "ToolSearch" {
@@ -486,6 +489,7 @@ impl CliToolExecutor {
             let abort_signal = self.abort_signal.clone();
             let mut ctx = ctx.clone();
             ctx.runtime_observation = self.runtime_observation.clone();
+            ctx.waiver = waiver;
             let workspace = WorkspaceRootHandoff::capture();
             let work_operation = operation.clone();
             tokio::task::spawn_blocking(move || {
@@ -607,6 +611,35 @@ impl CliToolExecutor {
             .as_mut()
             .ok_or_else(|| ToolError::new("question requires an interactive prompter"))?;
         Ok(prompter.begin_question(request, shown))
+    }
+
+    /// Ask the user to drop a request of the run, in every permission mode. The
+    /// question blocks the call, because the answer is for the runtime and not
+    /// for the model. `None` leaves it to the dispatch to refuse or repeat.
+    async fn ask_to_waive(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        ctx: &runtime::ToolDispatchContext,
+    ) -> Result<Option<Arc<runtime::collaboration::Waiver>>, ToolError> {
+        let turn = ctx.task_turn.as_ref();
+        let waives = tool_name == "handoff" && input["action"] == "waive";
+        let turn = turn.filter(|_| waives);
+        let Some(binding) = turn.and_then(|turn| turn.collaboration.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(question) = binding.waiver(input, ctx).map_err(ToolError::new)? else {
+            return Ok(None);
+        };
+        let answers = match self.begin_question(question.request(), None) {
+            Ok(reply) => reply.await,
+            Err(error) => Err(error.to_string()),
+        };
+        let chosen = answers.as_ref().ok();
+        chosen
+            .and_then(|answers| question.answered(answers))
+            .map(|waiver| Some(Arc::new(waiver)))
+            .ok_or_else(|| ToolError::new(binding.not_waived(&question, &answers)))
     }
 
     async fn confirm_interview(

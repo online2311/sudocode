@@ -322,6 +322,14 @@ Questions from an [interview](usage.md#interview-mode-experimental) carry
 `"presentation":"interview"`. They also accept `{"outcome":"skipped"}`, which
 leaves that decision unresolved.
 
+The engine also asks this way before the coordinator of a run may drop a
+[request between members](usage.md#questions-between-members), whatever the permission
+mode is. The question has the field `waive` with the values `keep` and `drop`. Its plain
+`description` has one line for each fact. It quotes texts of members, up to 1000
+characters each, so show all of it and do not render it as Markdown. Only an answer with
+the value `drop` drops the request. An error, a cancelled question, no answer or any
+other answer leaves it open.
+
 [`/teamwork <task>`](usage.md#teamwork) asks such questions only if the client
 declares that it answers them. Set
 `clientCapabilities._meta.sudocode.interview` to `{"version": 1}` in `initialize`.

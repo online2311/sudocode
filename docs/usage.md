@@ -1613,7 +1613,29 @@ request. It gives it to somebody else as a new request, and the old one counts a
 replaced. In a run that has almost no space left, the coordinator can still take each
 request and settle it.
 
-`/teamwork status` and `/swarm status` count the requests and list the open ones. A
+A request that is not needed any more, for example after you changed the task, can also
+be dropped. Only the coordinator can propose this, and only you decide. You are asked in
+every permission mode, also with full access. The question shows:
+
+- who asked whom, and the state of the request
+- the latest question of the one that asked, and the one of the coordinator if it asked
+  something else since
+- the latest answer or refusal of a member, also one that no longer counts, and the one
+  of the coordinator if it answered later
+- how many other answers there are
+- the reason of the coordinator, and the members that can start once the request is gone
+
+A long text is cut, with the number of characters that are left out. The request is
+dropped only if you choose "Drop it". It stays open if you keep it, skip or cancel the
+question, or if the client cannot ask you. It also stays open if somebody answered it,
+gave it away or asked again while you were deciding. A headless run cannot continue the
+run of a session, so it drops nothing. The history of the request keeps the question
+that you saw and your answer. A dropped request no longer holds up `finish`, but every
+review and check is still required. The member that asked is not told, and the result
+of the tool says so to the coordinator.
+
+`/teamwork status` and `/swarm status` count the requests and list the open ones. The
+open ones of a stopped run count as cancelled. A
 question or an answer to the coordinator gets it a turn, like a
 [call on the board](#calls-of-the-coordinator).
 

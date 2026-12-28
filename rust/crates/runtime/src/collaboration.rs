@@ -41,7 +41,7 @@ pub use peer::{check_peer, PEER_KIND};
 pub use reader::PageSlot;
 pub(crate) use reader::{first_post, is_page, CUT_PAGE};
 pub(crate) use record::directory as records;
-pub use requests::Handoff;
+pub use requests::{Handoff, Waiver, WaiverQuestion};
 pub(crate) use stall::reporting;
 pub use stall::Stalled;
 pub(crate) use wake::remember;

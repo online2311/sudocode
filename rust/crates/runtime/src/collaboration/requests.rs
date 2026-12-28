@@ -6,7 +6,9 @@ use super::reader::{pending_post, COORDINATOR, PAGE_BYTES};
 use super::record::{short_digest, Call, EventRef, Record};
 use super::stall::one_line;
 use super::wake::GENERATIONS;
-use super::{field, path_key, paths_overlap, Binding, DepState, Member, Phase, Run, ENDED, ROLES};
+use super::{
+    field, path_key, paths_overlap, Binding, DepState, Member, Mode, Phase, Run, ENDED, ROLES,
+};
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::ToolDispatchContext;
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 mod advice;
+mod waiver;
 use advice::Room;
+pub use waiver::{Waiver, WaiverQuestion};
 
 /// Rounds of one request. A repeated event is no new round.
 const ROUNDS: u32 = 8;
@@ -45,6 +49,8 @@ enum State {
     Resolved,
     /// Another request took its place after the last round.
     Superseded,
+    /// The user agreed to go on without an answer.
+    Waived,
 }
 
 impl State {
@@ -57,11 +63,12 @@ impl State {
             Self::Exception => "exception",
             Self::Resolved => "resolved",
             Self::Superseded => "superseded",
+            Self::Waived => "waived",
         }
     }
 
     const fn is_open(self) -> bool {
-        !matches!(self, Self::Resolved | Self::Superseded)
+        !matches!(self, Self::Resolved | Self::Superseded | Self::Waived)
     }
 
     /// Whether the recipient still owes an answer.
@@ -89,6 +96,8 @@ enum Step {
     Resolve,
     /// The recipient cannot answer any more.
     Fail,
+    /// Go on without an answer.
+    Waive,
 }
 
 /// What somebody is to a request.
@@ -100,6 +109,7 @@ enum By {
     /// requester that is at rest.
     Coordinator,
     Runtime,
+    User,
 }
 
 /// Every change of a request that exists. `None` changes nothing.
@@ -126,6 +136,11 @@ const fn next(state: State, step: Step, by: By) -> Option<State> {
             Step::Replace,
             By::Requester | By::Coordinator,
         ) => Some(State::Superseded),
+        (
+            State::Submitted | State::Pending | State::Replied | State::Rejected | State::Exception,
+            Step::Waive,
+            By::User,
+        ) => Some(State::Waived),
         _ => None,
     }
 }
@@ -137,6 +152,7 @@ enum Kind {
     Reply,
     Reject,
     Resolve,
+    Waive,
 }
 
 impl Kind {
@@ -146,6 +162,7 @@ impl Kind {
             Self::Reply => "reply",
             Self::Reject => "reject",
             Self::Resolve => "resolve",
+            Self::Waive => "waive",
         }
     }
 
@@ -155,6 +172,7 @@ impl Kind {
             Self::Reply => Step::Reply,
             Self::Reject => Step::Reject,
             Self::Resolve => Step::Resolve,
+            Self::Waive => Step::Waive,
         }
     }
 }
@@ -196,7 +214,8 @@ struct Request {
     /// to act now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seen: Option<u32>,
-    /// Why the recipient cannot answer, or what took the place of this request.
+    /// Why the recipient cannot answer, or why this request is closed without a
+    /// confirmed answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     entries: Vec<Entry>,
@@ -327,7 +346,7 @@ impl Request {
                     format!("It has no answer: {reason}")
                 }
                 State::Resolved => "It is closed. Use a new request.".into(),
-                State::Superseded => {
+                State::Superseded | State::Waived => {
                     let reason = self.reason.as_deref().unwrap_or_default();
                     format!("It is closed. {reason}")
                 }
@@ -395,7 +414,7 @@ fn closing_events(state: State, round: u32, to: &str) -> usize {
     let again = if round == 1 { 2 } else { 0 };
     let own = to == COORDINATOR;
     match state {
-        State::Resolved | State::Superseded => 0,
+        State::Resolved | State::Superseded | State::Waived => 0,
         State::Replied if own => 1,
         State::Submitted | State::Pending if own => 2,
         State::Replied => take,
@@ -420,6 +439,8 @@ struct Submission<'a> {
     /// The request and its round, unless this is a new one.
     target: Option<(&'a str, u32)>,
     call: &'a Call<'a>,
+    /// The consent of the user, which only the host can give.
+    waiver: Option<&'a Waiver>,
 }
 
 impl<'a> Submission<'a> {
@@ -445,6 +466,7 @@ impl<'a> Submission<'a> {
                 .map(|to| to.trim().trim_start_matches('@')),
             target,
             call,
+            waiver: None,
         })
     }
 
@@ -792,15 +814,24 @@ impl Run {
         if last && !(actor == COORDINATOR && request.moves_to(to)) {
             return Some(format!("{id} had its {ROUNDS} rounds"));
         }
-        // A new request takes the place of two events.
-        let (round, new) = if last { (1, 2) } else { (request.round + 1, 1) };
-        let needed = new + closing_events(State::Submitted, round, to);
-        if !room.holds(request.closing_events(), needed) {
+        if !Self::has_room(request, to, room) {
             return Some(format!(
                 "there is no room for another round of {id} with {to}"
             ));
         }
         self.would_block(&request.from, to)
+    }
+
+    /// Whether another round for `to` fits.
+    fn has_room(request: &Request, to: &str, room: &Room<'_>) -> bool {
+        // After the last round, a new request takes the place of two events.
+        let (round, new) = if request.round >= ROUNDS {
+            (1, 2)
+        } else {
+            (request.round + 1, 1)
+        };
+        let needed = new + closing_events(State::Submitted, round, to);
+        room.holds(request.closing_events(), needed)
     }
 
     /// Why `by` cannot answer or confirm it.
@@ -920,6 +951,9 @@ impl Run {
         spec_revision: usize,
         new: &Submission<'_>,
     ) -> Result<u64, String> {
+        if new.kind == Kind::Waive {
+            return self.waive(caller, spec_revision, new);
+        }
         let actor = &caller.name;
         let index = new.target.map(|(id, _)| self.requests.find(id));
         let index = index.transpose()?;
@@ -943,6 +977,8 @@ impl Run {
                 Some("the run does not go on any more".into())
             } else if caller.past_agent.is_some() {
                 Some("the agent that sent it has ended or was replaced".into())
+            } else if request.state == State::Waived {
+                Some("the user agreed to go on without an answer".into())
             } else if request.state == State::Superseded {
                 let reason = request.reason.as_deref().unwrap_or_default();
                 Some(reason.trim_end_matches('.').into())
@@ -1146,6 +1182,10 @@ impl Run {
         if let Some(late) = &late {
             body["late"] = json!(late);
         }
+        if let Some(waiver) = new.waiver {
+            body["question"] = json!(waiver.question);
+            body["answer"] = json!(waiver.answer);
+        }
         let mut event = self.event(actor, new.call, new.kind.name(), body);
         if let Some(agent) = caller.past_agent {
             // Only the agent tells which generation this was.
@@ -1177,7 +1217,7 @@ impl Run {
         let (request, entry) = found.ok_or("Unknown event")?;
         let recipient = match entry.kind {
             Kind::Request | Kind::Resolve => request.recipient_of(entry.round),
-            Kind::Reply | Kind::Reject => &request.from,
+            Kind::Reply | Kind::Reject | Kind::Waive => &request.from,
         };
         let (execution, mut reason) = self.execution(request, entry, recipient);
         let stuck = request.state == State::Exception || self.responsible(request) != request.to;
@@ -1260,7 +1300,12 @@ impl Run {
         };
         match entry.kind {
             Kind::Resolve => return ("none", None),
-            _ if request.state == State::Superseded => return ("none", request.reason.clone()),
+            Kind::Waive => {
+                return ("none", self.untold(recipient));
+            }
+            _ if matches!(request.state, State::Superseded | State::Waived) => {
+                return ("none", request.reason.clone());
+            }
             _ if settled || entry.round != request.round => return ("finished", None),
             _ if self.phase != Phase::Running => {
                 let why = match self.phase {
@@ -1303,6 +1348,22 @@ impl Run {
                 (execution, waiting.reason)
             }
         }
+    }
+
+    /// What the one that asked does not know about a dropped request.
+    fn untold(&self, name: &str) -> Option<String> {
+        if self.rests(name) {
+            let returns = "was not started. Return it if it still has work to do.";
+            return self.can_return(name).then(|| format!("{name} {returns}"));
+        }
+        self.members.get(name)?;
+        let tell = match self.mode {
+            Mode::Swarm => "post it on the board with swarm_post_message",
+            Mode::Teamwork => "tell it with handoff(action=request)",
+        };
+        Some(format!(
+            "{name} still works and does not know that nobody answers any more. If that matters for its work, {tell}."
+        ))
     }
 
     /// The request that needs the coordinator because of the event `seq`, unless
@@ -1490,9 +1551,12 @@ struct Item {
     /// The latest event that it shows.
     seq: u64,
     view: Value,
-    /// Fields, the events with their texts, and the characters to show.
-    texts: Vec<(&'static str, EventRef, usize)>,
+    texts: Vec<Text>,
 }
+
+/// A field of an [`Item`], the event and the part of it that has the text, and
+/// the characters to show.
+type Text = (&'static str, EventRef, &'static str, usize);
 
 impl Binding {
     /// Use the requests of the run as the member `pid`, or as the coordinator
@@ -1505,6 +1569,8 @@ impl Binding {
     ///   the next round, then with `to` for another recipient
     /// - `reply`, `reject`: `request_id`, `revision`, `text`
     /// - `resolve`: `request_id`, `revision`, and `text` from the coordinator
+    /// - `waive`: `request_id`, `revision`, `text`, from the coordinator, with the
+    ///   consent of the user in `ctx`, see [`Binding::waiver`]
     ///
     /// The first three return a page, `{"members" | "requests" | "events": [..],
     /// "next", "has_more", "remaining"}`, and `after` takes its `next`. The
@@ -1528,13 +1594,17 @@ impl Binding {
                 "reply" => Kind::Reply,
                 "reject" => Kind::Reject,
                 "resolve" => Kind::Resolve,
+                "waive" => Kind::Waive,
                 _ => return Err(
-                    "Expected action members, pending, history, request, reply, reject or resolve"
+                    "Expected action members, pending, history, request, reply, reject, resolve or waive"
                         .into(),
                 ),
             };
         let call = Call::of(ctx)?;
-        let new = Submission::of(kind, input, &call)?;
+        let mut new = Submission::of(kind, input, &call)?;
+        if kind == Kind::Waive {
+            new.waiver = ctx.waiver.as_deref();
+        }
         // Nobody can read past a damaged event, so do not write behind one.
         self.check_record()?;
         let accepted = Cell::new(false);
@@ -1675,11 +1745,23 @@ impl Binding {
                 if let Some(late) = &entry.late {
                     view["late"] = json!(late);
                 }
+                // A waiver also has what the user saw and chose.
+                let parts: &[(&str, usize)] = match entry.kind {
+                    Kind::Waive => &[
+                        ("text", TEXT_BYTES),
+                        ("question", 2 * TEXT_BYTES),
+                        ("answer", TEXT_BYTES),
+                    ],
+                    _ => &[("text", TEXT_BYTES)],
+                };
+                let texts = parts.iter();
+                let texts =
+                    texts.map(|(part, length)| (*part, entry.event.clone(), *part, *length));
                 Item {
                     number: entry.seq,
                     seq: entry.seq,
                     view,
-                    texts: vec![("text", entry.event.clone(), TEXT_BYTES)],
+                    texts: texts.collect(),
                 }
             });
             Ok(items.collect())
@@ -1714,15 +1796,15 @@ impl Binding {
     fn with_texts(&self, record: &Record, items: &[Item]) -> Result<Vec<(u64, Value)>, String> {
         let references: Vec<_> = items
             .iter()
-            .flat_map(|item| item.texts.iter().map(|(_, event, _)| event))
+            .flat_map(|item| item.texts.iter().map(|(_, event, _, _)| event))
             .collect();
         let mut events = self.store.events(record, &references)?.into_iter();
         let mut views = Vec::new();
         for item in items {
             let mut view = item.view.clone();
-            for (key, _, length) in &item.texts {
+            for (key, _, part, length) in &item.texts {
                 let event = events.next().ok_or("Missing event")?;
-                let text = event.body["text"].as_str().unwrap_or_default();
+                let text = event.body[*part].as_str().unwrap_or_default();
                 view[*key] = json!(text.chars().take(*length).collect::<String>());
             }
             views.push((item.number, view));
@@ -1787,14 +1869,14 @@ impl Run {
             let mut texts = Vec::new();
             if latest.kind != Kind::Request {
                 let question = request.question(request.round)?;
-                texts.push(("question", question.event.clone(), EXCERPT));
+                texts.push(("question", question.event.clone(), "text", EXCERPT));
             }
             let key = if latest.kind == Kind::Request {
                 "text"
             } else {
                 "answer"
             };
-            texts.push((key, latest.event.clone(), TEXT_BYTES));
+            texts.push((key, latest.event.clone(), "text", TEXT_BYTES));
             Some(Item {
                 number: request.number,
                 seq: latest.seq,

@@ -940,3 +940,304 @@ fn a_question_waits_while_the_user_has_control() {
     assert_eq!(saved_run(&env)["requests"]["list"][0]["state"], "resolved");
     host.close();
 }
+
+/// Let the coordinator ask `helper`, which refuses to answer.
+fn refused_question(team: &mut Team) {
+    let helper = delivered(team, "helper", &["helper.txt"]);
+    helper.set(&json!([
+        {"id": "write", "name": "write_file", "input": {"path": "helper.txt", "content": "done"}},
+        step("no", "reject", "R1", "I cannot see colors")
+    ]));
+    let question = ask("ask", "helper", "Which color?");
+    coordinate(team, "ask", &question["input"]);
+    wait_request(team, 0, "rejected");
+    wait_generation(team, "helper", 2, "waiting");
+}
+
+/// Let the coordinator propose to drop R1, press `keys` in the question that the
+/// user gets, and return what the user saw.
+fn propose(team: &mut Team, id: &str, keys: &str) -> String {
+    let input = json!({"action": "waive", "request_id": "R1", "revision": 1,
+        "text": "The color is not used"});
+    let prompt = team.env.tool_batch_prompt(&json!([
+        handoff(id, &input),
+        handoff(&format!("{id}-after"), &json!({"action": "history"}))
+    ]));
+    let before = common::turn_status_marker(&team.cli);
+    team.cli.send(&format!("{prompt}\r")).unwrap();
+    let selected = |screen: &str| {
+        let row = screen
+            .lines()
+            .rfind(|row| row.trim_start().starts_with("> ["));
+        row.is_some_and(|row| row.contains("Keep it open"))
+    };
+    let shown = common::expect_screen(
+        &team.cli,
+        |screen| screen.contains("Drop request R1?") && selected(screen),
+        TIMEOUT,
+        "the question",
+    );
+    // Nothing happens before the answer.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(team.run()["requests"]["list"][0]["state"], "rejected");
+    team.cli.send(keys).unwrap();
+    common::expect_turn_complete_after(&team.cli, &before, TIMEOUT, id);
+    shown
+}
+
+/// Try to finish, and check what the call returned to the model.
+fn finish_refused(team: &mut Team, why: &str) {
+    let call = json!([{"id": why, "name": team.tool, "input": {"action": "finish"}}]);
+    let prompt = team.env.tool_batch_prompt(&call);
+    team.turn(&prompt);
+    let refused = result(team, why);
+    assert!(refused.contains(why), "{refused}");
+    assert_eq!(team.run()["phase"], "Running");
+}
+
+/// The terminal runs with full access, and the user is asked all the same.
+#[test]
+fn only_the_user_drops_a_question_and_the_checks_stay_required() {
+    let (mut team, _root, _release) = start("waive", "teamwork");
+    refused_question(&mut team);
+
+    let shown = propose(&mut team, "keep", "\r");
+    for part in [
+        "from coordinator to helper",
+        "State: rejected",
+        "Which color?",
+        "I cannot see colors",
+        "The color is not used",
+        "Drop it",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    let kept = result(&team, "keep");
+    for part in [
+        "The user did not agree to drop R1. Nothing changed.",
+        "R1 still blocks finish. The next step is for coordinator: request another round",
+    ] {
+        assert!(kept.contains(part), "{kept}");
+    }
+    assert!(!kept.contains("waive"), "{kept}");
+    assert_eq!(team.run()["requests"]["list"][0]["state"], "rejected");
+    team.finish("Unfinished requests block finish");
+    team.turn(SETTLE);
+
+    propose(&mut team, "drop", "\u{1b}[B\r");
+    let dropped = receipt(&team, "drop");
+    assert_eq!(dropped["state"], "waived", "{dropped:#}");
+    let history = receipt(&team, "drop-after");
+    let basis = history["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(basis["answer"], "Drop it", "{basis:#}");
+    let question = basis["question"].as_str().unwrap();
+    assert!(question.contains("I cannot see colors"), "{basis:#}");
+    assert_eq!(team.member("helper")["generation"], 2);
+
+    // It counts for the question only.
+    finish_refused(&mut team, "Missing or failed reviewer evidence");
+    team.add("review", "reviewer", team::APPROVE, "completed");
+    finish_refused(&mut team, "Missing or failed verifier evidence");
+    let check = team.runs("test -e helper.txt");
+    team.add("verify", "verifier", &check, "completed");
+    team.finish("Verified");
+    team.wait_for_phase("Verified");
+    exit(team.cli);
+}
+
+/// Let the coordinator propose to drop R1, and return the turn and what the
+/// client is asked.
+fn propose_for(host: &mut Host, env: &TestEnv, id: &str) -> (u64, Value) {
+    let input = json!({"action": "waive", "request_id": "R1", "revision": 1,
+        "text": "The color is not used"});
+    let text = env.tool_batch_prompt(&json!([handoff(id, &input)]));
+    let turn = host.send_request(
+        "session/prompt",
+        &json!({
+            "sessionId": host.session,
+            "prompt": [{"type": "text", "text": text}],
+            "_meta": {"traceId": format!("turn:{id}")}
+        }),
+    );
+    let asked = host.incoming_request("_scode/ask_user_question");
+    assert_eq!(asked["params"]["title"], "Drop request R1?", "{asked}");
+    assert_eq!(asked["params"]["descriptionFormat"], "plain", "{asked}");
+    (turn, asked)
+}
+
+/// A client without the extension, one that cancels and one that answers
+/// something else.
+#[test]
+fn a_question_stays_open_if_no_client_lets_the_user_drop_it() {
+    let env = TestEnv::new_mock("handoff-waive-client");
+    let mut host = client(&env, &json!({}));
+    add_for(&mut host, &env, "helper", &json!([]));
+    wait_saved(&env, "helper", 1, "waiting");
+    let question = ask("ask", "helper", "Which color?");
+    prompt(&mut host, "ask", &env.tool_batch_prompt(&json!([question])));
+    wait_saved(&env, "helper", 2, "waiting");
+    let answers = [
+        ("error", Value::Null, "The user could not be asked"),
+        (
+            "cancel",
+            json!({"outcome": "cancelled"}),
+            "Cancelled by the ACP client",
+        ),
+        (
+            "none",
+            json!({"answers": []}),
+            "Nobody answered the question",
+        ),
+        (
+            "label",
+            json!({"answers": [{"id": "waive", "value": "Drop it"}]}),
+            "The user did not agree",
+        ),
+        (
+            "drop",
+            json!({"answers": [{"id": "waive", "value": "drop"}]}),
+            "\"state\":\"waived\"",
+        ),
+    ];
+    let state = || saved_run(&env)["requests"]["list"][0]["state"].clone();
+    // The answer to a turn that was cancelled comes too late.
+    let (turn, asked) = propose_for(&mut host, &env, "cancelled");
+    host.cancel();
+    assert_eq!(host.receive(turn)["result"]["stopReason"], "cancelled");
+    let drop = json!({"answers": [{"id": "waive", "value": "drop"}]});
+    host.respond(&asked, &drop);
+    for (id, answer, expected) in answers {
+        let (turn, asked) = propose_for(&mut host, &env, id);
+        assert_eq!(state(), "pending");
+        if answer.is_null() {
+            host.respond_error(&asked, -32601);
+        } else {
+            host.respond(&asked, &answer);
+        }
+        assert_eq!(host.receive(turn)["result"]["stopReason"], "end_turn");
+        let result = result_in(&env, id);
+        assert!(result.contains(expected), "{id}: {result}");
+        if id != "drop" {
+            assert!(
+                result.contains("Nothing changed. R1 still blocks finish."),
+                "{result}"
+            );
+        }
+    }
+    host.close();
+}
+
+/// Long texts go into the history, so the choice stays visible in a small
+/// terminal. No other spelling asks or drops anything.
+#[test]
+fn a_long_question_leaves_the_choice_visible_in_a_small_terminal() {
+    let (mut team, _root, _release) = start("waive-long", "teamwork");
+    let helper = delivered(&mut team, "helper", &["helper.txt"]);
+    let long = |name: &str| format!("{name} {}", "word ".repeat(400));
+    helper.set(&json!([step("no", "reject", "R1", &long("refusal"))]));
+    let question = ask("ask", "helper", &long("question"));
+    coordinate(&mut team, "ask", &question["input"]);
+    wait_request(&team, 0, "rejected");
+    for (id, action) in [
+        ("space", json!(" waive ")),
+        ("capital", json!("Waive")),
+        ("list", json!(["waive"])),
+    ] {
+        let input = json!({"action": action, "request_id": "R1", "revision": 1, "text": "drop"});
+        let refused = coordinate(&mut team, id, &input);
+        assert!(refused.contains("failure_kind"), "{id}: {refused}");
+        assert_eq!(team.run()["requests"]["list"][0]["state"], "rejected");
+    }
+    team.cli.resize(24, 80).unwrap();
+    let shown = propose(&mut team, "keep", "\r");
+    for part in [
+        "more characters)",
+        "The coordinator's reason",
+        "Keep it open",
+        "Drop it",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    assert!(shown.lines().count() <= 24, "{shown}");
+    assert_eq!(team.run()["requests"]["list"][0]["state"], "rejected");
+    exit(team.cli);
+}
+
+/// A headless run cannot claim the run of a session, so it asks nobody.
+#[test]
+fn a_headless_run_leaves_the_question_open() {
+    let (mut team, _root, _release) = start("waive-headless", "teamwork");
+    refused_question(&mut team);
+    let Team { env, cli, .. } = team;
+    exit(cli);
+    let input = json!({"action": "waive", "request_id": "R1", "revision": 1, "text": "Old"});
+    let prompt = env.tool_batch_prompt(&json!([handoff("waive", &input)]));
+    let mut run = env.spawn_with_env(
+        &[
+            "--permission-mode",
+            "danger-full-access",
+            "--resume",
+            "latest",
+            "--output-format=json",
+            "-p",
+            &prompt,
+        ],
+        &[("SUDOCODE_EXPERIMENT_TEAMWORK", "1")],
+    );
+    run.set_default_timeout(TIMEOUT);
+    run.expect_eof().unwrap();
+    let refused = result_in(&env, "waive");
+    assert!(refused.contains("Resume this collaboration"), "{refused}");
+    assert_eq!(saved_run(&env)["requests"]["list"][0]["state"], "rejected");
+}
+
+/// Waiting for an answer is the end of the turn. The answer starts the one that
+/// asked once, whether it comes before that end or after it.
+#[test]
+fn an_answer_starts_the_one_that_asked_once_and_waiting_needs_no_model() {
+    for early in [true, false] {
+        let name = if early { "early" } else { "late" };
+        let (mut team, root, _release) = start(name, "teamwork");
+        let helper = delivered(&mut team, "helper", &["helper.txt"]);
+        helper.set(&json!([
+            hold("helper"),
+            step("answer", "reply", "R1", "blue")
+        ]));
+        let calls = json!([ask("ask", "helper", "Which color?"), hold("asker")]);
+        let asker = Script::new(&team, "asker", &calls);
+        let brief = asker.brief(&team);
+        add(&mut team, "asker", &["asker.txt"], &brief);
+        wait_for(&root.join("at-asker"));
+        wait_for(&root.join("at-helper"));
+        // The next run of the asker says nothing about the answer.
+        asker.set(&json!([]));
+        if early {
+            release(&root, "helper");
+            wait_request(&team, 0, "replied");
+            wait_generation(&team, "helper", 2, "waiting");
+            assert_eq!(team.member("asker")["generation"], 1);
+            release(&root, "asker");
+        } else {
+            release(&root, "asker");
+            wait_generation(&team, "asker", 1, "waiting");
+            team.turn(SETTLE);
+            let before = team.env.captured_message_bodies().len();
+            std::thread::sleep(Duration::from_secs(1));
+            assert_eq!(team.env.captured_message_bodies().len(), before);
+            assert_eq!(team.member("asker")["generation"], 1);
+            release(&root, "helper");
+        }
+        wait_generation(&team, "asker", 2, "waiting");
+        team.turn(SETTLE);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(team.member("asker")["generation"], 2, "{name}");
+        let answers = told(&team);
+        let mut answers = answers.iter().flatten();
+        assert_eq!(
+            answers.clone().filter(|r| r["state"] == "replied").count(),
+            1
+        );
+        assert!(answers.any(|r| r["answer"].to_string().contains("blue")));
+        exit(team.cli);
+    }
+}

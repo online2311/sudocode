@@ -67,6 +67,26 @@ impl Run {
 
     /// What `actor` can do about a request now.
     pub(super) fn next_step(&self, request: &Request, actor: &str, room: &Room<'_>) -> String {
+        self.steps(request, actor, room, true)
+    }
+
+    /// Whether to propose that the user drops `request`. A new task can make it
+    /// useless, and otherwise it cannot go on with its recipient.
+    fn proposes_waiver(&self, request: &Request, room: &Room<'_>) -> bool {
+        request.spec_revision != self.specs.len()
+            || request.round >= ROUNDS
+            || !Self::has_room(request, &request.to, room)
+    }
+
+    /// The same as [`Self::next_step`]. Without `waives`, it does not send
+    /// anybody to a user who was just asked.
+    pub(super) fn steps(
+        &self,
+        request: &Request,
+        actor: &str,
+        room: &Room<'_>,
+        waives: bool,
+    ) -> String {
         let Request { to, state, .. } = request;
         let can = |kind| {
             let by = match kind {
@@ -130,6 +150,9 @@ impl Run {
                 }
             }));
         }
+        if waives && coordinates && self.proposes_waiver(request, room) {
+            steps.push("drop it with waive if it is not needed".into());
+        }
         format!("{}{why}", steps.join(", or "))
     }
 
@@ -162,7 +185,7 @@ impl Run {
     }
 
     /// Whether the coordinator can return `name` with all its files.
-    fn can_return(&self, name: &str) -> bool {
+    pub(super) fn can_return(&self, name: &str) -> bool {
         self.members.get(name).is_some_and(|member| {
             let files: Vec<_> = member.paths().cloned().collect();
             self.check_return(name, &files).is_ok()
@@ -233,11 +256,19 @@ impl Run {
             list.filter(|request| request.state == state).count()
         };
         let open = self.requests.open().count();
+        // After a stop nobody can act on them any more.
+        let stopped = self.phase == Phase::Stopped;
+        let (open, cancelled) = if stopped { (0, open) } else { (open, 0) };
         let resolved = count(State::Resolved);
         let _ = write!(status, "\nRequests: {open} open, {resolved} resolved");
-        let replaced = count(State::Superseded);
-        if replaced > 0 {
-            let _ = write!(status, ", {replaced} replaced");
+        for (count, name) in [
+            (count(State::Waived), "waived"),
+            (count(State::Superseded), "replaced"),
+            (cancelled, "cancelled"),
+        ] {
+            if count > 0 {
+                let _ = write!(status, ", {count} {name}");
+            }
         }
         // Nobody can act on them after the run.
         if open > 0 && self.phase == Phase::Running {
