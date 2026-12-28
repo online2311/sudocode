@@ -248,6 +248,16 @@ impl State {
             }
         }
     }
+
+    fn flush_queue(&mut self, inbox: Option<&TurnInputInbox>) {
+        self.queue.resume();
+        if self.queue.can_deliver() {
+            let inputs = self.queue.flush();
+            if !inputs.is_empty() {
+                self.admit(inputs, inbox);
+            }
+        }
+    }
 }
 
 impl SessionInputs {
@@ -303,20 +313,22 @@ impl SessionInputs {
                     inbox
                 )?);
             }
-            InputAction::Flush | InputAction::FlushOrCancel => {
+            InputAction::Flush => {
                 if state.queue.has_pending_followup() {
-                    state.queue.resume();
-                    if state.queue.can_deliver() {
-                        let inputs = state.queue.flush();
-                        if !inputs.is_empty() {
-                            state.admit(inputs, inbox);
-                        }
-                    }
-                } else if matches!(action, InputAction::FlushOrCancel) {
-                    cancel = state.queue.is_running();
-                    if cancel {
+                    state.flush_queue(inbox);
+                }
+                receipt["cancelled"] = json!(false);
+            }
+            InputAction::FlushOrCancel => {
+                if state.queue.is_running() {
+                    if state.queue.has_flushable_followup() {
+                        state.flush_queue(inbox);
+                    } else {
+                        cancel = true;
                         state.queue.cancel_turn();
                     }
+                } else if state.queue.has_pending_followup() {
+                    state.queue.resume();
                 }
                 receipt["cancelled"] = json!(cancel);
             }

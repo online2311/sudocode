@@ -981,7 +981,20 @@ fn execute_turn_worker(
         };
         if let Some((line, text_index)) = collaboration_input_line(&input, &observer) {
             if let Some(reply) = worker.collaboration_input(&line)? {
-                observer.on_text_delta(&reply.message);
+                observer.on_response_block_start(false);
+                if reply.prompt.is_some() && !reply.message.is_empty() {
+                    let sep = if reply.message.ends_with("\n\n") {
+                        ""
+                    } else if reply.message.ends_with('\n') {
+                        "\n"
+                    } else {
+                        "\n\n"
+                    };
+                    observer.on_text_delta(&format!("{}{sep}", reply.message));
+                } else {
+                    observer.on_text_delta(&reply.message);
+                }
+                observer.on_message_stop();
                 if let Some(text) = reply.prompt {
                     if let Some(idx) = text_index {
                         input.blocks[idx] = ContentBlock::Text { text };

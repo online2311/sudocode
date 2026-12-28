@@ -156,10 +156,20 @@ impl EngineAttachment {
 impl EngineSession {
     /// Start one handle for storage controls; attach a model without replacing it.
     pub fn deferred(completions: Arc<CompletionState>) -> (EngineHandle, EngineAttachment) {
+        Self::deferred_in(completions, None)
+    }
+
+    /// Like [`Self::deferred`], remembering `settings_root` for pre-attach and
+    /// post-release policy checks before a model delegate is attached.
+    pub fn deferred_in(
+        completions: Arc<CompletionState>,
+        settings_root: Option<PathBuf>,
+    ) -> (EngineHandle, EngineAttachment) {
         let delegate = Arc::new(DeferredDelegate {
             inner: Mutex::new(None),
             abort: HookAbortSignal::default(),
             runtime_observation: Arc::default(),
+            fallback_settings_root: settings_root,
         });
         let handle = Self::spawn_with_completions(delegate.clone(), completions.clone());
         (
@@ -176,6 +186,7 @@ struct DeferredDelegate {
     inner: Mutex<Option<Arc<dyn EngineDelegate>>>,
     abort: HookAbortSignal,
     runtime_observation: Arc<Mutex<DeferredRuntimeObservation>>,
+    fallback_settings_root: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -212,7 +223,10 @@ impl DeferredDelegate {
 
 impl EngineDelegate for DeferredDelegate {
     fn settings_root(&self) -> Option<PathBuf> {
-        self.get().ok()?.settings_root()
+        self.get()
+            .ok()
+            .and_then(|delegate| delegate.settings_root())
+            .or_else(|| self.fallback_settings_root.clone())
     }
 
     fn agent_directory(&self) -> Result<serde_json::Value, String> {

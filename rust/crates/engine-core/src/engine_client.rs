@@ -58,6 +58,7 @@ pub struct EngineApiClient {
     /// never configured; naming the account turns that into an actionable edit.
     account: Option<String>,
     catalog: Option<runtime::model_discovery::ModelCatalog>,
+    workspace_root: Option<std::path::PathBuf>,
 }
 
 impl Drop for EngineApiClient {
@@ -129,6 +130,12 @@ impl EngineApiClient {
         api::RequestMetadata::for_session(&self.session_id)
     }
 
+    #[must_use]
+    pub fn with_workspace_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
     /// Build each schema set once, with deterministic order across rebuilds.
     #[inline]
     fn tool_definitions(&self, revealed: bool) -> Option<&[api::ToolDefinition]> {
@@ -136,6 +143,10 @@ impl EngineApiClient {
             return None;
         }
         let cold = self.cold_tools.get_or_init(|| {
+            let _scope = self
+                .workspace_root
+                .as_deref()
+                .map(runtime::WorkspaceRootScope::enter);
             let mut definitions = self
                 .tool_registry
                 .core_definitions(self.allowed_tools.as_ref(), None);
@@ -351,6 +362,7 @@ impl EngineApiClient {
             },
             account,
             catalog,
+            workspace_root: None,
         })
     }
 
