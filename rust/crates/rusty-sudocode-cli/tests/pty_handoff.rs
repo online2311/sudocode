@@ -941,6 +941,45 @@ fn a_question_waits_while_the_user_has_control() {
     host.close();
 }
 
+/// Such a member is at work, although it does nothing.
+#[test]
+fn a_question_reaches_a_member_that_waits_for_a_permission() {
+    let env = TestEnv::new_mock("handoff-permission");
+    let root = env.workspace_root().to_path_buf();
+    let swarm = [("SUDOCODE_EXPERIMENT_SWARM", "1")];
+    let mut host = Host::with_client_capabilities(&env, false, &swarm, &json!({}));
+    prompt(&mut host, "start", &format!("/swarm {START}"));
+    let _release = ReleaseOnDrop(root.clone());
+    let command = json!([{"id": "run", "name": "bash", "input": {"command": "touch approved"}}]);
+    let helper = add_for(&mut host, &env, "helper", &command);
+    let permission = host.incoming_request("session/request_permission");
+    let asked = permission["params"]["toolCall"]["rawInput"].to_string();
+    assert!(asked.contains("touch approved"), "{permission}");
+
+    let calls = json!([ask("ask", "helper", "Which color?")]);
+    add_for(&mut host, &env, "asker", &calls);
+    let sent: Value = serde_json::from_str(&result_in(&env, "ask")).unwrap();
+    assert_eq!(sent["delivery"], "committed", "{sent:#}");
+    assert_eq!(sent["execution"], "queued", "{sent:#}");
+    let reason = "It is at work and continues with this afterwards.";
+    assert_eq!(sent["reason"], reason, "{sent:#}");
+    wait_saved(&env, "asker", 1, "waiting");
+    wait_saved(&env, "helper", 1, "working");
+    assert!(!root.join("approved").exists());
+
+    // The question comes to it once this run has ended.
+    helper.set(&json!([]));
+    let allow = json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}});
+    host.respond(&permission, &allow);
+    wait_saved(&env, "helper", 2, "waiting");
+    assert!(root.join("approved").exists());
+    let (texts, _) = received(&env);
+    let mut started = texts.iter().filter(|text| text.contains(WAITING));
+    let told = started.next().unwrap();
+    assert!(told.contains("Which color?"), "{told}");
+    host.close();
+}
+
 /// Let the coordinator ask `helper`, which refuses to answer.
 fn refused_question(team: &mut Team) {
     let helper = delivered(team, "helper", &["helper.txt"]);

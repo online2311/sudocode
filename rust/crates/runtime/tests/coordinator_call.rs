@@ -175,6 +175,33 @@ fn calls_before_a_turn_become_one_input_and_a_replay_none() {
         .contains("\ncoordinator read #0 · unread calls #1, #3"));
 }
 
+/// The coordinator waits first, and the calls come later.
+#[test]
+fn a_waiting_coordinator_is_called_by_its_name_and_by_all() {
+    let place = Place::new(&["one", "two"]);
+    let board = |tool: &str, input: &Value| {
+        let answer = place.binding.board(None, tool, input, &place.context(tool));
+        answer.map(|text| serde_json::from_str::<Value>(&text).unwrap())
+    };
+    // Nobody can skip what it has not read.
+    let refused = board("swarm_wait", &json!({"since": 1})).unwrap_err();
+    assert!(refused.contains("read up to #0"), "{refused}");
+    let parked = json!({"parked": true, "since": 0});
+    assert_eq!(board("swarm_wait", &json!({})).unwrap(), parked);
+    place.post("one", "Half of it works.");
+    assert!(!place.tasks.has_call());
+    for (seq, text) in [(2, "@coordinator which one?"), (3, "@all use tabs")] {
+        place.post("two", text);
+        let called = place.take();
+        assert_eq!(called.posts.last(), Some(&seq));
+        assert!(called.starts_turn);
+        place.tasks.taken(&Brings::Calls(called.id));
+        assert!(!place.tasks.has_call());
+    }
+    let page = board("swarm_read_board", &json!({})).unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 3);
+}
+
 #[test]
 fn a_request_calls_the_coordinator_until_it_is_settled() {
     let place = Place::new(&["one", "two"]);

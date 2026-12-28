@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use runtime::collaboration::{Binding, Handoff, Mode, NewMember, Pause, WaiverQuestion};
 use runtime::experiments::init_workspace_flags;
@@ -316,9 +316,26 @@ impl Team {
         self.manage("finish", &json!({}))
     }
 
+    /// Finish, and run `act` between the reading of the files and the commit.
+    fn finish_while(
+        &self,
+        act: impl FnOnce(&Binding, &TaskStore) + Send + 'static,
+    ) -> Result<String, String> {
+        let (binding, store) = (self.binding.clone(), self.store.clone());
+        let act = Box::new(move || act(&binding, &store));
+        let fs = Meanwhile(Mutex::new(Some(act)));
+        let finished = self.binding.manage("finish", &json!({}), &fs);
+        assert!(fs.0.lock().unwrap().is_none());
+        finished
+    }
+
     /// A verifier passes what is there now.
     fn verify(&self, name: &str) {
-        self.start(name, "verifier", &[]);
+        self.approve(name, "verifier");
+    }
+
+    fn approve(&self, name: &str, role: &str) {
+        self.start(name, role, &[]);
         let artifacts = self.binding.artifacts(&StdFsBackend).unwrap();
         self.binding.record_artifacts(name, artifacts).unwrap();
         self.binding
@@ -464,6 +481,41 @@ fn two_questions_are_answered_in_reverse_order() {
     assert_eq!(team.saved_request(1).0, "resolved");
     team.done("asker-2");
     assert_eq!(team.ready(), [""; 0]);
+}
+
+/// The members of each run have the same names, and their agents too.
+#[test]
+fn a_question_stays_in_its_own_run() {
+    let untouched = |team: &Team| {
+        let saved: Value = serde_json::from_slice(&team.saved()).unwrap();
+        let run = &saved["collaboration"];
+        assert_eq!(run["requests"]["list"].as_array().map_or(0, Vec::len), 0);
+        assert_eq!(run["members"]["helper"]["work"]["new"], false, "{run:#}");
+        assert_eq!(team.ready(), [""; 0]);
+        assert!(!team.status().contains("Requests:"), "{}", team.status());
+    };
+    // In two sessions that are open at the same time.
+    let (one, other) = (Team::pair(), Team::pair());
+    ask(&one.binding, "asker", "helper", "Which port?");
+    assert_eq!(one.ready(), ["helper"]);
+    untouched(&other);
+
+    // An agent of a run that was stopped can still work while the next run of
+    // its session does.
+    let former = other.binding.clone();
+    for command in ["stop", "[skip-interview] another task"] {
+        other.store.collaborate(other.mode, command).unwrap();
+    }
+    let next = Team {
+        binding: bind(&other.store),
+        ..other
+    };
+    next.idle("helper", &["helper.rs"]);
+    next.start("asker", "worker", &["asker.rs"]);
+    let input = json!({"action": "request", "to": "helper", "text": "Which port?"});
+    let refused = refuse(&former, "asker", &input);
+    assert!(refused.contains("superseded"), "{refused}");
+    untouched(&next);
 }
 
 /// Everything that arrives too late is kept, and the request stays as it is.
@@ -705,19 +757,15 @@ fn an_open_request_blocks_finish_and_a_finished_run_takes_none() {
     assert!(team.status().contains("0 open, 2 resolved"));
 }
 
-/// Lets a worker start and end when `finish` reads the first file.
-struct Meanwhile(AtomicBool, Binding);
+/// Runs an action once, after `finish` read the first file.
+struct Meanwhile(Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
 impl FsBackend for Meanwhile {
     fn read(&self, path: &str) -> io::Result<Vec<u8>> {
         let data = StdFsBackend.read(path);
-        if !self.0.swap(true, Ordering::SeqCst) {
-            self.1.call_worker("work").unwrap();
-            let wake = self.1.reserve("work", "work-2");
-            wake.unwrap();
-            std::fs::write(path, "second").unwrap();
-            let done = self.1.member_done("work-2", Some("work-2".into()), None);
-            done.unwrap();
+        let act = self.0.lock().unwrap().take();
+        if let Some(act) = act {
+            act();
         }
         data
     }
@@ -763,9 +811,16 @@ fn work_that_ends_while_finish_reads_the_files_is_not_verified() {
     std::fs::write(team.dir.path().join("work.rs"), "first").unwrap();
     team.idle("work", &["work.rs"]);
     team.verify("check");
-    let fs = Meanwhile(AtomicBool::new(false), team.binding.clone());
-    let refused = team.binding.manage("finish", &json!({}), &fs).unwrap_err();
-    assert!(fs.0.load(Ordering::SeqCst));
+    let file = team.dir.path().join("work.rs");
+    let refused = team.finish_while(move |binding, _| {
+        binding.call_worker("work").unwrap();
+        let wake = binding.reserve("work", "work-2");
+        wake.unwrap();
+        std::fs::write(file, "second").unwrap();
+        let done = binding.member_done("work-2", Some("work-2".into()), None);
+        done.unwrap();
+    });
+    let refused = refused.unwrap_err();
     assert!(
         refused.contains("started while finish read the files"),
         "{refused}"
@@ -773,6 +828,61 @@ fn work_that_ends_while_finish_reads_the_files_is_not_verified() {
     assert!(team.finish().is_err());
     team.verify("check-2");
     team.finish().unwrap();
+}
+
+/// What is saved before the end of the run counts, although `finish` began first.
+#[test]
+fn what_comes_while_finish_reads_the_files_comes_before_it() {
+    let begin = || {
+        let team = Team::new(Mode::Teamwork);
+        std::fs::write(team.dir.path().join("work.rs"), "text").unwrap();
+        team.idle("work", &["work.rs"]);
+        team.approve("review", "reviewer");
+        team.verify("check");
+        team
+    };
+    let phase = |team: &Team| {
+        let saved: Value = serde_json::from_slice(&team.saved()).unwrap();
+        saved["collaboration"]["phase"].as_str().unwrap().to_owned()
+    };
+    let command = |store: &TaskStore, text: &str| {
+        store.collaborate(Mode::Teamwork, text).unwrap();
+    };
+
+    let team = begin();
+    let refused = team.finish_while(|binding, _| {
+        ask(binding, "", "work", "Which port?");
+    });
+    let refused = refused.unwrap_err();
+    for part in ["R1 round 1", "waiting: coordinator", "responsible: work"] {
+        assert!(refused.contains(part), "{part}: {refused}");
+    }
+    assert_eq!(phase(&team), "Running");
+    assert_eq!(team.saved_request(0).0, "submitted");
+
+    // The new task awaits its approval, or already has it.
+    for (approved, then) in [(false, "Interview"), (true, "Running")] {
+        let team = begin();
+        let refused = team.finish_while(move |_, store| {
+            command(store, r#"spec {"objective":"another task"}"#);
+            if approved {
+                command(store, "approve 2");
+            }
+        });
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("superseded or awaiting"), "{refused}");
+        assert_eq!(phase(&team), then);
+    }
+
+    let team = begin();
+    let refused = team.finish_while(move |_, store| command(store, "stop"));
+    let refused = refused.unwrap_err();
+    assert!(refused.contains("stopped"), "{refused}");
+    assert_eq!(phase(&team), "Stopped");
+
+    let team = begin();
+    team.finish_while(|_, _| ()).unwrap();
+    assert_eq!(phase(&team), "Verified");
 }
 
 /// A text of the largest size that differs for each `number`.
@@ -992,6 +1102,21 @@ fn the_requests_of_a_member_that_ends_become_exceptions_with_that_save() {
     }
     team.assert_exception(2, "third cannot start");
     team.assert_exception(3, "fourth failed");
+    // Both sides see the cause and a step that works.
+    let why = "Its last 3 launches failed. Return it to start it again. no model";
+    assert_told(&team, "asker", "R3", ESCALATE, why);
+    assert_told(&team, "asker", "R4", ESCALATE, why);
+    send(binding, "asker", &give("R4", 1, "coordinator"));
+    let taken = pending(binding, "").into_iter();
+    let taken: Vec<_> = taken.filter(|taken| taken["to"] == "coordinator").collect();
+    assert_eq!(taken[0]["request_id"], "R4");
+    assert_eq!(taken[0]["you"], "reply or reject");
+    binding.member_done("asker", None, None).unwrap();
+    let expected = "return third, then request another round, or take it with to=coordinator";
+    assert_told(&team, "", "R3", expected, why);
+    team.give_back("third", "third-2");
+    send(binding, "", &step("request", "R3", 1, "Which name?"));
+    assert_eq!(start_page(binding, "third-2").0[0]["request_id"], "R3");
 }
 
 #[test]
@@ -1011,6 +1136,15 @@ fn a_member_without_runs_left_cannot_be_asked() {
     let input = json!({"action": "request", "to": "helper", "text": "Which path?"});
     let error = refuse(binding, "asker", &input);
     assert!(error.contains("used up its 64 runs"), "{error}");
+    // Both sides see the cause and a step that works.
+    let why = "helper used up its 64 runs.";
+    assert_told(&team, "asker", "R1", ESCALATE, why);
+    binding.member_done("asker", None, None).unwrap();
+    let expected = "return helper, then request another round, or take it with to=coordinator";
+    assert_told(&team, "", "R1", expected, why);
+    team.give_back("helper", "helper-65");
+    send(binding, "", &step("request", "R1", 1, "Which port?"));
+    assert_eq!(start_page(binding, "helper-65").0[0]["request_id"], "R1");
 }
 
 #[test]
@@ -1133,6 +1267,27 @@ fn advice(binding: &Binding, pid: &str) -> (String, String) {
     let first = pending(binding, pid).remove(0);
     let text = |key: &str| first[key].as_str().unwrap().to_owned();
     (text("responsible"), text("you"))
+}
+
+const ESCALATE: &str = "give it to the coordinator with to=coordinator";
+
+/// `pid` has the next step for `request`. It and the status name the cause.
+fn assert_told(team: &Team, pid: &str, request: &str, step: &str, why: &str) {
+    let mut requests = pending(&team.binding, pid).into_iter();
+    let found = requests.find(|found| found["request_id"] == request);
+    let found = found.unwrap();
+    let name = if pid.is_empty() { "coordinator" } else { pid };
+    assert_eq!(found["responsible"], name, "{found}");
+    assert_eq!(found["you"], step, "{found}");
+    assert!(found["reason"].as_str().unwrap().contains(why), "{found}");
+    let status = team.status();
+    let mut lines = status.lines();
+    let line = lines.find(|line| line.starts_with(&format!("{request} round")));
+    let line = line.unwrap();
+    assert!(
+        line.contains(&format!("responsible: {name} · next: {step}")) && line.contains(why),
+        "{line}"
+    );
 }
 
 #[test]
@@ -1677,6 +1832,70 @@ fn nobody_checks_an_asker_whose_return_did_not_start() {
     assert_eq!(team.ready(), [""; 0]);
     let error = binding.activate_queued("check", "check").unwrap_err();
     assert!(error.contains("asker is not done"), "{error}");
+}
+
+/// The same question to members that cannot start now, for different reasons.
+#[test]
+fn a_member_that_cannot_start_yet_keeps_the_question() {
+    let others = "or give it to another worker with `to`, or take it with to=coordinator.";
+    let blocked = format!("blocked by busy (failed) The next step is for coordinator: return busy, because next waits for it, {others}");
+    let paused = format!("It is paused (the quota of model some-model is exhausted (used 100%, remaining unknown)). Return it to continue. The next step is for coordinator: return next once it can go on, {others}");
+    for (status, generation, reason) in [
+        ("queued", 0, "It waits for busy."),
+        ("blocked", 0, &blocked),
+        ("paused", 1, &paused),
+    ] {
+        let team = Team::pair();
+        let binding = &team.binding;
+        team.start("busy", "worker", &["busy.rs"]);
+        if status == "paused" {
+            team.start("next", "worker", &["next.rs"]);
+            binding.pause("next", &quota()).unwrap();
+        } else {
+            team.queue_behind("next", "busy");
+        }
+        if status == "blocked" {
+            binding.member_done("busy", None, None).unwrap();
+        }
+        let next = || {
+            let saved: Value = serde_json::from_slice(&team.saved()).unwrap();
+            let next = &saved["collaboration"]["members"]["next"];
+            (next["status"].clone(), next["generation"].clone())
+        };
+        let before = (json!(status), json!(generation));
+        assert_eq!(next(), before);
+        let receipt = ask(binding, "asker", "next", "Which name?");
+        for (key, expected) in [
+            ("recipient", "next"),
+            ("delivery", "committed"),
+            ("execution", "queued"),
+            ("state", "submitted"),
+            ("reason", reason),
+        ] {
+            assert_eq!(receipt[key], expected, "{status}: {receipt:#}");
+        }
+        // It starts nobody, and changes nothing about the member.
+        assert_eq!(team.ready(), [""; 0], "{status}");
+        assert_eq!(next(), before);
+
+        // The question is there once the member can go on.
+        if status == "paused" {
+            team.give_back("next", "next-again");
+        } else {
+            if status == "blocked" {
+                team.give_back("busy", "busy-2");
+                team.done("busy-2");
+            } else {
+                team.done("busy");
+            }
+            assert_eq!(team.ready(), ["next"], "{status}");
+            binding.activate_queued("next", "next-again").unwrap();
+        }
+        assert_eq!(next(), (json!("working"), json!(generation + 1)));
+        let (shown, _) = start_page(binding, "next-again");
+        assert_eq!(shown[0]["text"], "Which name?", "{status}");
+        assert_eq!(team.saved_request(0).0, "pending");
+    }
 }
 
 /// Nobody is told to do what would be refused.

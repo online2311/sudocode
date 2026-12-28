@@ -1092,6 +1092,10 @@ fn a_called_member_starts_once_and_only_when_nothing_holds_it() {
     let idle = start(&binding, "idle", "worker", &["a.txt"]);
     done(&binding, &idle, None);
     let poster = start(&binding, "poster", "worker", &["b.txt"]);
+    // Thanks take no mention, so nobody starts to read them.
+    let thanks = post(&binding, &poster, "Thanks idle, that works.");
+    assert_eq!(binding.called_since(thanks).unwrap(), []);
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
     let first = post(&binding, &poster, "@idle one");
     assert_eq!(binding.called_since(first).unwrap()[0].name, "idle");
     // An earlier call does not count for a later post of somebody else.
@@ -1127,6 +1131,70 @@ fn a_called_member_starts_once_and_only_when_nothing_holds_it() {
     assert!(wake(&binding, "idle", "pid-held").is_err());
     kill(&binding, "owner");
     assert_eq!(binding.ready_members().unwrap(), ["idle"]);
+}
+
+/// The texts on the page that starts `pid`. They count as read once its session
+/// is saved.
+fn read(binding: &Binding, pid: &str) -> Vec<String> {
+    let page = binding.unread_page(pid).unwrap();
+    let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+    let posts = page["messages"].as_array().unwrap();
+    let text = |post: &serde_json::Value| post["text"].as_str().unwrap().to_owned();
+    posts.iter().map(text).collect()
+}
+
+/// A member reads, waits and ends, and a post comes in between. A wait for any
+/// post hears an ordinary one, and other waits hear a call.
+#[test]
+fn a_post_around_a_wait_starts_the_member_once() {
+    let parked = |since: u64| json!({"parked": true, "since": since});
+    for (mentions_only, news) in [(true, "@reader look"), (false, "look")] {
+        for moment in ["before", "after", "read", "saved"] {
+            let case = format!("{moment} mentions_only={mentions_only}");
+            let (_dir, _store, binding) = swarm();
+            let reader = start(&binding, "reader", "worker", &["a.txt"]);
+            let poster = start(&binding, "poster", "worker", &["b.txt"]);
+            let wait = |since: u64| {
+                let input = json!({"since": since, "mentions_only": mentions_only});
+                let answer = binding.board(Some(&reader), "swarm_wait", &input, &call("wait"));
+                answer.map(|text| serde_json::from_str::<serde_json::Value>(&text).unwrap())
+            };
+            post(&binding, &poster, "earlier");
+            assert_eq!(read(&binding, &reader), ["earlier"]);
+            // Nobody can skip what it has not read.
+            let refused = wait(2).unwrap_err();
+            assert!(refused.contains("read up to #1"), "{refused}");
+
+            let mut unread = vec![news];
+            if moment == "before" {
+                // The wait returns the post, but the result is never saved.
+                post(&binding, &poster, news);
+                assert_eq!(wait(1).unwrap()["messages"][0]["text"], news, "{case}");
+            } else {
+                assert_eq!(wait(1).unwrap(), parked(1), "{case}");
+            }
+            if moment == "after" || moment == "read" {
+                post(&binding, &poster, news);
+            }
+            if moment == "read" {
+                assert_eq!(read(&binding, &reader), [news], "{case}");
+                unread = vec!["@reader again"];
+                post(&binding, &poster, unread[0]);
+            }
+            done(&binding, &reader, None);
+            if moment == "saved" {
+                assert_eq!(binding.ready_members().unwrap(), [""; 0], "{case}");
+                post(&binding, &poster, news);
+            }
+            assert_eq!(binding.ready_members().unwrap(), ["reader"], "{case}");
+            wake(&binding, "reader", "pid-reader-2").unwrap();
+            assert_eq!(read(&binding, "pid-reader-2"), unread, "{case}");
+            assert_eq!(binding.ready_members().unwrap(), [""; 0], "{case}");
+            done(&binding, "pid-reader-2", None);
+            assert_eq!(binding.ready_members().unwrap(), [""; 0], "{case}");
+            assert_eq!(binding.member_agent_ids("reader").unwrap().len(), 2);
+        }
+    }
 }
 
 /// Nobody retries it by itself, so one evaluation costs one attempt.

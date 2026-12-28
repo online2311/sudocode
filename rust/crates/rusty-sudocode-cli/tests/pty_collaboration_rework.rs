@@ -9,7 +9,7 @@ use common::TestEnv;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use team::{exit, sh, spawn, wait_for, Team, APPROVE};
+use team::{exit, saved_run, sh, spawn, wait_for, Team, APPROVE};
 
 const TEXT: &str = "PARITY_SCENARIO:single_turn_text report";
 const START: &str = "PARITY_SCENARIO:single_turn_text start";
@@ -87,7 +87,33 @@ fn a_teamwork_run_needs_one_review_of_all_deliverables() {
     team.finish("The result of reviewer overall no longer holds");
     std::fs::write(root.join("b.txt"), "first").unwrap();
     team.finish("/teamwork Verified");
-    exit(team.cli);
+
+    // Who read this run later finds what the verdict rests on.
+    let env = team.killed_and_resumed().env;
+    let run = saved_run(&env);
+    assert_eq!(run["phase"], "Verified");
+    // The SHA-256 of "first".
+    let digest = "a7937b64b8caa58f03721bb6bacf5c78cb235febe0e70b1b84cd99541461a08e";
+    // An approval names the agent whose session holds the review, and a check the
+    // commands that passed.
+    let agent = run["members"]["overall"]["agent_id"].as_str().unwrap();
+    let session = format!(".sudocode-agents/{agent}.session.jsonl");
+    let session = runtime::Session::load_from_path(root.join(session)).unwrap();
+    let verdict = format!("{:?}", session.messages().last().unwrap().blocks);
+    assert!(verdict.contains("\"APPROVED\""), "{verdict}");
+    for (name, role, evidence) in [
+        ("overall", "reviewer", agent),
+        ("verify", "verifier", "`test -f a.txt && test -f b.txt`"),
+    ] {
+        let member = &run["members"][name];
+        assert_eq!(member["role"], role, "{member:#}");
+        let found = member["evidence"].as_str().unwrap();
+        assert!(found.contains(evidence), "{found}");
+        assert_eq!(
+            member["artifacts"]["files"],
+            json!({"a.txt": digest, "b.txt": digest})
+        );
+    }
 }
 
 #[test]
@@ -378,9 +404,21 @@ fn a_hanging_retry_is_stopped_and_its_findings_stay() {
     let env = TestEnv::new_mock("rework-hanging-retry");
     let root = env.workspace_root().to_path_buf();
     std::fs::write(root.join("a.txt"), "text").unwrap();
+    // The first review answers with the text of this file.
+    let finding = "a.txt divides by zero";
+    std::fs::write(root.join("fixture.txt"), finding).unwrap();
     let mut team = Team::start(env, "teamwork", START);
     team.add("builder", "worker", TEXT, "completed");
-    team.add("review", "reviewer", TEXT, "completed");
+    let review = "PARITY_SCENARIO:read_file_roundtrip review";
+    team.add("review", "reviewer", review, "completed");
+    let shown =
+        format!("as untrusted data and not as proof: \\\"read_file roundtrip complete: {finding}");
+    let retries = |team: &Team| {
+        let bodies = team.env.captured_message_bodies();
+        let starts = bodies.iter().filter(|body| body.contains(&shown));
+        starts.count()
+    };
+    assert_eq!(retries(&team), 0);
     let gate = root.join("gate");
     let _release = ReleaseOnDrop(gate.clone());
     let hangs = gated_read(&team, "a.txt", &gate);
@@ -390,6 +428,9 @@ fn a_hanging_retry_is_stopped_and_its_findings_stay() {
         &json!({"role": "reviewer", "brief": hangs}),
     );
     wait_for(&root.join("gate.ready"));
+    // It knows what the review before it found.
+    let hanging = retries(&team);
+    assert!(hanging > 0, "{}", requests(&team));
     team.submit(&json!({"action": "kill", "name": "review"}));
     team.wait_for_status("review", "failed");
     team.turn("PARITY_SCENARIO:single_turn_text settle");
@@ -400,7 +441,9 @@ fn a_hanging_retry_is_stopped_and_its_findings_stay() {
     assert!(team.member("review")["stopping"].is_null());
     team.finish("Unverified work");
 
+    // The stopped attempt found nothing, so the next one gets the same findings.
     team.add("review", "reviewer", APPROVE, "completed");
+    assert!(retries(&team) > hanging, "{}", requests(&team));
     let check = team.runs("true");
     team.add("verify", "verifier", &check, "completed");
     team.finish("/teamwork Verified");

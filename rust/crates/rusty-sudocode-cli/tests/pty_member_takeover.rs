@@ -36,13 +36,21 @@ struct Interrupted {
     env: TestEnv,
     host: Host,
     epoch: Value,
+    /// The generation that the user stopped.
+    generation: u64,
     /// What the client received while the tools stopped.
     seen: String,
     _release: ReleaseOnDrop,
 }
 
 impl Interrupted {
+    /// In its first generation.
     fn new(name: &str, capabilities: &Value) -> Self {
+        Self::in_generation(1, name, capabilities)
+    }
+
+    /// In the second one it goes on after a result.
+    fn in_generation(generation: u64, name: &str, capabilities: &Value) -> Self {
         let env = TestEnv::new_mock(name);
         let root = env.workspace_root().to_path_buf();
         let script = root.join("script.json");
@@ -52,7 +60,11 @@ impl Interrupted {
                 "command": "touch blocked; until [ -e release ]; do sleep 0.05; done"
             }}
         ]);
-        std::fs::write(&script, calls.to_string()).unwrap();
+        let first = json!([
+            {"id": "first", "name": "write_file", "input": {"path": "first.txt", "content": "done"}}
+        ]);
+        let begin = if generation == 1 { &calls } else { &first };
+        std::fs::write(&script, begin.to_string()).unwrap();
         let brief = env.prompt(
             &format!("TOOL_BATCH:{}", json!({"calls_path": script})),
             "tool_concurrency",
@@ -66,6 +78,13 @@ impl Interrupted {
         }]));
         prompt(&mut host, "/swarm PARITY_SCENARIO:single_turn_text start");
         prompt(&mut host, &add);
+        if generation == 2 {
+            wait_for_member(&env, "builder", |m| m["status"] == "waiting");
+            std::fs::write(&script, calls.to_string()).unwrap();
+            let post = json!({"text": "@builder go on"});
+            let call = json!([{"id": "post", "name": "swarm_post_message", "input": post}]);
+            prompt(&mut host, &env.tool_batch_prompt(&call));
+        }
         wait_for(&root.join("blocked"));
 
         let epoch = take_control(&mut host);
@@ -81,11 +100,13 @@ impl Interrupted {
         std::fs::write(&script, calls.to_string()).unwrap();
         // Nothing starts while the user has control.
         std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(saved_run(&env)["members"]["builder"]["generation"], 1);
+        let member = &saved_run(&env)["members"]["builder"];
+        assert_eq!(member["generation"], generation);
         Self {
             env,
             host,
             epoch,
+            generation,
             seen,
             _release: ReleaseOnDrop(root),
         }
@@ -95,10 +116,10 @@ impl Interrupted {
         give_back(&mut self.host, &self.epoch);
     }
 
-    /// The worker finishes in its second attempt and knows what the user did.
+    /// The worker finishes in its next attempt and knows what the user did.
     fn finishes(&mut self) {
         let member = wait_for_member(&self.env, "builder", |m| m["status"] == "waiting");
-        assert_eq!(member["generation"], 2, "{member:#}");
+        assert_eq!(member["generation"], self.generation + 1, "{member:#}");
         assert_eq!(member["failed_launches"], 0, "{member:#}");
         let root = self.env.workspace_root();
         let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
@@ -188,6 +209,36 @@ fn a_worker_continues_by_itself_after_the_user_had_control() {
     assert!(refused.get("error").is_some(), "{refused}");
     run.give_back();
     run.finishes();
+}
+
+/// A result is a checkpoint, and the return continues from it.
+#[test]
+fn a_worker_continues_its_saved_session_after_the_user_had_control() {
+    let mut run = Interrupted::in_generation(2, "member-takeover-session", &json!({}));
+    let agents = run.env.workspace_root().join(".sudocode-agents");
+    let session = |agent: &Value| {
+        let file = format!("{}.session.jsonl", agent.as_str().unwrap());
+        runtime::Session::load_from_path(agents.join(file)).unwrap()
+    };
+    let checkpoint = saved_run(&run.env)["members"]["builder"]["checkpoint"].clone();
+    let before = session(&checkpoint);
+    run.give_back();
+    run.finishes();
+
+    let member = saved_run(&run.env)["members"]["builder"].clone();
+    assert_ne!(member["agent_id"], checkpoint, "{member:#}");
+    let after = session(&member["agent_id"]);
+    assert_eq!(after.session_id, before.session_id);
+    // It has all of the first generation and nothing of the stopped one.
+    let count = before.messages().len();
+    for (kept, saved) in after.messages().iter().zip(before.messages()) {
+        assert_eq!((&kept.role, &kept.blocks), (&saved.role, &saved.blocks));
+    }
+    let later = format!("{:?}", &after.messages()[count..]);
+    let told =
+        "This continues your last saved session, which does not show the attempt that was stopped.";
+    assert!(later.contains(told), "{later}");
+    assert!(!later.contains("touch blocked"), "{later}");
 }
 
 /// The user can take control again before anybody has continued.
