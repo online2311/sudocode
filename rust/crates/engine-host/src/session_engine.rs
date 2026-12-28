@@ -1957,7 +1957,7 @@ impl SessionLifecycle for SessionEngine {
         if let Some(peer) = mode.requested_peer(args) {
             runtime::collaboration::check_peer(&peer, self.collaboration_mailbox().self_id())?;
         }
-        let mut result = store.collaborate(mode, args)?;
+        let mut result = store.collaborate_stopping(mode, args)?;
         if (args == "status" || result.prompt.is_some())
             && self.locked_permission_mode() == PermissionMode::ReadOnly
         {
@@ -1975,13 +1975,17 @@ impl SessionLifecycle for SessionEngine {
                 }
             }
         }
+        let mut clear_result = Ok(());
         if !result.cancel.is_empty() {
             let outcome = tools::stop_collaboration_agents(
                 Some(&self.background_tasks),
                 &result.cancel,
                 tools::COLLABORATION_KILL_WAIT,
             );
-            if !outcome.all_stopped {
+            if outcome.all_stopped {
+                clear_result =
+                    store.set_stopped_members_stopping(result.run_id, &result.cancel, false);
+            } else {
                 if let Err(error) =
                     store.set_stopped_members_stopping(result.run_id, &result.cancel, true)
                 {
@@ -2034,6 +2038,7 @@ impl SessionLifecycle for SessionEngine {
                 }
             }
         }
+        clear_result?;
         Ok(result)
     }
     fn goal_command(&self, args: &str) -> Result<String, String> {
