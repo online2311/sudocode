@@ -6,15 +6,19 @@ use super::{
 use runtime::{
     background_tasks::BackgroundTasks,
     collaboration::{artifact_path, field, quote_commands, Binding, Mode, NewMember},
-    fs_backend::FsBackend,
+    fs_backend::{file_fingerprint, read_head_lossy, FileFingerprint, FsBackend},
     shell_check::{bare_command, hidden_failure},
-    ContentBlock, PermissionMode, Session, ToolDispatchContext, ToolError, ToolFailureKind,
+    workspace_mark::WorkspaceShellDiff,
+    PermissionMode, Session, ToolDispatchContext, ToolError, ToolFailureKind,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 impl Check {
     fn proves(&self) -> bool {
@@ -52,15 +56,31 @@ struct Check {
     failure_kind: Option<ToolFailureKind>,
 }
 
+pub(super) const MAX_FINGERPRINT_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(super) fn fingerprint_unchanged(
+    before: Option<&FileFingerprint>,
+    after: Option<&FileFingerprint>,
+) -> bool {
+    match (before, after) {
+        (Some(FileFingerprint::Missing), Some(FileFingerprint::Missing)) | (None, None) => true,
+        (Some(FileFingerprint::Digest(a)), Some(FileFingerprint::Digest(b))) => a == b,
+        _ => false,
+    }
+}
+
 /// A tool call that `Assignment::finish` must settle.
 pub(super) enum Started {
-    Check(usize),
+    Check {
+        index: usize,
+        shell_diff: Option<WorkspaceShellDiff>,
+    },
     Write {
         path: String,
         redirected: Option<String>,
         added: bool,
-        /// Content before the call, if the file was readable.
-        before: Option<Vec<u8>>,
+        /// Fingerprint before the call, if the file was inspectable.
+        before: Option<FileFingerprint>,
     },
 }
 
@@ -68,7 +88,7 @@ impl Started {
     pub(super) fn redirected_path(&self) -> Option<&str> {
         match self {
             Self::Write { redirected, .. } => redirected.as_deref(),
-            Self::Check(_) => None,
+            Self::Check { .. } => None,
         }
     }
 }
@@ -79,10 +99,11 @@ pub(super) struct Assignment {
     pub pid: String,
     pub child_sid: Option<String>,
     role: String,
-    prior: usize,
     required_checks: Vec<String>,
     baseline: Option<runtime::collaboration::Artifacts>,
     checks: Arc<Mutex<Vec<Check>>>,
+    refused_shell: Arc<AtomicBool>,
+    started_shell_ids: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl Assignment {
@@ -92,15 +113,16 @@ impl Assignment {
         &self,
         tool: &str,
         input: &Value,
+        tool_use_id: Option<&str>,
         fs: &dyn FsBackend,
     ) -> Result<Option<Started>, ToolError> {
         match tool {
             "write_file" | "edit_file" => {
                 let (path, redirected) = effective_write_path(tool, input, fs)?;
-                // Read before the claim. Content that a parallel call writes
+                // Fingerprint before the claim. Content that a parallel call writes
                 // after it then never looks untouched.
                 let file = workspace_file(&path, fs).map_err(ToolError::new)?;
-                let before = fs.read(&file).ok();
+                let before = file_fingerprint(fs, &file, MAX_FINGERPRINT_BYTES);
                 let added = self
                     .binding
                     .record_write(&self.pid, &path)
@@ -124,15 +146,25 @@ impl Assignment {
                 } else {
                     Some("PowerShell can hide a failure, so run checks in `bash` or list them as required checks")
                 };
-                let mut checks = self.checks();
-                checks.push(Check {
-                    command: command.to_owned(),
-                    exit_code: None,
-                    background: None,
-                    hidden,
-                    failure_kind: None,
-                });
-                Ok(Some(Started::Check(checks.len() - 1)))
+                let shell_diff = (self.role == "worker")
+                    .then(|| WorkspaceShellDiff::capture(fs))
+                    .flatten();
+                let index = {
+                    let mut checks = self.checks();
+                    checks.push(Check {
+                        command: command.to_owned(),
+                        exit_code: None,
+                        background: None,
+                        hidden,
+                        failure_kind: None,
+                    });
+                    checks.len() - 1
+                };
+                if let Some(id) = tool_use_id {
+                    let mut started = self.started_shell_ids();
+                    *started.entry(id.to_owned()).or_insert(0) += 1;
+                }
+                Ok(Some(Started::Check { index, shell_diff }))
             }
             _ => Ok(None),
         }
@@ -148,19 +180,35 @@ impl Assignment {
     ) -> Result<(), String> {
         let result = output.map(|text| serde_json::from_str::<Value>(text).unwrap_or_default());
         match started {
-            Started::Check(index) => {
-                let check = &mut self.checks()[*index];
-                match result {
-                    Ok(result) => {
-                        check.exit_code = result["exit_code"].as_i64();
-                        check.background = tasks
-                            .cloned()
-                            .zip(result["backgroundTaskId"].as_str().map(str::to_owned));
-                        check.failure_kind = result["failure_kind"]
-                            .as_str()
-                            .and_then(ToolFailureKind::from_str_value);
+            Started::Check { index, shell_diff } => {
+                let policy_denied = {
+                    let mut checks = self.checks();
+                    let check = &mut checks[*index];
+                    match result {
+                        Ok(result) => {
+                            check.exit_code = result["exit_code"].as_i64();
+                            check.background = tasks
+                                .cloned()
+                                .zip(result["backgroundTaskId"].as_str().map(str::to_owned));
+                            check.failure_kind = result["failure_kind"]
+                                .as_str()
+                                .and_then(ToolFailureKind::from_str_value);
+                        }
+                        Err(error) => check.failure_kind = Some(error.kind()),
                     }
-                    Err(error) => check.failure_kind = Some(error.kind()),
+                    check.failure_kind == Some(ToolFailureKind::PolicyDenied)
+                };
+                if policy_denied {
+                    self.refused_shell.store(true, Ordering::Release);
+                }
+                if let Some(shell_diff) = shell_diff {
+                    for path in shell_diff
+                        .changed_paths(fs)
+                        .into_iter()
+                        .filter_map(|path| artifact_path(Path::new(&path)))
+                    {
+                        self.binding.settle_write(&self.pid, None, Some(&path))?;
+                    }
                 }
             }
             Started::Write {
@@ -177,7 +225,11 @@ impl Assignment {
                 // A failed write can still have truncated or replaced the file.
                 let untouched = *added
                     && actual.as_ref() != Some(path)
-                    && fs.read(&workspace_file(path, fs)?).ok() == *before;
+                    && fingerprint_unchanged(
+                        before.as_ref(),
+                        file_fingerprint(fs, &workspace_file(path, fs)?, MAX_FINGERPRINT_BYTES)
+                            .as_ref(),
+                    );
                 self.binding.settle_write(
                     &self.pid,
                     untouched.then_some(path.as_str()),
@@ -186,6 +238,31 @@ impl Assignment {
             }
         }
         Ok(())
+    }
+
+    /// Observe every tool result emitted by the child runtime so verifier shell
+    /// refusals are tracked in memory across compaction without rejecting
+    /// retried transient environment failures.
+    pub(super) fn observe_tool_result(
+        &self,
+        tool_use_id: &str,
+        tool_name: &str,
+        is_error: bool,
+        failure_kind: Option<ToolFailureKind>,
+    ) {
+        if !matches!(
+            super::canonicalize_tool_name(tool_name).as_str(),
+            "bash" | "PowerShell"
+        ) {
+            return;
+        }
+        let started_in_executor = self.take_started_shell_id(tool_use_id);
+        if !is_error || failure_kind == Some(ToolFailureKind::InvalidInput) {
+            return;
+        }
+        if failure_kind == Some(ToolFailureKind::PolicyDenied) || !started_in_executor {
+            self.refused_shell.store(true, Ordering::Release);
+        }
     }
 
     /// A member's use of the shared board.
@@ -208,6 +285,25 @@ impl Assignment {
         self.checks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn started_shell_ids(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.started_shell_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take_started_shell_id(&self, tool_use_id: &str) -> bool {
+        let mut started = self.started_shell_ids();
+        let Some(count) = started.get_mut(tool_use_id) else {
+            return false;
+        };
+        if *count <= 1 {
+            started.remove(tool_use_id);
+        } else {
+            *count -= 1;
+        }
+        true
     }
 }
 
@@ -406,7 +502,7 @@ fn effective_write_path(
     let root = fs
         .working_root()
         .map_err(|e| ToolError::new(e.to_string()))?;
-    let in_drafts = runtime::is_in_drafts(Path::new(raw), Path::new(&root));
+    let in_drafts = runtime::is_in_drafts_with(Path::new(raw), Path::new(&root), fs);
     let redirect = if in_drafts {
         false
     } else if tool == "write_file" {
@@ -416,7 +512,10 @@ fn effective_write_path(
         let probe = fs
             .normalize_allow_missing(raw)
             .unwrap_or_else(|_| raw.to_owned());
-        let existing = fs.read_to_string(&probe).ok();
+        if fs.exists(&probe).unwrap_or(false) {
+            return Ok((raw_rel, None));
+        }
+        let existing = read_head_lossy(fs, &probe, 8 * 1024);
         let new_str = input["new_string"].as_str().unwrap_or_default();
         let sample = existing.as_deref().unwrap_or(new_str);
         runtime::detect_file_intent(raw, sample, None) == runtime::FileIntent::Draft
@@ -430,10 +529,11 @@ fn effective_write_path(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("draft");
-    let candidate_rel = format!("{}/{file_name}", runtime::DRAFTS_DIR_NAME);
-    let candidate_full = fs.join_path(&root, &candidate_rel);
-    let target_rel =
-        if Path::new(&candidate_full).exists() || fs.exists(&candidate_full).unwrap_or(false) {
+    let drafts_dir = fs.join_path(&root, runtime::DRAFTS_DIR_NAME);
+    let candidate_full = fs.join_path(&drafts_dir, file_name);
+    let candidate_exists = fs.exists(&candidate_full).unwrap_or(false);
+    let target_full = if tool == "write_file" {
+        if candidate_exists {
             let stem = requested
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -445,11 +545,15 @@ fn effective_write_path(
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis());
-            format!("{}/{stem}_{ts}{ext}", runtime::DRAFTS_DIR_NAME)
+            fs.join_path(&drafts_dir, &format!("{stem}_{ts}{ext}"))
         } else {
-            candidate_rel
-        };
-    let target_full = fs.join_path(&root, &target_rel);
+            candidate_full
+        }
+    } else if candidate_exists {
+        candidate_full
+    } else {
+        return Ok((raw_rel, None));
+    };
     let resolved_rel = workspace_path(&json!(target_full), fs).map_err(ToolError::invalid_input)?;
     reject_workspace_symlinks(&target_full, &resolved_rel, fs)?;
     Ok((resolved_rel.clone(), Some(resolved_rel)))
@@ -588,13 +692,35 @@ fn board(
     Ok(receipt.to_string())
 }
 
-/// How long a kill waits for the agent to end. Most end at once.
-const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a kill or stop waits for running agents and child tasks to end.
+pub const COLLABORATION_KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Result of attempting to stop collaboration agents and their child background tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopAgentsOutcome {
+    /// `true` once every targeted agent and descendant background task has stopped.
+    pub all_stopped: bool,
+    /// Agent IDs still running when the wait timed out.
+    pub running_pids: Vec<String>,
+}
+
+fn unique_non_empty_pids(pids: &[String]) -> Vec<String> {
+    let mut unique = Vec::new();
+    for pid in pids {
+        if !pid.is_empty() && !unique.contains(pid) {
+            unique.push(pid.clone());
+        }
+    }
+    unique
+}
 
 fn descendant_task_ids(tasks: &BackgroundTasks, pids: &[String]) -> Vec<String> {
+    let mut owned = unique_non_empty_pids(pids);
+    let root_count = owned.len();
+    if root_count == 0 {
+        return Vec::new();
+    }
     let all = tasks.snapshots();
-    let root_count = pids.len();
-    let mut owned: Vec<String> = pids.to_vec();
     let mut idx = 0;
     while idx < owned.len() {
         let parent = owned[idx].clone();
@@ -608,16 +734,24 @@ fn descendant_task_ids(tasks: &BackgroundTasks, pids: &[String]) -> Vec<String> 
     owned.into_iter().skip(root_count).collect()
 }
 
+fn active_child_task_ids(tasks: &BackgroundTasks, pids: &[String]) -> Vec<String> {
+    let children = descendant_task_ids(tasks, pids);
+    if children.is_empty() {
+        return Vec::new();
+    }
+    tasks
+        .snapshots()
+        .into_iter()
+        .filter(|task| children.contains(&task.id) && task.status.is_active())
+        .map(|task| task.id)
+        .collect()
+}
+
 fn has_active_child_tasks(tasks: Option<&BackgroundTasks>, pids: &[String]) -> bool {
     let Some(tasks) = tasks.filter(|_| !pids.is_empty()) else {
         return false;
     };
-    let children = descendant_task_ids(tasks, pids);
-    !children.is_empty()
-        && tasks
-            .snapshots()
-            .into_iter()
-            .any(|task| children.contains(&task.id) && task.status.is_active())
+    !active_child_task_ids(tasks, pids).is_empty()
 }
 
 fn request_stop_for_pids(tasks: Option<&BackgroundTasks>, pids: &[String]) {
@@ -625,15 +759,7 @@ fn request_stop_for_pids(tasks: Option<&BackgroundTasks>, pids: &[String]) {
         return;
     };
     for pid in pids.iter().filter(|pid| !pid.is_empty()) {
-        if tasks.stop(pid).is_err() {
-            for snapshot in tasks.snapshots() {
-                if snapshot.parent_id.as_deref() == Some(pid.as_str())
-                    && snapshot.status.is_active()
-                {
-                    let _ = tasks.stop(&snapshot.id);
-                }
-            }
-        }
+        let _ = tasks.stop_tree(pid);
     }
 }
 
@@ -645,21 +771,113 @@ fn wait_for_member_background_tasks(
     let Some(tasks) = tasks.filter(|_| !pids.is_empty()) else {
         return true;
     };
-    request_stop_for_pids(Some(tasks), pids);
-    for child in descendant_task_ids(tasks, pids) {
-        let wait_for = match deadline {
-            Some(limit) => {
-                let remaining = limit.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
+    loop {
+        request_stop_for_pids(Some(tasks), pids);
+        let active_children = active_child_task_ids(tasks, pids);
+        if active_children.is_empty() {
+            return true;
+        }
+        // Re-signal in case a descendant registered between `request_stop_for_pids`
+        // and the `active_child_task_ids` snapshot.
+        request_stop_for_pids(Some(tasks), pids);
+        for child in active_children {
+            let wait_for = match deadline {
+                Some(limit) => {
+                    let remaining = limit.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return !has_active_child_tasks(Some(tasks), pids);
+                    }
+                    remaining
                 }
-                remaining
-            }
-            None => std::time::Duration::from_secs(3600),
+                None => std::time::Duration::from_secs(3600),
+            };
+            let _ = tasks.wait(&child, wait_for, None);
+        }
+        if !has_active_child_tasks(Some(tasks), pids) {
+            return true;
+        }
+        let Some(limit) = deadline else {
+            request_stop_for_pids(Some(tasks), pids);
+            return !has_active_child_tasks(Some(tasks), pids);
         };
-        let _ = tasks.wait(&child, wait_for, None);
+        if limit
+            .saturating_duration_since(std::time::Instant::now())
+            .is_zero()
+        {
+            request_stop_for_pids(Some(tasks), pids);
+            return !has_active_child_tasks(Some(tasks), pids);
+        }
     }
-    !has_active_child_tasks(Some(tasks), pids)
+}
+
+/// Abort running collaboration agents and their descendant background tasks,
+/// waiting up to `timeout` for every target to reach a terminal state.
+#[must_use]
+pub fn stop_collaboration_agents(
+    tasks: Option<&BackgroundTasks>,
+    pids: &[String],
+    timeout: std::time::Duration,
+) -> StopAgentsOutcome {
+    let unique_pids = unique_non_empty_pids(pids);
+    if unique_pids.is_empty() {
+        return StopAgentsOutcome {
+            all_stopped: true,
+            running_pids: Vec::new(),
+        };
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    request_stop_for_pids(tasks, &unique_pids);
+    let mut pending_pids = Vec::new();
+    for pid in &unique_pids {
+        let _ = super::abort_registered_agent(pid);
+        if super::global_agent_registry().is_pending(pid) {
+            pending_pids.push(pid.clone());
+        }
+    }
+    let mut still_running = Vec::new();
+    for pid in pending_pids {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if super::global_agent_registry()
+            .await_agent_termination(&pid, Some(remaining))
+            .is_err()
+        {
+            still_running.push(pid);
+        }
+    }
+    let agent_stopped = still_running.is_empty();
+    let children_stopped = wait_for_member_background_tasks(tasks, &unique_pids, Some(deadline));
+    StopAgentsOutcome {
+        all_stopped: agent_stopped && children_stopped,
+        running_pids: still_running,
+    }
+}
+
+/// Spawn a detached background thread that waits until every agent in
+/// `running_pids` terminates and all descendant background tasks of `all_pids`
+/// end, then runs `on_done` inside the caller's workspace root.
+pub fn spawn_stop_watcher(
+    tasks: Option<BackgroundTasks>,
+    running_pids: Vec<String>,
+    all_pids: Vec<String>,
+    on_done: impl FnOnce() + Send + 'static,
+) {
+    let workspace = runtime::WorkspaceRootHandoff::capture();
+    std::thread::spawn(move || {
+        let _workspace = workspace.enter();
+        for pid in &running_pids {
+            if !pid.is_empty() {
+                let _ = super::global_agent_registry().await_agent_termination(pid, None);
+            }
+        }
+        if let Some(tasks) = tasks.as_ref() {
+            request_stop_for_pids(Some(tasks), &all_pids);
+            while !wait_for_member_background_tasks(Some(tasks), &all_pids, None) {
+                request_stop_for_pids(Some(tasks), &all_pids);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        on_done();
+    });
 }
 
 fn coordinate(
@@ -683,47 +901,26 @@ fn coordinate(
                     vec![id.clone()]
                 }
             });
-            let deadline = std::time::Instant::now() + KILL_WAIT;
-            request_stop_for_pids(ctx.background_tasks.as_ref(), &pids);
-            let mut running_pids = Vec::new();
-            for pid in &pids {
-                if super::abort_registered_agent(pid) {
-                    running_pids.push(pid.clone());
-                }
-            }
-            let mut agent_stopped = true;
-            for pid in &running_pids {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if super::global_agent_registry()
-                    .await_agent(pid, Some(remaining))
-                    .is_err()
-                {
-                    agent_stopped = false;
-                }
-            }
-            let children_stopped = wait_for_member_background_tasks(
+            let outcome = stop_collaboration_agents(
                 ctx.background_tasks.as_ref(),
                 &pids,
-                Some(deadline),
+                COLLABORATION_KILL_WAIT,
             );
             let mut note = "";
-            if agent_stopped && children_stopped {
+            if outcome.all_stopped {
                 binding.set_member_stopping(name, false)?;
             } else {
                 binding.set_member_stopping(name, true)?;
-                if !children_stopped {
-                    if let Some(tasks) = ctx.background_tasks.clone() {
-                        let binding_bg = binding.clone();
-                        let name_bg = name.to_owned();
-                        std::thread::spawn(move || {
-                            for pid in &running_pids {
-                                let _ = super::global_agent_registry().await_agent(pid, None);
-                            }
-                            let _ = wait_for_member_background_tasks(Some(&tasks), &pids, None);
-                            let _ = binding_bg.set_member_stopping(&name_bg, false);
-                        });
-                    }
-                }
+                let binding_bg = binding.clone();
+                let name_bg = name.to_owned();
+                spawn_stop_watcher(
+                    ctx.background_tasks.clone(),
+                    outcome.running_pids,
+                    pids,
+                    move || {
+                        let _ = binding_bg.set_member_stopping(&name_bg, false);
+                    },
+                );
                 note =
                     ". Its last command has not ended yet, so its files stay reserved until then";
             }
@@ -947,8 +1144,9 @@ fn brief_member(
         binding: binding.clone(),
         child_sid,
         role: member.role.clone(),
-        prior: job.inherited_messages.len(),
         checks: Arc::default(),
+        refused_shell: Arc::default(),
+        started_shell_ids: Arc::default(),
     });
     Ok(())
 }
@@ -960,7 +1158,7 @@ pub(super) fn append_note(text: String, note: Option<&str>) -> String {
     }
 }
 
-pub(super) fn complete(
+pub(super) fn settle_completion(
     job: &AgentJob,
     outcome: Result<String, String>,
 ) -> (Result<String, String>, Option<String>) {
@@ -968,14 +1166,6 @@ pub(super) fn complete(
         return (outcome, None);
     };
     let (outcome, mut notes) = settle(job, a, outcome);
-    let tasks = job.subagent.as_ref().and_then(|s| s.tasks.as_ref());
-    let pids = a
-        .binding
-        .member_agent_ids_by_pid(&a.pid)
-        .unwrap_or_else(|_| vec![a.pid.clone()]);
-    if !has_active_child_tasks(tasks, &pids) {
-        let _ = a.binding.member_stopped(&a.pid);
-    }
     let blocked = a.binding.blocked_dependents(&a.pid).unwrap_or_default();
     if !blocked.is_empty() {
         notes.push(format!(
@@ -987,6 +1177,20 @@ pub(super) fn complete(
     match outcome {
         Ok(text) => (Ok(text), combined),
         Err(error) => (Err(append_note(error, combined.as_deref())), None),
+    }
+}
+
+pub(super) fn finish_stopping(job: &AgentJob) {
+    let Some(a) = &job.collaboration else {
+        return;
+    };
+    let tasks = job.subagent.as_ref().and_then(|s| s.tasks.as_ref());
+    let pids = a
+        .binding
+        .member_agent_ids_by_pid(&a.pid)
+        .unwrap_or_else(|_| vec![a.pid.clone()]);
+    if !has_active_child_tasks(tasks, &pids) {
+        let _ = a.binding.member_stopped(&a.pid);
     }
 }
 
@@ -1030,12 +1234,9 @@ fn settle(
 /// What proves the member's verdict, or `None` for work and failed checks.
 fn evidence(job: &AgentJob, a: &Assignment, reply: &str) -> Result<Option<String>, String> {
     let fs = job.fs.as_ref();
-    let store = agent_store_dir(fs)?;
-    let session = Session::load_from_path_with(fs, agent_session_path(&store, &a.pid, fs))
-        .map_err(|e| e.to_string())?;
     let evidence = match a.role.as_str() {
         "reviewer" => (reply.trim() == "APPROVED").then(|| a.pid.clone()),
-        "verifier" => verifier_evidence(a, &session, reply),
+        "verifier" => verifier_evidence(a, reply),
         _ => None,
     };
     if let Some(baseline) = &a.baseline {
@@ -1204,34 +1405,14 @@ fn missing_evidence(a: &Assignment, reply: &str) -> String {
 
 // Every command this generation ran must pass by its latest foreground run,
 // including all required ones. When those prove the work, another command may
-// only show text, as `git diff | head` does. The transcript only adds calls
-// refused before they reached the executor.
-fn verifier_evidence(assignment: &Assignment, session: &Session, reply: &str) -> Option<String> {
+// only show text, as `git diff | head` does. Refused shell calls are tracked in
+// memory via the child runtime observer so compaction cannot hide them and a
+// passing retry after a transient environment error still succeeds.
+fn verifier_evidence(assignment: &Assignment, reply: &str) -> Option<String> {
     if verifier_rejected(reply) {
         return None;
     }
-    let refused = session
-        .messages()
-        .iter()
-        .skip(assignment.prior)
-        .any(|message| {
-            message.blocks.iter().any(|block| match block {
-                ContentBlock::ToolResult {
-                    tool_use_id,
-                    tool_name,
-                    is_error: true,
-                    ..
-                } if matches!(
-                    super::canonicalize_tool_name(tool_name).as_str(),
-                    "bash" | "PowerShell"
-                ) =>
-                {
-                    runtime::session_history::tool_failure_kind(message, tool_use_id)
-                        != Some(ToolFailureKind::InvalidInput)
-                }
-                _ => false,
-            })
-        });
+    let refused = assignment.refused_shell.load(Ordering::Acquire);
     let raw_checks = assignment.checks();
     let checks = effective_checks(&raw_checks);
     let required = &assignment.required_checks;

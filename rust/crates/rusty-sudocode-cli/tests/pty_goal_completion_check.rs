@@ -207,7 +207,7 @@ fn a_commit_of_other_files_needs_a_new_check() {
         vec![
             write("a.txt", "one"),
             bash(check),
-            bash(&format!("echo x > other.txt; git add other.txt; {COMMIT}")),
+            bash(&format!("git add other.txt; {COMMIT}")),
             checked(&[check]),
             bash(check),
             bash(&format!("git add a.txt; {COMMIT}")),
@@ -220,7 +220,7 @@ fn a_commit_of_other_files_needs_a_new_check() {
         .current_dir(session.env.workspace_root())
         .args([
             "-ec",
-            &format!("git init -q; touch base; git add base; {COMMIT}"),
+            &format!("git init -q; touch base; git add base; {COMMIT}; echo x > other.txt"),
         ])
         .status()
         .unwrap();
@@ -263,7 +263,13 @@ fn a_background_check_counts_for_the_files_it_started_with() {
 
 #[test]
 fn the_work_of_a_sub_agent_counts() {
-    let check = "until [ -e release ]; do sleep 0.05; done; test -f b.txt";
+    let sync = tempfile::tempdir().unwrap();
+    let release = sync
+        .path()
+        .join("release")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let check = format!("until [ -e '{release}' ]; do sleep 0.05; done; test -f b.txt");
     let mut session = Session::new(
         "goal-sub-agent",
         vec![
@@ -273,13 +279,13 @@ fn the_work_of_a_sub_agent_counts() {
             ),
             bash("until [ -e b.txt ]; do sleep 0.05; done"),
             complete(json!({"unverified": "too early"})),
-            bash("touch release"),
+            bash(&format!("touch '{release}'")),
             text("WAITING"),
             complete(json!({})),
-            checked(&[check]),
+            checked(&[&check]),
             text("GOAL_DONE"),
         ],
-        vec![write("b.txt", "child"), bash(check), text("CHILD_DONE")],
+        vec![write("b.txt", "child"), bash(&check), text("CHILD_DONE")],
     );
     session.send(
         "/goal Create the file",
@@ -290,6 +296,7 @@ fn the_work_of_a_sub_agent_counts() {
         "no passing check was named",
     ]);
     session.exit();
+    drop(sync);
 }
 
 #[test]
@@ -352,13 +359,13 @@ fn a_refused_edit_needs_no_check() {
     let mut session = Session::new(
         "goal-refused-edit",
         vec![
-            bash("echo kept > a.txt"),
             write("a.txt", "lost"),
             complete(json!({})),
             text("GOAL_DONE"),
         ],
         Vec::new(),
     );
+    std::fs::write(session.env.workspace_root().join("a.txt"), "kept\n").unwrap();
     session.send("/goal Look at the file", "GOAL_DONE");
     session.assert_results(&["read_file", "\\\"complete\\\""]);
     let kept = std::fs::read_to_string(session.env.workspace_root().join("a.txt"));

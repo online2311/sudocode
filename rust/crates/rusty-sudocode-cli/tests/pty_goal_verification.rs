@@ -143,9 +143,9 @@ fn shell_check_rejects_masking_bypasses_and_accepts_set_and_output_redirects() {
         "pwsh -Command 'test -f none; exit 0'",
     ];
     let shown = [
-        "bash -lc 'set -o pipefail && test -f a.txt 2>&1 | tee test.log'",
+        "bash -lc 'set -o pipefail && test -f a.txt 2>&1 | tee /dev/null'",
         "set -e && test -f a.txt",
-        "bash -c 'test -f a.txt' > out.log 2>&1",
+        "bash -c 'test -f a.txt' > /dev/null 2>&1",
         "test -f a.txt || { echo failed >&2; exit 1; }",
     ];
 
@@ -172,6 +172,9 @@ fn shell_check_rejects_masking_bypasses_and_accepts_set_and_output_redirects() {
     ]);
 
     let mut session = Session::new("goal-shell-bypasses", steps);
+    session
+        .cli
+        .set_default_timeout(std::time::Duration::from_secs(30));
     session.send("Create pipefail goal", "PIPEFAIL_CREATE_OK");
     common::expect_input_line_cleared(&session.cli, common::DEFAULT_TIMEOUT, "after pipefail goal");
     session.send("/goal clear", "No goal");
