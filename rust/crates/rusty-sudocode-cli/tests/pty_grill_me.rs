@@ -2,6 +2,8 @@
 
 #[path = "support/acp_pty.rs"]
 mod acp_pty;
+#[path = "support/capture_server.rs"]
+mod capture_server;
 mod common;
 // Shared fixture module exposes helpers used by sibling integration test binaries.
 #[allow(dead_code)]
@@ -10,6 +12,7 @@ mod image_fixture;
 #[path = "support/wire_requests.rs"]
 mod wire_requests;
 
+use capture_server::CaptureServer;
 use common::TestEnv;
 use pty_expect::PtySession;
 use serde_json::{json, Value};
@@ -947,5 +950,131 @@ fn left_arrow_preserves_in_progress_free_text_and_summary_shows_stop_hint() {
     let fuzzy_ans = question_result(&bodies[2]);
     assert_eq!(fuzzy_ans["status"], "answered");
     assert_eq!(fuzzy_ans["answers"][0]["value"], "custom-region");
+    exit(cli);
+}
+
+#[test]
+fn interview_plan_transition_resets_failure_counter() {
+    let tool_use = |id: &str, name: &str, input: &Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
+    let text = |s: &str| json!({"type": "text", "text": s});
+    let env = TestEnv::new_mock("grill-plan-resets-failures");
+    let capture = CaptureServer::new(Box::new(move |_req, n| match n {
+        // Two invalid requests in Phase::Interview (failures = 2).
+        1 => tool_use(
+            "bad-1",
+            "write_file",
+            &json!({"path": "nope.txt", "content": "x"}),
+        ),
+        2 => tool_use(
+            "bad-2",
+            "write_file",
+            &json!({"path": "nope.txt", "content": "x"}),
+        ),
+        // Valid handoff to Phase::Plan -> must reset failures to 0!
+        3 => tool_use(
+            "handoff",
+            "finish_interview",
+            &json!({"summary": "Agreed on plan.", "next": "plan"}),
+        ),
+        // One invalid request in Phase::Plan -> must NOT stop the interview at 3!
+        4 => tool_use(
+            "bad-in-plan",
+            "write_file",
+            &json!({"path": "nope.txt", "content": "x"}),
+        ),
+        _ => text("PLAN_PHASE_SURVIVED"),
+    }));
+    capture.configure_env(env.config_home());
+
+    let timeout = env.timeout();
+    let mut cli = env.spawn_with_env_at_size(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_EXPERIMENT_GRILL_ME", "1")],
+        60,
+        150,
+    );
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+    let before = common::turn_status_marker(&cli);
+    cli.send("/grill-me Plan the sync module\r").unwrap();
+    common::expect_screen(
+        &cli,
+        |screen| screen.contains("Interview summary"),
+        timeout,
+        "Interview summary",
+    );
+    // Select option 2 to transition into Phase::Plan.
+    cli.send("2").unwrap();
+    cli.expect("PLAN_PHASE_SURVIVED").unwrap_or_else(|e| {
+        panic!(
+            "interview stopped prematurely in Plan phase: {e:?}\n{}",
+            cli.render(common::screen_contents)
+        )
+    });
+    common::expect_turn_complete_after(&cli, &before, timeout, "plan phase survived");
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn escape_cancels_running_turn_with_only_grill_me_queued() {
+    struct ReleaseOnDrop(std::path::PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(self.0.join("release"), "");
+        }
+    }
+
+    let env = TestEnv::new_mock("grill-esc-queued");
+    let _release = ReleaseOnDrop(env.workspace_root().to_path_buf());
+    let mut cli = start(&env, &[ENABLED, ("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    let batch = env.tool_batch_prompt(&json!([{
+        "id": "hold",
+        "name": "bash",
+        "input": {"command": "touch waiting; until [ -e release ]; do sleep 0.05; done"}
+    }]));
+    let hold_before = common::turn_status_marker(&cli);
+    cli.send(&format!("{batch}\r")).unwrap();
+    let deadline = std::time::Instant::now() + env.timeout();
+    while !env.workspace_root().join("waiting").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "holding turn did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let prompt = env.prompt("Design file sync", "grill_me");
+    cli.send(&format!("/grill-me {prompt}\r")).unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("queued: /grill-me"),
+        env.timeout(),
+        "queued grill-me",
+    );
+
+    // Single Esc while running with only /grill-me queued must cancel the turn (not no-op).
+    cli.send("\x1b").unwrap();
+    cli.expect("Cancelled")
+        .unwrap_or_else(|e| panic!("{e:?}\n{}", cli.render(common::screen_contents)));
+    common::expect_turn_complete_after(&cli, &hold_before, env.timeout(), "cancelled holding turn");
+    let paused_screen = cli.render(common::screen_contents);
+    assert!(
+        paused_screen.contains("queued: /grill-me"),
+        "queued /grill-me must remain paused after Esc cancellation:\n{paused_screen}"
+    );
+    assert_eq!(
+        env.captured_message_bodies().len(),
+        1,
+        "queued /grill-me must not start while paused"
+    );
+    std::fs::write(env.workspace_root().join("release"), "").unwrap();
+
+    // Esc while idle with paused command-only queue resumes the queued /grill-me.
+    let turn = common::turn_status_marker(&cli);
+    cli.send("\x1b").unwrap();
+    panel(&env, &cli, DIRECTION);
+    cli.send("1").unwrap();
+    finish(&env, &mut cli, &turn, "Grill consensus: both");
     exit(cli);
 }
