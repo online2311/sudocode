@@ -1,7 +1,7 @@
 //! State of a collaboration run that no terminal journey can hold still.
 use std::collections::BTreeMap;
 
-use runtime::collaboration::{Binding, Mode, NewMember, Pause};
+use runtime::collaboration::{Binding, Mode, NewMember, Pause, ResultWaits};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::StdFsBackend;
 use runtime::session_tasks::{TaskStore, TaskTurn};
@@ -1210,6 +1210,25 @@ fn a_result_that_could_not_be_recorded_fails_the_member_later() {
     // The next change settles it, whatever that is.
     post(&binding, "", "still here");
     assert!(status(&store).contains("check (verifier) failed"));
+}
+
+/// The coordinator reads what the save would have noted as unread.
+#[test]
+fn a_result_that_could_not_be_recorded_is_still_unread() {
+    let (dir, store, binding) = swarm();
+    let one = start(&binding, "one", "worker", &["a.txt"]);
+    let two = start(&binding, "two", "worker", &["b.txt"]);
+    without_storage(dir.path(), || {
+        let binding = binding.with_result(Some(ResultWaits::InRun));
+        for pid in [&one, &two] {
+            assert!(binding.member_done(pid, Some(pid.clone()), None).is_err());
+        }
+    });
+    // The coordinator has this one before anything else changes the run.
+    binding.result_read(&two).unwrap();
+    let (_, reminder) = TaskTurn::begin(store, None).unwrap();
+    let unread = format!("you have not read their results: one (pid {one}).");
+    assert!(reminder.as_ref().unwrap().contains(&unread), "{reminder:?}");
 }
 
 /// A pause that nobody could save is no failure either.

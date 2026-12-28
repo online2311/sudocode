@@ -501,7 +501,10 @@ impl<'a> Launch<'a> {
         let direct = self.direct.is_some();
         if let Some(link) = &mut job.subagent {
             link.outside_turn = direct;
-            link.register(&job.manifest, job.abort_signal.clone())?;
+            if !direct {
+                link.record(&job.manifest)?;
+            }
+            link.register(job.abort_signal.clone());
             if !direct {
                 link.emit_started(&job.manifest);
             }
@@ -521,6 +524,12 @@ impl<'a> Launch<'a> {
             self.refused.set(admitted.is_err());
             job.permission_mode = admitted?;
             if let Some(link) = &job.subagent {
+                // Nothing would settle the record of a member that never runs.
+                link.record(&job.manifest).inspect_err(|_| {
+                    // A turn can have failed since the check above.
+                    let admitted = route.outside_turn(self.ctx.parent_permission_mode);
+                    self.refused.set(admitted.is_err());
+                })?;
                 link.emit_started(&job.manifest);
             }
         }

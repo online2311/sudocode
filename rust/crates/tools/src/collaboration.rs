@@ -5,7 +5,9 @@ use super::{
 use launch::{start_member, start_ready, Launch, Returned, Starter};
 use runtime::{
     background_tasks::BackgroundTasks,
-    collaboration::{artifact_path, field, quote_commands, Binding, Mode, NewMember, Pause},
+    collaboration::{
+        artifact_path, field, quote_commands, Binding, Mode, NewMember, Pause, ResultWaits,
+    },
     fs_backend::FsBackend,
     shell_check::{bare_command, hidden_failure},
     ContentBlock, PermissionMode, Session, SubagentUpdate, ToolDispatchContext, ToolError,
@@ -889,9 +891,10 @@ pub(super) fn complete(job: &AgentJob, outcome: Result<String, AgentFailure>) ->
             merged: false,
         };
     };
-    let (outcome, mut notes) = settle(job, a, outcome);
-    let saved = outcome.is_ok() && !job.abort_signal.is_aborted();
     let tasks = job.subagent.as_ref().and_then(|s| s.tasks.as_ref());
+    let waits = tasks.and_then(BackgroundTasks::result_waits);
+    let (outcome, mut notes) = settle(job, a, outcome, waits);
+    let saved = outcome.is_ok() && !job.abort_signal.is_aborted();
     let pids = a
         .binding
         .member_agent_ids_by_pid(&a.pid)
@@ -912,13 +915,10 @@ pub(super) fn complete(job: &AgentJob, outcome: Result<String, AgentFailure>) ->
             ));
         }
     }
-    let mut merged = false;
+    let merged = a.binding.merge_result(&a.pid, waits);
     if let Some(tasks) = tasks {
-        merged = tasks.merge_result(&a.binding, &a.pid);
-        if !tasks.delivers_results() {
-            if let Err(error) = a.binding.keep_result(&a.pid) {
-                tracing::warn!(%error, "could not mark a result as unread");
-            }
+        if waits == Some(ResultWaits::InQueue) && !merged {
+            tasks.result_queued(&a.binding, &a.pid);
         }
         takeover::start_on_return(a, Some(job.permission_mode), &job.fs, tasks);
     }
@@ -945,11 +945,12 @@ pub(super) fn complete(job: &AgentJob, outcome: Result<String, AgentFailure>) ->
     }
 }
 
-/// Record how the member's work ended.
+/// Record how the member's work ended, and where its result `waits`.
 fn settle(
     job: &AgentJob,
     a: &Assignment,
     outcome: Result<String, AgentFailure>,
+    waits: Option<ResultWaits>,
 ) -> (Result<String, AgentFailure>, Vec<String>) {
     // A stop that comes after this finds a member that ended by itself.
     let aborted = job.abort_signal.is_aborted();
@@ -976,12 +977,14 @@ fn settle(
         return (Err(paused), vec![note]);
     }
     let outcome = outcome.map_err(|failure| failure.message);
+    // One that was stopped has no result.
+    let binding = a.binding.with_result(waits.filter(|_| !aborted));
     if outcome.is_err() || aborted {
-        let _ = a.binding.member_done(&a.pid, None, None);
+        let _ = binding.member_done(&a.pid, None, None);
         return (outcome.map_err(Into::into), Vec::new());
     }
     if let Some(detail) = environment_failure(a) {
-        if let Err(error) = a.binding.member_environment_blocked(&a.pid, &detail) {
+        if let Err(error) = binding.member_environment_blocked(&a.pid, &detail) {
             return (Err(error.into()), Vec::new());
         }
         return (
@@ -993,13 +996,13 @@ fn settle(
         Ok(evidence) => {
             let note = (evidence.is_none() && a.role == "verifier")
                 .then(|| missing_evidence(a, outcome.as_deref().unwrap_or_default()));
-            if let Err(error) = a.binding.member_done(&a.pid, Some(a.pid.clone()), evidence) {
+            if let Err(error) = binding.member_done(&a.pid, Some(a.pid.clone()), evidence) {
                 return (Err(error.into()), Vec::new());
             }
             (outcome.map_err(Into::into), note.into_iter().collect())
         }
         Err(error) => {
-            if let Err(done_err) = a.binding.member_done(&a.pid, None, None) {
+            if let Err(done_err) = binding.member_done(&a.pid, None, None) {
                 return (Err(done_err.into()), Vec::new());
             }
             (Err(error.into()), Vec::new())

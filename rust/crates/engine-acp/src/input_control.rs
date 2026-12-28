@@ -60,7 +60,7 @@ impl WireAction {
                         text,
                         source: InputSource::Human,
                         pasted: Vec::new(),
-                        call: None,
+                        brings: None,
                         attachments: images
                             .into_iter()
                             .map(|(data, mime_type)| {

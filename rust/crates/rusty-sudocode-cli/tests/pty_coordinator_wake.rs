@@ -23,7 +23,7 @@ struct ReleaseOnDrop(PathBuf);
 
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        for name in ["post", "ask", "end", "end-other", "end-lead"] {
+        for name in ["post", "ask", "end", "end-again", "end-other", "end-lead"] {
             let _ = std::fs::write(self.0.join(name), "");
         }
     }
@@ -75,7 +75,10 @@ fn wait_for_input(team: &Team, text: &str) -> String {
 /// A run with an idle coordinator, whose worker `caller` makes `calls` once the
 /// file `post` exists.
 fn start(name: &str, calls: &[Value]) -> (Team, ReleaseOnDrop) {
-    let env = TestEnv::new_mock(name);
+    start_in(TestEnv::new_mock(name), calls)
+}
+
+fn start_in(env: TestEnv, calls: &[Value]) -> (Team, ReleaseOnDrop) {
     let release = ReleaseOnDrop(env.workspace_root().to_path_buf());
     let mut team = Team::start(env, "swarm", START);
     let mut script = vec![block("ready", "post")];
@@ -294,6 +297,168 @@ fn a_request_to_the_coordinator_starts_a_turn() {
     exit(team.cli);
 }
 
+/// The queue of the terminal ends with its process as well.
+#[test]
+fn a_resumed_terminal_names_the_result_that_waited_in_a_paused_queue() {
+    let calls = [post("@coordinator which one?"), block("posted", "end")];
+    let (mut team, place) = start("coordinator-wake-repl-lost", &calls);
+    let pid = team.member("caller")["agent_id"].clone();
+    let wait = json!([{"id": "lead", "name": "pid_output", "input": {"pid": pid, "block": true}}]);
+    let line = team.env.tool_batch_prompt(&wait);
+    team.cli.send(&format!("{line}\r")).unwrap();
+    team.expect("Running PidOutput", "the turn");
+    // A cancel pauses the queue only if an input waits.
+    release(&place, "post");
+    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    team.cli.send("\x03").unwrap();
+    team.expect("queued: Call for the coordinator", "the queue");
+    release(&place, "end");
+    team.expect("queued: Sub-agent worker caller: completed", "the result");
+    // The cancelled turn waited for the caller too, but it does not get the result.
+    std::thread::sleep(Duration::from_millis(500));
+    let mut team = team.killed_and_resumed();
+    let input = team.env.prompt("after the restart", "single_turn_text");
+    team.turn(&input);
+    let told = inputs(&team.env, "after the restart").remove(0);
+    let hint = format!("{UNREAD}: caller (pid {}).", pid.as_str().unwrap());
+    assert!(told.contains(&hint), "{told}");
+    assert_eq!(inputs(&team.env, RESULT).len(), 0);
+    exit(team.cli);
+}
+
+/// Start a new session. Returns the ID of the one before.
+fn clear(team: &mut Team) -> String {
+    let sessions = team.env.workspace_root().join(".scode/sessions");
+    let before = common::find_session_transcript(&sessions).unwrap();
+    let before = before.parent().unwrap().file_name().unwrap();
+    team.cli.send("/clear --confirm\r").unwrap();
+    team.expect("Session cleared", "the new session");
+    before.to_str().unwrap().to_owned()
+}
+
+/// Run a turn in the present session and one in `before`. Returns what each of
+/// them is told.
+fn go_back(team: &mut Team, before: &str) -> (String, String) {
+    let input = team.env.prompt("in the new session", "single_turn_text");
+    team.turn(&input);
+    team.cli.send(&format!("/resume {before}\r")).unwrap();
+    team.expect("Session resumed", "the first session");
+    let input = team.env.prompt("back again", "single_turn_text");
+    team.turn(&input);
+    let told = |text| inputs(&team.env, text).remove(0);
+    (told("in the new session"), told("back again"))
+}
+
+/// A result that the coordinator has read keeps nothing of its session open.
+#[test]
+fn a_terminal_returns_to_the_session_whose_result_was_read() {
+    let (mut team, place) = start("coordinator-wake-return", &[]);
+    let pid = team.member("caller")["agent_id"].clone();
+    let wait = json!([{"id": "lead", "name": "pid_output", "input": {"pid": pid, "block": true}}]);
+    let line = team.env.tool_batch_prompt(&wait);
+    team.cli.send(&format!("{line}\r")).unwrap();
+    team.expect("Running PidOutput", "the turn");
+    release(&place, "post");
+    team.expect(STALLED, "the notice");
+    let before = clear(&mut team);
+    let (_, told) = go_back(&mut team, &before);
+    assert!(told.contains("Session coordinator."), "{told}");
+    assert!(!told.contains(UNREAD), "{told}");
+    exit(team.cli);
+}
+
+/// What waits for the coordinator of a run stays with the session of that run.
+#[test]
+fn a_new_session_gets_nothing_that_waited_in_the_one_before() {
+    let calls = [post("@coordinator which one?"), block("posted", "end")];
+    let (mut team, place) = start("coordinator-wake-left", &calls);
+    let pid = team.member("caller")["agent_id"].clone();
+    let wait = json!([{"id": "lead", "name": "pid_output", "input": {"pid": pid, "block": true}}]);
+    let line = team.env.tool_batch_prompt(&wait);
+    team.cli.send(&format!("{line}\r")).unwrap();
+    team.expect("Running PidOutput", "the turn");
+    // A cancel pauses the queue only if an input waits.
+    release(&place, "post");
+    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    team.cli.send("\x03").unwrap();
+    team.expect("queued: Call for the coordinator", "the queue");
+    release(&place, "end");
+    team.expect("queued: Sub-agent worker caller: completed", "the result");
+    let before = clear(&mut team);
+    let (new, old) = go_back(&mut team, &before);
+    assert!(!new.contains("caller"), "{new}");
+    let hint = format!("{UNREAD}: caller (pid {}).", pid.as_str().unwrap());
+    assert!(old.contains(&hint), "{old}");
+    assert_eq!(inputs(&team.env, RESULT).len(), 0);
+    assert_eq!(inputs(&team.env, CALL).len(), 0);
+    exit(team.cli);
+}
+
+/// The same for a member that works on after the switch.
+#[test]
+fn a_new_session_gets_nothing_of_a_member_from_the_one_before() {
+    let calls = [post("@coordinator which one?"), block("posted", "end")];
+    let (mut team, place) = start("coordinator-wake-later", &calls);
+    let pid = team.member("caller")["agent_id"].clone();
+    let sessions = team.env.workspace_root().join(".scode/sessions");
+    let saved = common::find_session_transcript(&sessions).unwrap();
+    let saved = saved.with_extension("tasks.json");
+    let before = clear(&mut team);
+    release(&place, "post");
+    release(&place, "end");
+    until("the end of the caller", || {
+        let state = std::fs::read(&saved).unwrap();
+        let state: Value = serde_json::from_slice(&state).unwrap();
+        state["collaboration"]["members"]["caller"]["status"] == "waiting"
+    });
+    // Time for the turn that would bring the result.
+    std::thread::sleep(Duration::from_millis(500));
+    let (new, old) = go_back(&mut team, &before);
+    assert!(!new.contains("caller"), "{new}");
+    let hint = format!("{UNREAD}: caller (pid {}).", pid.as_str().unwrap());
+    assert!(old.contains(&hint), "{old}");
+    assert_eq!(inputs(&team.env, RESULT).len(), 0);
+    assert_eq!(inputs(&team.env, CALL).len(), 0);
+    exit(team.cli);
+}
+
+/// Its queue still brings the result, so nobody else has to read that.
+#[test]
+fn a_result_in_the_queue_of_a_live_terminal_is_not_unread_in_another() {
+    let env = TestEnv::new_mock("coordinator-wake-live");
+    let shared = r#"{"experimental":{"sharedSessionHistory":true}}"#;
+    std::fs::write(env.config_home().join("settings.json"), shared).unwrap();
+    let calls = [post("@coordinator which one?"), block("posted", "end")];
+    let (mut team, place) = start_in(env, &calls);
+    let pid = team.member("caller")["agent_id"].clone();
+    let wait = json!([{"id": "lead", "name": "pid_output", "input": {"pid": pid, "block": true}}]);
+    let line = team.env.tool_batch_prompt(&wait);
+    team.cli.send(&format!("{line}\r")).unwrap();
+    team.expect("Running PidOutput", "the turn");
+    release(&place, "post");
+    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    team.cli.send("\x03").unwrap();
+    team.expect("queued: Call for the coordinator", "the queue");
+    release(&place, "end");
+    team.expect("queued: Sub-agent worker caller: completed", "the result");
+    let mut other = team::spawn(&team.env, &["--resume", "latest"]);
+    let input = team.env.prompt("while it lives", "single_turn_text");
+    let before = common::turn_status_marker(&other);
+    other.send(&format!("{input}\r")).unwrap();
+    let told = wait_for_input(&team, "while it lives");
+    assert!(told.contains("Session coordinator."), "{told}");
+    assert!(!told.contains(UNREAD), "{told}");
+    let limit = Duration::from_secs(20);
+    common::expect_turn_complete_after(&other, &before, limit, "the first turn");
+    team.cli.send("/exit\r").unwrap();
+    assert_eq!(team.cli.expect_eof().unwrap(), 0);
+    let input = team.env.prompt("after its end", "single_turn_text");
+    other.send(&format!("{input}\r")).unwrap();
+    let told = wait_for_input(&team, "after its end");
+    assert!(told.contains(UNREAD), "{told}");
+    exit(other);
+}
+
 /// The same start in a client that uses the input queue of the session.
 struct Hosted {
     env: TestEnv,
@@ -304,6 +469,10 @@ struct Hosted {
 
 impl Hosted {
     fn start(name: &str) -> Self {
+        Self::with_capabilities(name, &json!({}))
+    }
+
+    fn with_capabilities(name: &str, capabilities: &Value) -> Self {
         let env = TestEnv::new_mock(name);
         let place = ReleaseOnDrop(env.workspace_root().to_path_buf());
         let script = place.0.join("script.json");
@@ -317,7 +486,8 @@ impl Hosted {
         let brief = env.prompt(&brief, "tool_concurrency");
         let add = json!({"action": "add", "name": "caller", "brief": brief});
         let add = env.tool_batch_prompt(&json!([{"id": "add", "name": "swarm", "input": add}]));
-        let mut host = Host::with_options(&env, true, &[("SUDOCODE_EXPERIMENT_SWARM", "1")]);
+        let swarm = [("SUDOCODE_EXPERIMENT_SWARM", "1")];
+        let mut host = Host::with_client_capabilities(&env, true, &swarm, capabilities);
         host.submit("start", &format!("/swarm {START}"), "queue");
         host.idle();
         host.submit("add", &add, "queue");
@@ -343,24 +513,27 @@ impl Hosted {
     /// Start a turn that waits for the caller, and let the result of another
     /// worker come in meanwhile.
     fn lead_turn_with_a_result(&mut self) {
-        let block = self
-            .env
-            .tool_batch_prompt(&json!([block("other", "end-other")]));
-        let add = json!({"action": "add", "name": "other", "brief": block});
-        let add = json!([{"id": "add-other", "name": "swarm", "input": add}]);
-        let add = self.env.tool_batch_prompt(&add);
-        self.host.submit("add-other", &add, "queue");
-        self.host.idle();
+        self.add("other", &json!([block("other", "end-other")]));
         wait_for(&self.place.0.join("other"));
-        self.lead_turn();
+        self.lead_turn("caller");
         release(&self.place, "end-other");
         until("the end of the other worker", || {
             self.host.runtime_status()["background"]["agents"] == 1
         });
     }
 
-    fn lead_turn(&mut self) {
-        let pid = saved_run(&self.env)["members"]["caller"]["agent_id"].clone();
+    fn add(&mut self, name: &str, calls: &Value) {
+        let brief = self.env.tool_batch_prompt(calls);
+        let add = json!({"action": "add", "name": name, "brief": brief});
+        let add = json!([{"id": format!("add-{name}"), "name": "swarm", "input": add}]);
+        let add = self.env.tool_batch_prompt(&add);
+        self.host.submit(&format!("add-{name}"), &add, "queue");
+        self.host.idle();
+    }
+
+    /// Start a turn that lasts until `name` ends.
+    fn lead_turn(&mut self, name: &str) {
+        let pid = saved_run(&self.env)["members"][name]["agent_id"].clone();
         let input = json!({"pid": pid, "block": true});
         let wait = json!([{"id": "lead", "name": "pid_output", "input": input}]);
         let wait = format!("lead turn {}", self.env.tool_batch_prompt(&wait));
@@ -368,6 +541,27 @@ impl Hosted {
         until("the lead turn", || {
             !inputs(&self.env, "lead turn").is_empty()
         });
+    }
+
+    /// Close the session and load it again, as after a restart of the client.
+    fn reload(&mut self) {
+        self.host.close();
+        let cwd = self.env.workspace_root();
+        let load = json!({"sessionId": self.host.session, "cwd": cwd, "mcpServers": []});
+        self.host.request("session/load", &load);
+    }
+
+    /// Start a turn with `text`. Returns what its coordinator is told.
+    fn turn(&mut self, text: &str) -> String {
+        let input = if text.starts_with('/') {
+            text.to_owned()
+        } else {
+            self.env.prompt(text, "single_turn_text")
+        };
+        self.host.submit(text, &input, "queue");
+        self.host.idle();
+        let told = inputs(&self.env, "Session coordinator.").pop();
+        told.expect("a reminder")
     }
 
     fn wait_for_pending(&mut self, text: &str) {
@@ -381,7 +575,7 @@ impl Hosted {
 #[test]
 fn a_call_waits_until_the_user_returns_the_tools() {
     let mut run = Hosted::start("coordinator-wake-takeover");
-    run.lead_turn();
+    run.lead_turn("caller");
     release(&run.place, "post");
     run.wait_for_pending("Call for the coordinator: #1 from @caller");
 
@@ -481,10 +675,83 @@ fn a_call_waits_behind_a_queue_that_the_user_paused() {
     run.host.close();
 }
 
+/// The input queue ends with the session, so the result in it gets no turn.
+#[test]
+fn a_loaded_session_names_the_result_that_waited_in_a_paused_queue() {
+    let mut run = Hosted::start("coordinator-wake-lost");
+    run.lead_turn_with_a_result();
+    run.host.cancel();
+    let state = run.host.idle();
+    assert_eq!(state["paused"], true, "{state}");
+    let waiting = "Sub-agent worker other: completed";
+    assert!(state["pending"].to_string().contains(waiting), "{state}");
+    let pid = saved_run(&run.env)["members"]["other"]["agent_id"].clone();
+    let hint = format!("{UNREAD}: other (pid {}).", pid.as_str().unwrap());
+
+    run.reload();
+    let told = run.turn("after the load");
+    assert!(told.contains(&hint), "{told}");
+    assert_eq!(inputs(&run.env, RESULT).len(), 0);
+    let told = run.turn("/swarm resume");
+    assert!(told.contains(&hint), "{told}");
+    let read = json!([{"id": "read", "name": "pid_output", "input": {"pid": pid}}]);
+    let read = run.env.tool_batch_prompt(&read);
+    run.host.submit("read", &read, "queue");
+    run.host.idle();
+    let told = run.turn("after the reading");
+    assert!(!told.contains(UNREAD), "{told}");
+    run.host.close();
+}
+
+/// The run of a loaded session does not have to go on for that.
+#[test]
+fn a_loaded_session_reads_a_result_before_its_run_goes_on() {
+    let mut run = Hosted::start("coordinator-wake-read");
+    run.lead_turn_with_a_result();
+    run.host.cancel();
+    run.host.idle();
+    let pid = saved_run(&run.env)["members"]["other"]["agent_id"].clone();
+    run.reload();
+    let owner = saved_run(&run.env)["owner"].clone();
+    let told = run.turn("after the load");
+    assert!(told.contains(UNREAD), "{told}");
+    let read = json!([{"id": "read", "name": "pid_output", "input": {"pid": pid}}]);
+    let read = run.env.tool_batch_prompt(&read);
+    run.host.submit("read", &read, "queue");
+    run.host.idle();
+    let told = run.turn("after the reading");
+    assert!(!told.contains(UNREAD), "{told}");
+    // The session has not taken over the run by that.
+    assert_eq!(saved_run(&run.env)["owner"], owner);
+    let told = run.turn("/swarm resume");
+    assert!(!told.contains(UNREAD), "{told}");
+    run.host.close();
+}
+
+/// The turn that gets the result does not have to read it, and neither does a
+/// loaded session.
+#[test]
+fn a_result_that_a_turn_got_is_not_named_as_unread() {
+    let mut run = Hosted::start("coordinator-wake-given");
+    run.lead_turn_with_a_result();
+    run.host.cancel();
+    assert_eq!(run.host.idle()["paused"], true);
+    let input = run.env.prompt("go on", "single_turn_text");
+    run.host.submit("go-on", &input, "steer");
+    until("the result", || !inputs(&run.env, RESULT).is_empty());
+    run.host.idle();
+    let bodies = run.env.captured_message_bodies().concat();
+    assert!(!bodies.contains(UNREAD), "{bodies}");
+    run.reload();
+    let told = run.turn("after the load");
+    assert!(!told.contains(UNREAD), "{told}");
+    run.host.close();
+}
+
 #[test]
 fn an_input_of_the_user_stays_in_a_queue_that_a_takeover_paused() {
     let mut run = Hosted::start("coordinator-wake-human");
-    run.lead_turn();
+    run.lead_turn("caller");
     let input = run.env.prompt("my next step", "single_turn_text");
     run.host.submit("human", &input, "queue");
     let back = run.take_control();
@@ -502,6 +769,75 @@ fn an_input_of_the_user_stays_in_a_queue_that_a_takeover_paused() {
     run.host.close();
 }
 
+/// scode starts the turns of this client, so it also starts an idle member
+/// between two of them. The client's record keeps the result until a turn has it.
+#[test]
+fn a_member_starts_outside_a_turn_and_its_recorded_result_comes_once() {
+    let capabilities = json!({"_meta": {"sudocode": {
+        "subagentEvents": {"version": 1}, "subagentCompletions": {"version": 1}
+    }}});
+    let mut run = Hosted::with_capabilities("coordinator-wake-recorded", &capabilities);
+    run.add("hold", &json!([block("hold", "end-lead")]));
+    let mut wake = post("@caller once more");
+    wake["id"] = json!("wake");
+    let calls = json!([block("other", "wake"), wake, block("woken", "end-other")]);
+    run.add("other", &calls);
+    wait_for(&run.place.0.join("other"));
+    let results = |env: &TestEnv| inputs(env, RESULT).len();
+    release(&run.place, "post");
+    release(&run.place, "end");
+    until("the first result", || results(&run.env) == 1);
+    run.host.idle();
+
+    let again = json!([block("again", "end-again")]);
+    std::fs::write(&run.script, again.to_string()).unwrap();
+    release(&run.place, "wake");
+    wait_for(&run.place.0.join("again"));
+    wait_for(&run.place.0.join("woken"));
+    // The caller works, and no turn has run since: the other worker still works.
+    assert_eq!(run.host.runtime_status()["foreground"]["state"], "idle");
+    let members = saved_run(&run.env)["members"].clone();
+    assert_eq!(members["caller"]["generation"], 2);
+    assert_eq!(members["other"]["status"], "working");
+    assert_eq!(results(&run.env), 1);
+    release(&run.place, "end-other");
+    until("the result of the other worker", || results(&run.env) == 2);
+    let receipt = result_of(&run.env, "wake");
+    assert!(receipt.contains(r#"\"status\":\"running\""#), "{receipt}");
+    run.host.idle();
+
+    // The next result waits in a queue that the user paused when the session ends.
+    run.lead_turn("hold");
+    let later = run.env.prompt("my next step", "single_turn_text");
+    run.host.submit("later", &later, "queue");
+    release(&run.place, "end-again");
+    until("the end of the caller", || {
+        saved_run(&run.env)["members"]["caller"]["status"] == "waiting"
+    });
+    run.host.cancel();
+    let pid = saved_run(&run.env)["members"]["caller"]["agent_id"].clone();
+    let pid = pid.as_str().unwrap();
+    run.wait_for_pending(&format!("Sub-agent {pid}: completed"));
+    assert_eq!(run.host.snapshot()["paused"], true);
+    let last = format!("<task-id>{pid}</task-id>");
+    assert_eq!(inputs(&run.env, &last).len(), 0);
+    run.reload();
+    until("the result in the loaded session", || {
+        run.host.snapshot();
+        !inputs(&run.env, &last).is_empty()
+    });
+    run.host.idle();
+    run.reload();
+    let look = run.env.prompt("look around", "single_turn_text");
+    run.host.submit("look", &look, "queue");
+    until("the last turn", || {
+        !inputs(&run.env, "look around").is_empty()
+    });
+    assert_eq!(run.host.idle()["pending"], json!([]));
+    assert_eq!(inputs(&run.env, &last).len(), 1);
+    run.host.close();
+}
+
 /// A client that starts every turn itself. Its worker `caller` calls the
 /// coordinator with a post, a request and another post.
 struct Prompting {
@@ -515,8 +851,11 @@ impl Prompting {
     fn start(name: &str, capabilities: &Value) -> Self {
         let env = TestEnv::new_mock(name);
         let place = ReleaseOnDrop(env.workspace_root().to_path_buf());
-        let swarm = [("SUDOCODE_EXPERIMENT_SWARM", "1")];
-        let host = Host::with_client_capabilities(&env, true, &swarm, capabilities);
+        let experiments = [
+            ("SUDOCODE_EXPERIMENT_SWARM", "1"),
+            ("SUDOCODE_EXPERIMENT_NONBLOCKING_INTERACTIONS", "1"),
+        ];
+        let host = Host::with_client_capabilities(&env, true, &experiments, capabilities);
         let mut run = Self {
             env,
             host,
@@ -660,6 +999,10 @@ fn a_client_without_notices_and_queue_learns_of_calls_and_the_coordinator_of_res
     let mut run = Prompting::start("coordinator-wake-prompts", &json!({}));
     let mut expected = run.calls();
     run.end(&mut expected);
+    // The run saves this after the end of the caller.
+    until("the unread result", || {
+        saved_run(&run.env)["members"]["caller"]["unread_results"].is_array()
+    });
 
     let pid = saved_run(&run.env)["members"]["caller"]["agent_id"].clone();
     let pid = pid.as_str().unwrap().to_owned();
@@ -716,5 +1059,49 @@ fn a_client_with_durable_notices_gets_the_call_and_the_result() {
     assert!(!told.contains(UNREAD), "{told}");
     assert_eq!(run.notices(), expected);
     release(&run.place, "end-other");
+    run.host.close();
+}
+
+/// The answer starts a turn, but the client has not used the input queue. So it
+/// still starts every other turn itself.
+#[test]
+fn an_answer_to_a_question_does_not_make_the_client_a_user_of_the_queue() {
+    let capabilities = json!({"_meta": {"sudocode": {
+        "subagentEvents": {"version": 1}, "subagentCompletions": {"version": 1}
+    }}});
+    let mut run = Prompting::start("coordinator-wake-answer", &capabilities);
+    let interactions = |run: &mut Prompting, mut action: Value| {
+        action["sessionId"] = json!(run.host.session);
+        let method = "_sudocode/session/interactions";
+        run.host.request(method, &action)["requests"].clone()
+    };
+    interactions(&mut run, json!({"action": "configure", "enabled": true}));
+    let options = json!([{"label": "red", "value": "red"}, {"label": "blue", "value": "blue"}]);
+    let question = json!({"id": "q1", "prompt": "Which color?", "options": options});
+    let script = run.place.0.join("question.json");
+    let ask = json!([{"id": "q", "name": "AskUserQuestion", "input": {"questions": [question]}}]);
+    std::fs::write(&script, ask.to_string()).unwrap();
+    let batch = format!("TOOL_BATCH:{}", json!({"calls_path": script}));
+    let batch = run.env.prompt(&batch, "tool_concurrency");
+    run.prompt(&batch);
+    std::fs::write(&script, "[]").unwrap();
+
+    let asked = interactions(&mut run, json!({"action": "snapshot"}))[0].clone();
+    let blue = json!([{"id": "q1", "value": "blue", "label": "blue"}]);
+    let reply = json!({
+        "action": "reply", "interaction_id": asked["id"], "revision": asked["revision"],
+        "reply": {"kind": "answers", "answers": blue}
+    });
+    interactions(&mut run, reply);
+    until("the turn of the answer", || {
+        !inputs(&run.env, "interaction_reply").is_empty()
+            && run.host.runtime_status()["foreground"]["state"] == "idle"
+    });
+
+    run.reminder();
+    let mut expected = run.calls();
+    run.end(&mut expected);
+    let completed = run.host.incoming_request("_sudocode/subagent/completed");
+    assert_eq!(completed["params"]["status"], "completed", "{completed}");
     run.host.close();
 }

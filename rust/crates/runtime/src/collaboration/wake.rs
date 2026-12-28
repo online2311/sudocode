@@ -1,5 +1,8 @@
 //! Which members can start now, and what became of a call.
-use super::{admits, pause::PAUSED, Binding, DepState, Member, Mode, Pause, Run, TaskStore, ROLES};
+use super::{
+    admits, pause::PAUSED, Binding, DepState, Member, Mode, Pause, ResultWaits, Run, TaskStore,
+    ROLES,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use uuid::Uuid;
@@ -57,8 +60,9 @@ enum End {
     Postponed,
     /// Its agent never ran, and the coordinator decides what comes next.
     Returned,
-    /// Its agent ran, but the run could not record how it ended.
-    Unrecorded,
+    /// Its agent ran, but the run could not record how it ended. Its result waits
+    /// here for the coordinator.
+    Unrecorded(Option<ResultWaits>),
     /// The same for an agent that ended with this pause.
     Paused(Pause),
     /// The agent of a stopped or killed member ended, which frees its files.
@@ -213,8 +217,9 @@ impl Run {
             return self.pause(&ended.pid, pause).map(|_| ());
         }
         let member = member.ok_or("Stale member generation")?;
-        if ended.end == End::Unrecorded {
+        if let End::Unrecorded(waits) = ended.end {
             member.fail();
+            member.keep_result(&ended.pid, waits);
             member.reason = Some(ended.reason.clone());
             return Ok(());
         }
@@ -423,7 +428,7 @@ impl Binding {
     /// The run could not record how the agent `pid` ended.
     pub(super) fn unrecorded(&self, pid: &str, error: &str) {
         let reason = format!("Its result could not be saved: {error}");
-        let ended = self.ended(pid, &reason, End::Unrecorded);
+        let ended = self.ended(pid, &reason, End::Unrecorded(self.result_waits));
         remember(&self.store, vec![ended]);
     }
 

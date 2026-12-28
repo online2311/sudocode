@@ -96,8 +96,18 @@ impl CompletionState {
             .due(started)
     }
 
-    /// Whether to repeat the stall check that the last turn withheld for a result
-    /// which the client has acknowledged since. It is asked for once.
+    /// The user returned the tools. No turn follows for the results of the members
+    /// that the takeover stopped.
+    pub(crate) fn tools_returned(&self) {
+        self.delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stall
+            .returned = true;
+    }
+
+    /// Whether to repeat the stall check that was withheld for a result which the
+    /// client has acknowledged since. It is asked for once.
     pub(crate) fn take_stall_check(&self) -> bool {
         let mut delivery = self
             .delivery
@@ -119,6 +129,14 @@ impl CompletionState {
             .volatile
             .0
             .begin();
+    }
+
+    /// An input that returned to the queue from an ended turn runs again, and a
+    /// journal accepts each trace once.
+    pub(crate) fn name_attempt(&self, trace: &mut String) {
+        if let Some(journal) = self.journal() {
+            *trace = journal.unused_trace(trace);
+        }
     }
 
     pub(crate) fn begin(&self, context: Option<&PromptContext>) -> Result<(), String> {

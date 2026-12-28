@@ -1,10 +1,11 @@
 //! Calls of the coordinator between the run that keeps them and the session that
 //! gives them a turn.
 use runtime::background_tasks::BackgroundTasks;
-use runtime::collaboration::{Binding, Called, Handoff, Mode, NewMember};
+use runtime::collaboration::{Binding, Called, Handoff, Mode, NewMember, ResultWaits};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::StdFsBackend;
 use runtime::session_tasks::{TaskStore, TaskTurn};
+use runtime::turn_input::Brings;
 use runtime::{Session, ToolDispatchContext};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -108,7 +109,7 @@ impl Place {
 
     /// Whether the coordinator hears of the end of `pid`.
     fn reports(&self, pid: &str) -> bool {
-        !self.tasks.merge_result(&self.binding, pid)
+        !self.binding.merge_result(pid, self.tasks.result_waits())
     }
 
     fn take(&self) -> Called {
@@ -242,7 +243,7 @@ fn a_result_after_a_settled_call_is_another_matter() {
     let place = Place::new(&["one", "two", "three"]);
     place.handoff("one", &ask("coordinator"));
     let called = place.take();
-    place.tasks.call_taken(&called.id);
+    place.tasks.taken(&Brings::Calls(called.id.clone()));
     place.handoff("two", &ask("coordinator"));
     place.handoff("", &answer("R1"));
     place.done("one");
@@ -254,7 +255,7 @@ fn a_result_after_a_settled_call_is_another_matter() {
     let place = Place::new(&["one", "two", "three"]);
     place.post("one", "@all use tabs");
     let called = place.take();
-    place.tasks.call_taken(&called.id);
+    place.tasks.taken(&Brings::Calls(called.id.clone()));
     place.done("one");
     assert!(!place.reports("one"));
     place.done("two");
@@ -283,11 +284,12 @@ fn every_unread_result_of_a_member_is_named() {
     place.post("one-2", "@coordinator [done] It works again.");
     place.done("one-2");
     assert!(!place.reports("one-2"));
-    // This one starts again before its result is kept.
+    // No turn comes for this one, and it starts again before anybody read it.
     again("one-3");
-    place.done("one-3");
+    let kept = place.binding.with_result(Some(ResultWaits::InRun));
+    kept.member_done("one-3", Some("one-3".into()), None)
+        .unwrap();
     again("one-4");
-    place.binding.keep_result("one-3").unwrap();
     let named = |text: &str| {
         let (_, reminder) = bind(&place.store);
         assert!(reminder.contains(text), "{reminder}");
@@ -305,7 +307,7 @@ fn unread_results_call_once_after_the_last_result() {
     place.done("one");
     assert!(!place.reports("one"));
     let called = place.take();
-    place.tasks.call_taken(&called.id);
+    place.tasks.taken(&Brings::Calls(called.id.clone()));
     let tasks = Some(&place.tasks);
     place.binding.call_for_results(tasks);
     assert!(!place.tasks.has_call(), "the result of two follows");
@@ -402,9 +404,9 @@ fn a_call_on_its_way_withholds_the_stall_notice() {
     assert_eq!(place.stalled(), None);
     let called = place.take();
     assert_eq!(place.stalled(), None);
-    place.tasks.call_taken("something else");
+    place.tasks.taken(&Brings::Calls("something else".into()));
     assert_eq!(place.stalled(), None);
-    place.tasks.call_taken(&called.id);
+    place.tasks.taken(&Brings::Calls(called.id.clone()));
     assert!(place.stalled().is_some());
 }
 
@@ -420,9 +422,9 @@ fn every_input_for_calls_is_on_its_way_by_itself() {
     let second = place.take();
     assert_eq!(first.display, second.display);
     place.done("one");
-    place.tasks.call_taken(&first.id);
+    place.tasks.taken(&Brings::Calls(first.id.clone()));
     assert_eq!(place.stalled(), None);
-    place.tasks.call_taken(&second.id);
+    place.tasks.taken(&Brings::Calls(second.id.clone()));
     assert!(place.stalled().is_some());
 }
 
@@ -449,6 +451,21 @@ fn a_closing_session_drops_its_calls() {
     assert!(!place.tasks.has_call());
 }
 
+/// The result is saved for a client without a queue, which begins to use one then.
+#[test]
+fn a_result_that_waits_in_the_run_is_not_noted_twice() {
+    let place = Place::without_turns(&["one", "two"]);
+    place.post("one", "@coordinator which one?");
+    let waits = place.tasks.result_waits();
+    let kept = place.binding.with_result(waits);
+    kept.member_done("one", Some("one".into()), None).unwrap();
+    place.tasks.set_sink(|_| {});
+    assert!(!place.binding.merge_result("one", waits));
+    let (_, reminder) = bind(&place.store);
+    let unread = "you have not read their results: one (pid one). Read";
+    assert!(reminder.contains(unread), "{reminder}");
+}
+
 #[test]
 fn a_host_that_starts_no_turn_says_so_and_keeps_the_results() {
     let place = Place::without_turns(&["one", "two"]);
@@ -459,18 +476,18 @@ fn a_host_that_starts_no_turn_says_so_and_keeps_the_results() {
     );
     assert!(!place.take().starts_turn);
     // Nothing is on its way, so the user learns that nobody works.
-    place.done("one");
+    let waits = place.tasks.result_waits();
+    assert_eq!(waits, Some(ResultWaits::InRun));
+    let kept = place.binding.with_result(waits);
+    kept.member_done("one", Some("one".into()), None).unwrap();
     place.done("two");
     assert!(place.stalled().is_some());
-
-    assert!(!place.tasks.delivers_results());
-    place.binding.keep_result("one").unwrap();
     // Both hints are saved.
     let path = place.dir.path().join("session.jsonl");
     let session = Session::load_from_path(&path).unwrap();
     let session = session.with_workspace_root(place.dir.path().to_path_buf());
     let session = session.with_persistence_path(&path);
-    drop((place.store, place.binding));
+    drop((place.store, place.binding, kept));
     let store = session.task_store().unwrap();
     store.collaborate(Mode::Swarm, "resume").unwrap();
     let unread =

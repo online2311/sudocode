@@ -530,7 +530,10 @@ async fn next_session_command(
         if controls.binding_blocked() && tcmd_rx.waiting.take().is_some() {
             let _ = evt_tx.reject_prompt(CONTROL_BUSY.into());
         }
-        tcmd_rx.check_stall |= tasks.take_returned();
+        if tasks.take_returned() {
+            evt_tx.completions.tools_returned();
+            tcmd_rx.check_stall = true;
+        }
         if !tasks.withholds_tools() {
             if let Some(state) = evt_tx.inputs.return_control() {
                 let _ = evt_tx.send(EngineEvent::InputState(state));
@@ -546,7 +549,15 @@ async fn next_session_command(
         }
         // A prompt is refused while the user has control, so its input waits.
         let paused = delegate.tool_control().1;
-        if let Some((command, state)) = (!paused).then(|| evt_tx.inputs.next_prompt()).flatten() {
+        if let Some((mut command, state)) = (!paused).then(|| evt_tx.inputs.next_prompt()).flatten()
+        {
+            if let EngineCommand::Prompt {
+                context: Some(context),
+                ..
+            } = &mut command
+            {
+                evt_tx.completions.name_attempt(&mut context.trace_id);
+            }
             let _ = evt_tx.send(EngineEvent::InputState(state));
             return Some(command);
         }
@@ -1635,9 +1646,9 @@ impl runtime::managed_tools::Host for PrompterAdapter {
 }
 
 impl ObserverAdapter {
-    fn call_taken(&self, id: Option<&str>) {
-        if let Some(id) = id {
-            self.tasks.call_taken(id);
+    fn taken(&self, brings: Option<&runtime::turn_input::Brings>) {
+        if let Some(brings) = brings {
+            self.tasks.taken(brings);
         }
     }
 
@@ -1726,18 +1737,18 @@ impl RuntimeObserver for ObserverAdapter {
         // Host-owned input queues have already echoed these inputs. Their
         // interaction receipts still retire only after this durable commit.
         for echo in &self.shown {
-            self.call_taken(echo.call.as_deref());
+            self.taken(echo.brings.as_ref());
             if matches!(echo.source, engine_events::InputSource::Interaction(_)) {
                 let _ = self.tx.commit_interaction(echo.source);
             }
         }
         for input in std::mem::take(&mut self.initial_inputs) {
-            self.call_taken(input.call.as_deref());
+            self.taken(input.brings.as_ref());
             let _ = self.tx.send(EngineEvent::InputCommitted(input));
         }
     }
     fn on_input_committed(&mut self, input: &runtime::turn_input::InputView) {
-        self.call_taken(input.call.as_deref());
+        self.taken(input.brings.as_ref());
         let _ = self.tx.send(EngineEvent::InputCommitted(input.clone()));
     }
     fn on_interaction_delivery_returned(&mut self, receipt: engine_events::InteractionReceipt) {

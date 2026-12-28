@@ -1,8 +1,10 @@
 //! What waits for the coordinator: calls on the board, requests and the results
 //! of members that no turn brought to it.
 use super::reader::{unread_calls, COORDINATOR};
-use super::{Binding, Member, Mode, Phase, Run};
+use super::{Binding, Member, Mode, Phase, Run, ENDED};
 use crate::background_tasks::{BackgroundTasks, Event};
+use crate::session_tasks::TaskStore;
+use crate::session_writer::ExecutionOwner;
 use std::fmt::Write as _;
 
 /// Calls that became one input for the coordinator.
@@ -20,6 +22,26 @@ pub struct Called {
     pub display: String,
     /// False if the user or the client has to start the turn.
     pub starts_turn: bool,
+}
+
+/// Where the result of an agent waits for the coordinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultWaits {
+    /// In an input of the session, which is lost with the session.
+    InQueue,
+    /// Only in the run, because the client starts no turn for it.
+    InRun,
+}
+
+impl Member {
+    /// The agent `pid` has ended with a result.
+    pub(super) fn keep_result(&mut self, pid: &str, waits: Option<ResultWaits>) {
+        match waits {
+            Some(ResultWaits::InQueue) => self.queued_results.push(pid.to_owned()),
+            Some(ResultWaits::InRun) => self.unread_results.push(pid.to_owned()),
+            None => {}
+        }
+    }
 }
 
 impl Run {
@@ -47,6 +69,31 @@ impl Run {
         })
     }
 
+    /// The inputs of another session of this run are lost, so the coordinator has
+    /// to read the results that waited there.
+    fn recover_results(&mut self, session: &ExecutionOwner) {
+        if self.owner.as_ref() != Some(session) {
+            for member in self.members.values_mut() {
+                member.unread_results.append(&mut member.queued_results);
+            }
+        }
+    }
+
+    /// The same for a session that has not resumed the run. While the other one
+    /// lives, its queue still brings the results.
+    pub(crate) fn recover_ended(&mut self, session: &ExecutionOwner, store: &TaskStore) {
+        let owner = self.owner.as_ref();
+        if !owner.is_some_and(|owner| store.is_live(owner)) {
+            self.recover_results(session);
+        }
+    }
+
+    /// The session `owner` executes the run from now on.
+    pub(super) fn continue_in(&mut self, owner: ExecutionOwner) {
+        self.recover_results(&owner);
+        self.owner = Some(owner);
+    }
+
     /// The hint at `unread_agents` for the reminder.
     pub(super) fn unread_results(&self) -> String {
         let unread: Vec<_> = self.unread_agents().map(result_of).collect();
@@ -67,6 +114,10 @@ fn result_of((name, pid): (&str, &str)) -> String {
 impl Binding {
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         self.id == other.id
+    }
+
+    pub(crate) fn sid(&self) -> &str {
+        self.store.sid()
     }
 
     /// The run as it is now, also after a revision of its task.
@@ -156,10 +207,16 @@ impl Binding {
         }))
     }
 
-    /// Mark the result of the agent `pid` as unread if it needs no turn. If nobody
-    /// is at work any more, no later result would continue the run.
-    pub(crate) fn merge_result(&self, pid: &str) -> Result<bool, String> {
-        self.update_any(|run| {
+    /// The agent `pid` has ended, and its result `waits`. Returns true if that
+    /// needs no turn, because the coordinator still has to deal with a call of that
+    /// agent. The run then keeps the result as unread. If nobody is at work any
+    /// more, no later result would continue the run.
+    #[must_use]
+    pub fn merge_result(&self, pid: &str, waits: Option<ResultWaits>) -> bool {
+        if waits != Some(ResultWaits::InQueue) {
+            return false;
+        }
+        let merged = self.update_any(|run| {
             let mut members = run.members.iter();
             let ended = members.find(|(_, m)| m.agent_id == pid && m.delivered());
             let Some(name) = ended.map(|(name, _)| name.clone()) else {
@@ -173,9 +230,14 @@ impl Binding {
                 && run.limit().is_none()
                 && !run.leaves_request(&name);
             if let Some(member) = run.members.get_mut(&name).filter(|_| merged) {
+                member.queued_results.retain(|known| known != pid);
                 member.unread_results.push(pid.to_owned());
             }
             Ok(merged)
+        });
+        merged.unwrap_or_else(|error| {
+            tracing::warn!(%error, "a result gets a turn of its own");
+            false
         })
     }
 
@@ -223,41 +285,49 @@ impl Binding {
         }
     }
 
-    /// No turn brings the coordinator the result of the agent `pid`.
-    pub fn keep_result(&self, pid: &str) -> Result<(), String> {
-        self.mark_result(pid, true)
+    /// The same run for an agent that ends now. The save of its result then also
+    /// notes where that waits for the coordinator.
+    #[must_use]
+    pub fn with_result(&self, waits: Option<ResultWaits>) -> Self {
+        Self {
+            result_waits: waits,
+            ..self.clone()
+        }
+    }
+
+    /// For the results of a run that a loaded session has not resumed. Its owner
+    /// stays the same, and must not be at work in another session.
+    pub(super) fn update_unowned<T>(
+        &self,
+        f: impl FnOnce(&mut Run) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.store.update_run(|slot| {
+            let run = slot.as_mut().filter(|run| run.id == self.id);
+            let run = run.ok_or(ENDED)?;
+            if let Some(owner) = &run.owner {
+                self.store.check_collaboration_owner(owner, false)?;
+            }
+            f(run)
+        })
     }
 
     /// The coordinator has read the result of the agent `pid`.
     pub fn result_read(&self, pid: &str) -> Result<(), String> {
-        self.mark_result(pid, false)
-    }
-
-    fn mark_result(&self, pid: &str, unread: bool) -> Result<(), String> {
-        let is_unread = |m: &Member| m.unread_results.iter().any(|known| known == pid);
-        // One that stopped has no result, and one that is paused continues.
-        let has_result = |m: &Member| {
-            m.past_agent_ids.iter().any(|past| past == pid)
-                || (m.agent_id == pid
-                    && matches!(
-                        m.status.as_str(),
-                        "waiting" | "delivered" | "failed" | "environment_blocked"
-                    ))
+        let is_unread = |m: &Member| {
+            let mut unread = m.unread_results.iter().chain(&m.queued_results);
+            unread.any(|known| known == pid)
         };
-        let changes = |m: &Member| is_unread(m) != unread && (!unread || has_result(m));
+        // What is not saved yet can be this result.
         if !self
             .run_now()
-            .is_some_and(|run| run.members.values().any(changes))
+            .is_some_and(|run| run.has_unsaved() || run.members.values().any(is_unread))
         {
             return Ok(());
         }
-        self.update_any(|run| {
-            if let Some(member) = run.members.values_mut().find(|m| changes(m)) {
-                if unread {
-                    member.unread_results.push(pid.to_owned());
-                } else {
-                    member.unread_results.retain(|known| known != pid);
-                }
+        self.update_unowned(|run| {
+            for member in run.members.values_mut() {
+                member.unread_results.retain(|known| known != pid);
+                member.queued_results.retain(|known| known != pid);
             }
             Ok(())
         })

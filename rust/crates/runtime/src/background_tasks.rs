@@ -528,15 +528,18 @@ impl BackgroundTasks {
                 return Err("The user controls the tools now");
             }
         }
-        // A client that records completions only accepts children of an
-        // admitted turn.
-        let recorded = self
+        let journal = self
             .completion
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
-        if recorded {
-            return Err("This client starts members only in a coordinator turn");
+            .clone();
+        if let Some(journal) = journal {
+            // A client that starts every turn itself only accepts children of
+            // an admitted one.
+            if !self.starts_turns() {
+                return Err("This client starts members only in a coordinator turn");
+            }
+            journal.check_outside_turn()?;
         }
         self.permission_mode()
             .ok_or("The session has no permission mode for it")

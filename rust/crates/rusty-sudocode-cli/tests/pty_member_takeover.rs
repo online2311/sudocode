@@ -375,19 +375,26 @@ fn interrupted_checks_start_over_and_still_owe_their_answer() {
 
 /// Such a client accepts members only in a coordinator turn. It knows already
 /// that the worker stopped, so without a notice nobody would start that turn.
-#[test]
-fn a_client_that_records_results_hears_who_waits_for_the_next_turn() {
+fn hears_who_waits(name: &str, acknowledged_before_the_return: bool) {
     let capabilities = json!({"_meta": {"sudocode": {
         "subagentEvents": {"version": 1}, "subagentCompletions": {"version": 1}
     }}});
-    let mut run = Interrupted::new("member-takeover-recorded", &capabilities);
+    let mut run = Interrupted::new(name, &capabilities);
     let ended = run.host.incoming_request("_sudocode/subagent/completed");
-    let id = &ended["params"]["completionId"];
-    let stored = json!({"completionId": id, "disposition": "stored"});
-    run.host.respond(&ended, &stored);
     let message = ended["params"]["message"].as_str().unwrap();
     assert!(message.contains(PAUSED), "{message}");
-    run.give_back();
+    let id = &ended["params"]["completionId"];
+    let stored = json!({"completionId": id, "disposition": "stored"});
+    if acknowledged_before_the_return {
+        run.host.respond(&ended, &stored);
+        run.give_back();
+    } else {
+        run.give_back();
+        // The engine answers this after it has looked who can continue.
+        run.host.runtime_status();
+        assert!(!run.host.last_read.contains(STALLED));
+        run.host.respond(&ended, &stored);
+    }
     let notice = run
         .host
         .expect_line(&format!("[^\\r\\n]*{STALLED}[^\\r\\n]*"));
@@ -409,4 +416,16 @@ fn a_client_that_records_results_hears_who_waits_for_the_next_turn() {
     assert!(!status.contains(STALLED), "{status}");
     prompt(&mut run.host, "PARITY_SCENARIO:single_turn_text next");
     run.finishes();
+}
+
+#[test]
+fn a_client_that_records_results_hears_who_waits_for_the_next_turn() {
+    hears_who_waits("member-takeover-recorded", true);
+}
+
+/// The result of the takeover still waits for its acknowledgement when the tools
+/// come back. It starts no turn, so the notice follows the acknowledgement.
+#[test]
+fn a_late_acknowledgement_does_not_hide_who_waits_for_the_next_turn() {
+    hears_who_waits("member-takeover-late", false);
 }

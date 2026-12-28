@@ -1,5 +1,5 @@
 //! The coordinator reads the result of a member that no turn brought to it.
-use runtime::collaboration::{Mode, NewMember};
+use runtime::collaboration::{Mode, NewMember, ResultWaits};
 use runtime::session_tasks::{TaskStore, TaskTurn};
 use runtime::{Session, ToolDispatchContext};
 use serde_json::json;
@@ -53,9 +53,9 @@ fn a_result_is_read_once_pid_output_returned_it() {
     binding.enqueue(&member).unwrap();
     binding.activate_queued("one", "one").unwrap();
     binding
+        .with_result(Some(ResultWaits::InRun))
         .member_done("one", Some("one".into()), None)
         .unwrap();
-    binding.keep_result("one").unwrap();
     let manifest = json!({
         "agentId": "one", "name": "one", "description": "one", "status": "completed",
         "outputFile": "", "manifestFile": "", "createdAt": "", "derivedState": "completed",

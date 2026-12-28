@@ -44,6 +44,15 @@ pub struct InteractionReceipt {
     pub revision: u64,
 }
 
+/// What a turn has once it has the input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Brings {
+    /// The ID of the calls.
+    Calls(String),
+    /// The agent whose result it is.
+    Result(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnInput {
     pub id: u64,
@@ -52,8 +61,8 @@ pub struct TurnInput {
     pub source: InputSource,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
-    /// The ID of the calls that it brings to the coordinator. It is not saved.
-    pub call: Option<String>,
+    /// What it brings to the coordinator of a run. It is not saved.
+    pub brings: Option<Brings>,
     /// Native image blocks travel with the input through queueing and steering.
     pub attachments: Vec<crate::ContentBlock>,
 }
@@ -66,8 +75,8 @@ pub struct InputView {
     pub source: InputSource,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
-    /// The ID of the calls that it brings to the coordinator. It is not saved.
-    pub call: Option<String>,
+    /// What it brings to the coordinator of a run. It is not saved.
+    pub brings: Option<Brings>,
 }
 
 /// How an input was drawn in scrollback. It is saved with the message the
@@ -80,8 +89,8 @@ pub struct InputEcho {
     pub display: String,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
-    /// The ID of the calls that it brings to the coordinator. It is not saved.
-    pub call: Option<String>,
+    /// What it brings to the coordinator of a run. It is not saved.
+    pub brings: Option<Brings>,
 }
 
 impl TurnInput {
@@ -93,7 +102,7 @@ impl TurnInput {
             display: self.display.clone(),
             source: self.source,
             pasted: self.pasted.clone(),
-            call: self.call.clone(),
+            brings: self.brings.clone(),
         }
     }
 }
@@ -105,7 +114,7 @@ impl InputView {
             source: self.source,
             display: self.display.clone(),
             pasted: self.pasted.clone(),
-            call: self.call.clone(),
+            brings: self.brings.clone(),
         }
     }
 }
@@ -194,7 +203,7 @@ impl InputEcho {
             source,
             display,
             pasted,
-            call: None,
+            brings: None,
         })
     }
 }

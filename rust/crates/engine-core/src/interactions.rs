@@ -483,7 +483,7 @@ impl SessionInteractions {
                 display: format!("Answered request {}", interaction.id),
                 source: InputSource::Interaction(receipt),
                 pasted: Vec::new(),
-                call: None,
+                brings: None,
                 attachments: Vec::new(),
             };
             if delivery.owner == InteractionDeliveryOwner::Host {

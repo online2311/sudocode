@@ -505,3 +505,98 @@ fn failed_ack_write_does_not_remove_pending_delivery() {
     drop(journal);
     assert_eq!(store.open(false).pending(), before);
 }
+
+fn outside(phase: SubagentPhase) -> SubagentLifecycle {
+    let mut event = lifecycle(phase);
+    event.outside_turn = true;
+    event
+}
+
+#[test]
+fn an_agent_that_starts_outside_a_turn_belongs_to_the_last_committed_one() {
+    let store = Store::new();
+    let journal = store.open(true);
+    let register = |journal: &CompletionJournal| {
+        journal.register(outside(SubagentPhase::Started), "child.json".into())
+    };
+    // Without a committed turn no client could place the result.
+    assert!(register(&journal).is_err());
+    assert!(journal.check_outside_turn().is_err());
+    journal.begin("run:1", None).unwrap();
+    assert!(register(&journal).is_err());
+    journal.commit("run:1").unwrap();
+    assert_eq!(journal.check_outside_turn(), Ok(()));
+    register(&journal).unwrap();
+    assert_eq!(journal.status().settled, 0);
+    journal
+        .lifecycle(&outside(SubagentPhase::Finished))
+        .unwrap();
+    let payload = journal.pending();
+    assert_eq!(payload.len(), 1);
+    assert_eq!(payload[0].origin_trace_id, "run:1");
+    // It stays until the client has it, also in a new process, and comes once.
+    drop(journal);
+    let journal = store.open(false);
+    assert_eq!(journal.pending(), payload);
+    journal
+        .acknowledge(&payload[0].completion_id, "stored")
+        .unwrap();
+    journal
+        .lifecycle(&outside(SubagentPhase::Finished))
+        .unwrap();
+    drop(journal);
+    assert_eq!(store.open(false).pending().len(), 0);
+}
+
+/// The turn that runs meanwhile neither takes the result nor loses it.
+#[test]
+fn a_failed_turn_keeps_the_result_of_an_agent_that_it_did_not_start() {
+    for crash in [false, true] {
+        let store = Store::new();
+        let mut journal = store.open(true);
+        journal.begin("run:1", None).unwrap();
+        journal.commit("run:1").unwrap();
+        journal.begin("run:2", None).unwrap();
+        journal
+            .register(outside(SubagentPhase::Started), "child.json".into())
+            .unwrap();
+        journal
+            .lifecycle(&outside(SubagentPhase::Finished))
+            .unwrap();
+        assert_eq!(journal.pending().len(), 0);
+        if crash {
+            drop(journal);
+            journal = store.open(false);
+        } else {
+            journal.fail_turn("run:2").unwrap();
+        }
+        assert_eq!(journal.pending().len(), 1, "crash: {crash}");
+        let status = journal
+            .reconcile(|_, _| panic!("the result is already saved"))
+            .unwrap();
+        assert_eq!((status.pending, status.blocked.len()), (1, 0));
+        // The next agent waits for a turn that is committed.
+        assert!(journal.check_outside_turn().is_err());
+    }
+}
+
+/// The process ends after the registration, before or after the agent does.
+#[test]
+fn an_agent_outside_a_turn_is_recovered_from_its_manifest() {
+    let store = Store::new();
+    let journal = store.open(true);
+    journal.begin("run:1", None).unwrap();
+    journal.commit("run:1").unwrap();
+    journal
+        .register(outside(SubagentPhase::Started), "child.json".into())
+        .unwrap();
+    drop(journal);
+    let journal = store.open(false);
+    let status = journal.reconcile(|_, _| Ok(None)).unwrap();
+    assert_eq!(status.blocked, ["execution_unconfirmed"]);
+    assert_eq!(status.pending, 0);
+    let status = journal
+        .reconcile(|_, _| Ok(Some(outside(SubagentPhase::Finished))))
+        .unwrap();
+    assert_eq!((status.pending, status.blocked.len()), (1, 0));
+}

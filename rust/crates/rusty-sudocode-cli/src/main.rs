@@ -2605,6 +2605,7 @@ enum CoordinatorEvent {
     /// cursor. Dropping the sender is a refusal and re-delivers.
     PeerMessage(runtime::agent_mailbox::MailboxEnvelope, mpsc::Sender<()>),
     SubagentCompleted {
+        agent_id: String,
         prompt: String,
         display: String,
     },
@@ -3513,7 +3514,11 @@ fn run_repl_iocraft_dispatch(
                             finished.status.as_deref().unwrap_or("finished")
                         );
                         if completion_tx
-                            .send(CoordinatorEvent::SubagentCompleted { prompt, display })
+                            .send(CoordinatorEvent::SubagentCompleted {
+                                agent_id: finished.agent.agent_id.clone(),
+                                prompt,
+                                display,
+                            })
                             .is_err()
                         {
                             return;
@@ -3632,6 +3637,10 @@ fn run_repl_iocraft_dispatch(
         if interrupts != esc_interrupts {
             esc_interrupts = interrupts;
             repl_ui_cmd.esc_interrupts(interrupts);
+        }
+        let has_left = |brings: &_| ttl_lifecycle.has_left(brings);
+        if coord.lock().unwrap().drop_left(has_left) {
+            show_queued_inputs(&coord, &repl_ui_cmd);
         }
         // A closed channel ends the session as an exit request does.
         // An Enter command received after cancellation waits for the runner
@@ -3838,7 +3847,7 @@ fn run_repl_iocraft_dispatch(
                 // share human input's scheduling: steer active work or queue the next
                 // turn. Keep their origin distinct in the UI and history.
                 let mut delivery = engine_events::InputDelivery::Steer;
-                let mut call = None;
+                let mut brings = None;
                 let (prompt, display, kind, ack) = match event {
                     CoordinatorEvent::PeerMessage(msg, ack) => {
                         if msg.kind == runtime::collaboration::PEER_KIND {
@@ -3865,7 +3874,12 @@ fn run_repl_iocraft_dispatch(
                         );
                         (prompt.clone(), prompt, kind, Some(ack))
                     }
-                    CoordinatorEvent::SubagentCompleted { prompt, display } => {
+                    CoordinatorEvent::SubagentCompleted {
+                        agent_id,
+                        prompt,
+                        display,
+                    } => {
+                        brings = Some(runtime::turn_input::Brings::Result(agent_id));
                         (prompt, display, input_queue::QueuedKind::Subagent, None)
                     }
                     CoordinatorEvent::Called {
@@ -3873,7 +3887,7 @@ fn run_repl_iocraft_dispatch(
                         prompt,
                         display,
                     } => {
-                        call = Some(id);
+                        brings = Some(runtime::turn_input::Brings::Calls(id));
                         (prompt, display, input_queue::QueuedKind::Subagent, None)
                     }
                     CoordinatorEvent::BackgroundTaskCompleted { prompt, display } => {
@@ -3884,8 +3898,11 @@ fn run_repl_iocraft_dispatch(
                     }
                     _ => unreachable!(),
                 };
+                if brings.as_ref().is_some_and(has_left) {
+                    continue;
+                }
                 let mut input = input_queue::QueuedInput::new(prompt, display, kind, ack);
-                input.input.call = call;
+                input.input.brings = brings;
                 if coord.lock().unwrap().can_start() {
                     // A picker on screen holds the queue: this waits behind it
                     // and runs with the settings it chooses.

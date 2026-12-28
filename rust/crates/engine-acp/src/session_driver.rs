@@ -862,7 +862,7 @@ impl SessionDriver {
                 display,
                 source,
                 pasted: Vec::new(),
-                call: None,
+                brings: None,
                 attachments: Vec::new(),
             }),
             delivery: InputDelivery::Queue,

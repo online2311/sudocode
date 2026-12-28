@@ -4619,7 +4619,8 @@ struct AgentJob {
 impl AgentJob {
     fn register_started(&self) -> Result<(), String> {
         if let Some(link) = &self.subagent {
-            link.register(&self.manifest, self.abort_signal.clone())?;
+            link.record(&self.manifest)?;
+            link.register(self.abort_signal.clone());
             link.emit_started(&self.manifest);
         }
         Ok(())
@@ -4703,14 +4704,18 @@ impl SubagentLink {
         }
     }
 
-    /// Make the agent known to the session, so that a stop reaches it.
-    fn register(&self, manifest: &AgentOutput, abort: HookAbortSignal) -> Result<(), String> {
-        if let Some(spawner) = &self.spawner {
+    /// Save that the client gets the completion of this agent, before it runs.
+    fn record(&self, manifest: &AgentOutput) -> Result<(), String> {
+        self.spawner.as_ref().map_or(Ok(()), |spawner| {
             spawner.register_completion(
                 self.lifecycle(manifest, SubagentPhase::Started),
                 manifest.manifest_file.clone(),
-            )?;
-        }
+            )
+        })
+    }
+
+    /// Make the agent known to the session, so that a stop reaches it.
+    fn register(&self, abort: HookAbortSignal) {
         if let Some(tasks) = &self.tasks {
             let mut task = runtime::background_tasks::BackgroundTask::new(
                 self.identity.agent_id.clone(),
@@ -4725,7 +4730,6 @@ impl SubagentLink {
                 .unwrap_or_else(|| "working".into());
             tasks.register(task, abort);
         }
-        Ok(())
     }
 
     fn emit_started(&self, manifest: &AgentOutput) {
@@ -15153,11 +15157,18 @@ impl ToolInvocation<'_> {
         let ended = result.starts_with("<task-notification>")
             || serde_json::from_str::<Value>(&result)
                 .is_ok_and(|result| result["retrieval_status"] == "success");
-        if let Some((run, pid)) = run.zip(pid).filter(|_| ended) {
-            if let Err(error) = run.result_read(pid.trim()) {
+        // A turn that was cancelled meanwhile does not get this result.
+        let read = ended && !abort_signal.is_some_and(HookAbortSignal::is_aborted);
+        if let Some((run, pid)) = run.zip(pid).filter(|_| read) {
+            let tasks = ctx.and_then(|ctx| ctx.background_tasks.as_ref());
+            let pid = pid.trim().to_owned();
+            if let Err(error) = run.result_read(&pid) {
                 tracing::warn!(%error, "a result stays marked as unread");
             }
-            run.call_for_results(ctx.and_then(|ctx| ctx.background_tasks.as_ref()));
+            if let Some(tasks) = tasks {
+                tasks.taken(&runtime::turn_input::Brings::Result(pid));
+            }
+            run.call_for_results(tasks);
         }
         Ok(result)
     }

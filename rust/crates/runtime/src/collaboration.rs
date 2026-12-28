@@ -29,7 +29,7 @@ mod stall;
 mod takeover;
 mod wake;
 mod workspace;
-pub use call::Called;
+pub use call::{Called, ResultWaits};
 pub(crate) use draft::is_draft_prompt;
 pub use draft::{check_question, InterviewStart};
 pub use evidence::Artifacts;
@@ -188,6 +188,9 @@ struct Member {
     /// coordinator has not read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unread_results: Vec<String>,
+    /// Its agents whose results wait for a turn in the session `Run::owner`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    queued_results: Vec<String>,
 }
 
 const ENDED: &str = "Collaboration is stopped, superseded or awaiting approval";
@@ -248,6 +251,7 @@ impl Member {
             changes: takeover::Changes::default(),
             model_switch: None,
             unread_results: Vec::new(),
+            queued_results: Vec::new(),
         }
     }
 
@@ -522,6 +526,8 @@ pub struct Binding {
     id: Uuid,
     pub mode: Mode,
     spec_revision: usize,
+    /// See [`Binding::with_result`].
+    result_waits: Option<ResultWaits>,
 }
 
 pub struct Reply {
@@ -738,7 +744,7 @@ impl TaskStore {
                         run.interrupt();
                     }
                 }
-                run.owner = Some(owner);
+                run.continue_in(owner);
             }
             run.accept_delivery(args, delivery)?;
             let mut reply = run.command(args, start && run.phase == Phase::Running, peer_action)?;
@@ -1467,6 +1473,7 @@ impl Run {
             id: self.id,
             mode: self.mode,
             spec_revision: self.specs.len(),
+            result_waits: None,
         }
     }
     fn status(&self) -> String {
@@ -1617,11 +1624,16 @@ Task: {}
 impl Binding {
     fn update<T>(&self, f: impl FnOnce(&mut Run) -> Result<T, String>) -> Result<T, String> {
         self.update_any(|run| {
-            if run.specs.len() != self.spec_revision || run.phase != Phase::Running {
-                return Err(ENDED.into());
-            }
+            self.check_running(run)?;
             f(run)
         })
+    }
+
+    fn check_running(&self, run: &Run) -> Result<(), String> {
+        if run.specs.len() != self.spec_revision || run.phase != Phase::Running {
+            return Err(ENDED.into());
+        }
+        Ok(())
     }
 
     /// The same for a run that may have ended or changed its task since.
@@ -1694,6 +1706,9 @@ impl Binding {
             return Err(format!(
                 "Coordinator cannot use {tool}. Delegate to a member."
             ));
+        }
+        if tool == "pid_output" {
+            return self.update_unowned(|run| self.check_running(run));
         }
         self.update(|_| Ok(()))
     }
@@ -1857,6 +1872,7 @@ impl Binding {
                 .ok_or("Stale verification generation")?;
             member.status = "environment_blocked".into();
             member.reason = Some(detail.to_owned());
+            member.keep_result(pid, self.result_waits);
             Ok(member.role.clone())
         });
         let role = role.inspect_err(|error| self.unrecorded(pid, error))?;
@@ -2004,6 +2020,7 @@ impl Binding {
             } else {
                 m.fail();
             }
+            m.keep_result(pid, self.result_waits);
             let failed = role != "worker" && evidence.is_none();
             m.evidence = evidence;
             if role != "worker" && completed {

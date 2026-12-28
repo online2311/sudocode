@@ -1283,9 +1283,11 @@ the coordinator turn that began the chain. If the result cannot be saved, the
 member has failed and starts nobody. A coordinator turn starts ready members too,
 with the session's current permissions and model.
 
-ACP clients that record sub-agent completions start members only in a coordinator
-turn. A session that is paused or closing starts nobody, and neither does a
-finished member if one of the two modes is `prompt` and the other is not. The
+An ACP client that records sub-agent completions and starts every turn itself starts
+members only in a coordinator turn. If it uses the input queue of scode instead,
+members also start between two turns, unless the last coordinator turn failed or none
+has completed yet. A session that is paused or closing starts nobody, and neither does
+a finished member if one of the two modes is `prompt` and the other is not. The
 members then stay `queued` until a later coordinator turn.
 
 A member whose agent cannot start goes back to its place, and `/teamwork status`
@@ -1325,8 +1327,9 @@ says that you took control. Nobody starts until you return the tools. Then the
 members continue by themselves, so do not return or add them again. A worker
 continues from its last saved session, learns which of its files you changed, and
 is told to keep your changes unless its task requires otherwise. A reviewer or
-verifier starts its check over. If the client records sub-agent completions, the
-members start in the next coordinator turn. A member that cannot start says in the
+verifier starts its check over. In a client that records sub-agent completions, the
+members start in the next coordinator turn if the client starts every turn itself or
+the last turn failed. A member that cannot start says in the
 status what it waits for. For example, a failed worker may have been returned with
 the same file, and only one of them works on it at a time. A worker or check
 can start by itself until it has started 64 times, and starts by the coordinator
@@ -1543,6 +1546,12 @@ with the call, if nobody else is at work, or if the caller failed.
 If the coordinator then reads the last result by itself, for example because its turn
 waited for that member, no result follows any more. It gets one more input that names
 the results that it has not read.
+
+A result can still wait for a turn when the session ends, for example because you
+interrupted the turn that would have got it. After a restart, the coordinator is told in
+its next turn that it has not read this result. The same applies if you change to another
+session, for example with `/clear`: that one gets no results or calls of the run, and the
+coordinator is told once you resume the session of the run.
 
 In terminals and in ACP clients that use the session's input queue, the turn starts by
 itself. In other clients the coordinator sees the call in its next turn, and the caller

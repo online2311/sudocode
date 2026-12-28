@@ -231,6 +231,16 @@ struct Journal {
     sources: BTreeMap<String, Source>,
 }
 
+impl Journal {
+    /// The trace that owns a child which starts outside a turn.
+    fn committed_trace(&self) -> Result<&str, &'static str> {
+        self.context
+            .as_ref()
+            .map(|context| context.last_trace_id.as_str())
+            .ok_or("No completed coordinator turn can take the result yet")
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayStatus {
@@ -450,6 +460,21 @@ impl CompletionJournal {
         session.adopt_completion_writer(Arc::clone(&self.writer))
     }
 
+    /// `trace`, or `trace#2` and so on when earlier turns have used it.
+    pub fn unused_trace(&self, trace: &str) -> String {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut name = trace.to_owned();
+        let mut attempt = 1;
+        while state.closed_traces.contains(&name) {
+            attempt += 1;
+            name = format!("{trace}#{attempt}");
+        }
+        name
+    }
+
     pub fn begin(&self, trace: &str, expected: Option<&ContextRef>) -> Result<(), String> {
         if trace.is_empty() {
             return Err("completion prompt requires traceId".into());
@@ -505,10 +530,16 @@ impl CompletionJournal {
             return Err("completion_registration_capacity".into());
         }
         self.change(|state| {
-            let trace_id = state
-                .active_trace
-                .clone()
-                .ok_or("no active completion source")?;
+            // A turn that runs meanwhile did not start this child, so its failure
+            // must not hold the result back.
+            let trace_id = if lifecycle.outside_turn {
+                state.committed_trace()?.to_owned()
+            } else {
+                state
+                    .active_trace
+                    .clone()
+                    .ok_or("no active completion source")?
+            };
             if state.sources.len() >= 10000 {
                 return Err(
                     "completion_journal_capacity: session has 10000 registered children".into(),
@@ -519,6 +550,7 @@ impl CompletionJournal {
                 return Err("duplicate spawn tool id".into());
             }
             state.reducer.lifecycle(&lifecycle);
+            let closed = lifecycle.outside_turn;
             state.sources.insert(
                 key,
                 Source {
@@ -528,7 +560,7 @@ impl CompletionJournal {
                     suppressed: false,
                     trace_id,
                     manifest_path,
-                    closed: false,
+                    closed,
                     settled: false,
                     payload: None,
                     ack: None,
@@ -537,6 +569,15 @@ impl CompletionJournal {
             );
             Ok(())
         })
+    }
+
+    /// Whether a child can start outside a turn now, or why not.
+    pub fn check_outside_turn(&self) -> Result<(), &'static str> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.committed_trace().map(|_| ())
     }
 
     pub fn lifecycle(&self, event: &SubagentLifecycle) -> Result<(), String> {
@@ -672,6 +713,8 @@ impl CompletionJournal {
                     .reducer
                     .workers
                     .retain(|tool, _| state.sources.get(tool).is_none_or(|s| s.trace_id != trace));
+                // What ended meanwhile and belongs to an earlier turn is due now.
+                Self::publish(state)?;
             }
             Ok(())
         })

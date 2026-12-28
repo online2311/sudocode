@@ -9,6 +9,7 @@
 
 pub use engine_events::InputSource as QueuedKind;
 use engine_events::{EngineCommand, InputView, TurnInput};
+use runtime::turn_input::Brings;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Whether the REPL queues inputs that land while a turn is running.
@@ -97,7 +98,7 @@ impl<R> QueuedInput<R> {
                 display: display.into(),
                 source,
                 pasted: Vec::new(),
-                call: None,
+                brings: None,
                 attachments: Vec::new(),
             },
             receipt,
@@ -639,6 +640,15 @@ impl<R> TurnInputCoordinator<R> {
         }
         self.queue = rest;
         Some(humans.join("\n"))
+    }
+
+    /// Drop the queued inputs whose cause `has_left` the session. Returns whether
+    /// there were any.
+    pub fn drop_left(&mut self, has_left: impl Fn(&Brings) -> bool) -> bool {
+        let before = self.queue.len();
+        self.queue
+            .retain(|item| !item.input.brings.as_ref().is_some_and(&has_left));
+        self.queue.len() < before
     }
 
     /// Drop everything without running any of it. Used by shutdown / /clear.

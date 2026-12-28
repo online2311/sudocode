@@ -780,6 +780,11 @@ impl TaskStore {
         Err("Another session owns this collaboration or its execution is unconfirmed".into())
     }
 
+    /// Whether `owner` is another session that still runs.
+    pub(crate) fn is_live(&self, owner: &ExecutionOwner) -> bool {
+        self.writer.execution_owner_state(Some(owner)) == Ok(ExecutionOwnerState::Live)
+    }
+
     pub(crate) fn collaboration_owner_retired(
         &self,
         owner: Option<&ExecutionOwner>,
@@ -981,7 +986,7 @@ impl TaskStore {
             display: String::new(),
             source: crate::turn_input::InputSource::Goal(ticket),
             pasted: Vec::new(),
-            call: None,
+            brings: None,
             attachments: Vec::new(),
         }))
     }
@@ -1090,6 +1095,9 @@ impl TaskTurn {
     pub fn begin(store: TaskStore, ticket: Option<Uuid>) -> Result<(Self, Option<String>), String> {
         let mut state = store.read()?;
         let owner = store.writer.execution_owner()?;
+        if let Some(run) = &mut state.collaboration {
+            run.recover_ended(&owner, &store);
+        }
         if let Some(ticket) = ticket {
             if !state.tasks.ready()
                 || !state.claim.as_ref().is_some_and(|claim| {

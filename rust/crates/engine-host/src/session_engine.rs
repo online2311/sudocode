@@ -638,6 +638,11 @@ impl SessionEngine {
             .agent_directory
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime.agent_directory.clone();
+        if !preserve_file_views {
+            // Before the session opens for writing, which can be the same one.
+            self.background_tasks
+                .enter_session(&runtime.session().session_id);
+        }
         session.runtime = runtime;
         session.handle = handle;
         *self
@@ -1795,6 +1800,8 @@ pub trait SessionLifecycle: Send + Sync + 'static {
     fn goal_command(&self, args: &str) -> Result<String, String>;
     fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String>;
     fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput);
+    /// Whether an input with this belongs to the session before the last switch.
+    fn has_left(&self, brings: &runtime::turn_input::Brings) -> bool;
     /// File-tool root without cloning the conversation history.
     fn workspace_root(&self) -> Result<String, String>;
     /// A clone of the current session (for export / status / read inspection).
@@ -2057,6 +2064,10 @@ impl SessionLifecycle for SessionEngine {
 
     fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput) {
         engine_core::EngineDelegate::retire_goal(self, input.source, false);
+    }
+
+    fn has_left(&self, brings: &runtime::turn_input::Brings) -> bool {
+        self.background_tasks.has_left(brings)
     }
 
     fn workspace_root(&self) -> Result<String, String> {

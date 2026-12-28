@@ -1788,7 +1788,7 @@ fn peer_input_action(
             display: text.to_owned(),
             source: engine_core::engine_events::InputSource::Peer,
             pasted: Vec::new(),
-            call: None,
+            brings: None,
             attachments: Vec::new(),
         }),
         delivery: message.delivery,

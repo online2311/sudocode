@@ -155,7 +155,7 @@ Every request includes `sessionId` and an `action`:
 
 | Action | Behavior |
 | --- | --- |
-| `submit` | Supply a unique `clientId`, ACP text/image `content`, and `delivery: "steer"` or `"queue"`. Optional `display` is the queue preview; optional `draft` is opaque editor metadata returned on recall. |
+| `submit` | Supply a unique `clientId` of at most 500 bytes, ACP text/image `content`, and `delivery: "steer"` or `"queue"`. Optional `display` is the queue preview; optional `draft` is opaque editor metadata returned on recall. |
 | `flush` | Make pending input eligible at the next safe model boundary without cancelling the current tool. |
 | `flush_or_cancel` | Flush pending follow-up input; if there is none, cancel the active turn, including while its initial prompt awaits durable admission. |
 | `recall` | Return all still-queued human inputs in FIFO order, including content and draft metadata. Peer and task notifications remain queued. |
@@ -190,6 +190,16 @@ replies carry `recalled`; flush replies carry `cancelled`.
   Admission alone is not consumption; hosts add user transcript bubbles here.
 - `turn_complete` carries the turn ID, stop reason, usage and cumulative usage.
 - `error` reports a failed automatic turn.
+
+With a [journal of completions](#durable-direct-sub-agent-completions-extension-v1),
+the trace of a turn is the `clientId` of its first input. An input whose turn ended
+before `committed` returns to the queue, and each further attempt has a trace of its
+own: `<clientId>#2`, `<clientId>#3` and so on. So take the trace of a completion from
+`originTraceId`, not from the `clientId`.
+
+A second `submit` with the same `clientId` adds no second input, but only until the
+input is recalled or the session closes. After `session/load` the same `clientId` runs again, so look for the
+input in the loaded history before you send it once more.
 
 Normal ACP streaming, permission and question interactions still apply,
 including turns started by background completion or peer input. Active native
@@ -257,8 +267,11 @@ the run, or close the session. After `resume_tools`:
 - The members start again by themselves, each with a new agent ID. A worker
   continues from its last saved session and learns which of its files changed
   meanwhile. A reviewer or verifier starts its check over.
-- Members of a client with `subagentCompletions` start in the next coordinator
-  turn, because such a client accepts children only in a turn that it admitted.
+- Members of a client with `subagentCompletions` also start by themselves if the
+  client uses `_sudocode/session/input` and the last coordinator turn has completed.
+  Otherwise they start in the next coordinator turn: a client that starts every turn
+  itself accepts children only in a turn that it admitted, and without a completed
+  turn no trace can own them.
 - If nobody works, no turn is due and the run is not finished,
   `_meta.sudocode.collaboration` reports `stalled` once, with the reason. This
   update never comes while the user has control.
@@ -978,9 +991,12 @@ or `_sudocode/task/completed` counts as waiting until the client acknowledges it
 so a client that never does gets no notice. If scode had sent the last result before
 that turn began and the client acknowledges it only after the turn, scode checks again
 at once. The notice then comes between two turns and starts none. scode also checks
-after the user [returned the tools](#members-during-a-takeover). If the client
-acknowledges a result before it sends the next prompt, scode checks at the end of the
-turn for that prompt.
+after the user [returned the tools](#members-during-a-takeover), and again if the
+client acknowledges any result only later, before the next turn begins. That can be the
+result of a member that ended before the takeover, and the notice can then come just
+before the prompt for that result. In all other cases, if the client acknowledges a
+result before it sends the next prompt, scode checks at the end of the turn for that
+prompt.
 scode does not know what the client does with a result that it has acknowledged, or
 received without an acknowledgement. If another prompt comes first, the notice can
 appear although the client still holds a result. A client that uses none of these may
@@ -990,6 +1006,11 @@ ends.
 If a client uses none of these, no turn brings the coordinator the result of a member.
 The next prompt tells it which members ended, that it has not read their results, and
 how to read them. This stays until it has read them, also after `session/load`.
+
+With `_sudocode/session/input` and neither `subagentCompletions` nor `taskCompletions`,
+a result waits in the input queue until a turn has it. The queue ends with the session.
+If a result still waits there when the session closes, for example because a cancel paused
+the queue, the next prompt after `session/load` names it as unread in the same way.
 
 When a member [calls the coordinator](usage.md#calls-of-the-coordinator) with a post or
 a request, a session that uses `_sudocode/session/input` gives the call to the running
@@ -1450,7 +1471,11 @@ shell/Monitor jobs do not receive an automatic-continuation guarantee.
 
 Each opted-in `session/prompt` supplies `_meta.traceId`. Before starting a child,
 scode durably registers its agent ID, spawning tool call and trace in a journal
-beside the parent transcript. Shared CLI/ACP reduction requires actual
+beside the parent transcript. A `/teamwork` or `/swarm` member can start
+outside a turn if the client uses
+`_sudocode/session/input`. It belongs to the trace of the last committed turn, so its
+`originTraceId` is that trace, also if another turn runs meanwhile.
+Shared CLI/ACP reduction requires actual
 `running`/`backgrounded` handoff, a persisted terminal manifest, and the committed
 parent turn. A canonical `pid_output` read suppresses an unpublished candidate.
 A synthetic abort without terminal evidence cannot publish a completion.
@@ -1505,7 +1530,9 @@ plugins, restart children, scan unrelated cwd results, or run a model. It binds
 pending deliveries and returns `{watermark,waiting,pending,unresolved,settled,
 blocked,contextRef,unsettledByTrace}`. `unsettledByTrace` maps each registered
 origin trace to whether it still owns unsettled, unsuppressed background delivery,
-including blocked sources. Verified synchronous or fully settled traces map to `false`. A blocked source
+including blocked sources. Verified synchronous or fully settled traces map to `false`.
+A member that starts outside a turn joins the last committed trace, so that trace can
+change from `false` back to `true`. A blocked source
 without background-handoff evidence (including an older failed journal) remains
 unknown. An absent key never proves settlement. It is an additive
 field, absent on older agents. Controllers combine it with their own pending
@@ -1515,7 +1542,9 @@ turn cannot erase the child's unsettled ownership or authorize its publication.
 Missing terminal evidence is `execution_unconfirmed`;
 uncommitted parent evidence is `source_context_unconfirmed`. After an interrupted
 parent, a new explicit human turn may proceed, but cannot retroactively publish
-that parent's unproven completions.
+that parent's unproven completions. If the process ended during a turn, a child of an
+earlier turn whose end was not yet in the journal is `source_context_unconfirmed` too,
+and its result comes only when the session is loaded again after a later committed turn.
 
 An opted-in prompt's committed response and `session/load` expose
 `_meta.sudocode.contextRef = {sessionId,revision,digest,lastTraceId}`. The digest
@@ -1672,7 +1701,9 @@ creates a journal. Use that exact reference with subsequent operations:
   ACK is `{disposition:"suppressed",originTraceId,storageRef,watermark}`. Repeating
   a no-op suppression preserves the committed watermark. Suppression closes
   delivery eligibility, including sources without a result; it does not kill
-  execution or remove unknown execution facts.
+  execution or remove unknown execution facts. It covers the sources that the trace
+  has at that time. A member that later starts outside a turn can join the same trace,
+  and its result is delivered.
 - `purge {sessionId,cwd,storageRef,cleanupId}` requires no active prompt. Its ACK
   is `{disposition:"purged",cleanupId,storageRef}` after writing a minimal deleted
   binding. It retires cached results and fences all late protocol writes and

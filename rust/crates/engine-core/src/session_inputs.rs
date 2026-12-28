@@ -6,10 +6,14 @@ use engine_events::{
     ContentBlock, EngineCommand, EngineEvent, InputAction, InputState, PendingInput, PromptContext,
     TurnInput,
 };
-use runtime::turn_input::TurnInputInbox;
+use runtime::turn_input::{Brings, TurnInputInbox};
 use serde_json::{json, Value};
 
 use crate::input_queue::{QueuedInput, TurnInputCoordinator};
+
+/// The journal of completions takes a trace of 512 bytes, and the trace of a
+/// further attempt has a suffix such as `#2`.
+const MAX_CLIENT_ID_BYTES: usize = 500;
 
 #[derive(Debug, Clone)]
 struct Receipt {
@@ -22,7 +26,7 @@ struct State {
     queue: TurnInputCoordinator<Receipt>,
     accepted: HashMap<String, u64>,
     revision: u64,
-    native: bool,
+    used_by: UsedBy,
     background_watched: bool,
     background: crate::background_completion::Completions,
     lifecycle_held: Option<Lifecycle>,
@@ -33,6 +37,16 @@ struct State {
     interaction_bindings: usize,
     /// The queue is paused only because the user took control of the tools.
     paused_by_control: bool,
+}
+
+/// Who has used the queue so far.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum UsedBy {
+    Nobody,
+    /// The engine, for the answer to a request. The client follows the state.
+    Engine,
+    /// The client, so scode also starts turns for results here.
+    Client,
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +61,7 @@ impl Default for State {
             queue: TurnInputCoordinator::new(),
             accepted: HashMap::new(),
             revision: 0,
-            native: false,
+            used_by: UsedBy::Nobody,
             background_watched: false,
             background: crate::background_completion::Completions::default(),
             lifecycle_held: None,
@@ -78,6 +92,14 @@ impl Drop for InteractionControlLease {
 }
 
 impl State {
+    fn is_published(&self) -> bool {
+        self.used_by != UsedBy::Nobody
+    }
+
+    fn is_native(&self) -> bool {
+        self.used_by == UsedBy::Client
+    }
+
     fn recall_human(&mut self) -> Value {
         let items = self.queue.recall_human();
         let mut recalled = Vec::with_capacity(items.len());
@@ -138,6 +160,11 @@ impl State {
         if client_id.is_empty() {
             return Err("clientId must not be empty".into());
         }
+        if client_id.len() > MAX_CLIENT_ID_BYTES {
+            return Err(format!(
+                "clientId must not exceed {MAX_CLIENT_ID_BYTES} bytes"
+            ));
+        }
         if input.text.trim().is_empty() && input.attachments.is_empty() {
             return Err("input must contain text or an attachment".into());
         }
@@ -175,17 +202,18 @@ impl State {
 
     fn observe_notification(&mut self, event: &EngineEvent) -> bool {
         let notification = match event {
-            EngineEvent::BackgroundTask(event) if self.native => {
+            EngineEvent::BackgroundTask(event) if self.is_native() => {
                 self.background.observe(event).map(|finished| {
                     (
                         format!("background:{}", finished.id),
                         finished.prompt,
                         finished.display,
                         engine_events::InputSource::Background,
+                        None,
                     )
                 })
             }
-            EngineEvent::SubagentCompletionReady(finished) if self.native => {
+            EngineEvent::SubagentCompletionReady(finished) if self.is_native() => {
                 finished.completion_notification.clone().map(|prompt| {
                     (
                         format!("subagent:{}", finished.source_key()),
@@ -196,22 +224,22 @@ impl State {
                             finished.status.as_deref().unwrap_or("finished")
                         ),
                         engine_events::InputSource::Subagent,
+                        Some(Brings::Result(finished.agent.agent_id.clone())),
                     )
                 })
             }
-            EngineEvent::CoordinatorCalled(called) if self.native && called.starts_turn => Some((
-                called.id.clone(),
-                called.prompt.clone(),
-                called.display.clone(),
-                engine_events::InputSource::Subagent,
-            )),
+            EngineEvent::CoordinatorCalled(called) if self.is_native() && called.starts_turn => {
+                Some((
+                    called.id.clone(),
+                    called.prompt.clone(),
+                    called.display.clone(),
+                    engine_events::InputSource::Subagent,
+                    Some(Brings::Calls(called.id.clone())),
+                ))
+            }
             _ => None,
         };
-        let call = match event {
-            EngineEvent::CoordinatorCalled(called) => Some(called.id.clone()),
-            _ => None,
-        };
-        if let Some((client_id, text, display, source)) = notification {
+        if let Some((client_id, text, display, source, brings)) = notification {
             if self.accepted.contains_key(&client_id) {
                 return false;
             }
@@ -222,7 +250,7 @@ impl State {
                     display,
                     source,
                     pasted: Vec::new(),
-                    call,
+                    brings,
                     attachments: Vec::new(),
                 },
                 receipt: Some(Receipt {
@@ -322,7 +350,13 @@ impl SessionInputs {
             action,
             InputAction::AcquireLifecycle { .. } | InputAction::ReleaseLifecycle { .. }
         ) {
-            state.native = true;
+            let is_answer = matches!(&action, InputAction::Submit { input, .. }
+                if matches!(input.source, engine_events::InputSource::Interaction(_)));
+            state.used_by = state.used_by.max(if is_answer {
+                UsedBy::Engine
+            } else {
+                UsedBy::Client
+            });
         }
         let mut cancel = false;
         let mut receipt = json!({});
@@ -397,7 +431,7 @@ impl SessionInputs {
         state.revision += 1;
         let snapshot = state.snapshot();
         receipt["state"] = json!(snapshot);
-        Ok((receipt, state.native.then_some(snapshot), cancel))
+        Ok((receipt, state.is_published().then_some(snapshot), cancel))
     }
 
     pub(crate) async fn changed(&self) {
@@ -413,13 +447,15 @@ impl SessionInputs {
         }
         state.resume();
         state.revision += 1;
-        state.native.then(|| state.snapshot())
+        state.is_published().then(|| state.snapshot())
     }
 
     /// Whether a call of the coordinator waits until the user resumes the queue.
     pub(crate) fn holds_call(&self) -> bool {
         let state = self.lock();
-        let call = |(item, _): (&QueuedInput<Receipt>, _)| item.input.call.is_some();
+        let call = |(item, _): (&QueuedInput<Receipt>, _)| {
+            matches!(item.input.brings, Some(Brings::Calls(_)))
+        };
         state.queue.is_paused()
             && (!state.paused_by_control || state.holds_human())
             && state.queue.entries().any(call)
@@ -427,7 +463,7 @@ impl SessionInputs {
 
     pub(crate) fn can_start_goal(&self) -> bool {
         let state = self.lock();
-        state.native
+        state.is_native()
             && state.lifecycle_held.is_none()
             && state.interaction_controls == 0
             && state.queue.can_start_goal()
@@ -460,7 +496,7 @@ impl SessionInputs {
             state.queue.start_turn();
             state.revision += 1;
         }
-        state.native.then(|| state.snapshot())
+        state.is_published().then(|| state.snapshot())
     }
 
     pub(crate) fn begin_interaction_control(
@@ -532,7 +568,7 @@ impl SessionInputs {
 
     pub(crate) fn watch_background(&self) -> bool {
         let mut state = self.lock();
-        if !state.native || state.background_watched {
+        if !state.is_native() || state.background_watched {
             return false;
         }
         state.background_watched = true;
@@ -544,7 +580,7 @@ impl SessionInputs {
     pub(crate) fn pause(&self, by_control: bool) -> Option<InputState> {
         let mut state = self.lock();
         state.pause(by_control);
-        state.native.then(|| state.snapshot())
+        state.is_published().then(|| state.snapshot())
     }
 
     pub(crate) fn observe(&self, event: &EngineEvent) -> Option<InputState> {
@@ -616,7 +652,7 @@ impl SessionInputs {
             _ => unreachable!(),
         }
         state.revision += 1;
-        state.native.then(|| state.snapshot())
+        state.is_published().then(|| state.snapshot())
     }
 
     /// Lease one FIFO batch; keep ownership until the runtime's durable callback.
