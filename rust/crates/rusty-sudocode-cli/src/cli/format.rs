@@ -515,7 +515,7 @@ fn mark_pasted(
 /// The built-in tools the card renderer recognizes, each matched from *both*
 /// its snake_case wire name (`bash`, `read_file`) and its TitleCase alias
 /// (`Bash`, `Read`). This is the SSOT that both the running header
-/// ([`format_tool_call_start`]) and the completed card ([`format_tool_result`])
+/// ([`format_tool_call_start`]) and the completed card ([`format_tool_result_for_view`])
 /// resolve through, so the two moments can never disagree on the tool's
 /// display label — the casing drift that showed a lowercase `bash` while
 /// running and a TitleCase `Bash` once done.
@@ -687,7 +687,7 @@ pub(crate) fn tool_call_start_content(name: &str, input: &str) -> ToolCardConten
 
 /// The single source of truth for a tool card's semantic content, shared by the
 /// staging render ([`format_tool_call_start`], `output = None`) and the
-/// completed render ([`format_tool_result`], `output = Some`). One `match` over
+/// completed render ([`format_tool_result_for_view`], `output = Some`). One `match` over
 /// [`ToolKind`], one extractor per tool — there is no second per-tool code path.
 ///
 /// Every card's first line (`identity`) is mandatory and always carries the
