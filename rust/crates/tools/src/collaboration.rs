@@ -484,9 +484,14 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
         if !mode.enabled() {
             continue;
         }
+        let files = "Workspace-relative deliverables owned by this worker, including files changed through shell commands. Each must exist when reviewed. Omit files to delete.";
+        let files = match mode {
+            Mode::Teamwork => format!("{files} Finish needs one reviewer that approved all deliverables together, so omit files for it. A review of only some files is an early look."),
+            Mode::Swarm => files.to_owned(),
+        };
         specs.push(ToolSpec {
             name: &mode.slash()[1..],
-            description: "Add a named member with a self-contained brief. Reviewers inspect changes. Verifiers run checks. A member waits for its depends_on and for conflicting work. Several reviewers and one verifier can run at the same time. A failed or paused worker keeps its files, and checks wait, until you return or kill it. Use return for scoped rework, status to inspect work, and finish after verification.",
+            description: "Add a named member with a self-contained brief. Reviewers inspect changes, and one without files checks all deliverables. Verifiers run checks. A member waits for its depends_on and for conflicting work. Several reviewers and one verifier can run at the same time. A failed or paused worker keeps its files, and checks wait, until you return or kill it. Use return for scoped rework, status to inspect work, and finish after verification.",
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -494,7 +499,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
                     "name":{"type":"string"},
                     "role":{"type":"string","enum":["worker","reviewer","verifier"]},
                     "brief":{"type":"string"},
-                    "files":{"type":"array","items":{"type":"string"},"description":"Workspace-relative deliverables owned by this worker, including files changed through shell commands. Each must exist when reviewed. Omit files to delete."},
+                    "files":{"type":"array","items":{"type":"string"},"description":files},
                     "depends_on":{"type":"array","items":{"type":"string"},"description":"Members that must finish first."},
                     "required":{"type":"boolean","description":"Default true. If false, its failure does not block dependents, but return or kill it before checks can start."},
                     "reason":{"type":"string","description":"What a returned worker must correct."},

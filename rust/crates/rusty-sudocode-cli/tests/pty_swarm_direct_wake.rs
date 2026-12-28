@@ -686,7 +686,8 @@ fn the_teamwork_coordinator_is_told_to_work_in_parallel() {
     for part in [
         "several workers with disjoint files",
         "depends_on",
-        "the reviewers and one verifier together",
+        "a reviewer without files and one verifier together",
+        "once one reviewer approved all deliverables together",
         "action=return",
         "Call teamwork(action=finish) before reporting success",
     ] {

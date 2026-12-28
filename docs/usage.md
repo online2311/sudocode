@@ -1243,6 +1243,13 @@ know, it ignores them and tells you which. Brackets without a known name, such a
 implementation and requests independent review and verification before
 finishing.
 
+A Teamwork run finishes only once one reviewer approved all deliverables together. A
+reviewer without a file list does that, and compares the work with every acceptance
+condition. One whose list contains every deliverable counts as well. Files that a peer
+delivered are deliverables too. The coordinator can also add reviewers of single files
+to find problems early, and their findings block `finish`, but several of them do not
+replace the review of the whole. When a deliverable changes, `finish` needs a new one.
+
 Commands in backticks in `how_to_verify` are required checks. A verifier must run
 each one exactly as written, and the run cannot finish until they pass. As for
 [goals](#what-completes-a-goal), a verifier's Bash command does not count if its
@@ -1331,16 +1338,17 @@ If scode ends while you have control, a loaded session starts nobody. Send
 `/teamwork resume` or `/swarm resume`, and the coordinator decides how the
 interrupted members go on.
 
-A pause does not answer what a Teamwork check found before it. A reviewer or
-verifier that ended without an approval cannot be retired until its findings end, and
-it does not matter how often work was assigned since. To go on without the paused
-check, the coordinator returns the work to its worker. A check of the same role with a
-new name then has to approve the corrected work. It needs every file that the paused
-check covers, also those that were not corrected, or no file list if the paused check
-has none. If every file was corrected, several checks can share them. After that the
-coordinator retires the paused check. A check whose earlier attempt broke off without
-a result has no findings. It can be retired once the work was returned to its worker.
-`finish` names these steps.
+A pause does not answer what a Teamwork check found before it. A reviewer or verifier
+that ended without an approval cannot be retired until its findings end, and it does
+not matter how often work was assigned since. To go on without the paused check, the
+coordinator returns the work to its worker. A check of the same role with a new name
+then has to approve the corrected work. A reviewer gets no file list for that, because
+the run needs a review of all deliverables anyway. A verifier needs every file that
+the paused check covers, also those that were not corrected, or no file list if the
+paused check has none. If every file was corrected, several verifiers can share them.
+After that the coordinator retires the paused check. A check whose earlier attempt
+broke off without a result has no findings. It can be retired once the work was
+returned to its worker. `finish` names these steps.
 
 To let another model take over instead, configure `providerFallbacks` in
 `settings.json`:
@@ -1518,7 +1526,8 @@ The coordinator requests a verifier to run a shell check before finishing.
 A reviewer is optional. If there is one, its findings block the finish until the
 corrected work is approved or the coordinator retires that reviewer. Every
 deliverable then needs a valid review, also if the reviewer checked only some
-files. As in Teamwork, `finish` names the files without one.
+files. Unlike in Teamwork, several reviewers can share the files. `finish` names the
+files without a review.
 
 Use `/teamwork status` or `/swarm status` to inspect the phase and members.
 If a coordinator turn ends, nobody is at work and the run is not finished, one line

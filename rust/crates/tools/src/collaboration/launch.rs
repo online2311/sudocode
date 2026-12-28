@@ -374,9 +374,16 @@ impl<'a> Launch<'a> {
                 None => (None, self.member.brief.clone()),
             },
         };
+        // Nobody else would notice a condition that no file implements.
+        let conditions = if self.member.files.is_empty() {
+            "each acceptance condition of the approved task, also one that no file seems to implement"
+        } else {
+            "each acceptance condition of the approved task that concerns the files you check"
+        };
+        let review = format!("Inspect the current changes. You can read files but not run commands. A verifier runs those, so do not report them as unmet. Compare them with {conditions}. Reply exactly APPROVED if every condition is met and there are no findings. Otherwise list each unmet condition and all findings.");
         let (preset, instruction) = match self.member.role.as_str() {
             "worker" => ("general-purpose", "Report the actual result and any blockers."),
-            "reviewer" => ("Explore", "Inspect the current changes. You can read files but not run commands. A verifier runs those, so do not report them as unmet. Compare them with each acceptance condition of the approved task that concerns the files you check. Reply exactly APPROVED if every condition is met and there are no findings. Otherwise list each unmet condition and all findings."),
+            "reviewer" => ("Explore", review.as_str()),
             "verifier" => ("Verification", "Run the required foreground checks and report failures. Run each check by itself, because its exit code is the evidence. If verification fails or no command can verify the task, begin your reply with VERIFICATION_FAILED and explain why. Never modify the implementation."),
             _ => return Err("Expected a worker, reviewer or verifier role".into()),
         };

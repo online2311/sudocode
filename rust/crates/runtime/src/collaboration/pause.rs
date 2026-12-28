@@ -1,7 +1,7 @@
 //! A pause ends an attempt without a result and without a failure. The member
 //! keeps its files, and the run cannot finish before the coordinator returns or
 //! retires it.
-use super::{takeover::TakeOver, Binding, Member, Run};
+use super::{findings::OMIT_FILES, takeover::TakeOver, Binding, Member, Run};
 use crate::{ExhaustedQuota, ModelSwitch};
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -57,9 +57,10 @@ impl Run {
             "Otherwise kill it.".to_owned()
         } else if member.has_findings() {
             let checked = member.checked_files();
-            // A check that covers less does not end them.
+            // A check that covers less does not end them, and the run needs a
+            // review of everything anyway.
             let files = match member.files.len() {
-                0 => "Omit files, so that it checks all deliverables.".to_owned(),
+                count if count == 0 || role == "reviewer" => OMIT_FILES.to_owned(),
                 1 => format!("Give it the same file: {checked}."),
                 _ => format!("Give it every file that {name} checked, corrected or not: {checked}. If all of them were corrected, several {role}s can share them."),
             };

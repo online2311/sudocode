@@ -143,6 +143,8 @@ fn dag_depends_on_auto_runs_and_scoped_return_preserves_unit_review() {
         &json!({"action": "add", "name": "verifier-all", "role": "verifier", "brief": verify}),
         "Sub-agent verifier verifier-all: completed",
     );
+    let review = json!({"role": "reviewer", "brief": APPROVE});
+    add(&env, &mut cli, "reviewer-all", review);
     call(
         &env,
         &mut cli,

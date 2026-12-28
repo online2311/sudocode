@@ -8,6 +8,9 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+/// How to get a check of the whole.
+pub(super) const OMIT_FILES: &str = "Omit files, so that it checks all deliverables.";
+
 /// What a check judged when it ended without an approval.
 ///
 /// Only a check of the same role can end them. The rules below name reviewers and
@@ -332,13 +335,19 @@ impl Run {
         } else {
             ""
         };
+        let recheck = if self.mode == Mode::Teamwork && !verifies {
+            format!("with a new name. {OMIT_FILES}")
+        } else {
+            "with a new name that checks all of these files, or omit files to check all deliverables.".to_owned()
+        };
         Err(format!(
-            "{missing}{} Return the work to its worker. Then add a {role} with a new name that checks all of these files, or omit files to check all deliverables. If the findings {doubt}, {otherwise}.",
+            "{missing}{} Return the work to its worker. Then add a {role} {recheck} If the findings {doubt}, {otherwise}.",
             open.join(" ")
         ))
     }
 
-    /// Require a valid review of every deliverable.
+    /// Require a valid review of every deliverable. In Teamwork one reviewer has
+    /// to approve all of them, so that somebody has judged the whole.
     pub(super) fn check_reviews(&self, observed: &Observed) -> Result<(), String> {
         let reviewers: Vec<&Member> = self
             .members
@@ -363,53 +372,85 @@ impl Run {
         {
             return Err(missing());
         }
-        let reviewed = |file: &str| reviewers.iter().any(|m| m.approves(file, observed));
-        // The name does not matter to a reviewer of everything.
-        let all_reviewed = reviewers
-            .iter()
-            .any(|m| m.files.is_empty() && m.approves("", observed));
-        // An absent path that no peer delivered, no file tool touched and no
-        // check saw was only planned. Otherwise its absence is a deletion to
-        // review.
-        let peer = self.remote.as_ref().filter(|remote| remote.confirmed());
-        let only_planned = |file: &str| {
-            let key = path_key(file);
-            if peer.is_some_and(|remote| remote.files().any(|path| path_key(path) == key)) {
-                return false;
-            }
-            !self.members.values().any(|m| {
-                let seen = m
-                    .artifacts
-                    .as_ref()
-                    .is_some_and(|a| a.digest_of(file).is_some_and(Option::is_some));
-                seen || m.written.iter().any(|w| path_key(w) == key)
-            })
-        };
         let files = observed.artifacts.digests();
-        let uncovered: Vec<_> = files
+        let needed: Vec<_> = files
             .iter()
-            .filter(|(file, digest)| !reviewed(file) && (digest.is_some() || !only_planned(file)))
+            .filter(|(file, digest)| digest.is_some() || !self.only_planned(file))
             .map(|(file, _)| file)
             .collect();
-        if all_reviewed || (uncovered.is_empty() && files.keys().any(|file| reviewed(file))) {
+        let approves_any = |m: &Member| files.keys().any(|file| m.approves(file, observed));
+        let approves_all = |m: &Member| {
+            // The name does not matter to a reviewer of everything.
+            (m.files.is_empty() && m.approves("", observed))
+                || (approves_any(m) && needed.iter().all(|file| m.approves(file, observed)))
+        };
+        if reviewers.iter().any(|m| approves_all(m)) {
+            return Ok(());
+        }
+        let any_reviewed = reviewers.iter().any(|m| approves_any(m));
+        let uncovered: Vec<_> = needed
+            .into_iter()
+            .filter(|file| !reviewers.iter().any(|m| m.approves(file, observed)))
+            .collect();
+        if self.mode == Mode::Swarm && any_reviewed && uncovered.is_empty() {
             return Ok(());
         }
         if let Some(outdated) = self.outdated_verdict("reviewer", observed) {
-            return Err(outdated);
+            return Err(match self.mode {
+                Mode::Teamwork => format!("{outdated} {OMIT_FILES}"),
+                Mode::Swarm => outdated,
+            });
         }
-        if reviewers.is_empty() || uncovered.is_empty() {
+        if reviewers.is_empty() || (uncovered.is_empty() && !any_reviewed) {
             return Err(missing());
         }
-        let rule = match self.mode {
-            Mode::Teamwork => "Every deliverable needs a valid review.",
-            Mode::Swarm => {
-                "Once a run has a reviewer, every deliverable needs a valid review, unless you kill all reviewers."
-            }
+        let gap = if uncovered.is_empty() {
+            "Each valid review covers only some of the deliverables.".to_owned()
+        } else {
+            format!(
+                "No valid review covers {} at revision {}.",
+                quote_files(uncovered),
+                self.revision
+            )
         };
-        Err(format!(
-            "No valid review covers {} at revision {}. {rule} Add a reviewer for these files, or omit files to check all deliverables.",
-            quote_files(uncovered),
-            self.revision
-        ))
+        Err(match self.mode {
+            Mode::Teamwork => format!(
+                "{gap} One reviewer has to approve all deliverables together. Once the work is done, add a reviewer with a new name. {OMIT_FILES}"
+            ),
+            Mode::Swarm => format!(
+                "{gap} Once a run has a reviewer, every deliverable needs a valid review, unless you kill all reviewers. Add a reviewer for these files, or omit files to check all deliverables."
+            ),
+        })
+    }
+
+    /// Whether nobody ever saw or changed `file`, so that its absence is no
+    /// deletion to review.
+    fn only_planned(&self, file: &str) -> bool {
+        let key = path_key(file);
+        let peer = self.remote.as_ref().filter(|remote| remote.confirmed());
+        if peer.is_some_and(|remote| remote.files().any(|path| path_key(path) == key)) {
+            return false;
+        }
+        !self.members.values().any(|m| {
+            let seen = m
+                .artifacts
+                .as_ref()
+                .is_some_and(|a| a.digest_of(file).is_some_and(Option::is_some));
+            seen || m.written.iter().any(|w| path_key(w) == key)
+        })
+    }
+
+    /// Whether `reviewer` looked at all deliverables, by the saved state. Only
+    /// `finish` compares their content.
+    pub(super) fn reviewed_all(&self, reviewer: &Member) -> bool {
+        if reviewer.files.is_empty() {
+            return reviewer.revision == self.revision;
+        }
+        let peer = self.remote.as_ref().filter(|remote| remote.confirmed());
+        let mut delivered = peer.into_iter().flat_map(super::peer::Remote::files);
+        delivered.all(|file| reviewer.covers(file))
+            && self.deliverables().iter().all(|(file, may_be_absent)| {
+                reviewer.covers(file) || (*may_be_absent && self.only_planned(file))
+            })
     }
 }

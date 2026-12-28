@@ -53,6 +53,43 @@ fn requests(team: &Team) -> String {
     team.env.captured_message_bodies().join("")
 }
 
+/// Reviews of single files show problems early, but nobody judged the whole.
+#[test]
+fn a_teamwork_run_needs_one_review_of_all_deliverables() {
+    let env = TestEnv::new_mock("rework-overall-review");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "teamwork", START);
+    for (name, file) in [("builder", "a.txt"), ("author", "b.txt")] {
+        let work = team.runs(&format!("printf first > {file}"));
+        team.call(
+            &json!({"action": "add", "name": name, "files": [file], "brief": work}),
+            &format!("Sub-agent worker {name}: completed"),
+        );
+    }
+    let verify = team.runs("test -f a.txt && test -f b.txt");
+    team.add("verify", "verifier", &verify, "completed");
+    for (name, file) in [("review-a", "a.txt"), ("review-b", "b.txt")] {
+        team.call(
+            &json!({"action": "add", "name": name, "role": "reviewer", "files": [file], "brief": APPROVE}),
+            &format!("Sub-agent reviewer {name}: completed"),
+        );
+    }
+    team.expect(
+        "No reviewer has approved all deliverables together yet",
+        "stall notice after the partial reviews",
+    );
+    assert!(!requests(&team).contains("also one that no file seems to implement"));
+    team.finish("Each valid review covers only some of the deliverables");
+
+    team.add("overall", "reviewer", APPROVE, "completed");
+    assert!(requests(&team).contains("also one that no file seems to implement"));
+    std::fs::write(root.join("b.txt"), "second").unwrap();
+    team.finish("The result of reviewer overall no longer holds");
+    std::fs::write(root.join("b.txt"), "first").unwrap();
+    team.finish("/teamwork Verified");
+    exit(team.cli);
+}
+
 #[test]
 fn swarm_findings_block_finish_until_approval_or_kill() {
     for killed in [true, false] {

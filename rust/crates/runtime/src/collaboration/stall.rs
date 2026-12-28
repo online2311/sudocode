@@ -159,12 +159,15 @@ impl Run {
             Mode::Swarm => &["verifier"],
         };
         let missing = needed.iter().find(|role| {
-            !self
-                .members
-                .values()
-                .any(|m| m.role == **role && check(m) && m.evidence.is_some())
+            !self.members.values().any(|m| {
+                m.role == **role
+                    && check(m)
+                    && m.evidence.is_some()
+                    && (m.role != "reviewer" || self.reviewed_all(m))
+            })
         });
         match missing {
+            Some(&"reviewer") => "No reviewer has approved all deliverables together yet.".into(),
             Some(role) => format!("No {role} has approved the work yet."),
             None => "The work is delivered but not finished.".into(),
         }

@@ -1782,6 +1782,9 @@ fn only_files_of_local_workers_may_differ_from_a_peer_delivery() {
     assert!(error.contains("base revision mismatch"), "{error}");
 }
 
+const NO_OVERALL_REVIEW: &str = "No reviewer has approved all deliverables together yet.";
+const OMIT_FILES: &str = "Omit files, so that it checks all deliverables.";
+
 /// A running collaboration whose deliverables are real files.
 struct Work {
     dir: tempfile::TempDir,
@@ -1885,6 +1888,12 @@ impl Work {
 
     fn finish(&self) -> Result<String, String> {
         self.binding.manage("finish", &json!({}), &StdFsBackend)
+    }
+
+    /// Why the run stands still. The user must not know this state yet.
+    fn stall(&self) -> String {
+        let stalled = self.binding.stalled(&|_| false).unwrap();
+        stalled.unwrap().reason
     }
 
     fn assert_open(&self, reviewer: &str) {
@@ -2014,6 +2023,10 @@ fn separate_approvals_of_all_corrected_files_end_findings() {
     work.write("a.rs", "first");
     work.assert_open("critic");
     work.write("a.rs", "second");
+    // The findings are gone, but nobody has judged both files together.
+    let refused = work.finish().unwrap_err();
+    assert!(refused.contains("covers only some"), "{refused}");
+    work.approve("whole", "reviewer", &[]);
     work.finish().unwrap();
 }
 
@@ -2071,7 +2084,7 @@ fn a_retry_that_passes_ends_its_findings_and_one_that_breaks_does_not() {
     work.retry("critic", "Look once more", "pid-passes", &["a.rs"])
         .unwrap();
     done(&work.binding, "pid-passes", Some("ok"));
-    work.approve("rest", "reviewer", &["c.rs"]);
+    work.approve("whole", "reviewer", &[]);
     work.approve("verify", "verifier", &[]);
     work.finish().unwrap();
 }
@@ -2222,7 +2235,7 @@ fn a_stopped_retry_keeps_the_findings_and_can_be_retried() {
     work.retry("critic", "Look once more", "pid-passes", &["a.rs"])
         .unwrap();
     done(&work.binding, "pid-passes", Some("ok"));
-    work.approve("rest", "reviewer", &["c.rs"]);
+    work.approve("whole", "reviewer", &[]);
     work.approve("verify", "verifier", &[]);
     work.finish().unwrap();
 }
@@ -2408,8 +2421,10 @@ fn the_advice_for_a_paused_check_with_findings_leads_to_the_end() {
                 assert!(advice.contains(all), "{advice}");
                 &["a.rs", "c.rs"]
             };
-            assert_eq!(named, files, "{advice}");
-            if shared {
+            // The run needs one review of everything anyway.
+            let expected = if role == "reviewer" { &[] } else { files };
+            assert_eq!(named, expected, "{advice}");
+            if shared && role == "verifier" {
                 assert!(advice.contains("If all of them were corrected, several"));
                 work.correct("c.rs", "second");
                 for file in named {
@@ -2557,8 +2572,95 @@ fn a_scoped_review_makes_a_review_of_every_deliverable_necessary() {
         assert!(!refused.contains("\"a.rs\""), "{refused}");
         assert!(!refused.contains("Missing or failed"), "{refused}");
         work.approve("rest", "reviewer", &["b.rs"]);
+        if mode == Mode::Teamwork {
+            assert_eq!(work.stall(), NO_OVERALL_REVIEW);
+            let refused = work.finish().unwrap_err();
+            assert!(refused.contains("covers only some"), "{refused}");
+            assert!(refused.contains(OMIT_FILES), "{refused}");
+            assert!(!refused.contains("for these files"), "{refused}");
+            work.approve("whole", "reviewer", &[]);
+        }
+        assert_eq!(work.stall(), "The work is delivered but not finished.");
         work.finish().unwrap();
     }
+}
+
+/// It can list them instead of leaving them out.
+#[test]
+fn a_reviewer_of_all_listed_deliverables_is_enough_until_one_changes() {
+    for files in [&["a.rs", "b.rs"][..], &[]] {
+        let work = Work::delivered(Mode::Teamwork, &["a.rs", "b.rs"]);
+        // Nobody ever saw this file, so nobody has to review it.
+        let planned = NewMember {
+            name: "optional".into(),
+            role: "worker".into(),
+            brief: "Do it".into(),
+            files: vec!["planned.rs".into()],
+            depends_on: Vec::new(),
+            required: false,
+        };
+        work.binding.enqueue(&planned).unwrap();
+        work.binding
+            .activate_queued("optional", "pid-optional")
+            .unwrap();
+        done(&work.binding, "pid-optional", None);
+        work.approve("verify", "verifier", &[]);
+        assert_eq!(work.stall(), NO_OVERALL_REVIEW);
+        work.approve("both", "reviewer", files);
+        assert_eq!(work.stall(), "The work is delivered but not finished.");
+
+        for file in ["a.rs", "b.rs"] {
+            work.write(file, "changed");
+            let refused = work.finish().unwrap_err();
+            let expected = format!("reviewer both no longer holds: \"{file}\" changed");
+            assert!(refused.contains(&expected), "{refused}");
+            assert!(refused.contains(OMIT_FILES), "{refused}");
+            // A review of the change alone does not repair it.
+            work.approve(&format!("part-{}", owner(file)), "reviewer", &[file]);
+            let refused = work.finish().unwrap_err();
+            assert!(refused.contains(OMIT_FILES), "{refused}");
+            work.write(file, "first");
+        }
+        work.correct("b.rs", "second");
+        work.approve("part", "reviewer", &["b.rs"]);
+        work.approve("verify-again", "verifier", &[]);
+        assert!(work.finish().unwrap_err().contains(OMIT_FILES));
+        work.approve("again", "reviewer", files);
+        work.finish().unwrap();
+    }
+}
+
+#[test]
+fn work_without_files_still_needs_a_review() {
+    let work = Work::delivered(Mode::Teamwork, &[]);
+    done(
+        &work.binding,
+        &start(&work.binding, "research", "worker", &[]),
+        None,
+    );
+    work.approve("verify", "verifier", &[]);
+    assert_eq!(work.stall(), NO_OVERALL_REVIEW);
+    assert!(work.finish().unwrap_err().contains("Missing or failed"));
+    work.approve("review", "reviewer", &[]);
+    work.finish().unwrap();
+}
+
+/// The findings of an early look block, and the way out also gives the review
+/// that the run needs.
+#[test]
+fn findings_of_a_partial_reviewer_lead_to_a_review_of_everything() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs", "b.rs"]);
+    work.report_findings("critic", &["a.rs"]);
+    work.approve("whole", "reviewer", &[]);
+    work.approve("verify", "verifier", &[]);
+    work.assert_open("critic");
+    let refused = work.finish().unwrap_err();
+    assert!(refused.contains(OMIT_FILES), "{refused}");
+    assert!(!refused.contains("all of these files"), "{refused}");
+    work.correct("a.rs", "second");
+    work.approve("whole-again", "reviewer", &[]);
+    work.approve("verify-again", "verifier", &[]);
+    work.finish().unwrap();
 }
 
 #[test]
@@ -2617,7 +2719,7 @@ fn a_return_scope_may_differ_from_a_peer_delivery() {
 /// A returned worker can delete a delivered file with a shell command.
 #[test]
 fn a_deleted_file_of_a_peer_delivery_needs_a_review() {
-    for reviewer_files in [&["src/report.txt"][..], &[]] {
+    for reviewer_files in [&["notes.txt", "src/report.txt"][..], &[]] {
         let (_dir, root, _scope, binding) = confirmed_peer_run();
         let report = root.join("src/report.txt");
         std::fs::write(root.join("notes.txt"), "notes").unwrap();
@@ -2645,7 +2747,14 @@ fn a_deleted_file_of_a_peer_delivery_needs_a_review() {
         let refused = finish().unwrap_err();
         let expected = "No valid review covers \"src/report.txt\"";
         assert!(refused.contains(expected), "{refused}");
-        approve("deletion", "reviewer", reviewer_files);
+        // Its files are all that the local members own.
+        let stall = || binding.stalled(&|_| false).unwrap().unwrap().reason;
+        assert_eq!(stall(), NO_OVERALL_REVIEW);
+        approve("deletion", "reviewer", &["src/report.txt"]);
+        assert!(finish().unwrap_err().contains("covers only some"));
+        assert_eq!(stall(), NO_OVERALL_REVIEW);
+        approve("whole", "reviewer", reviewer_files);
+        assert_eq!(stall(), "The work is delivered but not finished.");
         finish().unwrap();
     }
 }
