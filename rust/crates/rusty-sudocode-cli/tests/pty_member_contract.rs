@@ -284,39 +284,208 @@ fn returned_work_is_checked_under_a_new_name() {
     exit(team.cli);
 }
 
+fn wait_for_flag(flag: &(std::sync::Mutex<bool>, std::sync::Condvar), label: &str) {
+    let (lock, cv) = flag;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut ready = lock.lock().unwrap();
+    while !*ready {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for {label}");
+        ready = cv.wait_timeout(ready, remaining).unwrap().0;
+    }
+}
+
+fn server_member_reply(
+    messages: &str,
+    server_up: &std::path::Path,
+    bg_failed: &(std::sync::Mutex<bool>, std::sync::Condvar),
+    first_step: &std::sync::atomic::AtomicUsize,
+    second_step: &std::sync::atomic::AtomicUsize,
+) -> Value {
+    use std::sync::atomic::Ordering;
+    let tool_use = |id: &str, name: &str, input: &Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
+    let text = |reply: &str| json!({"type": "text", "text": reply});
+    if messages.contains("FIRST_CHECK") {
+        return match first_step.fetch_add(1, Ordering::SeqCst) {
+            0 => tool_use(
+                "bg-fail",
+                "bash",
+                &json!({"command": "exit 3", "run_in_background": true}),
+            ),
+            1 => {
+                wait_for_flag(bg_failed, "background exit 3 notification");
+                tool_use("ok-dir", "bash", &json!({"command": "test -d ."}))
+            }
+            _ => text("FIRST_DONE"),
+        };
+    }
+    if messages.contains("SECOND_CHECK") {
+        return match second_step.fetch_add(1, Ordering::SeqCst) {
+            0 => tool_use(
+                "bg-srv",
+                "bash",
+                &json!({
+                    "command": "touch server_up; until [ -e release ]; do sleep 0.05; done",
+                    "run_in_background": true
+                }),
+            ),
+            1 => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                while !server_up.exists() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for server_up"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                tool_use("srv-check", "bash", &json!({"command": "test -d ."}))
+            }
+            _ => text("SECOND_DONE"),
+        };
+    }
+    text("WORKER_DONE")
+}
+
+fn server_verifier_capture(
+    server_up: std::path::PathBuf,
+    bg_failed: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+) -> CaptureServer {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let tool_use = |id: &str, name: &str, input: &Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
+    let text = |reply: &str| json!({"type": "text", "text": reply});
+    let sent_worker = AtomicBool::new(false);
+    let sent_first = AtomicBool::new(false);
+    let sent_fin1 = AtomicBool::new(false);
+    let sent_kill = AtomicBool::new(false);
+    let sent_second = AtomicBool::new(false);
+    let sent_fin2 = AtomicBool::new(false);
+    let first_step = AtomicUsize::new(0);
+    let second_step = AtomicUsize::new(0);
+
+    CaptureServer::new(Box::new(move |request, _| {
+        let is_coordinator = request["tools"].to_string().contains("\"swarm\"");
+        let messages = request["messages"].to_string();
+        if !is_coordinator {
+            return server_member_reply(
+                &messages,
+                &server_up,
+                &bg_failed,
+                &first_step,
+                &second_step,
+            );
+        }
+        if !sent_worker.swap(true, Ordering::SeqCst) {
+            return tool_use(
+                "add-w",
+                "swarm",
+                &json!({"action": "add", "name": "builder", "role": "worker", "brief": "WORK_IT"}),
+            );
+        }
+        if messages.contains("WORKER_DONE") && !sent_first.swap(true, Ordering::SeqCst) {
+            return tool_use(
+                "add-f",
+                "swarm",
+                &json!({"action": "add", "name": "first", "role": "verifier", "brief": "FIRST_CHECK"}),
+            );
+        }
+        if messages.contains("FIRST_DONE") && !sent_fin1.swap(true, Ordering::SeqCst) {
+            return tool_use("fin-1", "swarm", &json!({"action": "finish"}));
+        }
+        if sent_fin1.load(Ordering::SeqCst)
+            && messages.contains("failed in the background")
+            && !sent_kill.swap(true, Ordering::SeqCst)
+        {
+            return tool_use(
+                "kill-f",
+                "swarm",
+                &json!({"action": "kill", "name": "first"}),
+            );
+        }
+        if sent_kill.load(Ordering::SeqCst)
+            && messages.contains("Retired member")
+            && !sent_second.swap(true, Ordering::SeqCst)
+        {
+            return tool_use(
+                "add-s",
+                "swarm",
+                &json!({"action": "add", "name": "second", "role": "verifier", "brief": "SECOND_CHECK"}),
+            );
+        }
+        if messages.contains("SECOND_DONE") && !sent_fin2.swap(true, Ordering::SeqCst) {
+            return tool_use("fin-2", "swarm", &json!({"action": "finish"}));
+        }
+        if sent_fin2.load(Ordering::SeqCst) && messages.contains("\"tool_use_id\":\"fin-2\"") {
+            return text("SERVER_VERIFY_DONE");
+        }
+        text("COORDINATOR_WAITING")
+    }))
+}
+
 /// A server has to stay up while another command checks it.
 #[test]
 fn a_verifier_can_check_a_server_that_it_started() {
-    let env = TestEnv::new_mock("member-contract-server");
-    let mut team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
-    let report = "PARITY_SCENARIO:single_turn_text report";
-    team.add("builder", "worker", report, "completed");
-    let background = |id: &str, command: &str| json!({"id": id, "name": "bash", "input": {"command": command, "run_in_background": true}});
-    let check =
-        |id: &str, command: &str| json!({"id": id, "name": "bash", "input": {"command": command}});
-    // A check that failed in the background still counts against the work.
-    let failed = team.env.tool_batch_prompt(&json!([
-        background("late", "touch ran; exit 3"),
-        check("wait", "until [ -f ran ]; do sleep 0.1; done; sleep 1"),
-        check("run", "test -d ."),
-    ]));
-    team.add("first", "verifier", &failed, "completed");
-    team.finish("failed verifier evidence");
-    let results = team.env.captured_message_bodies().join("");
-    assert!(results.contains("failed in the background"), "{results}");
-    team.call(
-        &json!({"action": "kill", "name": "first"}),
-        "Retired member",
-    );
+    struct NotifyOnDrop(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+    struct ReleaseOnDrop(std::path::PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(self.0.join("release"), "");
+        }
+    }
 
-    let server = team.env.tool_batch_prompt(&json!([
-        background("up", "sleep 4 | cat"),
-        check("run", "test -d .")
-    ]));
-    team.add("second", "verifier", &server, "completed");
-    team.finish("/swarm Verified");
-    assert_eq!(team.member("second")["evidence"], "`test -d .`");
-    exit(team.cli);
+    let env = TestEnv::new_mock("member-contract-server");
+    let root = env.workspace_root().to_path_buf();
+    let server_up = root.join("server_up");
+    let bg_failed = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let _notify = NotifyOnDrop(std::sync::Arc::clone(&bg_failed));
+    let _release = ReleaseOnDrop(root.clone());
+    let capture = server_verifier_capture(server_up.clone(), std::sync::Arc::clone(&bg_failed));
+    capture.configure_env(env.config_home());
+
+    let mut cli = spawn(&env, &[]);
+    cli.send("/swarm START_SWARM\r").unwrap();
+    // Wait until BackgroundShell::monitor has recorded exit 3 and emitted its
+    // update before allowing `first` to run `ok-dir` and complete verification.
+    cli.expect(r#"Background task "exit 3" failed \(exit 3\)"#)
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", cli.render(common::screen_contents)));
+    {
+        let (lock, cv) = &*bg_failed;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    cli.expect("SERVER_VERIFY_DONE")
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", cli.render(common::screen_contents)));
+    let joined: String = capture
+        .bodies()
+        .into_iter()
+        .map(|body| body.to_string())
+        .collect();
+    assert!(
+        joined.contains("failed in the background"),
+        "first verifier background exit 3 must be reported:\n{joined}"
+    );
+    assert!(
+        joined.contains("/swarm Verified"),
+        "second verifier with live server must verify:\n{joined}"
+    );
+    assert!(server_up.exists(), "background server must have started");
+    let sessions = env.workspace_root().join(".scode/sessions");
+    let tasks_path = common::find_session_transcript(&sessions)
+        .unwrap()
+        .with_extension("tasks.json");
+    let state: Value = serde_json::from_slice(&std::fs::read(tasks_path).unwrap()).unwrap();
+    assert_eq!(
+        state["collaboration"]["members"]["second"]["evidence"],
+        json!("`test -d .`")
+    );
+    std::fs::write(root.join("release"), "").unwrap();
+    exit(cli);
 }
 
 /// A verifier that inspects with a passing command and reports failure must not

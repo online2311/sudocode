@@ -280,6 +280,51 @@ fn scoped_reviewer_verdict_invalidates_when_head_moves() {
     exit(team.cli);
 }
 
+#[test]
+fn scoped_reviewer_verdict_invalidates_when_reviewed_file_changes_without_head_move() {
+    let mut team = committed_team("teamwork");
+    let root = team.env.workspace_root().to_path_buf();
+    team.call(
+        &json!({
+            "action": "add",
+            "name": "review-scoped",
+            "role": "reviewer",
+            "files": ["work.txt"],
+            "brief": team::APPROVE
+        }),
+        "Sub-agent reviewer review-scoped: completed",
+    );
+
+    // Mutate the reviewed file in place without moving HEAD, then run a fresh verifier.
+    std::fs::write(root.join("work.txt"), "work-mutated\n").unwrap();
+    let verify = team.runs("grep -q work-mutated work.txt");
+    team.add("verify-fresh", "verifier", &verify, "completed");
+
+    // Finish must reject the outdated scoped review and cite the changed file.
+    let before = common::turn_status_marker(&team.cli);
+    team.finish(r"The result of reviewer review-scoped no longer holds: .*work\.txt.* changed");
+    common::expect_turn_complete_after(&team.cli, &before, TIMEOUT, "rejected finish turn");
+    let messages = team.env.captured_message_bodies().join("\n");
+    assert!(
+        messages.contains("\\\"work.txt\\\" changed") || messages.contains("\"work.txt\" changed"),
+        "expected changed-file reason in wire messages:\n{messages}"
+    );
+
+    // A fresh scoped review over the updated file allows finish to succeed.
+    team.call(
+        &json!({
+            "action": "add",
+            "name": "review-scoped-2",
+            "role": "reviewer",
+            "files": ["work.txt"],
+            "brief": team::APPROVE
+        }),
+        "Sub-agent reviewer review-scoped-2: completed",
+    );
+    team.finish("/teamwork Verified");
+    exit(team.cli);
+}
+
 fn git_dubious_crlf_shim_path(config_home: &std::path::Path) -> String {
     #[cfg(unix)]
     {
@@ -410,4 +455,104 @@ fn orphan_branch_transition_and_home_safe_directory_are_honored() {
         "CRLF rev-parse output must still list changed files: {msg5}"
     );
     exit(cli);
+}
+
+fn latest_user_request_for(capture: &CaptureServer, prompt: &str) -> String {
+    capture
+        .bodies()
+        .into_iter()
+        .rev()
+        .find_map(|body| {
+            let messages = body["messages"].as_array()?;
+            let first_user = messages
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user" && !m.to_string().contains("\"tool_result\""))?;
+            let text = first_user.to_string();
+            text.contains(prompt).then_some(text)
+        })
+        .unwrap_or_else(|| panic!("missing request for prompt {prompt}"))
+}
+
+#[test]
+fn orphan_branch_turn_with_tools_clears_workspace_once_and_reentry_notifies() {
+    let env = TestEnv::new_mock("workspace-orphan-drift");
+    let repo = env.workspace_root();
+    sh(
+        repo,
+        &format!("git init -q -b main; echo v1 > tracked.txt; git add tracked.txt; {COMMIT}"),
+    );
+
+    let capture = CaptureServer::new(Box::new(|request, _| {
+        let last = request["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string();
+        if !last.contains("\"tool_result\"") {
+            return json!({
+                "type": "tool_use",
+                "id": "probe-read",
+                "name": "read_file",
+                "input": {"path": "tracked.txt"}
+            });
+        }
+        json!({"type": "text", "text": "DRIFT_TURN_OK"})
+    }));
+    capture.configure_env(env.config_home());
+
+    let timeout = env.timeout();
+    let send_turn = |cli: &mut PtySession, prompt: &str| {
+        let before = common::turn_status_marker(cli);
+        cli.send(&format!("{prompt}\r")).unwrap();
+        cli.expect("DRIFT_TURN_OK").unwrap();
+        common::expect_turn_complete_after(cli, &before, timeout, prompt);
+        latest_user_request_for(&capture, prompt)
+    };
+
+    // Turn 1 on commit-backed `main` (runs `read_file`, recording `main`'s commit mark).
+    let mut cli = env.spawn(&["--permission-mode", "read-only"]);
+    common::expect_input_line_cleared(&cli, timeout, "ready 1");
+    let turn1 = send_turn(&mut cli, "ON_MAIN_INITIAL");
+    assert!(!turn1.contains(NOTICE), "{turn1}");
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    // Switch externally to an unborn orphan branch (still keeping tracked.txt in working tree).
+    sh(repo, "git checkout -q --orphan unborn-branch");
+
+    // Turn 2 on `unborn-branch` (also runs `read_file`, so `used_tools == true`!):
+    // MUST emit `left_notice()` once and clear `state.workspace`.
+    let mut cli = env.spawn(&["--permission-mode", "read-only", "--resume", "latest"]);
+    common::expect_input_line_cleared(&cli, timeout, "ready 2");
+    let turn2 = send_turn(&mut cli, "ON_ORPHAN_FIRST");
+    assert!(
+        turn2.contains(NOTICE) && turn2.contains("unborn or unavailable HEAD"),
+        "expected left_notice when entering orphan branch: {turn2}"
+    );
+
+    // Turn 3 still on `unborn-branch` (also runs `read_file`):
+    // MUST NOT repeat `left_notice()`.
+    let turn3 = send_turn(&mut cli, "ON_ORPHAN_SECOND");
+    assert!(
+        !turn3.contains(NOTICE),
+        "orphan branch notice must not repeat after a tool-using turn on the orphan branch: {turn3}"
+    );
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    // Switch externally back to commit-backed `main`.
+    sh(repo, "git checkout -q -f main");
+
+    // Turn 4 back on `main`: MUST emit `entered_notice()`.
+    let mut cli = env.spawn(&["--permission-mode", "read-only", "--resume", "latest"]);
+    common::expect_input_line_cleared(&cli, timeout, "ready 4");
+    let turn4 = send_turn(&mut cli, "BACK_ON_MAIN");
+    assert!(
+        turn4.contains(NOTICE) && turn4.contains("HEAD: null ->"),
+        "expected entered_notice when returning from orphan branch to main: {turn4}"
+    );
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
 }

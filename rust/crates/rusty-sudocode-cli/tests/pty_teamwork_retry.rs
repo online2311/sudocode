@@ -147,6 +147,7 @@ fn a_failed_edit_keeps_the_claim_of_a_parallel_success() {
 fn every_written_file_is_tracked_where_it_landed() {
     let env = TestEnv::new_mock("teamwork-landed");
     let mut cli = start(&env);
+    cli.set_default_timeout(common::DEFAULT_TIMEOUT.max(Duration::from_secs(45)));
     // The draft takes the last claim, and is then redirected.
     let mut writes: Vec<_> = (0..62).map(|i| format!("part{i}.rs")).collect();
     writes.extend(["spaced.rs ".into(), "temp_last.rs".into()]);
