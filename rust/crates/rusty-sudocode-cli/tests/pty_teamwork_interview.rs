@@ -1113,7 +1113,12 @@ fn an_approval_without_an_interview_attaches_the_images_of_the_user() {
         let turn = common::turn_status_marker(&team.cli);
         team.cli.send("/teamwork approve 2\r").unwrap();
         common::expect_turn_complete_after(&team.cli, &turn, TIMEOUT, "approved run");
-        assert_eq!(new_images(&server.bodies()[before]), images, "{patch}");
+        // The result of the member of the stopped run can start a turn before this
+        // one. Only the turn of the approved run offers the tool.
+        let bodies = server.bodies();
+        let mut turns = bodies[before..].iter();
+        let approved = turns.find(|b| b["tools"].to_string().contains("\"teamwork\""));
+        assert_eq!(new_images(approved.unwrap()), images, "{patch}");
         team.cli.send("/teamwork stop\r").unwrap();
         team.expect("/teamwork Stopped", "stop");
         common::expect_input_line_cleared(&team.cli, TIMEOUT, "stopped");
