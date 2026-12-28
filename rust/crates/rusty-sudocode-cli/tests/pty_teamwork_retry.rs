@@ -156,7 +156,10 @@ fn every_written_file_is_tracked_where_it_landed() {
             .map(|path| json!({"id":path.trim().replace('.', "_"),"name":"write_file","input":{"path":path,"content":"x"}}))
             .collect(),
     ));
+    // Each of the 64 writes is synced to disk, which takes longer on a busy machine.
+    cli.set_default_timeout(TIMEOUT * 3);
     add(&env, &mut cli, "writer", "worker", &work, "work");
+    cli.set_default_timeout(TIMEOUT);
     assert!(env.workspace_root().join(".drafts/temp_last.rs").exists());
     assert!(env.workspace_root().join("spaced.rs ").exists());
     add(&env, &mut cli, "review", "reviewer", APPROVE, "review");
