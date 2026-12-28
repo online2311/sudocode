@@ -5,6 +5,7 @@ use super::{
     ConversationRuntime, PermissionPrompter, RuntimeError, RuntimeObserver, ToolDispatchContext,
     ToolExecutor, INTERRUPT_MESSAGE,
 };
+use crate::collaboration::PageSlot;
 use futures::StreamExt;
 use std::sync::Arc;
 
@@ -41,6 +42,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             permission_sink: prompter
                 .as_deref()
                 .and_then(PermissionPrompter::delegation_sink),
+            page: PageSlot::default(),
         }
     }
 
@@ -131,9 +133,14 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                         tool_use_id,
                         tool_name,
                         output,
-                        ..
+                        is_error,
                     } = block
                     {
+                        let whole = super::offload_threshold_for(tool_name)
+                            .is_none_or(|limit| output.len() <= limit);
+                        if *is_error || !whole {
+                            scheduler.page(index).discard();
+                        }
                         if let (Some(reason), Some(observer)) =
                             (denial.as_ref(), observer.as_deref_mut())
                         {
@@ -182,6 +189,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             self.session
                 .push_message(message.clone())
                 .map_err(|error| RuntimeError::new(error.to_string()))?;
+            scheduler.page(*next).confirm();
             *next += 1;
         }
         Ok(())
@@ -497,7 +505,7 @@ pub(super) struct ExecutedResponse {
     pub(super) assistant_index: Option<usize>,
     pub(super) persisted_results: usize,
     pub(super) events: Vec<AssistantEvent>,
-    pub(super) results: Vec<ConversationMessage>,
+    pub(super) results: Vec<(ConversationMessage, PageSlot)>,
     pub(super) error: Option<RuntimeError>,
     pub(super) cancelled: bool,
     pub(super) yielded: bool,

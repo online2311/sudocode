@@ -5,6 +5,9 @@
     reason = "Original test modules keep their own helper namespaces."
 )]
 
+#[path = "../pty_board_reading.rs"]
+mod pty_board_reading;
+
 #[path = "../pty_collaboration_dag_and_return.rs"]
 mod pty_collaboration_dag_and_return;
 

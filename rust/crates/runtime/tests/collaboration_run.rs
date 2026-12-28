@@ -5,7 +5,7 @@ use runtime::collaboration::{Binding, Mode, NewMember};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::StdFsBackend;
 use runtime::session_tasks::{TaskStore, TaskTurn};
-use runtime::Session;
+use runtime::{Session, ToolDispatchContext};
 use serde_json::json;
 
 fn swarm() -> (tempfile::TempDir, TaskStore, Binding) {
@@ -24,6 +24,13 @@ fn swarm() -> (tempfile::TempDir, TaskStore, Binding) {
         .collaboration
         .unwrap();
     (dir, store, binding)
+}
+
+fn call(id: &str) -> ToolDispatchContext {
+    ToolDispatchContext {
+        tool_use_id: Some(id.into()),
+        ..ToolDispatchContext::default()
+    }
 }
 
 fn enqueue(binding: &Binding, name: &str, role: &str, files: &[&str]) {
@@ -188,9 +195,9 @@ fn reviewers_run_beside_one_verifier_and_no_worker() {
     }
     assert!(binding.activate_queued("verify-2", "pid-x").is_err());
 
-    let call = json!({"text": "@worker look again"});
+    let again = json!({"text": "@worker look again"});
     binding
-        .board(None, "swarm_post_message", &call, "call")
+        .board(None, "swarm_post_message", &again, &call("call"))
         .unwrap();
     enqueue(&binding, "later", "worker", &["b.txt"]);
     assert_eq!(binding.ready_members().unwrap(), Vec::<String>::new());
@@ -287,9 +294,9 @@ fn the_rework_limit_stops_new_work_until_the_user_resumes() {
 
     // A running check still reports.
     done(&binding, &beside, Some("`true`"));
-    let call = json!({"text": "@worker look again"});
+    let again = json!({"text": "@worker look again"});
     binding
-        .board(None, "swarm_post_message", &call, "call")
+        .board(None, "swarm_post_message", &again, &call("call"))
         .unwrap();
     assert_eq!(binding.ready_members().unwrap(), Vec::<String>::new());
     let new = NewMember {
@@ -401,14 +408,18 @@ fn a_full_run_still_records_results() {
     enqueue(&binding, "worker", "worker", &["a.txt"]);
     binding.activate_queued("worker", "pid-worker").unwrap();
     // JSON writes each of these characters as six bytes.
-    let text = "\u{1}".repeat(4096);
-    let error = (0..256)
-        .find_map(|post| {
-            let input = json!({"text": text});
-            let key = format!("call-{post}");
-            binding
-                .board(None, "swarm_post_message", &input, &key)
-                .err()
+    let brief = "\u{1}".repeat(16_384);
+    let error = (0..255)
+        .find_map(|index| {
+            let member = NewMember {
+                name: format!("queued-{index}"),
+                role: "worker".into(),
+                brief: brief.clone(),
+                files: Vec::new(),
+                depends_on: Vec::new(),
+                required: true,
+            };
+            binding.enqueue(&member).err()
         })
         .unwrap();
     assert!(error.contains("no room for more text"), "{error}");
@@ -840,7 +851,7 @@ fn multi_generation_member_retains_past_agent_ids_and_stopping_reserves_files() 
             None,
             "swarm_post_message",
             &json!({"text": "@alpha follow up"}),
-            "post-1",
+            &call("post-1"),
         )
         .unwrap();
     binding
@@ -890,7 +901,7 @@ fn post(binding: &Binding, pid: &str, text: &str) -> u64 {
             Some(pid),
             "swarm_post_message",
             &json!({ "text": text }),
-            &key,
+            &call(&key),
         )
         .unwrap();
     let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();

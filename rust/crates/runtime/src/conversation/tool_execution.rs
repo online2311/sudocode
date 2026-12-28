@@ -14,6 +14,7 @@ use super::{
     SinkHookReporter, ToolDispatchContext, ToolError, ToolExecutor, ToolFailureKind,
 };
 use crate::{
+    collaboration::PageSlot,
     hooks::HookEvent,
     image_input::{ToolContextAction, ToolOutput},
     permissions::{ToolApproval, ToolAuthorization},
@@ -43,6 +44,7 @@ struct Invocation {
     output: Option<ToolOutput>,
     is_error: bool,
     result: Option<ConversationMessage>,
+    page: PageSlot,
 }
 
 enum Stage {
@@ -180,6 +182,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             output: None,
             is_error: false,
             result: None,
+            page: PageSlot::default(),
         });
         Ok(())
     }
@@ -413,6 +416,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             .expect("context before first call")
             .clone();
         context.tool_use_id = Some(call.id.clone());
+        context.page = call.page.clone();
         // A call the host made directly has no assistant message:
         // its tool sees the session as it is, not a model turn.
         if let Some(parent) = call.parent.take() {
@@ -651,6 +655,11 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         self.calls.get(index).and_then(|call| call.result.as_ref())
     }
 
+    /// The board page that a call returned, if any.
+    pub(super) fn page(&self, index: usize) -> &PageSlot {
+        &self.calls[index].page
+    }
+
     pub(super) fn store_result(&mut self, index: usize, message: ConversationMessage) {
         self.calls[index].result = Some(message);
     }
@@ -680,10 +689,10 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
     pub(super) fn context_action(&self) -> Option<ToolContextAction> {
         self.context_action
     }
-    pub(super) fn into_results(mut self) -> Vec<ConversationMessage> {
+    pub(super) fn into_results(mut self) -> Vec<(ConversationMessage, PageSlot)> {
         std::mem::take(&mut self.calls)
             .into_iter()
-            .map(|call| call.result.expect("every tool id has a result"))
+            .map(|call| (call.result.expect("every tool id has a result"), call.page))
             .collect()
     }
 }

@@ -350,8 +350,8 @@ fn calls_while_working_resume_once_after_a_partial_read() {
     let before = common::turn_status_marker(&cli);
     cli.send(&format!("/swarm {start}\r")).unwrap();
     common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "launch");
-    // A repeated call posts once. Another call that reuses the id still posts,
-    // as some providers number the calls of each response from zero.
+    // Each of these responses makes a post, even one that repeats the ID and the
+    // text. Some providers number the calls of each response from zero.
     for (id, text) in [
         ("one", "one"),
         ("two", "two"),
@@ -366,14 +366,14 @@ fn calls_while_working_resume_once_after_a_partial_read() {
         common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), text);
     }
     cli.send("/swarm board\r").unwrap();
-    cli.expect("called by #3").unwrap();
-    cli.expect("#3 coordinator @owner three").unwrap();
+    cli.expect("called by #4").unwrap();
+    cli.expect("#4 coordinator @owner three").unwrap();
     std::fs::write(gate, "go").unwrap();
     for _ in 0..2 {
         cli.expect("Sub-agent worker owner: completed").unwrap();
     }
     cli.send("/swarm status\r").unwrap();
-    cli.expect("read #3").unwrap();
+    cli.expect("read #4").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let mut sessions = std::fs::read_dir(env.workspace_root().join(".sudocode-agents"))
@@ -421,6 +421,12 @@ fn subscribing_after_ordinary_posts_keeps_the_unread_tail() {
     common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "ordinary posts");
     cli.send("/swarm board\r").unwrap();
     cli.expect("#21 coordinator ordinary").unwrap();
+    // The turn that reports the member would run the batch again otherwise, and
+    // its posts would be new ones.
+    let before = common::turn_status_marker(&cli);
+    cli.send("PARITY_SCENARIO:single_turn_text settle\r")
+        .unwrap();
+    common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "settle");
     std::fs::write(gate, "go").unwrap();
     for _ in 0..2 {
         cli.expect("Sub-agent worker listener: completed").unwrap();

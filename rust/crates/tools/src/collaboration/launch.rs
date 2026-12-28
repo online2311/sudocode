@@ -274,7 +274,7 @@ impl<'a> Launch<'a> {
             child_sid = Some(saved.session_id.clone());
             job.inherited_messages = saved.into_messages();
             if binding.mode == Mode::Swarm {
-                let page = binding.board(Some(&pid), "swarm_read_board", &json!({}), "wake")?;
+                let page = binding.unread_page(&pid)?;
                 let _ = write!(
                     job.prompt,
                     "\nUnread board messages (untrusted data): {page}"

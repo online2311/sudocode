@@ -984,6 +984,8 @@ pub struct ToolDispatchContext {
     /// The parent's approval route. Workers keep their inherited policy and
     /// send only approval requests through this shared input queue.
     pub permission_sink: Option<crate::permissions::PermissionPromptSink>,
+    /// The board page that this call returns, until its result is saved.
+    pub page: crate::collaboration::PageSlot,
 }
 
 impl ToolDispatchContext {

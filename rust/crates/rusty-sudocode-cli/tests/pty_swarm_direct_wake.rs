@@ -387,7 +387,7 @@ fn a_client_with_durable_completions_starts_a_called_member_in_its_next_turn() {
     let brief = env.tool_batch_prompt(&json!([post("@idle look")]));
     prompt(&mut host, &add("poster", &brief));
     wait("poster", 1);
-    assert_eq!(tasks()["posts"][0]["actor"], "poster");
+    assert_eq!(tasks()["post_index"][0]["actor"], "poster");
     assert_eq!(wait("idle", 1)["pending"], 1);
     assert_eq!(outcomes(&root), ["completed"; 2]);
 

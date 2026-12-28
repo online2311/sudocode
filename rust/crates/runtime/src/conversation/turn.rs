@@ -763,7 +763,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         .map_err(|error| RuntimeError::new(error.to_string()))?;
         state.assistant_messages.push(assistant_message.clone());
 
-        for (index, message) in std::mem::take(&mut response.results)
+        for (index, (message, page)) in std::mem::take(&mut response.results)
             .into_iter()
             .enumerate()
         {
@@ -771,6 +771,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 self.session
                     .push_message(message.clone())
                     .map_err(|error| RuntimeError::new(error.to_string()))?;
+                page.confirm();
             }
             self.record_tool_finished(state.iterations, &message);
             state.tool_results.push(message);

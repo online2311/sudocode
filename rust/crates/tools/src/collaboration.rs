@@ -195,13 +195,9 @@ impl Assignment {
         ctx: &ToolDispatchContext,
         fs: &Arc<dyn FsBackend>,
     ) -> Result<String, ToolError> {
-        let key = ctx
-            .tool_use_id
-            .as_deref()
-            .ok_or_else(|| ToolError::new("Missing board call id"))?;
         let output = self
             .binding
-            .board(Some(&self.pid), tool, input, key)
+            .board(Some(&self.pid), tool, input, ctx)
             .map_err(refused)?;
         if tool != "swarm_post_message" {
             return Ok(output);
@@ -510,7 +506,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
             ),
             (
                 "swarm_read_board",
-                "Read messages in committed sequence order.",
+                "Read the posts that you have not read yet, oldest first. A long page ends early, and `remaining` counts the posts behind it. Call again without `since` for the next page. Earlier posts stay available with `since`, which keeps your reading position.",
                 json!({"type":"object","properties":{"since":{"type":"integer"},"limit":{"type":"integer"}}}),
             ),
             (
@@ -558,12 +554,7 @@ fn board(
     ctx: &ToolDispatchContext,
     fs: &Arc<dyn FsBackend>,
 ) -> Result<String, String> {
-    let output = binding.board(
-        None,
-        tool,
-        input,
-        ctx.tool_use_id.as_deref().ok_or("Missing board event ID")?,
-    )?;
+    let output = binding.board(None, tool, input, ctx)?;
     if tool != "swarm_post_message" {
         return Ok(output);
     }

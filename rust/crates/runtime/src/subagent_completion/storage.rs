@@ -327,6 +327,7 @@ fn payload_dirs(transcript: &Path, session_id: &str) -> impl Iterator<Item = Pat
         Session::response_captures_dir_for(transcript, session_id),
         Some(context_dir(transcript)),
         Some(transcript.with_extension("writers")),
+        Some(crate::collaboration::records(transcript)),
     ]
     .into_iter()
     .flatten()

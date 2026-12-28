@@ -1106,6 +1106,52 @@ fn permission_reply_resumes_the_captured_operation_once_without_a_model_retry() 
     host.close();
 }
 
+/// The page of an approved call reaches the model in a later input, and the
+/// coordinator goes on behind it.
+#[test]
+fn a_board_page_that_an_approved_call_returns_counts_as_read() {
+    let env = TestEnv::new_mock("nonblocking-board-page");
+    std::fs::write(
+        env.config_home().join("settings.json"),
+        json!({"permissions":{"ask":["swarm_read_board"]}}).to_string(),
+    )
+    .unwrap();
+    let variables = [ENABLED[0], ("SUDOCODE_EXPERIMENT_SWARM", "1")];
+    let mut host = Host::with_options(&env, false, &variables);
+    control(&mut host, json!({"action":"configure", "enabled":true}));
+    let read_position = || {
+        let sessions = env.workspace_root().join(".scode/sessions");
+        let transcript = common::find_session_transcript(&sessions).unwrap();
+        let tasks = std::fs::read(transcript.with_extension("tasks.json")).unwrap();
+        let tasks: Value = serde_json::from_slice(&tasks).unwrap();
+        tasks["collaboration"]["coordinator"]["read"].clone()
+    };
+    let calls = json!([
+        {"id":"post", "name":"swarm_post_message", "input":{"text":"BOARD_PAGE_TEXT"}},
+        {"id":"read", "name":"swarm_read_board", "input":{}},
+    ]);
+    let prompt = tool_batch(&env, &calls, "");
+    host.submit("read-board", &format!("/swarm {prompt}"), "steer");
+    let pending = wait_for_request(&mut host, "board permission");
+    host.idle();
+    finish_mock_question(&env);
+    assert_eq!(read_position(), 0);
+    let reply = json!({
+        "action":"reply", "interaction_id":pending["id"], "revision":pending["revision"],
+        "reply":{"kind":"permission", "approved":true, "reason":null},
+    });
+    control(&mut host, reply);
+    wait_for_delivery(&mut host);
+    let requests = env.captured_message_bodies();
+    let last = requests.last().unwrap();
+    assert!(
+        last.contains("approved_operation_result") && last.contains("\"remaining"),
+        "{last}"
+    );
+    assert_eq!(read_position(), 1);
+    host.close();
+}
+
 #[test]
 fn approval_saved_during_tool_pause_resumes_only_when_control_is_returned() {
     let env = TestEnv::new("nonblocking-permission-paused");

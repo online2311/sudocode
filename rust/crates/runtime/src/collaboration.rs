@@ -17,6 +17,8 @@ mod draft;
 mod evidence;
 mod findings;
 mod peer;
+mod reader;
+mod record;
 mod rework;
 mod stall;
 mod wake;
@@ -27,6 +29,8 @@ pub use evidence::Artifacts;
 use evidence::Observed;
 pub use goal::quote_commands;
 pub use peer::{check_peer, PEER_KIND};
+pub use reader::PageSlot;
+pub(crate) use record::directory as records;
 pub use stall::Stalled;
 pub use wake::EarlierWork;
 
@@ -396,14 +400,6 @@ fn admits<'a>(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Post {
-    seq: u64,
-    actor: String,
-    text: String,
-    key: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
     owner: Option<crate::session_writer::ExecutionOwner>,
     pub(crate) id: Uuid,
@@ -432,7 +428,20 @@ pub struct Run {
     /// The correction that no draft follows yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     correcting: Option<String>,
-    posts: Vec<Post>,
+    /// The board. The texts are in the record.
+    #[serde(default)]
+    post_index: Vec<reader::Post>,
+    #[serde(default)]
+    record: record::Record,
+    /// How far the coordinator has read the board.
+    #[serde(default)]
+    coordinator: reader::Reader,
+    /// Why a run that an earlier version saved cannot continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unreadable: Option<String>,
+    /// Earlier versions kept the texts of the board here.
+    #[serde(default, rename = "posts", skip_serializing)]
+    old_posts: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Clone, Debug)]
@@ -535,7 +544,11 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
         ignored,
         corrections: Vec::new(),
         correcting: None,
-        posts: Vec::new(),
+        post_index: Vec::new(),
+        record: record::Record::default(),
+        coordinator: reader::Reader::default(),
+        unreadable: None,
+        old_posts: None,
     })
 }
 
@@ -666,6 +679,8 @@ impl TaskStore {
             }
             if args == "status" {
                 reply.message.push_str(&self.resume_hint(run)?);
+            } else if args == "board" || args.starts_with("board ") {
+                reply.message.push_str(&self.board_page(run, args)?);
             }
             Ok(reply)
         })
@@ -821,7 +836,12 @@ impl Run {
                 self.rework.resume();
                 start = true;
             }
-            "resume" => return Err("Only an approved, unfinished run can resume".into()),
+            "resume" => {
+                let reason = self.unreadable.clone();
+                return Err(
+                    reason.unwrap_or_else(|| "Only an approved, unfinished run can resume".into())
+                );
+            }
             _ => {}
         }
         if peer_action && self.remote.is_none() {
@@ -833,12 +853,8 @@ impl Run {
         if let Some(remote) = &mut self.remote {
             start = remote.command(args, &mut self.phase, start)?;
         }
-        let mut message = self.approval_view();
-        if args == "board" || args.starts_with("board ") {
-            message.push_str(&self.board_page(args)?);
-        }
         Ok(Reply {
-            message,
+            message: self.approval_view(),
             prompt: start.then(|| {
                 // The lead-in keeps a request such as `/grill-me …` from running
                 // as a command. An accepted offer is another agent's text.
@@ -902,40 +918,6 @@ impl Run {
             }
             _ => None,
         }
-    }
-
-    fn board_page(&self, args: &str) -> Result<String, String> {
-        if self.mode != Mode::Swarm {
-            return Err("Use /swarm board".into());
-        }
-        let usage = "Usage: /swarm board [since [limit: 1-50]]";
-        let mut bounds = args.split_whitespace().skip(1);
-        let since = bounds
-            .next()
-            .map(str::parse::<usize>)
-            .transpose()
-            .map_err(|_| usage)?
-            .unwrap_or_else(|| self.posts.len().saturating_sub(50));
-        let limit = bounds
-            .next()
-            .map(str::parse::<usize>)
-            .transpose()
-            .map_err(|_| usage)?
-            .unwrap_or(50);
-        if bounds.next().is_some() || !(1..=50).contains(&limit) || since > self.posts.len() {
-            return Err(usage.into());
-        }
-        let mut page = String::new();
-        let next = (since + limit).min(self.posts.len());
-        for post in &self.posts[since..next] {
-            let _ = write!(page, "\n#{} {} {}", post.seq, post.actor, post.text);
-        }
-        if next < self.posts.len() {
-            let _ = write!(page, "\nNext: /swarm board {next} {limit}");
-        } else {
-            let _ = write!(page, "\nBoard end #{next}");
-        }
-        Ok(page)
     }
 
     // A revised brief for the same named duty is an explicit retry. Identical
@@ -1133,33 +1115,6 @@ impl Run {
         self.admits_beside_work("worker", &scope.iter())
     }
 
-    /// Note post `seq` for each member that it calls. Returns the names that call
-    /// nobody.
-    fn call_members<'a>(&mut self, actor: &str, text: &'a str, seq: u64) -> Vec<&'a str> {
-        let mut workers = self
-            .members
-            .iter_mut()
-            .filter(|(name, m)| *name != actor && m.role == "worker" && m.status != "killed")
-            .collect::<Vec<_>>();
-        for (_, member) in workers.iter_mut().filter(|(_, m)| m.any_post) {
-            member.pending = Some(seq);
-        }
-        let mut unmatched = Vec::new();
-        for target in mentions(text) {
-            let mut found = target == actor || matches!(target, "all" | "coordinator");
-            for (name, member) in &mut workers {
-                if target == "all" || target == *name {
-                    member.pending = Some(seq);
-                    found = true;
-                }
-            }
-            if !found && !unmatched.contains(&target) {
-                unmatched.push(target);
-            }
-        }
-        unmatched
-    }
-
     fn permits(&self) -> Result<(), String> {
         if self.remote.as_ref().is_some_and(|r| !r.permits()) {
             return Err(
@@ -1342,6 +1297,9 @@ impl Run {
             self.revision,
             self.id
         );
+        if let Some(reason) = &self.unreadable {
+            let _ = write!(s, "\n{reason}");
+        }
         if self.mode == Mode::Teamwork {
             let _ = write!(s, " · spec {}", self.specs.len());
             // The approval view names them itself.
@@ -1417,7 +1375,7 @@ impl Run {
     pub(crate) fn reminder(&self) -> String {
         let instructions=match self.mode {
             Mode::Teamwork=>"Use teamwork(action=add, name, brief, role, files) to delegate implementation. Split independent work across several workers with disjoint files, which run in parallel. One worker is right for small or coupled work. Order dependent work with depends_on. End your turn while waiting. Once the work is done, add the reviewers and one verifier together. They run at the same time, and the verifier must run a foreground shell check. Send findings back to the same worker with teamwork(action=return, name, reason, scope), then recheck with new reviewers and a new verifier. A failed worker keeps its files until you return or kill it. If a check failed although the work is right, add the same name, role and files with a revised brief. Call teamwork(action=finish) before reporting success.",
-            Mode::Swarm=>"Use swarm(action=add, name, brief, role, files) for file owners in parallel. Also add members that depend on each other, each with clear files of its own, and tell them in the brief whom to call next. Members call each other directly with @name on the board, and a called idle worker starts at once. Use swarm_post_message(text) with @name to assign follow-ups and swarm_read_board(since) for history. Use swarm(action=wake, name) only for a call that is still pending. End your turn while waiting. A failed worker keeps its files until you return or kill it. Add a verifier to run shell checks after the workers finish. A reviewer is optional. Once there is one, every deliverable needs a valid review, and its findings block finish until the corrected work is approved or you kill that reviewer. Call swarm(action=finish) before reporting success.",
+            Mode::Swarm=>"Use swarm(action=add, name, brief, role, files) for file owners in parallel. Also add members that depend on each other, each with clear files of its own, and tell them in the brief whom to call next. Members call each other directly with @name on the board, and a called idle worker starts at once. Use swarm_post_message(text) with @name to assign follow-ups. swarm_read_board returns the posts you have not read, and with since=N the history after post N. Use swarm(action=wake, name) only for a call that is still pending. End your turn while waiting. A failed worker keeps its files until you return or kill it. Add a verifier to run shell checks after the workers finish. A reviewer is optional. Once there is one, every deliverable needs a valid review, and its findings block finish until the corrected work is approved or you kill that reviewer. Call swarm(action=finish) before reporting success.",
         };
         let interrupted = if self.members.values().any(Member::interrupted) {
             let check = match self.mode {
@@ -1585,7 +1543,7 @@ impl Binding {
             }
             run.permits()?;
             run.check_capacity(&spec.role)?;
-            let member = Member::new(spec, run.revision, run.posts.len() as u64);
+            let member = Member::new(spec, run.revision, run.board_head());
             run.members.insert(spec.name.clone(), member);
             run.check_room()
         })
@@ -1809,7 +1767,7 @@ impl Binding {
                 }
                 brief.clone_into(&mut member.brief);
                 member.written = Vec::new();
-                member.read = run.posts.len() as u64;
+                member.read = run.board_head();
             }
             run.admits(role, &member.paths())?;
             if !wake {
@@ -1896,7 +1854,7 @@ impl Binding {
                 // A post racing the checkpoint is either here or will update
                 // pending after us. Only acknowledge a contiguous saved page.
                 if run.mode == Mode::Swarm && role == "worker" {
-                    m.pending = pending_post(&run.posts, name, m.read, m.any_post);
+                    m.pending = reader::pending_post(&run.post_index, name, m.read, m.any_post);
                 }
             } else {
                 m.fail();
@@ -2021,175 +1979,6 @@ impl Binding {
         }
         Ok(output)
     }
-    pub fn board(
-        &self,
-        pid: Option<&str>,
-        tool: &str,
-        input: &Value,
-        key: &str,
-    ) -> Result<String, String> {
-        self.update(|run| {
-            let actor = if let Some(id) = pid {
-                run.members
-                    .iter()
-                    .find(|(_, m)| m.agent_id == id && m.status == "working")
-                    .map(|(name, _)| name.clone())
-                    .ok_or("Inactive member")?
-            } else {
-                "coordinator".into()
-            };
-            if run.mode != Mode::Swarm {
-                return Err("A swarm is required".into());
-            }
-            if tool == "swarm_post_message" {
-                let text = field(input, "text")?;
-                // Some providers number the calls of each response from zero, so
-                // a used key with other text is a new post. So is one that
-                // repeats after somebody answered.
-                let replayed = run
-                    .posts
-                    .iter()
-                    .rev()
-                    .take_while(|p| p.actor == actor)
-                    .find(|p| p.key == key && p.text == text);
-                if let Some(p) = replayed {
-                    return Ok(json!({"seq":p.seq}).to_string());
-                }
-                if text.len() > 4096 || run.posts.len() >= 256 {
-                    return Err("Board capacity exceeded (256 posts, 4096 bytes each)".into());
-                }
-                let seq = run.posts.len() as u64 + 1;
-                let unmatched = run.call_members(&actor, text, seq);
-                let mut receipt = json!({"seq":seq});
-                if !unmatched.is_empty() {
-                    receipt["unmatched"] = json!(unmatched);
-                }
-                run.posts.push(Post {
-                    seq,
-                    actor,
-                    text: text.into(),
-                    key: key.into(),
-                });
-                run.check_room()?;
-                return Ok(receipt.to_string());
-            }
-            let mut since = input["since"].as_u64().unwrap_or_else(|| {
-                run.members
-                    .get(&actor)
-                    .map_or(0, |m| m.staged_read.unwrap_or(m.read))
-            });
-            if tool == "swarm_wait" {
-                if let Some(member) = run.members.get_mut(&actor) {
-                    let read = member.staged_read.unwrap_or(member.read);
-                    if since > read {
-                        return Err("Cannot wait beyond the last page read".into());
-                    }
-                    since = read;
-                    member.any_post = input["mentions_only"].as_bool() == Some(false);
-                    if pending_post(&run.posts, &actor, read, member.any_post).is_none() {
-                        return Ok(json!({"parked":true,"since":read}).to_string());
-                    }
-                } else if run.posts.len() as u64 == since {
-                    return Ok(json!({"parked":true}).to_string());
-                }
-            }
-            if since > run.posts.len() as u64 {
-                return Err("Cursor exceeds board head".into());
-            }
-            let limit = input["limit"].as_u64().unwrap_or(20).clamp(1, 50);
-            let page = run
-                .posts
-                .iter()
-                .filter(|p| p.seq > since)
-                .take(usize::try_from(limit).unwrap_or(50))
-                .collect::<Vec<_>>();
-            let next = page.last().map_or(since, |p| p.seq);
-            if let Some(m) = run.members.get_mut(&actor) {
-                let read = m.staged_read.unwrap_or(m.read);
-                if since <= read {
-                    m.staged_read = Some(read.max(next));
-                }
-            }
-            Ok(
-                json!({"messages":page,"next":next,"has_more":next<run.posts.len() as u64})
-                    .to_string(),
-            )
-        })
-    }
-}
-
-fn pending_post(posts: &[Post], name: &str, read: u64, any_post: bool) -> Option<u64> {
-    posts
-        .iter()
-        .rev()
-        .take_while(|p| p.seq > read)
-        .find(|p| {
-            p.actor != name
-                && (any_post || mentions(&p.text).iter().any(|t| *t == name || *t == "all"))
-        })
-        .map(|p| p.seq)
-}
-
-/// The names that `text` calls with `@`, outside of code.
-fn mentions(text: &str) -> Vec<&str> {
-    // Match whole delimiter runs so a single backtick inside a fence
-    // cannot expose the code that follows it as a real mention.
-    let mut fence = None;
-    let mut targets = Vec::new();
-    for line in text.lines() {
-        let mut rest = line;
-        while !rest.is_empty() {
-            let end = rest.find(['`', '~']).unwrap_or(rest.len());
-            let (plain, tail) = rest.split_at(end);
-            if fence.is_none() {
-                targets.extend(called_names(plain));
-            }
-            let Some(marker) = tail.chars().next() else {
-                break;
-            };
-            rest = tail.trim_start_matches(marker);
-            let run = &tail[..tail.len() - rest.len()];
-            if fence == Some(run) {
-                fence = None;
-            } else if fence.is_none() && run.len() >= 3 {
-                fence = Some(run);
-            } else if fence.is_none() && marker == '`' {
-                // A backtick that nothing closes on its line is text.
-                rest = after_code(rest, run.len()).unwrap_or(rest);
-            }
-        }
-    }
-    targets
-}
-
-/// What follows the inline code that starts `text` and ends with `len` backticks.
-fn after_code(text: &str, len: usize) -> Option<&str> {
-    let mut rest = text;
-    loop {
-        let tail = &rest[rest.find('`')?..];
-        rest = tail.trim_start_matches('`');
-        if tail.len() - rest.len() == len {
-            return Some(rest);
-        }
-    }
-}
-
-fn called_names(text: &str) -> impl Iterator<Item = &str> {
-    text.match_indices('@').filter_map(|(at, _)| {
-        // `a@b`, `x/@b` and `@scope/package` name something else.
-        let joined = |ch: char| ch.is_ascii_alphanumeric() || "_-./@".contains(ch);
-        let part = |ch: char| ch.is_ascii_alphanumeric() || "_-".contains(ch);
-        let rest = &text[at + 1..];
-        let end = rest.find(|ch| !part(ch)).unwrap_or(rest.len());
-        let (name, after) = rest.split_at(end);
-        let mut after = after.chars();
-        let continues = match after.next() {
-            Some('/' | '@') => true,
-            Some('.') => after.next().is_some_and(part),
-            _ => false,
-        };
-        (!name.is_empty() && !text[..at].ends_with(joined) && !continues).then_some(name)
-    })
 }
 
 pub fn field<'a>(input: &'a Value, name: &str) -> Result<&'a str, String> {

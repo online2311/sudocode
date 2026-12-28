@@ -505,7 +505,7 @@ impl State {
                 workspace_cleared: false,
             });
         };
-        let state: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut state: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if !matches!(state.version, 1 | 2) {
             return Err(format!(
                 "Unsupported session task version {}. Upgrade scode before editing this session.",
@@ -522,6 +522,9 @@ impl State {
             .is_some_and(|p| p.goal_id != state.goal_id())
         {
             return Err("Session progress refers to a different goal".into());
+        }
+        if let Some(run) = &mut state.collaboration {
+            run.stop_unreadable();
         }
         Ok(state)
     }
@@ -722,6 +725,10 @@ impl TaskStore {
         self.fs.as_ref()
     }
 
+    pub(crate) fn transcript(&self) -> &Path {
+        Path::new(&self.transcript)
+    }
+
     pub(crate) fn collaboration_sid(&self) -> &str {
         &self.sid
     }
@@ -800,6 +807,11 @@ impl TaskStore {
         let mut state = State::decode(bytes.as_deref(), &self.sid)?;
         let value = apply(&mut state)?;
         state.tasks.validate()?;
+        // An event without a snapshot that refers to it has no effect. The other
+        // way round, the snapshot would refer to an event that does not exist.
+        if let Some(run) = &mut state.collaboration {
+            run.save_events(self.fs.as_ref(), self.transcript())?;
+        }
         // A v1 writer would silently drop the run and its delivery receipts.
         if state.collaboration.is_some() || !state.teamwork_receipts.is_empty() {
             state.version = 2;
