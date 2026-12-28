@@ -224,9 +224,7 @@ impl Team {
     }
 
     fn wake(&self, name: &str, pid: &str) {
-        let checkpoint = self
-            .binding
-            .reserve(name, "worker", pid, "Do it", &[], true);
+        let checkpoint = self.binding.reserve(name, pid);
         checkpoint.unwrap();
     }
 
@@ -715,7 +713,7 @@ impl FsBackend for Meanwhile {
         let data = StdFsBackend.read(path);
         if !self.0.swap(true, Ordering::SeqCst) {
             self.1.call_worker("work").unwrap();
-            let wake = self.1.reserve("work", "worker", "work-2", "", &[], true);
+            let wake = self.1.reserve("work", "work-2");
             wake.unwrap();
             std::fs::write(path, "second").unwrap();
             let done = self.1.member_done("work-2", Some("work-2".into()), None);
@@ -2034,6 +2032,102 @@ fn the_coordinator_opens_a_circle_that_closed_later() {
     }
 }
 
+/// The check would wait for a request to a member that waits for the check.
+#[test]
+fn a_repeated_check_that_would_close_a_circle_is_refused() {
+    for approved in [true, false] {
+        let team = Team::new(Mode::Swarm);
+        let binding = &team.binding;
+        for file in ["asker.rs", "part.rs"] {
+            std::fs::write(team.dir.path().join(file), "").unwrap();
+        }
+        team.idle("asker", &["asker.rs"]);
+        let mut check = NewMember {
+            name: "check".into(),
+            role: "verifier".into(),
+            brief: "Do it".into(),
+            files: Vec::new(),
+            depends_on: Vec::new(),
+            required: true,
+        };
+        if approved {
+            team.verify("check");
+            check.brief = "Look again".into();
+        } else {
+            // It judges something else, but waits for the asker all the same.
+            team.idle("part", &["part.rs"]);
+            check.files = vec!["part.rs".into()];
+            check.depends_on = vec!["asker".into()];
+            binding.enqueue(&check).unwrap();
+            binding.activate_queued("check", "check").unwrap();
+            binding.member_done("check", None, None).unwrap();
+        }
+        team.queue_behind("next", "check");
+        binding.call_worker("asker").unwrap();
+        team.wake("asker", "asker-2");
+        ask(binding, "asker-2", "next", "Which name?");
+        if !approved {
+            let take = "give it to another worker with `to`, or take it with to=coordinator";
+            assert_eq!(advice(binding, ""), ("coordinator".into(), take.into()));
+        }
+
+        let before = team.saved();
+        let refused = binding.recheck(&check).unwrap_err();
+        let circle = "next waits for check, check waits for asker, and asker waits for next. Settle R1 first. The next step is for ";
+        assert!(refused.contains(circle), "{refused}");
+        // Only a member that can start is named.
+        let step = if approved {
+            "next: reply or reject."
+        } else {
+            "coordinator: give it to another worker with `to`, or take it with to=coordinator."
+        };
+        assert!(refused.ends_with(step), "{refused}");
+        assert_eq!(team.saved(), before);
+        send(binding, "", &give("R1", 1, "coordinator"));
+        binding.recheck(&check).unwrap();
+    }
+}
+
+/// The check that failed waits for another one, which waits for the asker.
+#[test]
+fn a_repeat_that_would_be_refused_is_not_advised() {
+    let team = Team::new(Mode::Swarm);
+    let binding = &team.binding;
+    for name in ["asker", "part"] {
+        let file = format!("{name}.rs");
+        std::fs::write(team.dir.path().join(&file), "").unwrap();
+        team.idle(name, &[&file]);
+    }
+    team.verify("whole");
+    let look = NewMember {
+        name: "look".into(),
+        role: "reviewer".into(),
+        brief: "Do it".into(),
+        files: vec!["part.rs".into()],
+        depends_on: vec!["whole".into()],
+        required: true,
+    };
+    binding.enqueue(&look).unwrap();
+    binding.activate_queued("look", "look").unwrap();
+    binding.member_done("look", None, None).unwrap();
+    team.queue_behind("next", "look");
+    binding.call_worker("asker").unwrap();
+    team.wake("asker", "asker-2");
+    ask(binding, "asker-2", "next", "Which name?");
+    let others = "give it to another worker with `to`, or take it with to=coordinator";
+    let repeat = format!("add the check look again, because next waits for it, or {others}");
+    assert_eq!(advice(binding, ""), ("coordinator".into(), repeat));
+
+    let mut whole = binding.assignment("whole").unwrap();
+    whole.brief = "Look again".into();
+    binding.recheck(&whole).unwrap();
+    assert_eq!(advice(binding, ""), ("coordinator".into(), others.into()));
+    let refused = binding.recheck(&look).unwrap_err();
+    let circle =
+        "next waits for look, look waits for whole, whole waits for asker, and asker waits for next.";
+    assert!(refused.contains(circle), "{refused}");
+}
+
 #[test]
 fn a_full_run_accepts_the_round_that_it_names() {
     let team = Team::pair();
@@ -2068,47 +2162,67 @@ fn a_full_run_accepts_the_round_that_it_names() {
 /// Only what can be done is named, whatever keeps the recipient from starting.
 #[test]
 fn the_way_past_a_member_is_one_that_works() {
-    // A failed check in Swarm keeps its name, so nobody can repeat it.
-    let failed_check = |mode| {
+    let others = "give it to another worker with `to`, or take it with to=coordinator";
+    let repeat = "add the check check again, because next waits for it";
+    let again = |binding: &Binding| {
+        binding.recheck(&NewMember {
+            name: "check".into(),
+            role: "reviewer".into(),
+            brief: "Look".into(),
+            files: vec!["other.rs".into()],
+            depends_on: Vec::new(),
+            required: true,
+        })
+    };
+    for mode in [Mode::Swarm, Mode::Teamwork] {
         let team = Team::new(mode);
+        let binding = &team.binding;
         team.start("asker", "worker", &["asker.rs"]);
         // This leaves so little room that the test can fill it with members.
         let result = Some("x".repeat(ROOM / 2));
-        team.binding
+        binding
             .member_done("asker", Some("asker".into()), result)
             .unwrap();
         team.enqueue("check", "reviewer", &["other.rs"], "Look")
             .unwrap();
-        team.binding.activate_queued("check", "check").unwrap();
+        binding.activate_queued("check", "check").unwrap();
         team.queue_behind("next", "check");
-        team.binding.member_done("check", None, None).unwrap();
-        ask(&team.binding, "", "next", "Which name?");
-        team
-    };
-    let others = "give it to another worker with `to`, or take it with to=coordinator";
-    let team = failed_check(Mode::Swarm);
-    let expected = ("coordinator".to_owned(), others.to_owned());
-    assert_eq!(advice(&team.binding, ""), expected);
+        binding.member_done("check", None, None).unwrap();
+        ask(binding, "", "next", "Which name?");
+        let named = ("coordinator".to_owned(), format!("{repeat}, or {others}"));
+        assert_eq!(advice(binding, ""), named);
+        // A swarm has too few places to fill it.
+        if mode == Mode::Teamwork {
+            let before = team.saved();
+            // A full run has no room for another attempt.
+            team.fill();
+            assert_eq!(advice(binding, "").1, others);
+            let refused = again(binding).unwrap_err();
+            assert!(refused.contains("no room"), "{refused}");
+            std::fs::write(team.dir.path().join("session.tasks.json"), before).unwrap();
+        }
+        // It can wait for a worker, but not for one that waits for its answer.
+        binding.call_worker("asker").unwrap();
+        team.wake("asker", "asker-2");
+        assert_eq!(advice(binding, ""), named);
+        again(binding).unwrap();
+        assert_eq!(binding.describe("check").unwrap()["status"], "queued");
+        assert_eq!(advice(binding, "").0, "next");
+    }
 
-    // In Teamwork it needs a revised brief.
-    let team = failed_check(Mode::Teamwork);
-    let repeat = "repeat the check check with a revised brief, because next waits for it";
-    let named = advice(&team.binding, "").1;
-    assert_eq!(named, format!("{repeat}, or {others}"));
-    let files = ["other.rs".to_owned()];
-    let reserve = |pid: &str, brief: &str| {
-        let binding = &team.binding;
-        binding.reserve("check", "reviewer", pid, brief, &files, false)
-    };
-    assert!(reserve("check-2", "Look").is_err());
-    let before = team.saved();
-    // A full run has no room for another attempt.
-    team.fill();
-    assert_eq!(advice(&team.binding, "").1, others);
-    let refused = reserve("check-2", "Look again").unwrap_err();
-    assert!(refused.contains("no room"), "{refused}");
-    std::fs::write(team.dir.path().join("session.tasks.json"), before).unwrap();
-    reserve("check-2", "Look again").unwrap();
+    let team = Team::new(Mode::Swarm);
+    let binding = &team.binding;
+    team.start("check", "verifier", &["late.rs"]);
+    binding
+        .member_environment_blocked("check", "no tool")
+        .unwrap();
+    team.start("asker", "worker", &["asker.rs"]);
+    team.queue_behind("next", "check");
+    ask(binding, "asker", "next", "Which name?");
+    // From here on, the check would wait for the answer to this request.
+    assert!(binding.record_write("asker", "late.rs").unwrap());
+    let take = "take it with to=coordinator";
+    assert_eq!(advice(binding, ""), ("coordinator".into(), take.into()));
 
     // A check without its environment comes before every return.
     let team = Team::new(Mode::Teamwork);
@@ -2124,7 +2238,6 @@ fn the_way_past_a_member_is_one_that_works() {
     binding.member_done("holder", None, None).unwrap();
     let error = binding.check_return("holder", "again", &["next.rs".into()]);
     assert!(error.unwrap_err().contains("environment_blocked"));
-    let take = "take it with to=coordinator";
     let expected = ("coordinator".to_owned(), take.to_owned());
     assert_eq!(advice(binding, ""), expected);
     team.kill("check");

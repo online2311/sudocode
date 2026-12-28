@@ -23,8 +23,8 @@ pub(super) struct Calls {
     /// session open for writing.
     run: Option<Binding>,
     raised: Vec<Event>,
-    /// The IDs of the inputs for calls that no turn has yet.
-    sent: BTreeSet<String>,
+    /// The IDs of the inputs for calls that no turn has yet, with their sessions.
+    sent: BTreeMap<String, String>,
     /// The agents that were raised for their results, each only once.
     results: BTreeSet<String>,
     /// The agents whose results wait for a turn, with their runs. Until then the
@@ -32,8 +32,9 @@ pub(super) struct Calls {
     queued: BTreeMap<String, Binding>,
     /// The session that goes on here, once it is another one than at first.
     session: Option<String>,
-    /// The agents and the IDs of calls whose inputs belong to the session before.
-    left: BTreeSet<String>,
+    /// The agents and the IDs of calls whose inputs belong to a session that was
+    /// left, with that session. An input can still come after the next change.
+    left: BTreeMap<String, String>,
 }
 
 impl Calls {
@@ -143,14 +144,16 @@ impl BackgroundTasks {
             }
         };
         let calls = &mut self.registry().calls;
-        if calls.is_of(&run) {
-            calls.raised.drain(..raised.len());
-            if calls.raised.is_empty() {
-                calls.run = None;
-            }
-            if let Some(called) = called.as_ref().filter(|_| starts_turn) {
-                calls.sent.insert(called.id.clone());
-            }
+        if !calls.is_of(&run) {
+            return None;
+        }
+        // The run can be raised anew meanwhile, after its session was loaded again.
+        calls.raised.retain(|event| !raised.contains(event));
+        if calls.raised.is_empty() {
+            calls.run = None;
+        }
+        if let Some(called) = called.as_ref().filter(|_| starts_turn) {
+            calls.sent.insert(called.id.clone(), run.sid().to_owned());
         }
         called
     }
@@ -163,7 +166,7 @@ impl BackgroundTasks {
         }
         let calls = &mut registry.calls;
         if calls.is_left(run) {
-            calls.left.insert(pid.to_owned());
+            calls.left.insert(pid.to_owned(), run.sid().to_owned());
         } else {
             calls.queued.insert(pid.to_owned(), run.clone());
         }
@@ -175,25 +178,38 @@ impl BackgroundTasks {
         let mut registry = self.registry();
         let before = std::mem::take(&mut registry.calls);
         registry.calls.session = Some(sid.to_owned());
-        registry.calls.left = before.sent;
-        registry.calls.left.extend(before.queued.keys().cloned());
+        let queued = before.queued.iter();
+        let queued = queued.map(|(pid, run)| (pid.clone(), run.sid().to_owned()));
+        registry.calls.left = before.left;
+        registry.calls.left.extend(before.sent);
+        registry.calls.left.extend(queued);
         drop(registry);
         // The runs can own this registry, so they are dropped without its lock.
         drop((before.run, before.queued));
     }
 
-    /// Whether an input with this belongs to the session before.
+    /// Whether no turn may get an input with this, because its session was left.
+    /// Calls count again once that session goes on. A result does not, because
+    /// the run names it as unread then.
     #[must_use]
     pub fn has_left(&self, brings: &Brings) -> bool {
-        let (Brings::Calls(id) | Brings::Result(id)) = brings;
-        self.registry().calls.left.contains(id)
+        let calls = &self.registry().calls;
+        match brings {
+            Brings::Result(pid) => calls.left.contains_key(pid),
+            Brings::Calls(id) => {
+                let of = calls.left.get(id);
+                of.is_some_and(|of| calls.session.as_ref() != Some(of))
+            }
+        }
     }
 
     /// A turn has the input for this.
     pub fn taken(&self, brings: &Brings) {
         let pid = match brings {
             Brings::Calls(id) => {
-                self.registry().calls.sent.remove(id);
+                let calls = &mut self.registry().calls;
+                calls.sent.remove(id);
+                calls.left.remove(id);
                 return;
             }
             Brings::Result(pid) => pid,

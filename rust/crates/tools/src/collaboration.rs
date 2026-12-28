@@ -508,7 +508,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
         };
         specs.push(ToolSpec {
             name: &mode.slash()[1..],
-            description: "Add a named member with a self-contained brief. In the brief of a worker, name who acts next, not the coordinator by default. Reviewers inspect changes, and one without files checks all deliverables. Verifiers run checks. A member waits for its depends_on and for conflicting work. Several reviewers and one verifier can run at the same time. A failed or paused worker keeps its files, and checks wait, until you return or kill it. Use return for scoped rework, status to inspect work, and finish after verification.",
+            description: "Add a named member with a self-contained brief. In the brief of a worker, name who acts next, not the coordinator by default. Reviewers inspect changes, and one without files checks all deliverables. Verifiers run checks. A member waits for its depends_on and for conflicting work. To repeat a check, add it again with its name, role and full brief, which replaces the old one. It keeps its files. Repeat an approved check only after the work changed. If it already judged the present work, change the brief. Several reviewers and one verifier can run at the same time. A failed or paused worker keeps its files, and checks wait, until you return or kill it. Use return for scoped rework, status to inspect work, and finish after verification.",
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -724,7 +724,7 @@ fn kill(
     let ended = if member["status"] == "killed" {
         format!("Retired member {name}")
     } else {
-        format!("Stopped the latest attempt of {name}, but did not retire it, because its earlier result stays on record. To retry it, add the same name, role and files with a revised brief")
+        format!("Stopped the latest attempt of {name}, but did not retire it, because its earlier result stays on record. To repeat it, add it again under the same name")
     };
     let pids = binding.member_agent_ids(name)?;
     let deadline = std::time::Instant::now() + KILL_WAIT;
@@ -796,7 +796,7 @@ fn add(
         required: optional(input, "required")?.unwrap_or(true),
     };
     if input.get("files").is_none() {
-        if let Some(files) = binding.blocked_check_files(&member.name)? {
+        if let Some(files) = binding.check_files(&member.name)? {
             member.files = files;
         }
     }
@@ -807,10 +807,8 @@ fn add(
         return Ok(existing);
     }
     if binding.assignment(name).is_ok() {
-        return Launch::new(binding, &member, member.title(), ctx, fs).start(
-            |pid| binding.reserve(name, role, pid, brief, &member.files, false),
-            Binding::fail_launch,
-        );
+        binding.recheck(&member)?;
+        return wake(binding, name, ctx, fs);
     }
     binding.enqueue(&member)?;
     let started = wake(binding, name, ctx, fs);
@@ -1024,7 +1022,7 @@ fn evidence(job: &AgentJob, a: &Assignment, reply: &str) -> Result<Option<String
     if let Some(baseline) = &a.baseline {
         if let Some(reason) = a.binding.outdated_check(baseline, fs) {
             return Err(format!(
-                "The workspace changed during verification: {reason}. Review the changes and rerun checks."
+                "The workspace changed during verification: {reason}. Review the changes, then add this check again under its name."
             ));
         }
         a.binding.record_artifacts(&a.pid, baseline.clone())?;
@@ -1167,16 +1165,12 @@ fn missing_evidence(a: &Assignment, reply: &str) -> String {
             check.failed() && (check.exit_code.is_some() || check.background.is_some())
         });
     let first = if failed {
-        "If the work is at fault, return it to its worker, then add a check with a new name. Otherwise,"
+        "If the work is at fault, return it to its worker, then add this check again under the same name. Otherwise,"
     } else {
         "Next,"
     };
-    let again = match a.binding.mode {
-        Mode::Teamwork => "add this check again under the same name",
-        Mode::Swarm => "kill this check and add another",
-    };
     format!(
-        "This check gave no evidence: {}. {first} {again}, with a revised brief: run each command by itself in the foreground, and start only servers in the background.",
+        "This check gave no evidence: {}. {first} add this check again under the same name, with a revised brief: run each command by itself in the foreground, and start only servers in the background.",
         problems.join("; ")
     )
 }

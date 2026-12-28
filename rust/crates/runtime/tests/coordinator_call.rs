@@ -18,6 +18,7 @@ struct Place {
     store: TaskStore,
     binding: Binding,
     tasks: BackgroundTasks,
+    session: String,
 }
 
 fn bind(store: &TaskStore) -> (Binding, String) {
@@ -49,6 +50,7 @@ impl Place {
             store,
             binding,
             tasks: BackgroundTasks::default(),
+            session: session.session_id.clone(),
         };
         for name in workers {
             place.start(name, "worker", &format!("{name}.rs"));
@@ -272,9 +274,7 @@ fn every_unread_result_of_a_member_is_named() {
     let place = Place::new(&["one", "two"]);
     let again = |pid| {
         place.post("two", &format!("@one now {pid}"));
-        let started = place
-            .binding
-            .reserve("one", "worker", pid, "Do it", &[], true);
+        let started = place.binding.reserve("one", pid);
         started.unwrap();
     };
     place.post("one", "@coordinator [done] It works.");
@@ -449,6 +449,55 @@ fn a_closing_session_drops_its_calls() {
     assert!(!place.tasks.has_call());
     place.post("one", "@coordinator and now?");
     assert!(!place.tasks.has_call());
+}
+
+/// An agent can end long after the user went on elsewhere.
+#[test]
+fn an_input_never_reaches_a_later_session() {
+    let place = Place::new(&["one", "two", "three"]);
+    let tasks = &place.tasks;
+    place.post("three", "@coordinator which one?");
+    let call = Brings::Calls(place.take().id);
+    let result = |pid: &str| Brings::Result(pid.to_owned());
+    tasks.result_queued(&place.binding, "one");
+    for brings in [&call, &result("one")] {
+        assert!(!tasks.has_left(brings));
+    }
+    tasks.enter_session("second");
+    tasks.result_queued(&place.binding, "two");
+    let all = [call, result("one"), result("two")];
+    assert!(all.iter().all(|brings| tasks.has_left(brings)));
+    tasks.enter_session("third");
+    assert!(all.iter().all(|brings| tasks.has_left(brings)));
+    // The run names the results as unread then, but not the calls.
+    tasks.enter_session(&place.session);
+    assert_eq!(
+        all.each_ref().map(|brings| tasks.has_left(brings)),
+        [false, true, true]
+    );
+    tasks.enter_session("fourth");
+    assert!(all.iter().all(|brings| tasks.has_left(brings)));
+    tasks.enter_session(&place.session);
+    tasks.taken(&all[0]);
+    tasks.enter_session("fifth");
+    assert!(!tasks.has_left(&all[0]));
+}
+
+/// The run names what waited as unread, so its input must not come as well.
+#[test]
+fn a_session_that_is_loaded_again_gets_each_result_once() {
+    let place = Place::new(&["one", "two"]);
+    let tasks = &place.tasks;
+    let has_left = |pid: &str| tasks.has_left(&Brings::Result(pid.to_owned()));
+    tasks.result_queued(&place.binding, "one");
+    tasks.enter_session(&place.session);
+    assert!(has_left("one"));
+    // The coordinator can read it by itself before its input comes.
+    tasks.taken(&Brings::Result("one".into()));
+    assert!(has_left("one"));
+    // An agent that ends from now on is another one.
+    tasks.result_queued(&place.binding, "two");
+    assert!(!has_left("two"));
 }
 
 /// The result is saved for a client without a queue, which begins to use one then.

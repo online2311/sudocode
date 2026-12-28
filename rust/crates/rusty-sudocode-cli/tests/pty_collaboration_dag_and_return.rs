@@ -419,7 +419,9 @@ fn a_repaired_environment_releases_blocked_dependents() {
     probe(&env);
     request(&env, &mut cli, "recheck", &check);
     wait_status(&env, &cli, "next", "waiting");
-    assert_eq!(members(&env)["check"]["status"], "delivered");
+    // The mock repeats its last call in each turn that a result starts. After
+    // the work of `next`, that call repeats the check.
+    assert!(members(&env)["check"]["checkpoint"].is_string());
     exit(cli);
 }
 

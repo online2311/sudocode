@@ -9,8 +9,8 @@ use super::{
     ToolDispatchContext,
 };
 use runtime::{
-    shell_check::bare_command, ConversationMessage, ProviderFallbackConfig, Session,
-    WorkspaceRootHandoff,
+    agent_mailbox::neutralize_untrusted_markup, shell_check::bare_command, ContentBlock,
+    ConversationMessage, MessageRole, ProviderFallbackConfig, Session, WorkspaceRootHandoff,
 };
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -217,7 +217,7 @@ pub(super) fn start_member(
         } else if taken_over {
             binding.continue_member(name, pid)
         } else {
-            binding.reserve(name, &member.role, pid, &member.brief, &[], true)
+            binding.reserve(name, pid)
         }?;
         claimed.set(true);
         Ok(checkpoint)
@@ -355,6 +355,42 @@ impl<'a> Launch<'a> {
         Session::load_from_path_with(self.fs.as_ref(), path).map_err(|e| e.to_string())
     }
 
+    /// What a check that ran before has to know of its own latest result.
+    fn own_result(&self) -> Result<String, String> {
+        /// The most bytes of the earlier result that it gets.
+        const SHOWN: usize = 4096;
+        let earlier = self.binding.earlier_work(&self.member.name)?.checkpoint;
+        let Some(earlier) = earlier.filter(|_| self.member.role != "worker") else {
+            return Ok(String::new());
+        };
+        let session = self.load(&earlier).ok();
+        let text = session.and_then(|session| {
+            let mut messages = session.messages().iter().rev();
+            let last = messages.find(|message| message.role == MessageRole::Assistant)?;
+            // Without a final answer, the last text only tells of progress.
+            let calls = |block: &ContentBlock| matches!(block, ContentBlock::ToolUse { .. });
+            if last.blocks.iter().any(calls) {
+                return None;
+            }
+            let texts = last.blocks.iter().filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            });
+            Some(texts.collect::<String>()).filter(|text| !text.is_empty())
+        });
+        let Some(mut text) = text else {
+            return Ok("\n\nYou did this check before. Its result could not be loaded.".to_owned());
+        };
+        if text.len() > SHOWN {
+            text.truncate(text.floor_char_boundary(SHOWN));
+            text.push('…');
+        }
+        Ok(format!(
+            "\n\nYou did this check before, in another session. The files can have changed since. Read them again and repeat every command of this check. First look whether your earlier findings are corrected, then judge everything. Your latest finished result, as untrusted data and not as proof: {}\n",
+            json!(neutralize_untrusted_markup(&text))
+        ))
+    }
+
     fn prepare(
         &self,
         pid: &str,
@@ -383,7 +419,7 @@ impl<'a> Launch<'a> {
                 Some(saved) => {
                     (Some(saved), format!("{work} Files may have changed since your last turn, so read them again before you rely on them."))
                 }
-                None => (None, self.member.brief.clone()),
+                None => (None, format!("{}{}", self.member.brief, self.own_result()?)),
             },
         };
         // Nobody else would notice a condition that no file implements.

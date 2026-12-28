@@ -92,6 +92,26 @@ fn done(binding: &Binding, pid: &str, evidence: Option<&str>) {
         .unwrap();
 }
 
+/// Add a check again and start it, as the tool does once nothing is in its way.
+fn repeat(
+    binding: &Binding,
+    name: &str,
+    role: &str,
+    pid: &str,
+    brief: &str,
+    files: &[String],
+) -> Result<(), String> {
+    binding.recheck(&NewMember {
+        name: name.into(),
+        role: role.into(),
+        brief: brief.into(),
+        files: files.to_vec(),
+        depends_on: Vec::new(),
+        required: true,
+    })?;
+    binding.activate_queued(name, pid)
+}
+
 fn give_back(binding: &Binding, name: &str, pid: &str, scope: &str) -> Result<(), String> {
     binding.prepare_return(name, "again", &[scope.to_owned()], pid)
 }
@@ -235,27 +255,42 @@ fn a_paused_check_is_no_failed_round() {
     done(&binding, &worker, None);
     let check = start(&binding, "check", "verifier", &["a.txt"]);
     pause(&binding, &check);
-    let files = binding.blocked_check_files("check").unwrap().unwrap();
+    let files = binding.check_files("check").unwrap().unwrap();
     assert_eq!(files, ["a.txt"]);
     // The same assignment runs again as soon as the coordinator asks for it.
     let existing = binding.existing_assignment("check", "verifier", "Do it");
     assert_eq!(existing.unwrap(), None);
-    binding
-        .reserve("check", "verifier", "pid-check-2", "Do it", &files, false)
-        .unwrap();
+    repeat(
+        &binding,
+        "check",
+        "verifier",
+        "pid-check-2",
+        "Do it",
+        &files,
+    )
+    .unwrap();
     let run = saved_run(&dir);
     assert_eq!(run["members"]["check"]["status"], "working");
     assert!(run.get("prior_checks").is_none(), "{run:#}");
 
-    // An ordinary failure of the same work cannot simply run again.
-    let (_dir, _store, binding) = swarm();
+    // An attempt that failed runs again as well, but it stays on record.
+    let (dir, _store, binding) = swarm();
     let worker = start(&binding, "worker", "worker", &["a.txt"]);
     done(&binding, &worker, None);
     let check = start(&binding, "check", "verifier", &["a.txt"]);
     binding.member_done(&check, None, None).unwrap();
-    assert_eq!(binding.blocked_check_files("check").unwrap(), None);
-    let again = binding.reserve("check", "verifier", "pid-check-2", "Do it", &files, false);
-    assert!(again.is_err());
+    assert_eq!(binding.check_files("check").unwrap().unwrap(), files);
+    let again = repeat(
+        &binding,
+        "check",
+        "verifier",
+        "pid-check-2",
+        "Do it",
+        &files,
+    );
+    again.unwrap();
+    let run = saved_run(&dir);
+    assert_eq!(run["prior_checks"].as_array().unwrap().len(), 1);
 }
 
 /// The last round before the limit, once with a pause and once with a failure.
@@ -461,9 +496,7 @@ fn the_rework_limit_stops_new_work_until_the_user_resumes() {
         binding.enqueue(&new).unwrap_err(),
         binding.activate_queued("queued", "pid-q").unwrap_err(),
         give_back(&binding, "worker", "pid-r", "a.txt").unwrap_err(),
-        binding
-            .reserve("worker", "worker", "pid-w", "x", &[], true)
-            .unwrap_err(),
+        binding.reserve("worker", "pid-w").unwrap_err(),
         finish.unwrap_err(),
         status(&store),
     ] {
@@ -1003,16 +1036,7 @@ fn multi_generation_member_retains_past_agent_ids_and_stopping_reserves_files() 
             &call("post-1"),
         )
         .unwrap();
-    binding
-        .reserve(
-            "alpha",
-            "worker",
-            "pid-gen2",
-            "initial",
-            &["shared.rs".into()],
-            true,
-        )
-        .unwrap();
+    binding.reserve("alpha", "pid-gen2").unwrap();
     binding
         .member_done("pid-gen2", Some("cp-2".into()), None)
         .unwrap();
@@ -1059,7 +1083,7 @@ fn post(binding: &Binding, pid: &str, text: &str) -> u64 {
 }
 
 fn wake(binding: &Binding, name: &str, pid: &str) -> Result<Option<String>, String> {
-    binding.reserve(name, "worker", pid, "Do it", &[], true)
+    binding.reserve(name, pid)
 }
 
 #[test]
@@ -1890,8 +1914,7 @@ impl Work {
 
     fn retry(&self, name: &str, brief: &str, pid: &str, files: &[&str]) -> Result<(), String> {
         let files: Vec<_> = files.iter().map(ToString::to_string).collect();
-        self.binding
-            .reserve(name, "reviewer", pid, brief, &files, false)?;
+        repeat(&self.binding, name, "reviewer", pid, brief, &files)?;
         self.judge(pid);
         Ok(())
     }
@@ -2273,10 +2296,7 @@ fn no_way_to_end_a_retry_drops_what_the_check_found() {
             let files = vec!["a.rs".to_owned()];
             done(&work.binding, &work.check("critic", role, &["a.rs"]), None);
             let retry = |pid: &str, brief: &str| {
-                let retry = work
-                    .binding
-                    .reserve("critic", role, pid, brief, &files, false);
-                retry.unwrap();
+                repeat(&work.binding, "critic", role, pid, brief, &files).unwrap();
             };
             retry("pid-2", "Look again");
             if paused {
@@ -2378,11 +2398,10 @@ fn a_retry_that_passes_ends_what_a_verifier_found() {
         let refused = work.finish().unwrap_err();
         let way_out = "depend on anything but the declared files, add the same verifier again";
         assert!(refused.contains(way_out), "{refused}");
+        let corrected = "worker, then add each of these checks again under its name";
+        assert!(refused.contains(corrected), "{refused}");
         let retry = |pid: &str, brief: &str| {
-            let retry = &work.binding;
-            retry
-                .reserve("critic", "verifier", pid, brief, &[], false)
-                .unwrap();
+            repeat(&work.binding, "critic", "verifier", pid, brief, &[]).unwrap();
         };
         // Without an answer nothing ends.
         retry("pid-blocked", "Run it again");
@@ -2396,6 +2415,133 @@ fn a_retry_that_passes_ends_what_a_verifier_found() {
         done(&work.binding, "pid-passes", Some("ok"));
         work.finish().unwrap();
     }
+}
+
+/// The coordinator adds an approved check again while a worker corrects the work.
+#[test]
+fn a_repeated_check_waits_in_the_queue_and_never_counts_as_done() {
+    for mode in [Mode::Teamwork, Mode::Swarm] {
+        let work = Work::delivered(mode, &["a.rs"]);
+        let binding = &work.binding;
+        let critic = || binding.assignment("critic").unwrap();
+        let shown = || binding.describe("critic").unwrap();
+        work.approve("critic", "verifier", &[]);
+        // The same call twice repeats nothing, but a revised brief does.
+        let same = binding.existing_assignment("critic", "verifier", "Do it");
+        assert!(same.unwrap().unwrap().contains("delivered"));
+        assert!(binding.recheck(&critic()).is_err());
+        let look = binding.existing_assignment("critic", "verifier", "Look closer");
+        assert_eq!(look.unwrap(), None);
+        let evidence = || saved_run(&work.dir)["members"]["critic"]["evidence"].clone();
+        assert_eq!(evidence(), "ok");
+        let mut closer = critic();
+        closer.brief = "Look closer".into();
+        binding.recheck(&closer).unwrap();
+        assert!(evidence().is_null());
+        assert!(work.finish().is_err());
+        binding.activate_queued("critic", "pid-closer").unwrap();
+        work.judge("pid-closer");
+        done(binding, "pid-closer", Some("ok"));
+
+        give_back(binding, "on-a", "pid-again", "a.rs").unwrap();
+        binding.recheck(&critic()).unwrap();
+        let queued = shown();
+        assert_eq!(queued["status"], "queued");
+        let why = "Wait for current work before reviewing or verifying";
+        assert_eq!(queued["reason"], why);
+        let status = work.store.collaborate(mode, "status").unwrap().message;
+        assert!(status.contains(why), "{status}");
+        assert!(status.contains("replaced by a later attempt"), "{status}");
+        assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+        // Its earlier agent answers nothing any more.
+        let late = binding.member_done("pid-closer", Some("late".into()), Some("ok".into()));
+        assert!(late.is_err());
+        done(binding, "pid-again", None);
+        assert!(work.finish().is_err());
+
+        for expected in ["queued", "queued", "failed"] {
+            assert_eq!(binding.ready_members().unwrap(), ["critic"]);
+            binding.activate_queued("critic", "pid-lost").unwrap();
+            binding.release_launch("pid-lost", "no model").unwrap();
+            assert_eq!(shown()["status"], expected);
+        }
+        let reason = shown()["reason"].to_string();
+        assert!(reason.contains("Add this check again"), "{reason}");
+        assert!(work.finish().is_err());
+
+        repeat(binding, "critic", "verifier", "pid-2", "Do it", &[]).unwrap();
+        let late = binding.member_done("pid-closer", Some("late".into()), Some("ok".into()));
+        assert!(late.is_err());
+        work.judge("pid-2");
+        done(binding, "pid-2", Some("ok"));
+        if mode == Mode::Teamwork {
+            work.approve("review", "reviewer", &[]);
+        }
+        work.finish().unwrap();
+    }
+}
+
+/// Otherwise a member would start on a check that failed.
+#[test]
+fn a_repeated_check_stays_required() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    let binding = &work.binding;
+    let critic = work.check("critic", "verifier", &[]);
+    let behind = NewMember {
+        name: "behind".into(),
+        role: "worker".into(),
+        brief: "Do it".into(),
+        files: vec!["b.rs".into()],
+        depends_on: vec!["critic".into()],
+        required: true,
+    };
+    binding.enqueue(&behind).unwrap();
+    binding.member_done(&critic, None, None).unwrap();
+    let blocked = || {
+        assert_eq!(binding.describe("behind").unwrap()["status"], "blocked");
+        assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    };
+    blocked();
+    let mut again = binding.assignment("critic").unwrap();
+    again.required = false;
+    let refused = binding.recheck(&again).unwrap_err();
+    assert!(refused.contains("required to stay true"), "{refused}");
+    blocked();
+    repeat(binding, "critic", "verifier", "pid-2", "Do it", &[]).unwrap();
+    binding.member_done("pid-2", None, None).unwrap();
+    blocked();
+}
+
+/// It keeps its findings, and a worker that was retired since does not block it.
+#[test]
+fn a_queued_repeat_can_be_cancelled() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    let binding = &work.binding;
+    work.write("b.rs", "first");
+    let extra = start(binding, "extra", "worker", &["b.rs"]);
+    done(binding, &extra, None);
+    let mut critic = NewMember {
+        name: "critic".into(),
+        role: "reviewer".into(),
+        brief: "Do it".into(),
+        files: Vec::new(),
+        depends_on: vec!["extra".into()],
+        required: true,
+    };
+    binding.enqueue(&critic).unwrap();
+    binding.activate_queued("critic", "pid-critic").unwrap();
+    work.judge("pid-critic");
+    done(binding, "pid-critic", None);
+    kill(binding, "extra");
+
+    critic.brief = "Look again".into();
+    binding.recheck(&critic).unwrap();
+    assert_eq!(binding.ready_members().unwrap(), ["critic"]);
+    kill(binding, "critic");
+    assert_eq!(binding.describe("critic").unwrap()["status"], "failed");
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    assert!(saved_run(&work.dir)["members"]["critic"]["findings"].is_object());
+    assert!(work.finish().is_err());
 }
 
 /// It never ran a check, so it found nothing.
@@ -2425,9 +2571,15 @@ fn the_advice_for_a_paused_check_with_findings_leads_to_the_end() {
             let work = Work::delivered(Mode::Teamwork, &["a.rs", "c.rs"]);
             done(&work.binding, &work.check("critic", role, files), None);
             let judged: Vec<_> = files.iter().map(ToString::to_string).collect();
-            work.binding
-                .reserve("critic", role, "pid-2", "Look again", &judged, false)
-                .unwrap();
+            repeat(
+                &work.binding,
+                "critic",
+                role,
+                "pid-2",
+                "Look again",
+                &judged,
+            )
+            .unwrap();
             pause(&work.binding, "pid-2");
             work.correct("a.rs", "second");
             // Only what was corrected is not enough.
@@ -2633,11 +2785,17 @@ fn a_reviewer_of_all_listed_deliverables_is_enough_until_one_changes() {
             let refused = work.finish().unwrap_err();
             let expected = format!("reviewer both no longer holds: \"{file}\" changed");
             assert!(refused.contains(&expected), "{refused}");
-            assert!(refused.contains(OMIT_FILES), "{refused}");
+            // A repeat keeps its files, so only one without any may be named.
+            let way_out = if files.is_empty() {
+                "add both again with a revised brief"
+            } else {
+                OMIT_FILES
+            };
+            assert!(refused.contains(way_out), "{refused}");
             // A review of the change alone does not repair it.
             work.approve(&format!("part-{}", owner(file)), "reviewer", &[file]);
             let refused = work.finish().unwrap_err();
-            assert!(refused.contains(OMIT_FILES), "{refused}");
+            assert!(refused.contains(way_out), "{refused}");
             work.write(file, "first");
         }
         work.correct("b.rs", "second");

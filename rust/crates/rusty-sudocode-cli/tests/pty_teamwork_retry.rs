@@ -274,7 +274,7 @@ fn a_declared_file_must_exist_before_review() {
 }
 
 #[test]
-fn retry_cannot_change_role_files_or_revision() {
+fn retry_cannot_change_role_or_files() {
     let env = TestEnv::new_mock("teamwork-retry-scope");
     let mut cli = start(&env);
     add(&env, &mut cli, "writer", "worker", TEXT, "writer");
@@ -291,21 +291,23 @@ fn retry_cannot_change_role_files_or_revision() {
         &mut cli,
         "change-files",
         &json!({"action":"add","name":"audit","role":"reviewer","brief":APPROVE,"files":["other.txt"]}),
-        "retry only the same failed",
+        "A repeated check keeps its files",
     );
     let failing =
         env.tool_batch_prompt(&json!([{"id":"fails","name":"bash","input":{"command":"false"}}]));
     add(&env, &mut cli, "smoke", "verifier", &failing, "smoke");
     add(&env, &mut cli, "passed", "verifier", &check(&env), "passed");
     add(&env, &mut cli, "repair", "worker", TEXT, "repair");
-    call(
+    // The approval was for other work, and findings stay open after it.
+    let verify = check(&env);
+    add(
         &env,
         &mut cli,
-        "change-revision",
-        &json!({"action":"add","name":"passed","role":"verifier","brief":check(&env)}),
-        "Member name already reserved",
+        "passed",
+        "verifier",
+        &verify,
+        "passed-again",
     );
-    // Findings stay open after other work, so their check may look again.
     add(&env, &mut cli, "audit", "reviewer", APPROVE, "audit-again");
     let verify = check(&env);
     add(&env, &mut cli, "smoke", "verifier", &verify, "smoke-again");

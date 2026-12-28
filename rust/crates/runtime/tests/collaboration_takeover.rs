@@ -354,10 +354,19 @@ fn an_interrupted_check_still_owes_its_answer() {
         place.judge(&critic);
         place.done(&critic, None);
         let binding = &place.binding;
-        let files = ["a.txt".to_owned()];
-        binding
-            .reserve("critic", role, "pid-2", "Look again", &files, false)
-            .unwrap();
+        let repeat = |pid: &str, brief: &str| {
+            let check = NewMember {
+                name: "critic".into(),
+                role: role.into(),
+                brief: brief.into(),
+                files: vec!["a.txt".into()],
+                depends_on: Vec::new(),
+                required: true,
+            };
+            binding.recheck(&check).unwrap();
+            binding.activate_queued("critic", pid).unwrap();
+        };
+        repeat("pid-2", "Look again");
         place.approve("friend", "reviewer");
         place.take("pid-2");
         assert!(place.finish().unwrap_err().contains("is paused"));
@@ -373,8 +382,7 @@ fn an_interrupted_check_still_owes_its_answer() {
         place.approve("verify", "verifier");
         assert!(place.finish().is_err(), "{role}");
 
-        let again = binding.reserve("critic", role, "pid-5", "Once more", &files, false);
-        again.unwrap();
+        repeat("pid-5", "Once more");
         place.take("pid-5");
         binding.continue_member("critic", "pid-6").unwrap();
         place.judge("pid-6");

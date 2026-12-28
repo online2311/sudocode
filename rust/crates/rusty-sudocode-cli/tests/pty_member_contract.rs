@@ -129,7 +129,7 @@ fn a_check_that_hides_its_exit_code_is_no_evidence() {
     let bodies = team.env.captured_message_bodies();
     for part in [
         "can hide a failure: a later command",
-        "Next, kill this check and add another",
+        "Next, add this check again under the same name",
     ] {
         assert!(bodies.join("").contains(part), "{part}");
     }
@@ -252,7 +252,7 @@ fn a_required_check_can_start_with_cd_and_stand_beside_others() {
     team.add("verify", "verifier", &failing, "completed");
     team.finish("failed verifier evidence");
     let results = team.env.captured_message_bodies().join("");
-    let advice = "return it to its worker, then add a check with a new name";
+    let advice = "return it to its worker, then add this check again under the same name";
     assert!(results.contains(advice), "{results}");
     let brief = team.env.tool_batch_prompt(&json!([
         {"id": "look", "name": "bash", "input": {"command": "test -d / | head -3"}},

@@ -417,7 +417,7 @@ fn a_page_does_not_take_a_round_that_comes_while_it_is_read() {
     let done = binding.member_done("helper", Some("helper".into()), None);
     done.unwrap();
     assert_eq!(binding.ready_members().unwrap(), ["helper"]);
-    let wake = binding.reserve("helper", "worker", "helper-2", "Do it", &[], true);
+    let wake = binding.reserve("helper", "helper-2");
     wake.unwrap();
     assert_eq!(page("helper-2")["requests"][0]["text"], "Which path?");
 }

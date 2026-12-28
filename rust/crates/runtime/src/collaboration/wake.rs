@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use uuid::Uuid;
 
-/// What a worker has from its earlier attempts.
+/// What a member has from its earlier attempts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EarlierWork {
     /// The agent whose saved session continues.
@@ -144,9 +144,11 @@ impl Member {
         if self.lost_launches < LAUNCHES {
             return Ok(());
         }
-        Err(format!(
-            "Its last {LAUNCHES} launches failed. Return it to start it again."
-        ))
+        let again = match self.role.as_str() {
+            "worker" => "Return it to start it again.",
+            _ => "Add this check again to start it again.",
+        };
+        Err(format!("Its last {LAUNCHES} launches failed. {again}"))
     }
 
     /// Whether this waiting worker has new work and may run again.
@@ -241,7 +243,8 @@ impl Run {
         member.status = match &launches {
             Ok(()) if member.continues() => PAUSED,
             Err(_) if member.continues() => "failed",
-            _ if member.checkpoint.is_some() => "waiting",
+            // A check that waits would count as one that delivered.
+            _ if member.role == "worker" && member.checkpoint.is_some() => "waiting",
             Ok(()) => "queued",
             Err(_) => "failed",
         }
@@ -279,13 +282,22 @@ impl Run {
     /// Why a member does not work, as far as the run knows.
     pub(super) fn waits_for(&self, name: &str, member: &Member) -> Option<String> {
         let waits = matches!(member.status.as_str(), "queued" | "waiting");
+        let limit = self.limit().filter(|_| waits);
+        limit
+            .or_else(|| self.in_the_way(name, member))
+            .or_else(|| member.reason.clone())
+    }
+
+    /// The other members that keep this one from starting.
+    pub(super) fn in_the_way(&self, name: &str, member: &Member) -> Option<String> {
+        let busy = || self.admits(&member.role, &member.paths()).err();
         self.blocked_by(name, member)
-            .or_else(|| self.limit().filter(|_| waits))
             .or_else(|| self.held_up(member))
             .or_else(|| self.awaits_request(name, member))
             .or_else(|| self.awaits_pause(member))
             .or_else(|| self.held_back(member))
-            .or_else(|| member.reason.clone())
+            .or_else(|| self.upstream(name, member))
+            .or_else(|| (member.status == "queued").then(busy).flatten())
     }
 
     /// The paused member that a queued one depends on, also through others that
@@ -318,7 +330,6 @@ impl Run {
             "working" => Some("It is at work and continues with this afterwards.".into()),
             "queued" | "blocked" | "waiting" => self
                 .waits_for(name, member)
-                .or_else(|| self.upstream(name, member))
                 .or_else(|| self.admits(&member.role, &member.paths()).err()),
             _ => {
                 let why = member.notes().next().filter(|_| member.paused());
@@ -396,8 +407,8 @@ impl Binding {
         self.end_generation(pid, reason, End::Postponed)
     }
 
-    /// Undo the claim of a returned worker or a retried check. The coordinator
-    /// sees the error and decides, so the member fails. Its checkpoint stays.
+    /// Undo the claim of a returned worker. The coordinator sees the error and
+    /// decides, so the member fails. Its checkpoint stays.
     pub fn fail_launch(&self, pid: &str, reason: &str) -> Result<(), String> {
         self.end_generation(pid, reason, End::Returned)
     }

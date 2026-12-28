@@ -1391,8 +1391,7 @@ and a list of files. The worker continues its last saved session, so it still
 knows its earlier work. It also gets the current task, and it must read a file
 again before it replaces it. If its latest attempt failed, the worker is told
 that its saved session does not show that attempt. Without a saved session it
-starts a new one. Reviewers and verifiers always start a new session. The
-returned worker cannot use file tools outside the list. Reviews
+starts a new one. The returned worker cannot use file tools outside the list. Reviews
 of other files remain valid. When a required check cannot run, for example
 because a command is missing, it becomes `environment_blocked`. The coordinator
 cannot return work to a worker until you repair the environment and the check
@@ -1401,10 +1400,20 @@ the file list, which then stays the same, but it cannot change it. If the work
 itself is at fault, such as a test that never ends, ask
 the coordinator to retire the check first. Swarm members follow the same rules.
 
+To repeat a review or a verification, the coordinator adds it again under the same
+name. The check keeps its name, role and file list, and always starts a new session.
+It gets its own last result, up to 4,096 bytes, as a quote and not as proof, and has to
+look at everything again. An approval that it gave before stops counting at once. If a worker is at work,
+the check is `queued`, the status shows what it waits for, and it starts by itself
+afterwards. It judges the files as they are when it starts. A check that already gave
+its verdict on the present work needs a changed brief, so that the same call twice
+does not repeat it. A mention or `@all` never starts a check. A run can repeat 64
+checks. Beyond that the coordinator adds checks with new names.
+
 Findings of a reviewer stay open for the content that it judged. An approval of the
 same content by another reviewer does not outweigh them, whichever came first.
-After the work changed, they end when one new reviewer approves all files that the
-findings cover. If every one of these files changed, separate approvals that together
+They end when the same check is repeated and passes. After the work changed, they
+also end when one other reviewer approves all files that the findings cover. If every one of these files changed, separate approvals that together
 cover them are enough. A reviewer without a file list covers all deliverables, so its
 findings need one later approval of all deliverables. scode cannot tell which file
 such findings mean. If a worker creates, changes or deletes any other file after them
@@ -1413,14 +1422,13 @@ they mean may be unchanged. scode compares that file with what it was when the w
 started. A worker that failed or changed nothing, a corrected spec or a new commit ends no
 findings, and neither does a member that joins or leaves with files of its own.
 scode also does not see a correction in a file that no member declared or edited
-with a file tool. Then retry the same check.
-Content that was corrected must not come back. Findings also end when
-the same check is retried and passes. In Swarm the coordinator can instead retire
+with a file tool. Then repeat the same check.
+Content that was corrected must not come back. In Swarm the coordinator can instead retire
 the reviewer. In Teamwork it never retires a reviewer that has findings, because
 the run must remember the rejected content. Such a reviewer does not block `finish`
-once the work is corrected and approved. If the retry of a check hangs or cannot run,
-the coordinator can stop it. The check is then `failed`, its earlier result still
-counts and it can be retried. `finish` names each check with open findings and its
+once the work is corrected and approved. If a repeated check waits, hangs or cannot
+run, the coordinator can stop it. The check is then `failed`, its earlier findings still
+count and it can be repeated. `finish` names each check with open findings and its
 files.
 
 The same rules apply to a verifier that failed or gave no evidence, except that only
@@ -1447,7 +1455,7 @@ these files or the commit changes during the check, the check fails. A member th
 joins meanwhile with other files does not end it. But the verifier and reviewers
 without a file list judge all deliverables, so before `finish` they must run again
 in full, not only for the new files. If a file or the commit changes
-afterwards, `finish` says what changed and the coordinator adds a new check.
+afterwards, `finish` says what changed and the coordinator repeats the check.
 Committing only the checked files keeps the verdict. A review of named files
 covers only those files, not the commit. The run does not notice
 uncommitted changes to files that no member declared or edited with a file tool.
@@ -1482,9 +1490,8 @@ use the same Git common directory. Outside Git, use the same local directory.
 This comparison includes the commit, so do not commit between `deliver` and the
 end of the run, not even the delivered files.
 Virtual backends without a local workspace identity cannot verify peer files.
-To retry a failed local review or verification, ask the coordinator to reuse
-the check's name, role and file list with a revised brief. Other failed
-checks remain open.
+To repeat a failed local review or verification, ask the coordinator to add it again
+under its name. Other failed checks remain open.
 Use `/teamwork retry` if the session reports pending delivery. A cancellation
 request needs the other peer to acknowledge it with `/teamwork stop`. If the
 peer cannot answer, use `/teamwork abandon` after stopping to release this
@@ -1549,9 +1556,11 @@ the results that it has not read.
 
 A result can still wait for a turn when the session ends, for example because you
 interrupted the turn that would have got it. After a restart, the coordinator is told in
-its next turn that it has not read this result. The same applies if you change to another
+its next turn that it has not read this result. The same applies if you resume the same
+session in place, which only a shared session history allows, or change to another
 session, for example with `/clear`: that one gets no results or calls of the run, and the
-coordinator is told once you resume the session of the run.
+coordinator is told once you resume the session of the run. If members still worked
+there meanwhile, it can be told only once the last of them has ended.
 
 In terminals and in ACP clients that use the session's input queue, the turn starts by
 itself. In other clients the coordinator sees the call in its next turn, and the caller
@@ -1663,10 +1672,8 @@ If `scode` was killed while members were working, reopen the session and use the
 same `resume` command. Those members become `failed` with the reason
 `interrupted`, and nothing runs again by itself. The coordinator inspects their
 files first, since an edit may be incomplete and a command that they started may
-still be running. It then returns an interrupted worker. An interrupted Teamwork
-check runs again under the same name with a revised brief. If it has no findings, it
-can also be retired once the work was revised. In Swarm, the coordinator retires the check and adds one with a
-new name. `resume` is refused while the earlier process may still be alive.
+still be running. It then returns an interrupted worker, and adds an interrupted check
+again under its name. `resume` is refused while the earlier process may still be alive.
 
 Start a new assignment after stopping. Existing file edits remain in place.
 

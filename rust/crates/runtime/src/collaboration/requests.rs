@@ -651,7 +651,7 @@ impl Run {
     /// A request that would close such a circle is refused, but one can also
     /// close later, when a worker changes other files or a first launch fails.
     /// The coordinator can always open it, because it can take the request.
-    fn circle(&self, from: &str, to: &str) -> Option<String> {
+    fn circle<'a>(&'a self, from: &'a str, to: &'a str) -> Option<Vec<&'a str>> {
         // Whoever has started can answer at any time.
         self.members.get(to).filter(|m| m.unstarted())?;
         let mut seen = BTreeSet::new();
@@ -664,11 +664,7 @@ impl Run {
                     if name == to {
                         continue;
                     }
-                    let names = path.iter().copied().chain([from]).collect::<Vec<_>>();
-                    let links = names
-                        .windows(2)
-                        .map(|pair| format!("{} waits for {}", pair[0], pair[1]));
-                    return Some(one_line(&links.collect::<Vec<_>>().join(", ")));
+                    return Some(path.iter().copied().chain([from]).collect());
                 }
                 if seen.insert(next) {
                     open.push(path.iter().copied().chain([next.as_str()]).collect());
@@ -680,7 +676,7 @@ impl Run {
 
     /// Why nobody could go on if `from` asked `to`.
     fn would_block(&self, from: &str, to: &str) -> Option<String> {
-        let links = self.circle(from, to)?;
+        let links = links(&self.circle(from, to)?);
         Some(format!("{links}, and {from} would wait for {to}"))
     }
 
@@ -688,7 +684,7 @@ impl Run {
     fn blocks(&self, request: &Request) -> Option<String> {
         let Request { from, to, .. } = request;
         let unanswered = request.state.is_unanswered();
-        let links = unanswered.then(|| self.circle(from, to)).flatten()?;
+        let links = links(&unanswered.then(|| self.circle(from, to)).flatten()?);
         Some(format!("{links}, and {from} waits for {to}."))
     }
 
@@ -860,6 +856,31 @@ impl Run {
         circle.map_or(Ok(()), |circle| {
             Err(format!(
                 "Nothing was added, because nobody could go on: {circle}. Add {name} without that dependency."
+            ))
+        })
+    }
+
+    /// The open request that nobody could answer if the check `name` was repeated,
+    /// and why. The member that it asks would wait for the check, and that for the
+    /// member that asks.
+    fn blocked_by_repeat(&self, name: &str) -> Option<(&Request, String)> {
+        let mut run = self.clone();
+        run.members.get_mut(name)?.status = "queued".into();
+        self.requests.open().find_map(|request| {
+            let names = run.circle(&request.from, &request.to)?;
+            let why = run.blocks(request).filter(|_| names.contains(&name))?;
+            Some((request, why))
+        })
+    }
+
+    /// Refuse to repeat the check `name` if nobody could go on then.
+    pub(super) fn check_repeated(&self, name: &str) -> Result<(), String> {
+        let blocked = self.blocked_by_repeat(name);
+        blocked.map_or(Ok(()), |(request, circle)| {
+            Err(format!(
+                "Nothing was added, because nobody could go on: {circle} Settle {} first. {}",
+                request.id(),
+                self.next(request, &Room::of(self))
             ))
         })
     }
@@ -1461,6 +1482,14 @@ impl Run {
         page.head = format!("\"you\":{},", json!(actor));
         Ok(page.text())
     }
+}
+
+/// The members in a circle, as text.
+fn links(names: &[&str]) -> String {
+    let links = names
+        .windows(2)
+        .map(|pair| format!("{} waits for {}", pair[0], pair[1]));
+    one_line(&links.collect::<Vec<_>>().join(", "))
 }
 
 /// Whether a check of `paths` judges the worker `m`. Without any it judges

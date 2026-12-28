@@ -322,6 +322,8 @@ fn a_member_named_during_a_check_waits_without_a_failed_launch() {
     assert_eq!(idle["status"], "waiting", "{idle:#}");
     assert_eq!(idle["pending"], 1, "{idle:#}");
     assert_eq!(idle["generation"], 1, "{idle:#}");
+    // Otherwise the mock adds the check again after the work of the worker.
+    team.turn("PARITY_SCENARIO:single_turn_text settle");
 
     std::fs::write(root.join("release"), "").unwrap();
     team.expect("Sub-agent verifier check: completed", "the check");

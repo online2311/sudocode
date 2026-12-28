@@ -297,11 +297,11 @@ fn a_request_to_the_coordinator_starts_a_turn() {
     exit(team.cli);
 }
 
-/// The queue of the terminal ends with its process as well.
-#[test]
-fn a_resumed_terminal_names_the_result_that_waited_in_a_paused_queue() {
+/// A call and the result of its sender wait in a paused queue. Returns how the
+/// run names that result as unread.
+fn wait_in_paused_queue(env: TestEnv) -> (Team, ReleaseOnDrop, String) {
     let calls = [post("@coordinator which one?"), block("posted", "end")];
-    let (mut team, place) = start("coordinator-wake-repl-lost", &calls);
+    let (mut team, place) = start_in(env, &calls);
     let pid = team.member("caller")["agent_id"].clone();
     let wait = json!([{"id": "lead", "name": "pid_output", "input": {"pid": pid, "block": true}}]);
     let line = team.env.tool_batch_prompt(&wait);
@@ -314,13 +314,21 @@ fn a_resumed_terminal_names_the_result_that_waited_in_a_paused_queue() {
     team.expect("queued: Call for the coordinator", "the queue");
     release(&place, "end");
     team.expect("queued: Sub-agent worker caller: completed", "the result");
+    let hint = format!("{UNREAD}: caller (pid {}).", pid.as_str().unwrap());
+    (team, place, hint)
+}
+
+/// The queue of the terminal ends with its process as well.
+#[test]
+fn a_resumed_terminal_names_the_result_that_waited_in_a_paused_queue() {
+    let (team, _place, hint) =
+        wait_in_paused_queue(TestEnv::new_mock("coordinator-wake-repl-lost"));
     // The cancelled turn waited for the caller too, but it does not get the result.
     std::thread::sleep(Duration::from_millis(500));
     let mut team = team.killed_and_resumed();
     let input = team.env.prompt("after the restart", "single_turn_text");
     team.turn(&input);
     let told = inputs(&team.env, "after the restart").remove(0);
-    let hint = format!("{UNREAD}: caller (pid {}).", pid.as_str().unwrap());
     assert!(told.contains(&hint), "{told}");
     assert_eq!(inputs(&team.env, RESULT).len(), 0);
     exit(team.cli);
@@ -370,27 +378,40 @@ fn a_terminal_returns_to_the_session_whose_result_was_read() {
 /// What waits for the coordinator of a run stays with the session of that run.
 #[test]
 fn a_new_session_gets_nothing_that_waited_in_the_one_before() {
-    let calls = [post("@coordinator which one?"), block("posted", "end")];
-    let (mut team, place) = start("coordinator-wake-left", &calls);
-    let pid = team.member("caller")["agent_id"].clone();
-    let wait = json!([{"id": "lead", "name": "pid_output", "input": {"pid": pid, "block": true}}]);
-    let line = team.env.tool_batch_prompt(&wait);
-    team.cli.send(&format!("{line}\r")).unwrap();
-    team.expect("Running PidOutput", "the turn");
-    // A cancel pauses the queue only if an input waits.
-    release(&place, "post");
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
-    team.cli.send("\x03").unwrap();
-    team.expect("queued: Call for the coordinator", "the queue");
-    release(&place, "end");
-    team.expect("queued: Sub-agent worker caller: completed", "the result");
+    let (mut team, _place, hint) = wait_in_paused_queue(TestEnv::new_mock("coordinator-wake-left"));
     let before = clear(&mut team);
     let (new, old) = go_back(&mut team, &before);
     assert!(!new.contains("caller"), "{new}");
-    let hint = format!("{UNREAD}: caller (pid {}).", pid.as_str().unwrap());
     assert!(old.contains(&hint), "{old}");
     assert_eq!(inputs(&team.env, RESULT).len(), 0);
     assert_eq!(inputs(&team.env, CALL).len(), 0);
+    exit(team.cli);
+}
+
+/// The run names it then, so its input must not follow.
+#[test]
+fn a_session_that_is_resumed_in_place_gets_a_waiting_result_once() {
+    let env = TestEnv::new_mock("coordinator-wake-again");
+    // Otherwise the open session refuses it.
+    let settings = json!({"experimental": {"sharedSessionHistory": true}});
+    let path = env.config_home().join("settings.json");
+    assert!(!path.exists());
+    std::fs::write(path, settings.to_string()).unwrap();
+    let (mut team, _place, hint) = wait_in_paused_queue(env);
+    let sessions = team.env.workspace_root().join(".scode/sessions");
+    let session = common::find_session_transcript(&sessions).unwrap();
+    let session = session.parent().unwrap().file_name().unwrap();
+    let resume = format!("/resume {}\r", session.to_str().unwrap());
+    team.cli.send(&resume).unwrap();
+    team.expect("Session resumed", "the same session");
+    let input = team.env.prompt("back again", "single_turn_text");
+    team.turn(&input);
+    let told = inputs(&team.env, "back again").remove(0);
+    assert!(told.contains(&hint), "{told}");
+    // Only the call still waited.
+    wait_for_input(&team, CALL);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(inputs(&team.env, RESULT).len(), 0);
     exit(team.cli);
 }
 

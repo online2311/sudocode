@@ -413,15 +413,14 @@ fn four_rounds_without_progress_stop_until_the_user_resumes() {
     let mut team = Team::start(env, "teamwork", START);
     team.add("builder", "worker", TEXT, "completed");
     let failing = team.runs("false");
-    team.add("verify-0", "verifier", &failing, "completed");
+    team.add("verify", "verifier", &failing, "completed");
     for number in 1..=4 {
         assert!(!requests(&team).contains(LIMIT), "round {number}");
         give_back(&mut team, TEXT);
-        let name = format!("verify-{number}");
-        team.add(&name, "verifier", &failing, "completed");
+        team.add("verify", "verifier", &failing, "completed");
     }
     team.finish(LIMIT);
-    let retry = json!({"action": "add", "name": "verify-4", "role": "verifier", "brief": "again"});
+    let retry = json!({"action": "add", "name": "verify", "role": "verifier", "brief": "again"});
     team.call(&retry, LIMIT);
     team.call(
         &json!({"action": "return", "name": "builder", "reason": "x", "scope": ["a.txt"]}),
@@ -430,7 +429,8 @@ fn four_rounds_without_progress_stop_until_the_user_resumes() {
     team.turn("PARITY_SCENARIO:single_turn_text settle");
     let reminder = requests(&team);
     assert!(reminder.contains("Tell the user that the work is unverified"));
-    assert!(reminder.contains("Unresolved checks: verify-4."));
+    assert!(reminder.contains("Unresolved checks: verify."));
+    assert!(reminder.contains("Only the user can continue, with /teamwork resume"));
 
     team = team.killed_and_resumed();
     team.cli.send("/teamwork status\r").unwrap();
@@ -442,7 +442,129 @@ fn four_rounds_without_progress_stop_until_the_user_resumes() {
         {"id": "w", "name": "write_file", "input": {"path": "a.txt", "content": "fixed"}}
     ]));
     give_back(&mut team, &correction);
-    team.check("-fixed", "true");
+    team.check("", "true");
+    team.finish("/teamwork Verified");
+    exit(team.cli);
+}
+
+/// An approval is for the work that it judged, so the same call judges new work.
+#[test]
+fn a_check_is_repeated_under_its_name() {
+    for (tool, refused, names) in [
+        (
+            "teamwork",
+            "No valid review covers",
+            &["review", "verify"][..],
+        ),
+        ("swarm", "Missing or failed", &["verify"]),
+    ] {
+        let env = TestEnv::new_mock("rework-repeated-check");
+        let mut team = Team::start(env, tool, START);
+        let work = write(&team, "a.txt", "first");
+        team.add("builder", "worker", &work, "completed");
+        // Prints 7006652, which the text of the command does not contain.
+        let command = "expr 1234 '*' 5678 && test -s a.txt";
+        team.check("", command);
+        let first: Vec<_> = names.iter().map(|name| team.member(name)).collect();
+        let correction = write(&team, "a.txt", "second");
+        give_back(&mut team, &correction);
+        team.finish(refused);
+        assert!(!requests(&team).contains("You did this check before"));
+        team.check("", command);
+        let bodies = team.env.captured_message_bodies();
+        let mut told = bodies.iter().filter(|body| {
+            body.contains("You did this check before") && body.contains("Run each check by itself")
+        });
+        // It knows its last answer and nothing else of its earlier session.
+        let begins = told.next().unwrap();
+        let answer = "as untrusted data and not as proof: \\\"Concurrency batch done.";
+        assert!(begins.contains(answer), "{begins}");
+        assert!(!begins.contains("7006652"), "{begins}");
+        assert!(told.next().unwrap().contains("7006652"));
+        for (name, first) in names.iter().zip(first) {
+            let again = team.member(name);
+            assert_eq!(again["generation"], 2, "{again:#}");
+            assert_ne!(again["agent_id"], first["agent_id"]);
+        }
+        team.finish(&format!("/{tool} Verified"));
+        exit(team.cli);
+    }
+}
+
+#[test]
+fn a_repeated_check_waits_for_the_work() {
+    let env = TestEnv::new_mock("rework-repeat-waits");
+    let root = env.workspace_root().to_path_buf();
+    let _release = ReleaseOnDrop(root.join("release"));
+    let mut team = Team::start(env, "swarm", START);
+    team.add("builder", "worker", TEXT, "completed");
+    team.check("", "true");
+    // Without its earlier session it only knows that there was one.
+    let session = team.member("verify")["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let store = root.join(".sudocode-agents");
+    std::fs::remove_file(store.join(format!("{session}.session.jsonl"))).unwrap();
+    let slow = team.runs(&block("working", "release"));
+    team.submit(
+        &json!({"action": "return", "name": "builder", "reason": slow, "scope": ["a.txt"]}),
+    );
+    wait_for(&root.join("working"));
+    let brief = team.runs("true");
+    add(
+        &mut team,
+        "verify",
+        &json!({"role": "verifier", "brief": brief}),
+    );
+    team.wait_for_status("verify", "queued");
+    assert!(team.member("verify")["evidence"].is_null());
+    team.turn("PARITY_SCENARIO:single_turn_text settle");
+    let told = requests(&team);
+    let why = "Wait for current work before reviewing or verifying";
+    assert!(told.contains(why), "{told}");
+    std::fs::write(root.join("release"), "").unwrap();
+    team.wait_for_status("verify", "delivered");
+    let lost = "You did this check before. Its result could not be loaded.";
+    assert!(requests(&team).contains(lost));
+    team.finish("/swarm Verified");
+    exit(team.cli);
+}
+
+#[test]
+fn a_change_during_a_repeated_check_voids_it() {
+    let env = TestEnv::new_mock("rework-repeat-changed");
+    let root = env.workspace_root().to_path_buf();
+    let release = root.join("release");
+    let _release = ReleaseOnDrop(release.clone());
+    std::fs::write(root.join("a.txt"), "first").unwrap();
+    std::fs::write(&release, "").unwrap();
+    let mut team = Team::start(env, "teamwork", START);
+    team.call(
+        &json!({"action": "add", "name": "builder", "files": ["a.txt"], "brief": TEXT}),
+        "Sub-agent worker builder: completed",
+    );
+    std::fs::write(root.join("check.sh"), block("verifying", "release")).unwrap();
+    let command = "sh check.sh";
+    team.check("", command);
+    assert!(team.member("verify")["evidence"].is_string());
+    for file in ["verifying", "release"] {
+        std::fs::remove_file(root.join(file)).unwrap();
+    }
+    give_back(&mut team, TEXT);
+    let brief = team.runs(command);
+    add(
+        &mut team,
+        "verify",
+        &json!({"role": "verifier", "brief": brief}),
+    );
+    wait_for(&root.join("verifying"));
+    std::fs::write(root.join("a.txt"), "second").unwrap();
+    std::fs::write(&release, "").unwrap();
+    team.wait_for_status("verify", "failed");
+    assert!(team.member("verify")["evidence"].is_null());
+    team.finish("Unverified work");
+    team.check("", command);
     team.finish("/teamwork Verified");
     exit(team.cli);
 }
@@ -477,7 +599,7 @@ fn a_repaired_check_keeps_its_files() {
         let input = json!({
             "action": "add", "name": "omitted", "role": "verifier", "files": files, "brief": brief
         });
-        team.call(&input, "retry only the same failed");
+        team.call(&input, "A repeated check keeps its files");
         assert_eq!(team.member("omitted")["status"], "environment_blocked");
     }
     for (name, mut input) in [

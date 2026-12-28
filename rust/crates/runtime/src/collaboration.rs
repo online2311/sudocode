@@ -21,6 +21,7 @@ mod findings;
 mod pause;
 mod peer;
 mod reader;
+mod recheck;
 mod record;
 mod requests;
 mod retire;
@@ -659,12 +660,15 @@ fn valid_name(name: &str) -> bool {
         && !matches!(name, "all" | "coordinator")
 }
 
-fn check_assignment(name: &str, role: &str, brief: &str) -> Result<(), String> {
-    if !valid_name(name) || !ROLES.contains(&role) {
+fn check_assignment(spec: &NewMember) -> Result<(), String> {
+    if !valid_name(&spec.name) || !ROLES.contains(&spec.role.as_str()) {
         return Err("Expected a unique member name and worker, reviewer or verifier role".into());
     }
-    if brief.len() > 16_384 {
+    if spec.brief.len() > 16_384 {
         return Err("Brief exceeds 16384 bytes".into());
+    }
+    if !spec.required && spec.role != "worker" {
+        return Err("Expected required to stay true for a reviewer or verifier".into());
     }
     Ok(())
 }
@@ -1040,45 +1044,6 @@ impl Run {
         }
     }
 
-    // A revised brief for the same named duty is an explicit retry. Identical
-    // requests remain idempotent. An environment_blocked check may retry with
-    // the same brief once the environment is repaired, and a paused one once its
-    // pause is resolved. Never retire another check by role alone.
-    fn retry_check(&self, member: &Member, role: &str, brief: &str) -> bool {
-        matches!(role, "reviewer" | "verifier")
-            && member.role == role
-            && self
-                .retries(member)
-                .is_some_and(|revised| !revised || member.brief != brief)
-    }
-
-    /// Whether this check may run again, and whether only with a revised brief.
-    fn retries(&self, member: &Member) -> Option<bool> {
-        if member.status == "environment_blocked" || member.paused() {
-            return Some(false);
-        }
-        let failed = self.mode == Mode::Teamwork
-            // A second look must stay possible after other work, also when the
-            // judged content came back.
-            && (member.revision == self.revision || member.findings.is_some())
-            && matches!(member.status.as_str(), "delivered" | "failed")
-            && member.evidence.is_none();
-        failed.then_some(true)
-    }
-
-    /// Why no further attempt of this check can begin now.
-    fn check_attempt(&self, member: &Member) -> Result<(), String> {
-        if member.stopping {
-            return Err(
-                "Wait until the stopped attempt of this check ended, then add it again".into(),
-            );
-        }
-        if self.prior_checks.len() >= 64 {
-            return Err("Teamwork check retry budget exhausted".into());
-        }
-        Ok(())
-    }
-
     fn dep_state(&self, of: &str, member: &Member) -> DepState<'_> {
         let mut state = DepState::Satisfied;
         for dep in &member.depends_on {
@@ -1363,7 +1328,7 @@ impl Run {
                     })
             })
         };
-        let (name, reason) = self
+        let (name, check, reason) = self
             .members
             .iter()
             .filter(|(_, m)| m.role == role && m.status != "killed" && m.evidence.is_some())
@@ -1376,10 +1341,17 @@ impl Run {
                 } else {
                     return None;
                 };
-                Some((name, reason))
+                Some((name, m, reason))
             })?;
+        let scoped = role == "reviewer" && !check.files.is_empty();
+        // The run needs a review of everything, and a repeat keeps its files.
+        let again = if self.mode == Mode::Teamwork && scoped {
+            format!("add a {role} with a new name. {}", findings::OMIT_FILES)
+        } else {
+            format!("add {name} again with a revised brief.")
+        };
         Some(format!(
-            "The result of {role} {name} no longer holds: {reason}. Check the workspace, then add a {role} with a new name."
+            "The result of {role} {name} no longer holds: {reason}. Check the workspace, then {again}"
         ))
     }
 
@@ -1429,7 +1401,7 @@ impl Run {
         if has_current_verifier_failure || !has_assembly_verifier {
             let outdated = self.outdated_verdict("verifier", observed);
             return Err(outdated.filter(|_| !has_current_verifier_failure).unwrap_or_else(|| format!(
-                "Missing or failed verifier evidence for revision {}. Address findings and recheck.",
+                "Missing or failed verifier evidence for revision {}. Address findings, then add a verifier, or the same one again under its name.",
                 self.revision
             )));
         }
@@ -1508,8 +1480,8 @@ impl Run {
         for (name, m) in &self.prior_checks {
             let _ = write!(
                 s,
-                "\n{name} ({}) prior attempt {} · {} · evidence missing or failed",
-                m.role, m.generation, m.agent_id
+                "\n{name} ({}) prior attempt {} · {} · {} · replaced by a later attempt",
+                m.role, m.generation, m.agent_id, m.status
             );
         }
         for (name, m) in &self.members {
@@ -1551,12 +1523,7 @@ impl Run {
                 };
                 let _ = write!(s, " · evidence {result}");
             }
-            let waits = self
-                .blocked_by(name, m)
-                .or_else(|| self.held_up(m))
-                .or_else(|| self.awaits_request(name, m))
-                .or_else(|| self.awaits_pause(m))
-                .or_else(|| self.held_back(m));
+            let waits = self.in_the_way(name, m);
             if let Some(reason) = waits.as_ref().or(m.reason.as_ref()) {
                 let _ = write!(s, " · {}", exact::line(reason));
             }
@@ -1582,19 +1549,13 @@ impl Run {
     }
     pub(crate) fn reminder(&self) -> String {
         let instructions=match self.mode {
-            Mode::Teamwork=>"Use teamwork(action=add, name, brief, role, files) to delegate implementation. Split independent work across several workers with disjoint files, which run in parallel. One worker is right for small or coupled work. Order dependent work with depends_on. End your turn while waiting. Once the work is done, add a reviewer without files and one verifier together. They run at the same time, and the verifier must run a foreground shell check. The run finishes only once one reviewer approved all deliverables together. Reviewers of single files only help to find problems early. Send findings back to the same worker with teamwork(action=return, name, reason, scope), then recheck with a new reviewer without files and a new verifier. A failed worker keeps its files until you return or kill it. If a check failed although the work is right, add the same name, role and files with a revised brief. Ask a worker something that has to be answered with handoff(action=request, to, text). That continues a worker that has delivered, and finish waits until you confirm the answer with handoff(action=resolve). Call teamwork(action=finish) before reporting success.",
-            Mode::Swarm=>"Use swarm(action=add, name, brief, role, files) for file owners in parallel. Also add members that depend on each other, each with clear files of its own, and tell them in the brief whom to call next. Members call each other directly with @name on the board, and a called idle worker starts at once. Use swarm_post_message(text) to assign follow-ups. Mention only who has to act with @name, write other names without @, refer to posts with #seq, and use @all only for what concerns everyone. A mention never starts a reviewer or verifier. Do not answer a confirmation or thanks. If you need an answer, use handoff(action=request, to, text) instead, because finish then waits until you confirm the answer with handoff(action=resolve). swarm_read_board returns the posts you have not read, and with since=N the history after post N. Use swarm(action=wake, name) only for a call that is still pending. End your turn while waiting. A failed worker keeps its files until you return or kill it. Add a verifier to run shell checks after the workers finish. A reviewer is optional. Once there is one, every deliverable needs a valid review, and its findings block finish until the corrected work is approved or you kill that reviewer. Call swarm(action=finish) before reporting success.",
+            Mode::Teamwork=>"Use teamwork(action=add, name, brief, role, files) to delegate implementation. Split independent work across several workers with disjoint files, which run in parallel. One worker is right for small or coupled work. Order dependent work with depends_on. End your turn while waiting. Once the work is done, add a reviewer without files and one verifier together. They run at the same time, and the verifier must run a foreground shell check. The run finishes only once one reviewer approved all deliverables together. Reviewers of single files only help to find problems early. Send findings back to the same worker with teamwork(action=return, name, reason, scope), then add the same checks again, each with its name, role and full brief, which replaces the old one. Each starts a new session with its own last result. You can do this while the worker still works, because a check waits for it. A failed worker keeps its files until you return or kill it. If a check failed although the work is right, add it again with a revised brief. Ask a worker something that has to be answered with handoff(action=request, to, text). That continues a worker that has delivered, and finish waits until you confirm the answer with handoff(action=resolve). Call teamwork(action=finish) before reporting success.",
+            Mode::Swarm=>"Use swarm(action=add, name, brief, role, files) for file owners in parallel. Also add members that depend on each other, each with clear files of its own, and tell them in the brief whom to call next. Members call each other directly with @name on the board, and a called idle worker starts at once. Use swarm_post_message(text) to assign follow-ups. Mention only who has to act with @name, write other names without @, refer to posts with #seq, and use @all only for what concerns everyone. A mention never starts a reviewer or verifier. Do not answer a confirmation or thanks. If you need an answer, use handoff(action=request, to, text) instead, because finish then waits until you confirm the answer with handoff(action=resolve). swarm_read_board returns the posts you have not read, and with since=N the history after post N. Use swarm(action=wake, name) only for a call that is still pending. End your turn while waiting. A failed worker keeps its files until you return or kill it. Add a verifier to run shell checks after the workers finish. After more work, add the same checks again, each with its name, role and full brief, which replaces the old one. Each starts a new session with its own last result. You can do this while a worker still works, because a check waits for it. A reviewer is optional. Once there is one, every deliverable needs a valid review, and its findings block finish until the corrected work is approved or you kill that reviewer. Call swarm(action=finish) before reporting success.",
         };
         let interrupted = if self.members.values().any(Member::interrupted) {
-            let check = match self.mode {
-                Mode::Teamwork => {
-                    "add the same check with a revised brief, or kill it once the work was revised"
-                }
-                Mode::Swarm => "kill the check and add one with a new name",
-            };
-            format!(" The process of the members marked interrupted ended. Their files may be incomplete and commands they started may still be running. Inspect both before you continue. Then return an interrupted worker with every file it still has to change, or {check}.")
+            " The process of the members marked interrupted ended. Their files may be incomplete and commands they started may still be running. Inspect both before you continue. Then return an interrupted worker with every file it still has to change, and add an interrupted check again with its name, role and full brief."
         } else {
-            String::new()
+            ""
         };
         let taken_over = if self.members.values().any(Member::comes_back) {
             " A member that stopped because the user took control continues by itself. Do not return or retry it."
@@ -1715,10 +1676,7 @@ impl Binding {
     /// Add a member to the run. It starts once its upstream members are done and
     /// no active member conflicts with it.
     pub fn enqueue(&self, spec: &NewMember) -> Result<(), String> {
-        check_assignment(&spec.name, &spec.role, &spec.brief)?;
-        if !spec.required && spec.role != "worker" {
-            return Err("Expected required to stay true for a reviewer or verifier".into());
-        }
+        check_assignment(spec)?;
         self.update(|run| {
             run.check_limit()?;
             // Only existing members qualify, so dependencies cannot form a cycle.
@@ -1880,75 +1838,30 @@ impl Binding {
         Ok(())
     }
 
-    /// Restart a member that already ran: wake a waiting one, or retry a check
-    /// that did not pass. Returns the checkpoint to continue from, if any.
-    pub fn reserve(
-        &self,
-        name: &str,
-        role: &str,
-        pid: &str,
-        brief: &str,
-        files: &[String],
-        wake: bool,
-    ) -> Result<Option<String>, String> {
-        check_assignment(name, role, brief)?;
+    /// Wake a waiting worker. Returns the checkpoint to continue from.
+    pub fn reserve(&self, name: &str, pid: &str) -> Result<Option<String>, String> {
         self.update(|run| {
             run.check_limit()?;
             run.permits()?;
-            let previous = run.members.get(name).ok_or("Unknown member")?;
-            let mut member = previous.clone();
-            let mut checkpoint = None;
-            if wake {
-                if role != "worker"
-                    || member.status != "waiting"
-                    || member.role != role
-                    || !member.has_work()
-                {
-                    return Err("Member has no pending wake".into());
-                }
-                member.check_launches()?;
-                checkpoint = Some(
-                    member
-                        .checkpoint
-                        .clone()
-                        .ok_or("Missing member checkpoint")?,
-                );
-                if member.generation >= wake::GENERATIONS {
-                    return Err("Member wake budget exhausted".into());
-                }
-            } else {
-                run.check_attempt(previous)?;
-                let same_check = previous.files.len() == files.len()
-                    && previous
-                        .files
-                        .iter()
-                        .zip(files)
-                        .all(|(a, b)| path_key(a) == path_key(b));
-                if !run.retry_check(previous, role, brief) || !same_check {
-                    return Err("Member name reserved; retry only the same failed check and files on this revision".into());
-                }
-                brief.clone_into(&mut member.brief);
-                member.written = Vec::new();
-                member.read = run.board_head();
+            let member = run.members.get(name).ok_or("Unknown member")?;
+            if member.role != "worker" || member.status != "waiting" || !member.has_work() {
+                return Err("Member has no pending wake".into());
             }
-            run.admits(role, &member.paths())?;
-            if !wake && !previous.paused() {
-                let mut prior = previous.clone();
-                (prior.brief, prior.artifacts, prior.findings) = (String::new(), None, None);
-                run.prior_checks.push((name.to_owned(), prior));
+            member.check_launches()?;
+            let checkpoint = member.checkpoint.clone();
+            let checkpoint = checkpoint.ok_or("Missing member checkpoint")?;
+            if member.generation >= wake::GENERATIONS {
+                return Err("Member wake budget exhausted".into());
             }
-            if role == "worker" {
-                run.revision += 1;
-            }
-            member.start(pid, run.revision);
-            run.members.insert(name.into(), member);
+            run.admits(&member.role, &member.paths())?;
+            run.revision += 1;
             // Results can fill a run beyond the limit for new work. A member that
             // is woken then may be the only one that can close a request. That
             // saves only a few fields, and the number of wakes is limited.
-            if !wake {
-                run.check_room()?;
+            if let Some(member) = run.members.get_mut(name) {
+                member.start(pid, run.revision);
             }
-            Ok(checkpoint)
+            Ok(Some(checkpoint))
         })
     }
 
@@ -2043,7 +1956,7 @@ impl Binding {
         brief: &str,
     ) -> Result<Option<String>, String> {
         self.update(|run| match run.members.get(name) {
-            Some(member) if run.retry_check(member, role, brief) => {
+            Some(member) if run.repeats(member, role, brief) => {
                 run.check_limit().map(|()| None)
             }
             Some(member) if member.brief == brief && member.role == role => Ok(Some(
@@ -2054,13 +1967,11 @@ impl Binding {
             None => Ok(None),
         })
     }
-    /// The files of a check that its environment stopped or that is paused.
-    /// Neither changes the check, so a retry may leave them out.
-    pub fn blocked_check_files(&self, name: &str) -> Result<Option<Vec<String>>, String> {
+    /// The files of a check. It keeps them, so a repeat may leave them out.
+    pub fn check_files(&self, name: &str) -> Result<Option<Vec<String>>, String> {
         self.update(|run| {
-            let member = run.members.get(name);
-            let blocked = member.filter(|m| m.status == "environment_blocked" || m.paused());
-            Ok(blocked.map(|m| m.files.clone()))
+            let check = run.members.get(name).filter(|m| m.role != "worker");
+            Ok(check.map(|m| m.files.clone()))
         })
     }
 

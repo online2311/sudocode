@@ -166,10 +166,14 @@ impl Run {
         } else {
             let revised = self.retries(member)?;
             self.check_attempt(member).ok()?;
-            self.admits(&member.role, &member.paths()).ok()?;
+            // The worker whose request it would wait for can wait for this one.
+            self.check_askers(&member.paths()).ok()?;
             room.repeats(member).then_some(())?;
+            if self.blocked_by_repeat(name).is_some() {
+                return None;
+            }
             let brief = if revised { " with a revised brief" } else { "" };
-            format!("repeat the check {name}{brief}")
+            format!("add the check {name} again{brief}")
         };
         let when = if member.paused() {
             " once it can go on"

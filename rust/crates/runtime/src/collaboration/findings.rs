@@ -309,19 +309,27 @@ impl Run {
                             || ((m.files.is_empty() || verifies) && !findings.ended)
                     })
             })
+            .collect();
+        if open.is_empty() {
+            return Ok(());
+        }
+        // The run needs a review of everything, and a repeat keeps its files.
+        let partial = !verifies && open.iter().any(|(_, m)| !m.files.is_empty());
+        let recheck = if self.mode == Mode::Teamwork && partial {
+            format!("add a reviewer with a new name. {OMIT_FILES}")
+        } else {
+            "add each of these checks again under its name.".to_owned()
+        };
+        let open: Vec<_> = open
+            .into_iter()
             .map(|(name, m)| {
                 let files = m.checked_files();
                 format!("{} {name} has open findings on {files}.", m.title())
             })
             .collect();
-        if open.is_empty() {
-            return Ok(());
-        }
         let otherwise = match self.mode {
-            Mode::Teamwork => {
-                format!("add the same {role} again with the same files and a revised brief")
-            }
-            Mode::Swarm => format!("kill that {role}"),
+            Mode::Teamwork => String::new(),
+            Mode::Swarm => format!(", or kill that {role}"),
         };
         // A command can fail for a reason that no digest shows.
         let doubt = if verifies {
@@ -335,13 +343,8 @@ impl Run {
         } else {
             ""
         };
-        let recheck = if self.mode == Mode::Teamwork && !verifies {
-            format!("with a new name. {OMIT_FILES}")
-        } else {
-            "with a new name that checks all of these files, or omit files to check all deliverables.".to_owned()
-        };
         Err(format!(
-            "{missing}{} Return the work to its worker. Then add a {role} {recheck} If the findings {doubt}, {otherwise}.",
+            "{missing}{} Return the work to its worker, then {recheck} If the findings {doubt}, add the same {role} again with a revised brief{otherwise}.",
             open.join(" ")
         ))
     }
@@ -361,7 +364,7 @@ impl Run {
         self.check_findings("reviewer", observed)?;
         let missing = || {
             format!(
-                "Missing or failed reviewer evidence for revision {}. Address findings and recheck.",
+                "Missing or failed reviewer evidence for revision {}. Address findings, then add a reviewer, or the same one again under its name.",
                 self.revision
             )
         };
@@ -396,10 +399,7 @@ impl Run {
             return Ok(());
         }
         if let Some(outdated) = self.outdated_verdict("reviewer", observed) {
-            return Err(match self.mode {
-                Mode::Teamwork => format!("{outdated} {OMIT_FILES}"),
-                Mode::Swarm => outdated,
-            });
+            return Err(outdated);
         }
         if reviewers.is_empty() || (uncovered.is_empty() && !any_reviewed) {
             return Err(missing());
@@ -415,7 +415,7 @@ impl Run {
         };
         Err(match self.mode {
             Mode::Teamwork => format!(
-                "{gap} One reviewer has to approve all deliverables together. Once the work is done, add a reviewer with a new name. {OMIT_FILES}"
+                "{gap} One reviewer has to approve all deliverables together. Once the work is done, add a reviewer with a new name. {OMIT_FILES} One that had none can also judge again under its name."
             ),
             Mode::Swarm => format!(
                 "{gap} Once a run has a reviewer, every deliverable needs a valid review, unless you kill all reviewers. Add a reviewer for these files, or omit files to check all deliverables."

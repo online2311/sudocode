@@ -179,10 +179,7 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
         let error = delivery.join().unwrap().map(|r| r.message).unwrap_err();
         assert!(error.contains("Resolve unfinished workers"), "{error}");
     }
-    let brief = binding.assignment("a").unwrap().brief;
-    binding
-        .reserve("a", "worker", "pid-a2", &brief, &[], true)
-        .unwrap();
+    binding.reserve("a", "pid-a2").unwrap();
     let handoff = |pid: Option<&str>, input: Value| {
         let call = ToolDispatchContext {
             tool_use_id: Some(input.to_string()),
@@ -200,9 +197,7 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
     let error = deliver().join().unwrap().map(|r| r.message).unwrap_err();
     assert!(error.contains("Resolve unfinished workers"), "{error}");
     handoff(None, answer("reply"));
-    binding
-        .reserve("a", "worker", "pid-a3", &brief, &[], true)
-        .unwrap();
+    binding.reserve("a", "pid-a3").unwrap();
     handoff(Some("pid-a3"), answer("resolve"));
     done("pid-a3");
     let delivered = deliver().join().unwrap().map(|r| r.message).unwrap();

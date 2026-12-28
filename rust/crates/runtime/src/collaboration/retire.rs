@@ -31,13 +31,13 @@ impl Run {
         let working = member.status == "working";
         if unanswered {
             match member.status.as_str() {
-                "working" | "environment_blocked" => {}
+                "working" | "queued" | "blocked" | "environment_blocked" => {}
                 PAUSED if member.findings_ended() => {}
                 PAUSED => return Err(pause.unwrap_or_default()),
                 _ if member.findings.is_some() => {
-                    return Err(format!("{} {name} needs no retiring. Its findings stay on record, so that rejected content cannot come back. They do not block finish once a new {} approved corrected work. If they do not hold, retry the same check with a revised brief.", member.title(), member.role));
+                    return Err(format!("{} {name} needs no retiring. Its findings stay on record, so that rejected content cannot come back. They do not block finish once a new {} approved corrected work. If they do not hold, add the same check again with a revised brief.", member.title(), member.role));
                 }
-                _ => return Err("Retry the unresolved check before retiring it".into()),
+                _ => return Err("Add the unresolved check again before you retire it".into()),
             }
             member.fail();
             member.reason = Some("stopped, its earlier result stays on record".into());
