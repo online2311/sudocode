@@ -396,6 +396,9 @@ impl<'a> Launch<'a> {
         let baseline = (member.role != "worker")
             .then(|| binding.artifacts(fs.as_ref()))
             .transpose()?;
+        if member.role == "worker" {
+            binding.record_before(&pid, None, fs.as_ref())?;
+        }
         // The task can have changed since the last turn of a Teamwork worker.
         if saved.is_none() || self.returned.is_some() || binding.mode == Mode::Teamwork {
             let contract = binding.contract(&member.name, fs.as_ref())?;

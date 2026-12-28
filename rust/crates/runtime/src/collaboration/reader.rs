@@ -3,16 +3,32 @@ use super::record::{Call, EventRef, Record};
 use super::{field, Binding, Mode, Phase, Run, TaskStore};
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::conversation::OFFLOAD_THRESHOLD_DEFAULT;
-use crate::ToolDispatchContext;
+use crate::{ContentBlock, ToolDispatchContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const COORDINATOR: &str = "coordinator";
 /// The largest page. A longer tool result reaches the model only as a preview,
 /// and hooks can still add text to this one.
 const PAGE_BYTES: usize = OFFLOAD_THRESHOLD_DEFAULT / 5 * 4;
+
+/// Tells the reader of a cut page how to go on.
+pub(crate) const CUT_PAGE: &str = "[This result does not hold the complete board page, so its posts stay unread. Read again, with a smaller `limit` if text from hooks made the result too long.]";
+
+/// Whether `block` is the result of a tool that returns board pages.
+pub(crate) fn is_page(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::ToolResult { tool_name, .. }
+        if matches!(tool_name.as_str(), "swarm_read_board" | "swarm_wait"))
+}
+
+/// The number of the first post on the page in `result`.
+pub(crate) fn first_post(result: &str) -> Option<u64> {
+    let page = result.find('{').map(|start| &result[start..])?;
+    let page = serde_json::Deserializer::from_str(page).into_iter::<Value>();
+    page.flatten().next()?["messages"][0]["seq"].as_u64()
+}
 
 /// A post as the snapshot keeps it. The text is in the record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +54,7 @@ pub(super) struct Reader {
 /// A page on its way to the reader.
 #[derive(Debug, Clone)]
 struct Receipt {
+    page: String,
     binding: Binding,
     pid: Option<String>,
     from: u64,
@@ -65,22 +82,51 @@ impl Receipt {
 /// The board page that one tool call returned. The runtime confirms it after the
 /// complete result is saved. Otherwise the reader gets the page again.
 #[derive(Debug, Clone, Default)]
-pub struct PageSlot(Arc<Mutex<Option<Receipt>>>);
+pub struct PageSlot(Arc<Mutex<Slot>>);
+
+#[derive(Debug, Default)]
+struct Slot {
+    /// The result of the call is final. A tool that a cancelled turn left
+    /// running can still return a page, which nobody gets.
+    settled: bool,
+    /// The page holds posts, also earlier ones that move no position.
+    posts: bool,
+    receipt: Option<Receipt>,
+}
 
 impl PageSlot {
-    fn set(&self, receipt: Option<Receipt>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = receipt;
+    fn slot(&self) -> MutexGuard<'_, Slot> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The model did not get the complete page.
-    pub fn discard(&self) {
-        self.set(None);
+    fn set(&self, posts: bool, receipt: Option<Receipt>) {
+        let mut slot = self.slot();
+        if !slot.settled {
+            slot.posts = posts;
+            slot.receipt = receipt;
+        }
     }
 
-    /// The model got the page and its result is saved. The run can have ended
-    /// since, which is no reason to fail the turn.
-    pub fn confirm(&self) {
-        let receipt = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    /// Whether the call returned posts, which the model then has to see.
+    pub(crate) fn holds_posts(&self) -> bool {
+        self.slot().posts
+    }
+
+    /// The call ends with `result`, whatever hooks made of it. Its page counts
+    /// only if the result still holds all of it. Returns whether it was cut.
+    pub(crate) fn settle(&self, result: &str) -> bool {
+        let mut slot = self.slot();
+        slot.settled = true;
+        let cut = slot
+            .receipt
+            .take_if(|receipt| !result.contains(&receipt.page));
+        cut.is_some()
+    }
+
+    /// The result is saved. The run can have ended since, which is no reason to
+    /// fail the turn.
+    pub(crate) fn confirm(&self) {
+        let receipt = self.slot().receipt.take();
         if let Some(Err(error)) = receipt.map(|receipt| receipt.apply()) {
             tracing::warn!(%error, "the board page stays unread");
         }
@@ -117,6 +163,7 @@ impl Run {
         }
         if self.phase == Phase::Running {
             self.phase = Phase::Stopped;
+            self.stop_unreported = true;
             for member in self.members.values_mut() {
                 if matches!(member.status.as_str(), "working" | "queued" | "blocked") {
                     member.status = "stopped".into();
@@ -168,16 +215,23 @@ impl Run {
     }
 }
 
-impl TaskStore {
-    /// What `/swarm board` shows. It moves nobody's read position.
-    pub(super) fn board_page(&self, run: &Run, args: &str) -> Result<String, String> {
-        if run.mode != Mode::Swarm {
+/// The posts that `/swarm board` shows, without their texts.
+pub(super) struct BoardView {
+    record: Record,
+    posts: Vec<Post>,
+    /// How the listing goes on.
+    end: String,
+}
+
+impl Run {
+    pub(super) fn view_board(&self, args: &str) -> Result<BoardView, String> {
+        if self.mode != Mode::Swarm {
             return Err("Use /swarm board".into());
         }
-        if let Some(reason) = &run.unreadable {
+        if let Some(reason) = &self.unreadable {
             return Err(reason.clone());
         }
-        let posts = &run.post_index;
+        let posts = &self.post_index;
         let usage = "Usage: /swarm board [since [limit: 1-50]]";
         let mut bounds = args.split_whitespace().skip(1);
         let since = bounds
@@ -195,18 +249,44 @@ impl TaskStore {
         if bounds.next().is_some() || !(1..=50).contains(&limit) || since > posts.len() {
             return Err(usage.into());
         }
-        let mut page = String::new();
         let next = (since + limit).min(posts.len());
-        for (post, text) in self.texts(&run.record, &posts[since..next])? {
+        Ok(BoardView {
+            record: self.record.clone(),
+            posts: posts[since..next].to_vec(),
+            end: if next < posts.len() {
+                format!("\nNext: /swarm board {next} {limit}")
+            } else {
+                format!("\nBoard end #{next}")
+            },
+        })
+    }
+}
+
+impl TaskStore {
+    /// The coordinator loses what it read from post `first` on, before it saw
+    /// it. Returns whether this session has a board. A member has none, and the
+    /// posts of a failed member turn become unread by themselves.
+    pub(crate) fn unread_from(&self, first: u64) -> Result<bool, String> {
+        self.update_run(|slot| {
+            let run = slot.as_mut().filter(|run| run.mode == Mode::Swarm);
+            Ok(run
+                .map(|run| {
+                    let reader = &mut run.coordinator;
+                    reader.read = reader.read.min(first.saturating_sub(1));
+                })
+                .is_some())
+        })
+    }
+
+    /// What `/swarm board` shows. It moves nobody's read position.
+    pub(super) fn board_page(&self, view: &BoardView) -> Result<String, String> {
+        let mut page = String::new();
+        for (post, text) in self.texts(&view.record, &view.posts)? {
             // A member wrote this text. It must not control the terminal.
             let text = text.replace(|ch: char| ch.is_control() && !matches!(ch, '\n' | '\t'), "");
             let _ = write!(page, "\n#{} {} {text}", post.seq, post.actor);
         }
-        if next < posts.len() {
-            let _ = write!(page, "\nNext: /swarm board {next} {limit}");
-        } else {
-            let _ = write!(page, "\nBoard end #{next}");
-        }
+        page.push_str(&view.end);
         Ok(page)
     }
 
@@ -225,6 +305,13 @@ impl TaskStore {
     }
 }
 
+/// What a board tool returns.
+struct Page {
+    text: String,
+    posts: bool,
+    receipt: Option<Receipt>,
+}
+
 impl Binding {
     /// Use the board as the member `pid`, or as the coordinator without one.
     pub fn board(
@@ -240,22 +327,28 @@ impl Binding {
         if tool == "swarm_post_message" {
             return self.post(pid, field(input, "text")?, &Call::of(ctx)?);
         }
-        let (page, receipt) = self.page(pid, input, tool == "swarm_wait")?;
-        ctx.page.set(receipt);
-        Ok(page)
+        let page = self.page(pid, input, tool == "swarm_wait")?;
+        ctx.page.set(page.posts, page.receipt);
+        Ok(page.text)
     }
 
     /// The first unread page for a member that continues its session. It becomes
     /// part of the member's prompt and counts once that session is saved.
     pub fn unread_page(&self, pid: &str) -> Result<String, String> {
-        let (page, receipt) = self.page(Some(pid), &json!({}), false)?;
-        if let Some(receipt) = receipt {
+        let page = self.page(Some(pid), &json!({}), false)?;
+        if let Some(receipt) = page.receipt {
             receipt.apply()?;
         }
-        Ok(page)
+        Ok(page.text)
     }
 
     fn post(&self, pid: Option<&str>, text: &str, call: &Call<'_>) -> Result<String, String> {
+        // Nobody can read past a damaged event, so do not post behind one.
+        let run = self.store.collaboration()?;
+        if let Some(run) = run.filter(|run| run.id == self.id) {
+            let events: Vec<_> = run.post_index.iter().map(|post| &post.event).collect();
+            self.store.check_events(&run.record, &events)?;
+        }
         self.update(|run| {
             let actor = run.participant(pid)?;
             let event = run.event(&actor, call, "post", json!({ "text": text }));
@@ -284,12 +377,7 @@ impl Binding {
         })
     }
 
-    fn page(
-        &self,
-        pid: Option<&str>,
-        input: &Value,
-        waits: bool,
-    ) -> Result<(String, Option<Receipt>), String> {
+    fn page(&self, pid: Option<&str>, input: &Value, waits: bool) -> Result<Page, String> {
         let selected = self.update(|run| {
             let actor = run.participant(pid)?;
             let read = run.read_position(&actor);
@@ -306,6 +394,9 @@ impl Binding {
                     Some(member) => member.any_post = any_post,
                     None => run.coordinator.any_post = any_post,
                 }
+                // Nobody may be at work who could wake the coordinator later, so
+                // it waits only once it has read what the others posted.
+                let any_post = any_post || !run.members.contains_key(&actor);
                 if pending_post(&run.post_index, &actor, read, any_post).is_none() {
                     return Ok(Err(json!({"parked": true, "since": read}).to_string()));
                 }
@@ -324,18 +415,29 @@ impl Binding {
         })?;
         let (record, posts, since, read, head) = match selected {
             Ok(selected) => selected,
-            Err(parked) => return Ok((parked, None)),
+            Err(text) => {
+                return Ok(Page {
+                    text,
+                    posts: false,
+                    receipt: None,
+                })
+            }
         };
         let texts = self.store.texts(&record, &posts)?;
-        let (page, next) = fit(&texts, since, head)?;
+        let (text, next) = fit(&texts, since, head)?;
         // Looking back at earlier posts leaves the position alone.
         let receipt = (since == read && next > read).then(|| Receipt {
+            page: text.clone(),
             binding: self.clone(),
             pid: pid.map(str::to_owned),
             from: since,
             next,
         });
-        Ok((page, receipt))
+        Ok(Page {
+            text,
+            posts: next > since,
+            receipt,
+        })
     }
 }
 

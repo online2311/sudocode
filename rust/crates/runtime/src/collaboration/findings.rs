@@ -1,7 +1,8 @@
 //! Findings of a reviewer stay open for the content that they judged. An
 //! approval of the same content does not outweigh them, whichever came first.
-use super::{path_key, Artifacts, Member, Mode, Observed, Run};
+use super::{path_key, Artifacts, Binding, Member, Mode, Observed, Run};
 use crate::agent_mailbox::neutralize_untrusted_markup;
+use crate::fs_backend::FsBackend;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -11,10 +12,11 @@ use std::fmt::Write;
 ///
 /// Findings are free text, so the run cannot tell which of several files they
 /// mean. They end once one reviewer approves everything that they cover, after
-/// some of it changed. For a reviewer of named files, a change of another file
+/// some of it changed. If all of it changed, approvals of the single files are as
+/// good. For a reviewer of named files, a change of another file
 /// does not count. A reviewer without files covers all deliverables, so for it a
-/// file that a worker delivered since then is a change as well. A worker that
-/// failed or changed nothing, a new spec or a new Git HEAD changes nothing, and
+/// file that a worker changed and delivered since then is a change as well. A
+/// worker that failed, a new spec or a new Git HEAD changes nothing, and
 /// neither does a file that became a deliverable, or stopped being one, because a
 /// member joined or left. A retry of the check that passes also ends them. One
 /// that does not finish leaves them open.
@@ -22,13 +24,20 @@ use std::fmt::Write;
 pub(super) struct Findings {
     /// Digest by path. Once `ended`, only the content that was corrected, so
     /// that nobody can bring it back on an earlier approval.
-    judged: BTreeMap<String, Option<String>>,
+    judged: Digests,
     /// The revision of the run at that time.
     #[serde(default)]
     revision: u64,
     #[serde(default)]
     ended: bool,
+    /// For each worker that started since then, the files that these findings did
+    /// not see, as they were before it worked on them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    before: BTreeMap<String, Digests>,
 }
+
+/// Digest by path. `None` records an absent file.
+type Digests = BTreeMap<String, Option<String>>;
 
 impl Findings {
     /// Whether `now` has a file with the content that these findings judged.
@@ -37,19 +46,32 @@ impl Findings {
         judged.any(|(file, digest)| now.digest_of(file) == Some(digest))
     }
 
-    /// Whether `now` has a file of `delivery` that these findings did not see.
+    /// Whether a worker created, changed or deleted a file of `delivery` that
+    /// these findings did not see.
     fn misses(&self, delivery: &Delivery, now: &Artifacts) -> bool {
+        let Some(before) = self.before.get(&delivery.worker) else {
+            return false;
+        };
         delivery.revision > self.revision
             && delivery.files.iter().any(|file| {
-                let key = path_key(file);
-                now.digest_of(file).is_some_and(Option::is_some)
-                    && !self.judged.keys().any(|judged| path_key(judged) == key)
+                digest_of(before, file)
+                    .zip(now.digest_of(file))
+                    .is_some_and(|(before, now)| before != now)
             })
     }
 }
 
+fn digest_of<'a>(digests: &'a Digests, file: &str) -> Option<&'a Option<String>> {
+    let key = path_key(file);
+    let mut digests = digests.iter();
+    digests
+        .find(|(path, _)| path_key(path) == key)
+        .map(|(_, digest)| digest)
+}
+
 /// The latest result of a worker.
 struct Delivery {
+    worker: String,
     revision: u64,
     files: Vec<String>,
 }
@@ -81,13 +103,20 @@ impl Member {
         self.status != "killed" && self.findings.as_ref().is_some_and(|f| !f.ended)
     }
 
+    /// The findings of a reviewer of all deliverables that nobody has resolved yet.
+    fn open_on_everything(&self) -> Option<&Findings> {
+        let findings = self.findings.as_ref();
+        findings.filter(|_| self.has_findings() && self.files.is_empty())
+    }
+
     /// Whether this reviewer only remembers which content must not come back.
     pub(super) fn findings_ended(&self) -> bool {
         self.findings.as_ref().is_some_and(|f| f.ended)
     }
 
-    fn delivery(&self) -> Option<Delivery> {
+    fn delivery(&self, name: &str) -> Option<Delivery> {
         Some(Delivery {
+            worker: name.to_owned(),
             revision: self.delivered_revision?,
             files: self.files.iter().chain(&self.written).cloned().collect(),
         })
@@ -112,11 +141,81 @@ impl Member {
     }
 }
 
+impl Binding {
+    /// Remember what the worker `pid` finds before it works, in its own files or in
+    /// the one that a file tool is about to change. Only findings on everything
+    /// ask for it, and only for files that they did not see. A file that cannot be
+    /// read is left out, so it never counts as changed.
+    pub fn record_before(
+        &self,
+        pid: &str,
+        claimed: Option<&str>,
+        fs: &dyn FsBackend,
+    ) -> Result<(), String> {
+        let unseen = self.update(|run| {
+            let Some((name, worker)) = run.members.iter().find(|(_, m)| m.agent_id == pid) else {
+                return Ok(BTreeMap::new());
+            };
+            let files: Vec<_> = match claimed {
+                Some(path) => vec![path.to_owned()],
+                None => worker
+                    .files
+                    .iter()
+                    .chain(&worker.written)
+                    .cloned()
+                    .collect(),
+            };
+            let open = run.members.values().filter_map(Member::open_on_everything);
+            let unseen = open.flat_map(|findings| {
+                let known = findings.before.get(name);
+                files.iter().filter(move |file| {
+                    digest_of(&findings.judged, file).is_none()
+                        && known.is_none_or(|known| digest_of(known, file).is_none())
+                })
+            });
+            Ok(unseen.map(|file| (file.clone(), true)).collect())
+        })?;
+        if unseen.is_empty() {
+            return Ok(());
+        }
+        let Ok(found) = Artifacts::capture(fs, 0, unseen, None) else {
+            return Ok(());
+        };
+        self.update(|run| {
+            let worker = run.members.iter().find(|(_, m)| m.agent_id == pid);
+            let Some(name) = worker.map(|(name, _)| name.clone()) else {
+                return Ok(());
+            };
+            for member in run.members.values_mut() {
+                if member.open_on_everything().is_none() {
+                    continue;
+                }
+                let Some(findings) = &mut member.findings else {
+                    continue;
+                };
+                let before = findings.before.entry(name.clone()).or_default();
+                for (file, digest) in found.digests() {
+                    if digest_of(&findings.judged, file).is_none()
+                        && digest_of(before, file).is_none()
+                    {
+                        before.insert(file.clone(), digest.clone());
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 impl Run {
     /// Record what the review by `name` that just finished means for findings.
     pub(super) fn judge(&mut self, name: &str) {
         let revision = self.revision;
-        let deliveries: Vec<_> = self.members.values().filter_map(Member::delivery).collect();
+        let deliveries: Vec<_> = self
+            .members
+            .iter()
+            .filter_map(|(name, m)| m.delivery(name))
+            .collect();
         let Some(review) = self.members.get_mut(name) else {
             return;
         };
@@ -133,12 +232,25 @@ impl Run {
                     .collect(),
                 revision,
                 ended: false,
+                before: BTreeMap::new(),
             });
         }
         let Some(checked) = checked.filter(|_| passed) else {
             return;
         };
         let review = review.clone();
+        let approvals: Vec<_> = self
+            .members
+            .values()
+            .filter(|m| m.role == "reviewer" && m.delivered() && m.evidence.is_some())
+            .cloned()
+            .collect();
+        let approved = |file: &String| {
+            approvals.iter().any(|m| {
+                let artifacts = m.artifacts.as_ref().filter(|_| m.covers(file));
+                artifacts.is_some_and(|a| a.digest_of(file) == checked.digest_of(file))
+            })
+        };
         for other in self.members.values_mut() {
             let unscoped = other.files.is_empty();
             let Some(findings) = other.findings.as_mut().filter(|f| !f.ended) else {
@@ -153,11 +265,14 @@ impl Run {
             };
             let changed = findings.judged.iter().any(|(f, d)| corrected(f, d))
                 || (unscoped && deliveries.iter().any(|d| findings.misses(d, &checked)));
-            if covers_all && changed {
+            let mut judged = findings.judged.iter();
+            let together = !unscoped && judged.all(|(f, d)| corrected(f, d) && approved(f));
+            if changed && (covers_all || together) {
                 findings
                     .judged
                     .retain(|file, digest| corrected(file, digest));
                 findings.ended = true;
+                findings.before.clear();
             }
         }
     }

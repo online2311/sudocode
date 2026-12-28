@@ -466,7 +466,10 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                     EngineEvent::GoalStopped(goal) if options.verbose => {
                         eprintln!("{}", goal.notice());
                     }
-                    EngineEvent::CollaborationStalled(stalled) if options.verbose => {
+                    // A stopped run is reported only once, so always show it.
+                    EngineEvent::CollaborationStalled(stalled)
+                        if options.verbose || !stalled.can_resume =>
+                    {
                         eprintln!("{}", stalled.notice());
                     }
                     _ => {}

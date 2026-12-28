@@ -348,9 +348,10 @@ fn calls_while_working_resume_once_after_a_partial_read() {
         "id":"start", "name":"swarm", "input":{"action":"add","name":"owner","brief":brief}
     }]));
     // The task itself is no script. The reminder of each later turn repeats it,
-    // and the model would take that for a request to post the last call again.
+    // and the model would take that for a request to post the last call again. The
+    // reminder quotes it, so the marker must not be its first or last word.
     for (text, label) in [
-        ("/swarm PARITY_SCENARIO:single_turn_text start", "task"),
+        ("/swarm start PARITY_SCENARIO:single_turn_text now", "task"),
         (start.as_str(), "launch"),
     ] {
         let before = common::turn_status_marker(&cli);

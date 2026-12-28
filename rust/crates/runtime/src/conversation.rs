@@ -885,18 +885,17 @@ fn collaboration_stalled(
     observer: &dyn RuntimeObserver,
 ) -> Option<crate::collaboration::Stalled> {
     let tasks = observer.background_tasks();
-    let reporting = |pid: &str| {
-        let task = tasks.as_ref().and_then(|tasks| tasks.get(pid));
-        task.as_ref().is_some_and(|task| task.status.is_active())
-            || observer.completion_due(task.is_some().then_some(pid))
+    let due = |started: Option<&str>| observer.completion_due(started);
+    let reporting = crate::collaboration::reporting(tasks.as_ref(), &due);
+    let stalled = if turn.stopped_run {
+        turn.store.report_stop()
+    } else {
+        turn.collaboration.as_ref()?.stalled(&reporting)
     };
-    turn.collaboration
-        .as_ref()?
-        .stalled(&reporting)
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "could not check the collaboration run");
-            None
-        })
+    stalled.unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not check the collaboration run");
+        None
+    })
 }
 
 /// XML tag identifying a fork subagent's inherited directive message.
@@ -2970,6 +2969,31 @@ where
         result
     }
 
+    /// Give board pages that leave no room for a summary back to the board. The
+    /// posts become unread first. If the compaction then fails, the coordinator
+    /// gets them twice, but never misses them.
+    fn return_unseen_pages(&self, session: &mut Session) -> bool {
+        if self.session.persistence_path().is_none() {
+            return false;
+        }
+        let mut without = session.clone();
+        let Some(first) = crate::compact::drop_unseen_pages(&mut without) else {
+            return false;
+        };
+        let store = self.session.task_store();
+        match store.and_then(|store| store.unread_from(first)) {
+            Ok(true) => {
+                *session = without;
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(%error, "board pages stay in the history");
+                false
+            }
+        }
+    }
+
     // One run owns pruning, quality attempts and fallback; none may reset its quotas.
     #[allow(clippy::too_many_lines)]
     async fn run_compaction_attempts(
@@ -3008,24 +3032,34 @@ where
             return Ok(unchanged_compaction(source));
         }
         let mut frozen = source.clone();
-        if options.allow_pruning && prune_tool_results(&mut frozen) > 0 {
-            let after = estimate_session_tokens(&frozen);
-            let (current_budget, current_safe) = self.safe_history_budget(&frozen);
-            if after < before && after <= target.min(current_safe) {
-                report.outcome = CompactionOutcome::TargetMet;
-                report.method = Some("tool_pruning".into());
-                report.after_history = after;
-                report.safe_history_budget = current_safe;
-                report.target_history = Some((before / 2).min(current_safe));
-                report.ideal_history =
-                    Some((before * 30 / 100).min(report.target_history.unwrap_or_default()));
-                report.actual_fixed_overhead = current_budget.overhead_tokens;
-                let mut result = unchanged_compaction(&frozen);
-                result.summary_source = CompactionSummarySource::ToolPruning;
-                return Ok(result);
+        let mut pruned = options.allow_pruning && prune_tool_results(&mut frozen) > 0;
+        let prepared = loop {
+            if pruned {
+                let after = estimate_session_tokens(&frozen);
+                let (current_budget, current_safe) = self.safe_history_budget(&frozen);
+                if after < before && after <= target.min(current_safe) {
+                    report.outcome = CompactionOutcome::TargetMet;
+                    report.method = Some("tool_pruning".into());
+                    report.after_history = after;
+                    report.safe_history_budget = current_safe;
+                    report.target_history = Some((before / 2).min(current_safe));
+                    report.ideal_history =
+                        Some((before * 30 / 100).min(report.target_history.unwrap_or_default()));
+                    report.actual_fixed_overhead = current_budget.overhead_tokens;
+                    let mut result = unchanged_compaction(&frozen);
+                    result.summary_source = CompactionSummarySource::ToolPruning;
+                    return Ok(result);
+                }
             }
-        }
-        let config = self.compaction_retention(&frozen, config);
+            let config = self.compaction_retention(&frozen, config);
+            let prepared = PreparedCompaction::new(&frozen, config, target, ideal);
+            // Without its board pages, the history can be small enough.
+            if prepared.is_cramped(target) && self.return_unseen_pages(&mut frozen) {
+                pruned = true;
+                continue;
+            }
+            break prepared;
+        };
         let description = self.agent_description_store.as_ref().and_then(|store| {
             match store.snapshot(&source.session_id) {
                 Ok(snapshot) => Some(snapshot),
@@ -3035,8 +3069,7 @@ where
                 }
             }
         });
-        let prepared =
-            PreparedCompaction::new(&frozen, config, target, ideal).with_description(description);
+        let prepared = prepared.with_description(description);
         if !prepared.has_source() {
             if options.allow_repeat_skip && before <= report.safe_history_budget {
                 report.outcome = CompactionOutcome::Skipped;

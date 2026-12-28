@@ -81,6 +81,43 @@ fn swarm_findings_block_finish_until_approval_or_kill() {
     }
 }
 
+/// Nobody knows which file such findings mean, so somebody has to change one.
+#[test]
+fn findings_on_everything_outlast_a_worker_that_changes_nothing() {
+    for declared in [true, false] {
+        let env = TestEnv::new_mock("rework-findings-on-everything");
+        for file in ["README.md", "notes.txt"] {
+            std::fs::write(env.workspace_root().join(file), "as before").unwrap();
+        }
+        let mut team = Team::start(env, "swarm", START);
+        team.add("builder", "worker", TEXT, "completed");
+        let add = |team: &mut Team, name: &str, role: &str, brief: &str, files: Value| {
+            team.call(
+                &json!({"action": "add", "name": name, "role": role, "brief": brief, "files": files}),
+                &format!("Sub-agent {role} {name}: completed"),
+            );
+        };
+        add(&mut team, "critic", "reviewer", TEXT, json!([]));
+        add(&mut team, "noop", "worker", TEXT, json!(["README.md"]));
+        add(&mut team, "review", "reviewer", APPROVE, json!([]));
+        team.check("", "true");
+        team.finish("Reviewer critic has open findings on all deliverables");
+        assert_eq!(team.run()["phase"], "Running");
+
+        // scode sees a change by a command only in a declared file.
+        let (changes, files) = if declared {
+            (team.runs("echo changed > README.md"), json!(["README.md"]))
+        } else {
+            (write(&team, "notes.txt", "changed"), json!([]))
+        };
+        add(&mut team, "writer", "worker", &changes, files);
+        add(&mut team, "review-new", "reviewer", APPROVE, json!([]));
+        team.check("-new", "true");
+        team.finish("/swarm Verified");
+        exit(team.cli);
+    }
+}
+
 #[test]
 fn a_failed_worker_keeps_its_file_from_the_next_one() {
     let env = TestEnv::new_mock("rework-failed-owner");

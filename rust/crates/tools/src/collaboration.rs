@@ -100,6 +100,9 @@ impl Assignment {
                 // after it then never looks untouched.
                 let file = workspace_file(&path, fs).map_err(ToolError::new)?;
                 let before = fs.read(&file).ok();
+                self.binding
+                    .record_before(&self.pid, Some(&path), fs)
+                    .map_err(ToolError::new)?;
                 let added = self
                     .binding
                     .record_write(&self.pid, &path)
@@ -513,7 +516,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
             ),
             (
                 "swarm_wait",
-                "Yield this turn when caught up. By default only a mention wakes a waiting member.",
+                "Yield this turn when caught up. By default only a mention wakes a waiting member. The coordinator first gets every post that it has not read.",
                 json!({"type":"object","properties":{"since":{"type":"integer"},"mentions_only":{"type":"boolean"}}}),
             ),
         ] {

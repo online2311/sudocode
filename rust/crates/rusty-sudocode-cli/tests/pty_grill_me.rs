@@ -768,6 +768,7 @@ fn resuming_an_acp_interview_shows_only_what_the_user_wrote() {
         "restored interview",
     );
     assert!(!screen.contains("interview the user"), "{screen}");
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready to exit");
     exit(cli);
 }
 

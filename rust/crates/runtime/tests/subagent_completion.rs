@@ -315,6 +315,28 @@ fn an_agent_without_a_saved_result_is_not_due_but_stays_recoverable() {
     assert!(journal.due(None, true));
 }
 
+/// Without a journal nothing recovers it, so no turn follows either.
+#[test]
+fn an_agent_without_a_saved_result_is_not_due_without_a_journal() {
+    for saved in [true, false] {
+        let mut completions = runtime::subagent_completion::Completions::default();
+        completions.begin();
+        let mut started = lifecycle(SubagentPhase::Started);
+        started.outside_turn = true;
+        completions.lifecycle(&started);
+        assert!(completions.due(Some("agent-1")));
+        let mut finished = lifecycle(SubagentPhase::Finished);
+        if !saved {
+            finished.completion_notification = None;
+        }
+        completions.lifecycle(&finished);
+        assert_eq!(completions.due(None), saved);
+        assert_eq!(completions.due(Some("agent-1")), saved);
+        completions.close();
+        assert_eq!(completions.drain().len(), 1);
+    }
+}
+
 #[test]
 fn terminal_manifest_recovers_a_lost_finished_event_without_an_engine() {
     let store = Store::new();

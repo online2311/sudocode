@@ -2,7 +2,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use runtime::collaboration::{Binding, Mode};
@@ -14,8 +16,9 @@ use runtime::session_control::SessionStore;
 use runtime::session_tasks::TaskTurn;
 use runtime::{
     ApiClient, ApiRequest, AssistantEvent, AssistantEventStream, ContentBlock, ConversationMessage,
-    ConversationRuntime, PermissionMode, PermissionPolicy, RuntimeError, Session, SystemPrompt,
-    ToolDispatchContext, ToolError, ToolExecutor,
+    ConversationRuntime, HookAbortSignal, PermissionMode, PermissionPolicy, RuntimeError, Session,
+    SystemPrompt, TextCompletion, TextCompletionOptions, TokenUsage, ToolDispatchContext,
+    ToolError, ToolExecutor,
 };
 use serde_json::{json, Value};
 
@@ -33,9 +36,55 @@ enum Stop {
 
 /// Host files whose writes stop once where the test says.
 #[derive(Clone, Default)]
-struct Interrupted(Arc<Mutex<Option<Stop>>>);
+struct Interrupted(Arc<Mutex<Option<Stop>>>, Arc<RecordReads>);
 
-struct InterruptedLog(Interrupted, bool, Arc<dyn RecordLog>);
+/// What happens while somebody reads the record.
+#[derive(Default)]
+struct RecordReads {
+    /// Hold the next read until a tool result is being saved, and that save
+    /// until the tool has returned.
+    held: AtomicBool,
+    reading: AtomicBool,
+    saving: AtomicBool,
+    returned: AtomicBool,
+    /// The log behaves as a replicated stream. A read returns one event, and
+    /// nothing past the end. Only after `lag` reads it shows the last append,
+    /// which starts at `last`.
+    replicated: AtomicBool,
+    lag: AtomicUsize,
+    last: AtomicU64,
+    /// The `lag` after each append.
+    append_lag: AtomicUsize,
+    /// How often opening an existing log does not find it yet.
+    hidden: AtomicUsize,
+    /// How long each read takes, and how many there were.
+    millis: AtomicU64,
+    count: AtomicUsize,
+    /// Whether the session lock was free during each read, if a test asks.
+    unlocked: Mutex<Option<Vec<bool>>>,
+}
+
+fn wait_for(flag: &AtomicBool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !flag.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "nothing happened");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn counts_down(left: &AtomicUsize) -> bool {
+    left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+        left.checked_sub(1)
+    })
+    .is_ok()
+}
+
+struct InterruptedLog {
+    fs: Interrupted,
+    /// The session lock, if this is the record of a run.
+    record: Option<PathBuf>,
+    log: Arc<dyn RecordLog>,
+}
 
 impl Interrupted {
     fn arm(&self, stop: Stop) {
@@ -53,6 +102,10 @@ impl Interrupted {
 
     fn append_transcript(&self, data: &[u8]) -> io::Result<()> {
         if String::from_utf8_lossy(data).contains("\"tool_result\"") {
+            if self.1.held.load(Ordering::SeqCst) {
+                self.1.saving.store(true, Ordering::SeqCst);
+                wait_for(&self.1.returned);
+            }
             self.stops(Stop::BeforeResult)?;
         }
         Ok(())
@@ -61,28 +114,79 @@ impl Interrupted {
 
 impl RecordLog for InterruptedLog {
     fn append(&self, record: &[u8]) -> io::Result<u64> {
-        if !self.1 {
-            self.0.append_transcript(record)?;
+        if self.record.is_none() {
+            self.fs.append_transcript(record)?;
         }
-        let end = self.2.append(record)?;
-        if self.1 {
-            self.0.stops(Stop::AfterAppend)?;
+        let end = self.log.append(record)?;
+        if self.record.is_some() {
+            self.fs.stops(Stop::AfterAppend)?;
+            let reads = &self.fs.1;
+            let lag = reads.append_lag.load(Ordering::SeqCst);
+            reads.lag.store(lag, Ordering::SeqCst);
+            reads
+                .last
+                .store(end - record.len() as u64, Ordering::SeqCst);
         }
         Ok(end)
     }
     fn read(&self, cursor: u64) -> io::Result<(Vec<u8>, u64)> {
-        self.2.read(cursor)
+        if let Some(lock) = &self.record {
+            let reads = &self.fs.1;
+            if let Some(unlocked) = reads.unlocked.lock().unwrap().as_mut() {
+                // A new child process can hold a released lock for a moment.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let free = || StdFsBackend.try_lock(lock.to_str().unwrap(), 1000);
+                while free()?.is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                unlocked.push(Instant::now() < deadline);
+            }
+            if reads.held.load(Ordering::SeqCst) {
+                reads.reading.store(true, Ordering::SeqCst);
+                wait_for(&reads.saving);
+            }
+            if reads.replicated.load(Ordering::SeqCst) {
+                reads.count.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(reads.millis.load(Ordering::SeqCst)));
+                let empty = Ok((Vec::new(), cursor));
+                if cursor >= reads.last.load(Ordering::SeqCst) && counts_down(&reads.lag) {
+                    return empty;
+                }
+                return match self.log.read(cursor) {
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => empty,
+                    Ok((mut lines, _)) => {
+                        let line = lines.iter().position(|byte| *byte == b'\n');
+                        lines.truncate(line.map_or(0, |end| end + 1));
+                        let next = cursor + lines.len() as u64;
+                        Ok((lines, next))
+                    }
+                    read => read,
+                };
+            }
+        }
+        self.log.read(cursor)
     }
 }
 
 impl FsBackend for Interrupted {
     fn record_log(&self, path: &str, mode: RecordLogMode) -> io::Result<Arc<dyn RecordLog>> {
+        let run = path.contains(".runs") && mode == RecordLogMode::Existing;
+        if run && counts_down(&self.1.hidden) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         let log = StdFsBackend.record_log(path, mode)?;
-        let record = path.contains(".runs");
-        if record && mode == RecordLogMode::CreateNew {
+        let directory = Path::new(path).parent().unwrap();
+        let record = path
+            .contains(".runs")
+            .then(|| directory.with_extension("writer.lock"));
+        if record.is_some() && mode == RecordLogMode::CreateNew {
             self.stops(Stop::AfterCreate)?;
         }
-        Ok(Arc::new(InterruptedLog(self.clone(), record, log)))
+        Ok(Arc::new(InterruptedLog {
+            fs: self.clone(),
+            record,
+            log,
+        }))
     }
     fn write_atomic(&self, path: &str, data: &[u8]) -> io::Result<()> {
         if path.ends_with(".tasks.json") {
@@ -152,11 +256,22 @@ fn workspace() -> (tempfile::TempDir, PathBuf) {
 
 /// Open the session as a new process does.
 fn load(path: &Path, fs: &Interrupted) -> Session {
-    Session::load_from_path(path)
+    let session = Session::load_from_path(path)
         .unwrap()
         .with_persistence_path(path)
         .with_workspace_root(path.parent().unwrap().to_path_buf())
-        .with_fs_backend(Arc::new(fs.clone()))
+        .with_fs_backend(Arc::new(fs.clone()));
+    // A child process that another test starts holds the lock files of this
+    // process until it runs its program, also those just closed.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while let Err(error) = session.task_store() {
+        assert!(
+            error.contains("session_writer_busy") && Instant::now() < deadline,
+            "{error}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    session
 }
 
 fn bind(session: &Session, command: &str) -> Binding {
@@ -275,9 +390,12 @@ fn a_repeated_event_counts_once_and_a_changed_one_is_an_error() {
     post(&binding, "two", &response()).unwrap();
     assert_eq!(board(&binding).unwrap(), ["one", "two"]);
     append(&line.replace("\"one\"", "\"other\""));
-    post(&binding, "three", &response()).unwrap();
-    let error = board(&binding).unwrap_err();
-    assert!(error.contains("different content"), "{error}");
+    for error in [
+        board(&binding).unwrap_err(),
+        post(&binding, "three", &response()).unwrap_err(),
+    ] {
+        assert!(error.contains("different content"), "{error}");
+    }
 }
 
 #[test]
@@ -312,53 +430,359 @@ fn a_record_survives_a_restart_stays_with_its_session_and_is_deleted_with_it() {
     assert_eq!(std::fs::read_dir(&records).unwrap().count(), 1);
     drop((binding, session, copy));
     store.delete_session(&path).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while records.exists() {
-        assert!(std::time::Instant::now() < deadline, "the record remains");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(Instant::now() < deadline, "the record remains");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-#[test]
-fn a_run_of_an_earlier_version_is_stopped_with_a_reason() {
-    let (_dir, path) = workspace();
-    let session = load(&path, &Interrupted::default());
-    drop((bind(&session, "split the work"), session));
+/// Save the run as an earlier version did, with `posts`.
+fn write_old(path: &Path, posts: &Value) {
     let tasks = path.with_extension("tasks.json");
     let mut state: Value = serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
     let run = state["collaboration"].as_object_mut().unwrap();
     for field in ["post_index", "record", "coordinator"] {
         assert!(run.remove(field).is_some(), "{field}");
     }
-    let old = json!([{"seq": 1, "actor": "coordinator", "text": "old", "key": "call_0"}]);
-    run.insert("posts".into(), old);
+    run.insert("posts".into(), posts.clone());
     std::fs::write(&tasks, serde_json::to_vec(&state).unwrap()).unwrap();
+}
+
+#[test]
+fn a_swarm_of_an_earlier_version_is_stopped_with_a_reason() {
+    let posts = json!([{"seq": 1, "actor": "coordinator", "text": "old", "key": "call_0"}]);
+    for stopped_before in [false, true] {
+        let (_dir, path) = workspace();
+        let session = load(&path, &Interrupted::default());
+        let binding = bind(&session, "split the work");
+        if stopped_before {
+            let store = session.task_store().unwrap();
+            store.collaborate(Mode::Swarm, "stop").unwrap();
+        }
+        drop((binding, session));
+        write_old(&path, &posts);
+
+        let session = load(&path, &Interrupted::default());
+        let store = session.task_store().unwrap();
+        let command = |args: &str| store.collaborate(Mode::Swarm, args);
+        let hint = "Start a new run with /swarm <task>";
+        let status = command("status").unwrap().message;
+        assert!(
+            status.contains(hint) && status.contains("Stopped"),
+            "{status}"
+        );
+        for args in ["resume", "board"] {
+            let refused = command(args).map(|reply| reply.message).unwrap_err();
+            assert!(refused.contains(hint), "{args}: {refused}");
+        }
+        // Only a run that this version stopped is news to the user.
+        let tasks = std::fs::read_to_string(path.with_extension("tasks.json")).unwrap();
+        assert_eq!(tasks.contains("stop_unreported"), !stopped_before);
+        let binding = bind(&session, "a new task");
+        assert_eq!(board(&binding).unwrap(), Vec::<String>::new());
+    }
+}
+
+/// Teamwork has no board, so nothing of it is lost.
+#[test]
+fn a_teamwork_run_of_an_earlier_version_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    init_workspace_flags(dir.path(), BTreeMap::from([("teamwork".to_owned(), true)]));
+    let path = dir.path().join("session.jsonl");
+    let session = Session::new().with_workspace_root(dir.path().to_path_buf());
+    session.save_to_path(&path).unwrap();
+    let session = load(&path, &Interrupted::default());
+    let store = session.task_store().unwrap();
+    let start = "[skip-interview] split the work";
+    store.collaborate(Mode::Teamwork, start).unwrap();
+    drop((store, session));
+    write_old(&path, &json!([]));
 
     let session = load(&path, &Interrupted::default());
     let store = session.task_store().unwrap();
-    let command = |args: &str| store.collaborate(Mode::Swarm, args);
-    let hint = "Start a new run with /swarm <task>";
-    let status = command("status").unwrap().message;
-    assert!(
-        status.contains(hint) && status.contains("Stopped"),
-        "{status}"
-    );
-    for args in ["resume", "board"] {
-        let refused = command(args).map(|reply| reply.message).unwrap_err();
-        assert!(refused.contains(hint), "{args}: {refused}");
-    }
-    let binding = bind(&session, "a new task");
-    assert_eq!(board(&binding).unwrap(), Vec::<String>::new());
+    let resumed = store.collaborate(Mode::Teamwork, "resume").unwrap();
+    assert!(resumed.message.contains("Running"), "{}", resumed.message);
+    let turn = TaskTurn::begin(store, None).unwrap().0;
+    assert!(turn.collaboration.is_some());
 }
 
-struct Scripted(VecDeque<Vec<AssistantEvent>>);
+/// The event is in the record when the snapshot turns out to be too large.
+#[test]
+fn a_post_that_the_snapshot_has_no_room_for_has_no_effect() {
+    let (_dir, path) = workspace();
+    let session = load(&path, &Interrupted::default());
+    let binding = bind(&session, "split the work");
+    post(&binding, "one", &response()).unwrap();
+    let tasks = path.with_extension("tasks.json");
+    let saved = std::fs::read(&tasks).unwrap();
+    let mut full: Value = serde_json::from_slice(&saved).unwrap();
+    // Each receipt takes 39 bytes, and the reference to a post takes more.
+    let limit = 2 * 1024 * 1024;
+    let receipts = (limit - saved.len() - 40) / 39;
+    full["teamwork_receipts"] = json!(vec![uuid::Uuid::new_v4(); receipts]);
+    let full = serde_json::to_vec(&full).unwrap();
+    assert!(full.len() <= limit);
+    std::fs::write(&tasks, full).unwrap();
+    let answer = response();
+    let error = post(&binding, "two", &answer).unwrap_err();
+    assert!(error.contains("storage limit"), "{error}");
+    let events = std::fs::read_to_string(record(&path)).unwrap();
+    assert!(events.contains("\"two\""), "{events}");
+    assert_eq!(board(&binding).unwrap(), ["one"]);
+
+    std::fs::write(&tasks, saved).unwrap();
+    post(&binding, "two", &answer).unwrap();
+    assert_eq!(board(&binding).unwrap(), ["one", "two"]);
+}
+
+/// The posts are lost for every reader, so nobody can post behind them either.
+/// Everybody learns what to do, and no position moves.
+#[test]
+fn a_damaged_record_stops_the_board_with_a_next_step() {
+    for (replicated, shortened) in [(false, true), (true, true), (false, false)] {
+        let (_dir, path) = workspace();
+        let fs = Interrupted::default();
+        fs.1.replicated.store(replicated, Ordering::SeqCst);
+        let session = load(&path, &fs);
+        let binding = bind(&session, "split the work");
+        for text in ["one", "two"] {
+            post(&binding, text, &response()).unwrap();
+        }
+        // The wait returns only what others posted.
+        let tasks = path.with_extension("tasks.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+        state["collaboration"]["post_index"][0]["actor"] = json!("owner");
+        std::fs::write(&tasks, state.to_string()).unwrap();
+        let mut bytes = std::fs::read(record(&path)).unwrap();
+        if shortened {
+            bytes.clear();
+        } else {
+            // One byte of the first event, so that the length stays the same.
+            bytes[0] = b'x';
+        }
+        std::fs::write(record(&path), &bytes).unwrap();
+
+        let store = session.task_store().unwrap();
+        let read = |tool| binding.board(None, tool, &json!({}), &call(&response()));
+        // More posts than the lost ones, whose room they would fill.
+        let posts = (0..4).map(|_| post(&binding, "three", &response()));
+        let mut results: Vec<_> = posts
+            .chain([
+                read("swarm_read_board"),
+                read("swarm_wait"),
+                store.collaborate(Mode::Swarm, "board").map(|r| r.message),
+            ])
+            .collect();
+        if shortened {
+            let behind = json!({"since": 1});
+            let read = || binding.board(None, "swarm_read_board", &behind, &call(&response()));
+            results.push(read());
+            let file = record(&path);
+            std::fs::remove_file(&file).unwrap();
+            results.push(read());
+            std::fs::write(file, &bytes).unwrap();
+        }
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("lost events") && error.contains("/swarm stop"),
+                "{error}"
+            );
+        }
+        assert_eq!(std::fs::read(record(&path)).unwrap(), bytes);
+        let state: Value = serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+        assert_eq!(state["collaboration"]["coordinator"]["read"], 0);
+        let stopped = store.collaborate(Mode::Swarm, "stop").unwrap().message;
+        assert!(stopped.contains("Stopped"), "{stopped}");
+    }
+}
+
+/// The log of a cluster can show an append, or the log itself, a little later.
+#[test]
+fn posts_and_reads_wait_for_a_lagging_record() {
+    let (_dir, path) = workspace();
+    let fs = Interrupted::default();
+    let reads = Arc::clone(&fs.1);
+    reads.replicated.store(true, Ordering::SeqCst);
+    reads.append_lag.store(3, Ordering::SeqCst);
+    let session = load(&path, &fs);
+    let binding = bind(&session, "split the work");
+    post(&binding, "one", &response()).unwrap();
+    reads.hidden.store(3, Ordering::SeqCst);
+    post(&binding, "two", &response()).unwrap();
+    reads.hidden.store(3, Ordering::SeqCst);
+    assert_eq!(board(&binding).unwrap(), ["one", "two"]);
+
+    // Late, but by less than the wait.
+    reads.lag.store(20, Ordering::SeqCst);
+    assert_eq!(board(&binding).unwrap(), ["one", "two"]);
+
+    // The last event does not come, so trying again comes first.
+    reads.lag.store(usize::MAX, Ordering::SeqCst);
+    for error in [
+        board(&binding).unwrap_err(),
+        post(&binding, "three", &response()).unwrap_err(),
+    ] {
+        let again = error.find("Try again once").expect(&error);
+        assert!(again < error.find("/swarm stop").expect(&error), "{error}");
+    }
+    reads.lag.store(0, Ordering::SeqCst);
+    assert_eq!(board(&binding).unwrap(), ["one", "two"]);
+}
+
+/// Reading takes longer than the wait for a single event.
+#[test]
+fn a_slow_record_is_not_a_lost_one() {
+    let (_dir, path) = workspace();
+    let fs = Interrupted::default();
+    let reads = Arc::clone(&fs.1);
+    reads.replicated.store(true, Ordering::SeqCst);
+    let session = load(&path, &fs);
+    let binding = bind(&session, "split the work");
+    for number in 0..40 {
+        post(&binding, &format!("post {number}"), &response()).unwrap();
+    }
+    reads.millis.store(30, Ordering::SeqCst);
+    reads.lag.store(3, Ordering::SeqCst);
+    let input = json!({"since": 0, "limit": 50});
+    let page = binding.board(None, "swarm_read_board", &input, &call(&response()));
+    let page: Value = serde_json::from_str(&page.unwrap()).unwrap();
+    assert_eq!(texts(&page).len(), 40);
+}
+
+/// A stream needs a read for each event, so a post reads only the new ones. Once
+/// a reader finds damage, nobody can post any more.
+#[test]
+fn a_post_does_not_read_a_checked_stream_again() {
+    let (_dir, path) = workspace();
+    let fs = Interrupted::default();
+    let reads = Arc::clone(&fs.1);
+    reads.replicated.store(true, Ordering::SeqCst);
+    let session = load(&path, &fs);
+    let binding = bind(&session, "split the work");
+    for number in 0..10 {
+        post(&binding, &format!("post {number}"), &response()).unwrap();
+    }
+    reads.count.store(0, Ordering::SeqCst);
+    post(&binding, "next", &response()).unwrap();
+    assert_eq!(reads.count.load(Ordering::SeqCst), 2);
+
+    let mut bytes = std::fs::read(record(&path)).unwrap();
+    bytes[0] = b'x';
+    std::fs::write(record(&path), &bytes).unwrap();
+    let error = board(&binding).unwrap_err();
+    assert!(!error.contains("Try again"), "{error}");
+    post(&binding, "last", &response()).unwrap_err();
+
+    // Everything is checked when a call is repeated. A stream that was replaced
+    // since then still gets no event.
+    bytes[0] = b'{';
+    std::fs::write(record(&path), &bytes).unwrap();
+    post(&binding, "more", &response()).unwrap();
+    let last = response();
+    for _ in 0..2 {
+        post(&binding, "last", &last).unwrap();
+    }
+    std::fs::write(record(&path), "").unwrap();
+    post(&binding, "lost", &response()).unwrap_err();
+    assert_eq!(std::fs::read(record(&path)).unwrap(), b"");
+}
+
+#[test]
+fn the_board_command_reads_the_texts_without_the_session_lock() {
+    let (_dir, path) = workspace();
+    let fs = Interrupted::default();
+    let session = load(&path, &fs);
+    let binding = bind(&session, "split the work");
+    post(&binding, "one", &response()).unwrap();
+    *fs.1.unlocked.lock().unwrap() = Some(Vec::new());
+    let store = session.task_store().unwrap();
+    let shown = store.collaborate(Mode::Swarm, "board").unwrap().message;
+    assert!(
+        shown.contains("#1 coordinator one") && shown.ends_with("Board end #1"),
+        "{shown}"
+    );
+    assert_eq!(*fs.1.unlocked.lock().unwrap(), Some(vec![true]));
+}
+
+type Requests = Arc<Mutex<Vec<Vec<ConversationMessage>>>>;
+
+struct Scripted {
+    responses: VecDeque<Result<Vec<AssistantEvent>, RuntimeError>>,
+    requests: Requests,
+}
 
 #[async_trait]
 impl ApiClient for Scripted {
-    async fn stream(&mut self, _request: ApiRequest) -> Result<AssistantEventStream, RuntimeError> {
-        let events = self.0.pop_front().expect("unexpected model request");
+    async fn stream(&mut self, request: ApiRequest) -> Result<AssistantEventStream, RuntimeError> {
+        self.requests.lock().unwrap().push(request.messages);
+        let events = self
+            .responses
+            .pop_front()
+            .expect("unexpected model request")?;
         Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
     }
+    async fn complete_text(
+        &mut self,
+        _request: ApiRequest,
+        _options: TextCompletionOptions,
+    ) -> Result<TextCompletion, RuntimeError> {
+        Ok(TextCompletion {
+            text: "<summary>a checkpoint</summary>".into(),
+            usage: None,
+            stop_reason: Some("end_turn".into()),
+            has_tool_calls: false,
+        })
+    }
+}
+
+fn calls(calls: &[(&str, Value)]) -> Vec<AssistantEvent> {
+    let call = |(index, (name, input)): (usize, &(&str, Value))| AssistantEvent::ToolUse {
+        id: format!("call_{index}"),
+        name: (*name).into(),
+        input: input.to_string(),
+        thought_signature: None,
+    };
+    let calls = calls.iter().enumerate().map(call);
+    calls.chain([AssistantEvent::MessageStop]).collect()
+}
+
+fn done() -> Vec<AssistantEvent> {
+    let text = AssistantEvent::TextDelta("done".into());
+    let usage = AssistantEvent::Usage(TokenUsage {
+        input_tokens: 10,
+        output_tokens: 1,
+        ..TokenUsage::default()
+    });
+    vec![text, usage, AssistantEvent::MessageStop]
+}
+
+fn coordinator<T: ToolExecutor>(
+    mut session: Session,
+    tools: T,
+    responses: Vec<Result<Vec<AssistantEvent>, RuntimeError>>,
+) -> (ConversationRuntime<Scripted, T>, Requests) {
+    session.model = Some("test-model".into());
+    let requests = Requests::default();
+    let client = Scripted {
+        responses: responses.into(),
+        requests: Arc::clone(&requests),
+    };
+    let policy = PermissionPolicy::new(PermissionMode::Allow);
+    let runtime = ConversationRuntime::new(session, client, tools, policy, SystemPrompt::default());
+    (runtime, requests)
+}
+
+/// The newest result of a board tool in `messages`.
+fn newest_page(messages: &[ConversationMessage]) -> Option<&str> {
+    let mut blocks = messages.iter().rev().flat_map(|message| &message.blocks);
+    blocks.find_map(|block| match block {
+        ContentBlock::ToolResult {
+            tool_name, output, ..
+        } if tool_name == "swarm_read_board" => Some(output.as_str()),
+        _ => None,
+    })
 }
 
 struct Board(Binding);
@@ -377,6 +801,9 @@ impl ToolExecutor for Board {
         input: &str,
         ctx: &ToolDispatchContext,
     ) -> Result<String, ToolError> {
+        if !tool.starts_with("swarm_") {
+            return Ok("done".into());
+        }
         let input = serde_json::from_str(input).unwrap();
         self.0
             .board(None, tool, &input, ctx)
@@ -388,33 +815,13 @@ impl ToolExecutor for Board {
 /// model got, or why the turn failed.
 fn read_one(session: Session, command: &str) -> Result<Vec<String>, String> {
     let binding = bind(&session, command);
-    let read = AssistantEvent::ToolUse {
-        id: "call_0".into(),
-        name: "swarm_read_board".into(),
-        input: json!({"limit": 1}).to_string(),
-        thought_signature: None,
-    };
-    let done = AssistantEvent::TextDelta("done".into());
-    let responses = [read, done].map(|event| vec![event, AssistantEvent::MessageStop]);
-    let mut runtime = ConversationRuntime::new(
-        session,
-        Scripted(responses.into()),
-        Board(binding),
-        PermissionPolicy::new(PermissionMode::Allow),
-        SystemPrompt::default(),
-    );
+    let read = calls(&[("swarm_read_board", json!({"limit": 1}))]);
+    let (mut runtime, _) = coordinator(session, Board(binding), vec![Ok(read), Ok(done())]);
     let executor = tokio::runtime::Runtime::new().unwrap();
     executor
         .block_on(runtime.run_turn("read the board", None, None))
         .map_err(|error| error.to_string())?;
-    let messages = runtime.session().messages();
-    let mut result = messages.iter().rev().flat_map(|message| &message.blocks);
-    let page = result
-        .find_map(|block| match block {
-            ContentBlock::ToolResult { output, .. } => Some(output),
-            _ => None,
-        })
-        .unwrap();
+    let page = newest_page(runtime.session().messages()).unwrap();
     Ok(texts(&serde_json::from_str(page).unwrap()))
 }
 
@@ -435,4 +842,279 @@ fn a_page_counts_once_its_result_is_saved() {
     assert_eq!(*fs.0.lock().unwrap(), None, "no result was written");
     assert_eq!(read_one(load(&path, &fs), "resume").unwrap(), ["two"]);
     assert_eq!(read_one(load(&path, &fs), "resume").unwrap(), ["three"]);
+}
+
+/// Reads the board on a thread of its own, as the real dispatcher does.
+struct ThreadedBoard(Binding, Interrupted);
+
+#[allow(
+    clippy::unused_async_trait_impl,
+    reason = "The trait is async, and one method refuses at once."
+)]
+impl ToolExecutor for ThreadedBoard {
+    async fn execute(&self, tool: &str, _input: &str) -> Result<String, ToolError> {
+        Err(ToolError::new(format!("{tool} needs its context")))
+    }
+    async fn execute_with_context(
+        &self,
+        tool: &str,
+        input: &str,
+        ctx: &ToolDispatchContext,
+    ) -> Result<String, ToolError> {
+        let (binding, reads, ctx) = (self.0.clone(), Arc::clone(&self.1 .1), ctx.clone());
+        let (tool, input) = (tool.to_owned(), serde_json::from_str(input).unwrap());
+        let read = tokio::task::spawn_blocking(move || {
+            let page = binding.board(None, &tool, &input, &ctx);
+            reads.returned.store(true, Ordering::SeqCst);
+            page
+        });
+        read.await.unwrap().map_err(ToolError::new)
+    }
+}
+
+/// The read returns between the result that says it was interrupted and the
+/// moment that result is saved.
+#[test]
+fn a_read_that_outlives_its_cancelled_call_does_not_count() {
+    let (_dir, path) = workspace();
+    let fs = Interrupted::default();
+    let session = load(&path, &fs);
+    let binding = bind(&session, "split the work");
+    post(&binding, "one", &response()).unwrap();
+    let reads = Arc::clone(&fs.1);
+    reads.held.store(true, Ordering::SeqCst);
+    let abort = HookAbortSignal::new();
+    let tools = ThreadedBoard(binding, fs.clone());
+    let read = calls(&[("swarm_read_board", json!({}))]);
+    let (runtime, _) = coordinator(session, tools, vec![Ok(read)]);
+    let mut runtime = runtime.with_hook_abort_signal(abort.clone());
+    let escape = std::thread::spawn({
+        let reads = Arc::clone(&reads);
+        move || {
+            wait_for(&reads.reading);
+            abort.abort();
+        }
+    });
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    let summary = executor
+        .block_on(runtime.run_turn("read the board", None, None))
+        .unwrap();
+    assert!(summary.cancelled);
+    escape.join().unwrap();
+    wait_for(&reads.returned);
+    let result = newest_page(runtime.session().messages()).unwrap();
+    assert!(!result.contains("\"one\""), "{result}");
+    reads.held.store(false, Ordering::SeqCst);
+    drop(runtime);
+    assert_eq!(read_one(load(&path, &fs), "resume").unwrap(), ["one"]);
+}
+
+/// Long posts. Five of them make a page which compaction would shorten.
+fn post_long(binding: &Binding, count: usize) -> Vec<String> {
+    let texts: Vec<_> = (1..=count)
+        .map(|number| {
+            format!("{number} {}", "word ".repeat(800))
+                .trim_end()
+                .to_owned()
+        })
+        .collect();
+    for text in &texts {
+        post(binding, text, &response()).unwrap();
+    }
+    texts
+}
+
+#[test]
+fn a_rejected_request_is_shortened_around_the_new_page() {
+    let (_dir, path) = workspace();
+    let mut session = load(&path, &Interrupted::default());
+    let old = ContentBlock::ToolUse {
+        id: "old".into(),
+        name: "bash".into(),
+        input: "{}".into(),
+        thought_signature: None,
+    };
+    session.push_user_text("run it").unwrap();
+    session
+        .push_message(ConversationMessage::assistant(vec![old]))
+        .unwrap();
+    let output = "line\n".repeat(40_000);
+    session
+        .push_message(ConversationMessage::tool_result(
+            "old", "bash", output, false,
+        ))
+        .unwrap();
+    let binding = bind(&session, "split the work");
+    let expected = post_long(&binding, 5);
+    let responses = vec![
+        Ok(calls(&[("swarm_read_board", json!({}))])),
+        Err(RuntimeError::context_window_blocked("prompt is too long")),
+        Ok(done()),
+    ];
+    let (mut runtime, requests) = coordinator(session, Board(binding), responses);
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    executor
+        .block_on(runtime.run_turn("read the board", None, None))
+        .unwrap();
+    let requests = requests.lock().unwrap();
+    let sent = requests.last().unwrap();
+    let old_result = sent
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .any(|block| {
+            matches!(block, ContentBlock::ToolResult { tool_name, output, .. }
+            if tool_name == "bash" && output.contains("middle pruned"))
+        });
+    assert!(old_result, "nothing was shortened");
+    let page = serde_json::from_str(newest_page(sent).unwrap()).unwrap();
+    assert_eq!(texts(&page), expected);
+}
+
+/// What the model has answered needs no protection any more.
+#[test]
+fn a_page_that_the_model_answered_is_shortened() {
+    let (_dir, path) = workspace();
+    let session = load(&path, &Interrupted::default());
+    let binding = bind(&session, "split the work");
+    post_long(&binding, 5);
+    let responses = vec![
+        Ok(calls(&[("swarm_read_board", json!({}))])),
+        Ok(done()),
+        Err(RuntimeError::context_window_blocked("prompt is too long")),
+        Ok(done()),
+    ];
+    let (mut runtime, requests) = coordinator(session, Board(binding), responses);
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    for prompt in ["read the board", "go on"] {
+        let turn = runtime.run_turn(prompt, None, None);
+        executor.block_on(turn).unwrap();
+    }
+    let requests = requests.lock().unwrap();
+    let page = newest_page(requests.last().unwrap()).unwrap();
+    assert!(page.contains("middle pruned"), "{page:.200}");
+}
+
+fn read_position(path: &Path) -> Value {
+    let tasks = std::fs::read(path.with_extension("tasks.json")).unwrap();
+    let state: Value = serde_json::from_slice(&tasks).unwrap();
+    state["collaboration"]["coordinator"]["read"].clone()
+}
+
+/// One response can read more than any request can carry. The session must go
+/// on, and the posts that made room must come again.
+#[test]
+fn pages_that_fit_into_no_request_become_unread_again() {
+    let (_dir, path) = workspace();
+    let mut session = load(&path, &Interrupted::default());
+    session.push_user_text("old ".repeat(40_000)).unwrap();
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "seen".into(),
+        }]))
+        .unwrap();
+    let binding = bind(&session, "split the work");
+    let expected = post_long(&binding, 80);
+    let read = ("swarm_read_board", json!({}));
+    let responses = vec![
+        Ok(calls(&vec![read; 8])),
+        Err(RuntimeError::context_window_blocked("prompt is too long")),
+        Ok(calls(&[("swarm_read_board", json!({"limit": 5}))])),
+        Ok(done()),
+    ];
+    let (mut runtime, requests) = coordinator(session, Board(binding), responses);
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    executor
+        .block_on(runtime.run_turn("read the board", None, None))
+        .unwrap();
+    let requests = requests.lock().unwrap();
+    let size = |request: &[ConversationMessage]| format!("{request:?}").len();
+    assert!(size(&requests[1]) > 300_000 && size(&requests[2]) < 200_000);
+    let note = newest_page(&requests[2]).unwrap();
+    assert!(note.contains("unread again"), "{note:.200}");
+    let page = serde_json::from_str(newest_page(&requests[3]).unwrap()).unwrap();
+    assert_eq!(texts(&page), expected[..5]);
+    assert_eq!(read_position(&path), 5);
+}
+
+/// The page alone would fit. The call beside it, which must stay as well, takes
+/// the rest of the room.
+#[test]
+fn a_page_beside_a_large_call_becomes_unread_again() {
+    let (_dir, path) = workspace();
+    let mut session = load(&path, &Interrupted::default());
+    session.push_user_text("old ".repeat(20_000)).unwrap();
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "seen".into(),
+        }]))
+        .unwrap();
+    let binding = bind(&session, "split the work");
+    post_long(&binding, 10);
+    let write = json!({"path": "a.txt", "content": "new ".repeat(10_000)});
+    let responses = vec![
+        Ok(calls(&[
+            ("write_file", write),
+            ("swarm_read_board", json!({})),
+        ])),
+        Err(RuntimeError::context_window_blocked("prompt is too long")),
+        Ok(done()),
+    ];
+    let (mut runtime, requests) = coordinator(session, Board(binding), responses);
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    executor
+        .block_on(runtime.run_turn("read the board", None, None))
+        .unwrap();
+    let requests = requests.lock().unwrap();
+    let page = newest_page(&requests[1]).unwrap();
+    assert!((36_000..44_000).contains(&page.len()), "{}", page.len());
+    let note = newest_page(&requests[2]).unwrap();
+    assert!(note.contains("unread again"), "{note:.200}");
+    assert_eq!(read_position(&path), 0);
+}
+
+/// The provider fails in two turns. So the page is older than the messages that
+/// a summary always keeps.
+#[test]
+fn a_summary_does_not_replace_a_page_that_no_request_delivered() {
+    let (_dir, path) = workspace();
+    let mut session = load(&path, &Interrupted::default());
+    session.push_user_text("old ".repeat(40_000)).unwrap();
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "seen".into(),
+        }]))
+        .unwrap();
+    let binding = bind(&session, "split the work");
+    let expected = post_long(&binding, 5);
+    let responses = vec![
+        Ok(calls(&[
+            ("swarm_read_board", json!({})),
+            ("swarm_wait", json!({})),
+        ])),
+        Err(RuntimeError::new("the provider is down")),
+        Err(RuntimeError::new("the provider is down")),
+        Err(RuntimeError::context_window_blocked("prompt is too long")),
+        Ok(done()),
+    ];
+    let (mut runtime, requests) = coordinator(session, Board(binding), responses);
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    let mut turn = |prompt: String| {
+        let turn = runtime.run_turn(prompt, None, None);
+        executor.block_on(turn).map(|_| ())
+    };
+    turn("read the board".into()).unwrap_err();
+    turn("new ".repeat(15_000)).unwrap_err();
+    turn("go on".into()).unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    // The wait does not end a turn that has just read posts.
+    let page = serde_json::from_str(newest_page(&requests[1]).unwrap()).unwrap();
+    assert_eq!(texts(&page), expected);
+    let sent = requests.last().unwrap();
+    let old = |block: &ContentBlock| matches!(block, ContentBlock::Text { text } if text.contains("old old"));
+    let old = sent.iter().flat_map(|message| &message.blocks).any(old);
+    assert!(!old, "nothing was summarised");
+    let page = newest_page(sent).expect("the summary replaced the page");
+    let page = serde_json::from_str(page).unwrap();
+    assert_eq!(texts(&page), expected);
 }

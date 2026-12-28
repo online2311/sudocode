@@ -273,9 +273,13 @@ pub fn unchanged_compaction(session: &Session) -> CompactionResult {
 /// archives the original before committing. Keep identifiers and error flags.
 pub fn prune_tool_results(session: &mut Session) -> usize {
     let mut pruned = 0;
-    for message in &mut session.messages {
+    let unseen = unseen_page(session).unwrap_or(session.messages.len());
+    for (index, message) in session.messages.iter_mut().enumerate() {
         let before = pruned;
         for block in &mut message.blocks {
+            if index >= unseen && crate::collaboration::is_page(block) {
+                continue;
+            }
             if let ContentBlock::ToolResult {
                 tool_name, output, ..
             } = block
@@ -303,6 +307,55 @@ pub fn prune_tool_results(session: &mut Session) -> usize {
         session.record_context_replacement();
     }
     pruned
+}
+
+/// The first board page that no response of the model followed, so no request
+/// carried it yet or the provider refused that request. Its posts count as read
+/// and are not sent again. Other results can be fetched again. If such pages
+/// leave no room, [`drop_unseen_pages`] gives them back to the board.
+fn unseen_page(session: &Session) -> Option<usize> {
+    // The runtime closes unanswered turns with replies that no model gave.
+    let answered = |message: &ConversationMessage| {
+        message.role == MessageRole::Assistant
+            && (message.model.is_some() || message.usage.is_some())
+    };
+    let messages = &session.messages;
+    let start = messages.iter().rposition(answered).map_or(0, |at| at + 1);
+    let holds_page =
+        |message: &ConversationMessage| message.blocks.iter().any(crate::collaboration::is_page);
+    let page = messages[start..].iter().position(holds_page)?;
+    Some(start + page)
+}
+
+/// Take out the board pages that [`unseen_page`] protects. Returns the first post
+/// taken out. From there on, the board has to count as unread again.
+pub(crate) fn drop_unseen_pages(session: &mut Session) -> Option<u64> {
+    let start = unseen_page(session)?;
+    let mut first: Option<u64> = None;
+    for message in &mut session.messages[start..] {
+        let mut dropped = false;
+        for block in &mut message.blocks {
+            if !crate::collaboration::is_page(block) {
+                continue;
+            }
+            let ContentBlock::ToolResult { output, .. } = block else {
+                continue;
+            };
+            if let Some(seq) = crate::collaboration::first_post(output) {
+                first = Some(first.map_or(seq, |first| first.min(seq)));
+                "[There was no room for these board posts. They are unread again. Read fewer at a time, with a smaller `limit`.]"
+                    .clone_into(output);
+                dropped = true;
+            }
+        }
+        if let (true, Some(identity)) = (dropped, &mut message.history) {
+            std::sync::Arc::make_mut(identity).id = uuid::Uuid::new_v4().to_string();
+        }
+    }
+    if first.is_some() {
+        session.record_context_replacement();
+    }
+    first
 }
 
 /// Completion validity belongs to the checkpoint policy, not the transport.
@@ -499,6 +552,11 @@ impl PreparedCompaction {
 
     pub fn has_source(&self) -> bool {
         self.keep_from > 0
+    }
+
+    /// Whether the kept messages leave too little of `target` for a summary.
+    pub fn is_cramped(&self, target: usize) -> bool {
+        self.raw_summary_budget < (target / 4).max(MIN_SUMMARY_HEADROOM)
     }
 
     /// One request only. Retry and provider fallback share the caller's run scope.
@@ -1513,13 +1571,13 @@ pub fn compact_session_sync(session: &Session, config: CompactionConfig) -> Comp
 // ---------------------------------------------------------------------------
 
 /// Walk the compaction boundary back to avoid splitting a tool-use /
-/// tool-result pair.
+/// tool-result pair or removing a board page that the model has not seen.
 fn find_safe_compaction_boundary(
     session: &Session,
     raw_keep_from: usize,
     compacted_prefix_len: usize,
 ) -> usize {
-    let mut boundary = raw_keep_from.min(session.messages.len());
+    let mut boundary = raw_keep_from.min(unseen_page(session).unwrap_or(session.messages.len()));
     loop {
         let mut pending = std::collections::BTreeMap::new();
         for (index, message) in session.messages[..boundary].iter().enumerate() {

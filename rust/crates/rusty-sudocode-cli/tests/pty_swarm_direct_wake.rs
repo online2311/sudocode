@@ -332,18 +332,102 @@ fn a_member_named_during_a_check_waits_without_a_failed_launch() {
 }
 
 /// Such a client accepts a member only from an admitted turn.
-#[test]
-fn a_client_with_durable_completions_starts_a_called_member_in_its_next_turn() {
-    let env = TestEnv::new_mock("direct-wake-acp");
-    let root = env.workspace_root().to_path_buf();
-    let mut host = acp_pty::Host::with_client_capabilities(
-        &env,
+const COMPLETED: &str = "_sudocode/subagent/completed";
+const STALL_UPDATE: &str = r#""collaboration":{"mode":"swarm""#;
+
+fn durable_client(env: &TestEnv) -> acp_pty::Host {
+    acp_pty::Host::with_client_capabilities(
+        env,
         true,
         &[("SUDOCODE_EXPERIMENT_SWARM", "1")],
         &json!({"_meta":{"sudocode":{
             "subagentEvents":{"version":1},"subagentCompletions":{"version":1}
         }}}),
+    )
+}
+
+fn store(host: &mut acp_pty::Host, result: &Value) {
+    let id = &result["params"]["completionId"];
+    host.respond(
+        result,
+        &json!({"completionId": id, "disposition": "stored"}),
     );
+}
+
+/// Nothing else follows when the client stores a result after its own turn.
+#[test]
+fn a_late_acknowledgement_shows_that_the_run_stands_still() {
+    for reply in ["stored", "retried", "declined"] {
+        let env = TestEnv::new_mock(&format!("late-acknowledgement-{reply}"));
+        let mut host = durable_client(&env);
+        let mut turn = 0;
+        let mut prompt = |host: &mut acp_pty::Host, text: &str| {
+            turn += 1;
+            let response = host.request(
+                "session/prompt",
+                &json!({
+                    "sessionId": host.session,
+                    "prompt": [{"type": "text", "text": text}],
+                    "_meta": {"traceId": format!("late-turn:{turn}")}
+                }),
+            );
+            assert_eq!(response["stopReason"], "end_turn", "{response}");
+        };
+        let add = |name: &str| {
+            env.tool_batch_prompt(&json!([{
+                "id": name, "name": "swarm", "input": {"action": "add", "name": name, "brief": TEXT}
+            }]))
+        };
+        prompt(&mut host, &format!("/swarm {START}"));
+        prompt(&mut host, &add("first"));
+        host.incoming_request(COMPLETED);
+        prompt(
+            &mut host,
+            "PARITY_SCENARIO:single_turn_text the first result",
+        );
+        assert!(!host.last_read.contains(STALL_UPDATE), "{}", host.last_read);
+        let requests = env.captured_message_bodies().len();
+        let mut result = host.incoming_request(COMPLETED);
+        while let Some(newer) = host.take_incoming(COMPLETED) {
+            result = newer;
+        }
+        match reply {
+            "declined" => host.respond_error(&result, -32601),
+            "retried" => {
+                host.respond_error(&result, -32603);
+                let again = host.incoming_request(COMPLETED);
+                store(&mut host, &again);
+            }
+            _ => store(&mut host, &result),
+        }
+        let notice = host.expect_line(r#""collaboration":\{"mode":"swarm""#);
+        let notice = notice.unwrap_or_else(|error| panic!("{reply}: {error}"));
+        assert!(notice.contains(r#""resume":"/swarm resume""#), "{notice}");
+        assert_eq!(host.runtime_status()["foreground"]["state"], "idle");
+        assert_eq!(env.captured_message_bodies().len(), requests);
+        prompt(&mut host, SETTLE);
+        assert!(!host.last_read.contains(STALL_UPDATE), "{}", host.last_read);
+
+        if reply == "stored" {
+            // The client still prompts with a result that it stores at once.
+            prompt(&mut host, &add("second"));
+            let result = host.incoming_request(COMPLETED);
+            store(&mut host, &result);
+            std::thread::sleep(Duration::from_millis(500));
+            host.runtime_status();
+            assert!(!host.last_read.contains(STALL_UPDATE), "{}", host.last_read);
+            prompt(&mut host, SETTLE);
+            assert!(host.last_read.contains(STALL_UPDATE), "{}", host.last_read);
+        }
+        host.close();
+    }
+}
+
+#[test]
+fn a_client_with_durable_completions_starts_a_called_member_in_its_next_turn() {
+    let env = TestEnv::new_mock("direct-wake-acp");
+    let root = env.workspace_root().to_path_buf();
+    let mut host = durable_client(&env);
     let mut turn = 0;
     let mut prompt = |host: &mut acp_pty::Host, text: &str| {
         turn += 1;
@@ -405,25 +489,20 @@ fn a_client_with_durable_completions_starts_a_called_member_in_its_next_turn() {
 
     // The run stands still only once the client has stored every result. scode
     // sends one at a time, and again after a prompt that came first.
-    let update = r#""collaboration":{"mode":"swarm""#;
     prompt(&mut host, SETTLE);
-    assert!(!host.last_read.contains(update), "{}", host.last_read);
+    assert!(!host.last_read.contains(STALL_UPDATE), "{}", host.last_read);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while !host.last_read.contains(update) {
+    while !host.last_read.contains(STALL_UPDATE) {
         assert!(std::time::Instant::now() < deadline, "{}", host.last_read);
-        while let Some(result) = host.take_incoming("_sudocode/subagent/completed") {
-            let id = &result["params"]["completionId"];
-            host.respond(
-                &result,
-                &json!({"completionId": id, "disposition": "stored"}),
-            );
+        while let Some(result) = host.take_incoming(COMPLETED) {
+            store(&mut host, &result);
         }
         std::thread::sleep(Duration::from_millis(100));
         prompt(&mut host, SETTLE);
     }
     assert!(host.last_read.contains(r#""resume":"/swarm resume""#));
     prompt(&mut host, SETTLE);
-    assert!(!host.last_read.contains(update), "{}", host.last_read);
+    assert!(!host.last_read.contains(STALL_UPDATE), "{}", host.last_read);
     host.close();
 }
 

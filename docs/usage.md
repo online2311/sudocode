@@ -1312,11 +1312,13 @@ the coordinator to retire the check first. Swarm members follow the same rules.
 Findings of a reviewer stay open for the content that it judged. An approval of the
 same content by another reviewer does not outweigh them, whichever came first.
 After the work changed, they end when one new reviewer approves all files that the
-findings cover. A reviewer without a file list covers all deliverables, so its
-findings need a later approval of all deliverables. scode cannot tell which file
-such findings mean. If a worker delivers any other file after them, a new approval
-of all deliverables ends them, although the file that they mean may be unchanged.
-A worker that failed or changed nothing, a corrected spec or a new commit ends no
+findings cover. If every one of these files changed, separate approvals that together
+cover them are enough. A reviewer without a file list covers all deliverables, so its
+findings need one later approval of all deliverables. scode cannot tell which file
+such findings mean. If a worker creates, changes or deletes any other file after them
+and delivers, a new approval of all deliverables ends them, although the file that
+they mean may be unchanged. scode compares that file with what it was when the worker
+started. A worker that failed or changed nothing, a corrected spec or a new commit ends no
 findings, and neither does a member that joins or leaves with files of its own.
 scode also does not see a correction in a file that no member declared or edited
 with a file tool. Then retry the same check.

@@ -266,6 +266,15 @@ pub trait EngineDelegate: Send + Sync + 'static {
 
     fn retire_goal(&self, _source: engine_events::InputSource, _failed: bool) {}
 
+    /// Why the collaboration run stands still between two turns, unless the user
+    /// already knows. `due` is [`RuntimeObserver::completion_due`].
+    fn collaboration_stalled(
+        &self,
+        _due: &dyn Fn(Option<&str>) -> bool,
+    ) -> Option<runtime::collaboration::Stalled> {
+        None
+    }
+
     /// Tear the session down (persist, drop). Called on [`EngineCommand::Close`].
     fn close(&self);
 }
@@ -528,6 +537,15 @@ async fn next_session_command(
                 Err(error) => {
                     let _ = evt_tx.reject_prompt(format!("Goal admission failed: {error}"));
                 }
+            }
+        }
+        if !controls.is_active()
+            && tcmd_rx.waiting.is_none()
+            && evt_tx.completions.take_stall_check()
+        {
+            let due = |started: Option<&str>| evt_tx.completions.due(started);
+            if let Some(stalled) = delegate.collaboration_stalled(&due) {
+                let _ = evt_tx.send(EngineEvent::CollaborationStalled(stalled));
             }
         }
         tokio::select! {

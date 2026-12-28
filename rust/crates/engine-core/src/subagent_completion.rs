@@ -80,12 +80,13 @@ impl CompletionState {
     /// See [`runtime::subagent_completion::Completions::due`].
     pub(crate) fn due(&self, started: Option<&str>) -> bool {
         if let Some(journal) = self.journal() {
-            let connected = self
+            let mut delivery = self
                 .delivery
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .connected;
-            return journal.due(started, connected);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let due = journal.due(started, delivery.connected);
+            delivery.stall.withheld |= due;
+            return due;
         }
         self.inner
             .lock()
@@ -93,6 +94,16 @@ impl CompletionState {
             .volatile
             .0
             .due(started)
+    }
+
+    /// Whether to repeat the stall check that the last turn withheld for a result
+    /// which the client has acknowledged since. It is asked for once.
+    pub(crate) fn take_stall_check(&self) -> bool {
+        let mut delivery = self
+            .delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut delivery.stall.repeat)
     }
 
     /// A result that arrives from here on waits for the end of the turn, also if
@@ -118,6 +129,11 @@ impl CompletionState {
         if let Some(journal) = self.journal() {
             let context = context.ok_or("completion prompt requires traceId")?;
             journal.begin(&context.trace_id, context.expected_context.as_ref())?;
+            self.delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stall
+                .begin_turn();
             turn.trace = Some(context.trace_id.clone());
         }
         turn.failure = None;

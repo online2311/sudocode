@@ -1081,6 +1081,8 @@ pub struct TaskTurn {
     /// The model ended the goal during this turn. `finish` reports it once the
     /// turn's usage is counted.
     ended: Arc<AtomicBool>,
+    /// Loading the session stopped its run, and the user has to know.
+    pub(crate) stopped_run: bool,
 }
 
 impl TaskTurn {
@@ -1128,6 +1130,10 @@ impl TaskTurn {
             workspace: workspace.clone(),
             active: state.tasks.ready(),
             ended: Arc::default(),
+            stopped_run: state
+                .collaboration
+                .as_ref()
+                .is_some_and(crate::collaboration::Run::stop_unreported),
         };
         let context = state.tasks.spec().filter(|_| state.tasks.ready()).map(|spec| {
             let mut message = format!("<system-reminder>\nCurrent session goal\n{}\n{}\n", spec.markdown(), spec.required_checks_line());

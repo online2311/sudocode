@@ -1539,6 +1539,19 @@ impl engine_core::EngineDelegate for SessionEngine {
         store.continuation()
     }
 
+    fn collaboration_stalled(
+        &self,
+        due: &dyn Fn(Option<&str>) -> bool,
+    ) -> Option<runtime::collaboration::Stalled> {
+        let store = self.collaboration_tasks();
+        store
+            .and_then(|store| store.collaboration_stalled(&self.background_tasks, due))
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not check the collaboration run");
+                None
+            })
+    }
+
     fn retire_goal(&self, source: engine_core::engine_events::InputSource, failed: bool) {
         if let runtime::turn_input::InputSource::Goal(ticket) = source {
             if let Err(error) = self

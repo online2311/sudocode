@@ -1,5 +1,6 @@
 //! Tell the user once why nobody works on a run that is not finished.
-use super::{exact, peer, Binding, Member, Mode, Phase, Run};
+use super::{exact, peer, Binding, Member, Mode, Phase, Run, TaskStore};
+use crate::background_tasks::BackgroundTasks;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -8,6 +9,8 @@ use sha2::{Digest, Sha256};
 pub struct Stalled {
     pub mode: Mode,
     pub reason: String,
+    /// False if the run was stopped for good.
+    pub can_resume: bool,
 }
 
 impl Stalled {
@@ -15,6 +18,9 @@ impl Stalled {
     #[must_use]
     pub fn notice(&self) -> String {
         let slash = self.mode.slash();
+        if !self.can_resume {
+            return format!("{slash} · stopped · {}", self.reason);
+        }
         format!(
             "{slash} · nobody is at work · {} Use {slash} resume to continue.",
             self.reason
@@ -33,6 +39,11 @@ pub(super) fn one_line(text: &str) -> String {
 }
 
 impl Run {
+    /// The user has to know that loading the session stopped this run.
+    pub(crate) fn stop_unreported(&self) -> bool {
+        self.stop_unreported
+    }
+
     /// Whether nothing moves this run. `reporting` tells whether the result of
     /// an agent is still on its way, which starts the next turn by itself.
     fn stalls(&self, reporting: &dyn Fn(&str) -> bool) -> bool {
@@ -85,7 +96,7 @@ impl Run {
         if let Some((name, cause)) = blocked {
             return format!("Member {name} is {cause}.");
         }
-        if let Some((name, m)) = find(&|m| m.status == "failed") {
+        if let Some((name, m)) = find(&|m| m.status == "failed" && !m.findings_ended()) {
             return format!("Member {name} failed{}.", why(m));
         }
         let ready: Vec<_> = self
@@ -145,6 +156,47 @@ impl Run {
     }
 }
 
+/// Whether the result of an agent is still on its way. `due` is told the agent
+/// if this process started it.
+pub(crate) fn reporting<'a>(
+    tasks: Option<&'a BackgroundTasks>,
+    due: &'a dyn Fn(Option<&str>) -> bool,
+) -> impl Fn(&str) -> bool + 'a {
+    move |pid| {
+        let task = tasks.and_then(|tasks| tasks.get(pid));
+        task.as_ref().is_some_and(|task| task.status.is_active())
+            || due(task.is_some().then_some(pid))
+    }
+}
+
+impl TaskStore {
+    /// Why loading the session stopped its run, unless the user already knows.
+    pub(crate) fn report_stop(&self) -> Result<Option<Stalled>, String> {
+        self.update_run(|slot| {
+            Ok(slot.as_mut().and_then(|run| {
+                std::mem::take(&mut run.stop_unreported).then(|| Stalled {
+                    mode: run.mode,
+                    reason: run.unreadable.clone().unwrap_or_default(),
+                    can_resume: false,
+                })
+            }))
+        })
+    }
+
+    /// See [`Binding::stalled`]. For a session between two turns.
+    pub fn collaboration_stalled(
+        &self,
+        tasks: &BackgroundTasks,
+        due: &dyn Fn(Option<&str>) -> bool,
+    ) -> Result<Option<Stalled>, String> {
+        let run = self.collaboration()?;
+        let running = run.filter(|run| run.running_in(self.workspace()));
+        running.map_or(Ok(None), |run| {
+            run.bind(self.clone()).stalled(&reporting(Some(tasks), due))
+        })
+    }
+}
+
 impl Binding {
     /// Why this run stands still, unless the user already knows. The run keeps
     /// what was shown, so a restart does not repeat it.
@@ -167,6 +219,7 @@ impl Binding {
             Ok(Some(Stalled {
                 mode: run.mode,
                 reason: one_line(&run.stall_reason()),
+                can_resume: true,
             }))
         })
     }

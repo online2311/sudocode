@@ -924,17 +924,24 @@ It is sent once for each state of the run, but not while the run has no members,
 a cancelled or failed turn, or once the rework limit stopped the run. A
 prompt with the `resume` command continues the run.
 
-scode checks this only when a turn ends, and not while a member still works or its
+scode checks this when a turn ends, and not while a member still works or its
 result waits for the next turn. With `_sudocode/session/input`, that result starts
 the next turn by itself. With `subagentCompletions` or `taskCompletions`, the client
 receives it and sends the next prompt. A result sent as `_sudocode/subagent/completed`
 or `_sudocode/task/completed` counts as waiting until the client acknowledges it,
-so a client that never does gets no notice.
+so a client that never does gets no notice. If scode had sent the last result before
+that turn began and the client acknowledges it only after the turn, scode checks again
+at once. The notice then comes between two turns and starts none. If the client
+acknowledges a result before it sends the next prompt, scode checks at the end of the
+turn for that prompt.
 scode does not know what the client does with a result that it has acknowledged, or
 received without an acknowledgement. If another prompt comes first, the notice can
 appear although the client still holds a result. A client that uses none of these may
 see the notice only after its next prompt, because nothing starts a turn when a member
 ends.
+
+A run that an earlier version saved can be impossible to continue. The first completed
+turn after loading such a session sends the update once with `status` `stopped` and no `resume`.
 
 ### Slash commands
 

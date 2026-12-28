@@ -34,6 +34,8 @@ struct TurnProgress {
     assistant_messages: Vec<ConversationMessage>,
     tool_results: Vec<ConversationMessage>,
     prompt_cache_events: Vec<PromptCacheEvent>,
+    /// The last batch returned board posts.
+    posts_due: bool,
     iterations: usize,
     response_model: Option<String>,
     steps: StepProgress,
@@ -170,7 +172,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             )? {
                 break;
             }
-            let parked = swarm_parked(&state.tool_results, pending_tool_count);
+            // The posts count as read, so the model must get them in this turn.
+            let parked = !state.posts_due && swarm_parked(&state.tool_results, pending_tool_count);
             if (pending_tool_count == 0 || parked) && self.turn_inputs.seal_if_empty() {
                 break;
             }
@@ -766,6 +769,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         .map_err(|error| RuntimeError::new(error.to_string()))?;
         state.assistant_messages.push(assistant_message.clone());
 
+        state.posts_due = response.results.iter().any(|(_, page)| page.holds_posts());
         for (index, (message, page)) in std::mem::take(&mut response.results)
             .into_iter()
             .enumerate()

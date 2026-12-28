@@ -144,15 +144,17 @@ pub(crate) fn engine_event_to_session_update(
         ),
         EngineEvent::Subagent(event) if subagent_events => subagent_update(event),
         EngineEvent::GoalStopped(goal) => session_info("goal", json!(goal)),
-        EngineEvent::CollaborationStalled(stalled) => session_info(
-            "collaboration",
-            json!({
+        EngineEvent::CollaborationStalled(stalled) => {
+            let mut run = json!({
                 "mode": stalled.mode.tool(),
-                "status": "stalled",
+                "status": if stalled.can_resume { "stalled" } else { "stopped" },
                 "reason": stalled.reason,
-                "resume": format!("{} resume", stalled.mode.slash()),
-            }),
-        ),
+            });
+            if stalled.can_resume {
+                run["resume"] = json!(format!("{} resume", stalled.mode.slash()));
+            }
+            session_info("collaboration", run)
+        }
         // Usage/ModelResolved/PromptCache/AutoCompaction/ToolProgress/HookProgress/
         // State/TurnStarted/Notice/etc. have no ACP session/update equivalent:
         // usage rides the prompt response `_meta`, the rest are REPL-only.

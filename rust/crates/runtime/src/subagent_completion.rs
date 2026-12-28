@@ -25,8 +25,8 @@ struct Worker {
     agent_id: String,
     background: bool,
     finished: Option<SubagentLifecycle>,
-    /// It ended, but its result could not be saved. Only `reconcile` can still
-    /// find one, so nobody waits for it in this process.
+    /// It ended, but its result could not be saved, so no turn follows. Only
+    /// `reconcile` can still find one.
     #[serde(skip)]
     lost: bool,
 }
@@ -59,6 +59,7 @@ impl Completions {
             SubagentPhase::Finished => {
                 if let Some(worker) = self.workers.get_mut(&event.source_key()) {
                     worker.finished = Some(event.clone());
+                    worker.lost = event.completion_notification.is_none();
                 }
                 self.suppress_collected();
             }
@@ -135,8 +136,8 @@ impl Completions {
     pub fn due(&self, started: Option<&str>) -> bool {
         self.workers.values().any(|worker| {
             worker.background
-                && (worker.finished.is_some()
-                    || (!worker.lost && started == Some(worker.agent_id.as_str())))
+                && !worker.lost
+                && (worker.finished.is_some() || started == Some(worker.agent_id.as_str()))
         })
     }
 

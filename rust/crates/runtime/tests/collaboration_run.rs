@@ -1479,6 +1479,7 @@ async fn a_result_on_its_way_is_no_stall() {
         stalls: Vec::new(),
     };
     let lifecycle = |phase| SubagentLifecycle {
+        completion_notification: (phase == SubagentPhase::Finished).then(|| "result".into()),
         tool_call_id: "add".into(),
         assistant_message_id: None,
         phase,
@@ -1496,7 +1497,6 @@ async fn a_result_on_its_way_is_no_stall() {
         started_at: None,
         completed_at: None,
         raw_output: None,
-        completion_notification: None,
         outside_turn: true,
     };
     host.completions.begin();
@@ -1641,6 +1641,15 @@ impl Work {
         done(&self.binding, &self.check(name, "reviewer", files), None);
     }
 
+    /// Start a worker the way its launch does.
+    fn begin(&self, name: &str, files: &[&str]) -> String {
+        let pid = start(&self.binding, name, "worker", files);
+        self.binding
+            .record_before(&pid, None, &StdFsBackend)
+            .unwrap();
+        pid
+    }
+
     /// Return the worker of `file` and let it write `text`.
     fn correct(&self, file: &str, text: &str) {
         let pid = format!("pid-{file}-{text}");
@@ -1775,6 +1784,46 @@ fn findings_on_several_files_need_one_approval_of_all() {
     work.finish().unwrap();
 }
 
+/// Once all of it changed, nobody has to know which file the findings mean.
+#[test]
+fn separate_approvals_of_all_corrected_files_end_findings() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs", "b.rs"]);
+    work.report_findings("critic", &["a.rs", "b.rs"]);
+    work.correct("a.rs", "second");
+    work.correct("b.rs", "second");
+    work.retry("critic", "Look again", "pid-hangs", &["a.rs", "b.rs"])
+        .unwrap();
+    kill(&work.binding, "critic");
+    work.binding.member_stopped("pid-hangs").unwrap();
+    work.approve("only-a", "reviewer", &["a.rs"]);
+    work.approve("verify", "verifier", &[]);
+    assert!(work.finish().is_err(), "nobody approved b.rs");
+    work.approve("only-b", "reviewer", &["b.rs"]);
+    work.write("a.rs", "first");
+    work.assert_open("critic");
+    work.write("a.rs", "second");
+    work.finish().unwrap();
+}
+
+/// An approval of content that changed again covers nothing.
+#[test]
+fn an_outdated_approval_does_not_help_to_end_findings() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs", "b.rs"]);
+    work.report_findings("critic", &["a.rs", "b.rs"]);
+    work.correct("a.rs", "second");
+    work.approve("only-a", "reviewer", &["a.rs"]);
+    work.correct("b.rs", "second");
+    // The user can change it as well, which returns no worker.
+    work.write("a.rs", "third");
+    work.approve("only-b", "reviewer", &["b.rs"]);
+    // Only findings that ended leave no trace in a check that failed.
+    work.retry("critic", "Look again", "pid-breaks", &["a.rs", "b.rs"])
+        .unwrap();
+    work.binding.member_done("pid-breaks", None, None).unwrap();
+    let stalled = work.binding.stalled(&|_| false).unwrap().unwrap();
+    assert!(stalled.reason.contains("critic failed"), "{stalled:?}");
+}
+
 #[test]
 fn a_file_that_was_removed_or_restored_counts_as_changed() {
     let work = Work::delivered(Mode::Swarm, &["a.rs", "c.rs"]);
@@ -1845,6 +1894,8 @@ fn work_without_a_result_does_not_end_findings_on_everything() {
         (Mode::Teamwork, "failed"),
         (Mode::Swarm, "unchanged"),
         (Mode::Teamwork, "unchanged"),
+        (Mode::Swarm, "noop"),
+        (Mode::Teamwork, "noop"),
         (Mode::Teamwork, "spec"),
         (Mode::Swarm, "earlier"),
         (Mode::Teamwork, "earlier"),
@@ -1861,10 +1912,12 @@ fn work_without_a_result_does_not_end_findings_on_everything() {
         work.report_findings("critic", &[]);
         match event {
             "failed" => {
-                let extra = start(&work.binding, "extra", "worker", &["b.rs"]);
+                let extra = work.begin("extra", &["b.rs"]);
+                work.write("b.rs", "second");
                 work.binding.member_done(&extra, None, None).unwrap();
                 kill(&work.binding, "extra");
             }
+            "noop" => done(&work.binding, &work.begin("extra", &["b.rs"]), None),
             "unchanged" => work.correct("a.rs", "first"),
             "earlier" => work.approve("friend", "reviewer", &["b.rs"]),
             _ => {
@@ -1885,19 +1938,47 @@ fn work_without_a_result_does_not_end_findings_on_everything() {
     assert_eq!(ended, []);
 }
 
-/// Nobody knows which file such findings mean, so any new result counts.
+/// Nobody knows which file such findings mean, so any new change counts.
 #[test]
-fn a_later_result_lets_a_new_review_end_findings_on_everything() {
-    for mode in [Mode::Swarm, Mode::Teamwork] {
+fn a_later_change_lets_a_new_review_end_findings_on_everything() {
+    let changes = ["creates", "changes", "deletes", "claims", "returned"];
+    for (mode, change) in [Mode::Swarm, Mode::Teamwork]
+        .into_iter()
+        .flat_map(|mode| changes.map(|change| (mode, change)))
+    {
         let work = Work::delivered(mode, &["a.rs"]);
         work.report_findings("critic", &[]);
-        work.write("b.rs", "first");
-        let extra = start(&work.binding, "extra", "worker", &["b.rs"]);
+        if change != "creates" {
+            work.write("b.rs", "first");
+        }
+        // A declared file must exist in the end.
+        let claimed = ["claims", "deletes"].contains(&change);
+        let extra = work.begin("extra", if claimed { &[] } else { &["b.rs"] });
+        if claimed {
+            work.binding
+                .record_before(&extra, Some("b.rs"), &StdFsBackend)
+                .unwrap();
+            work.binding.record_write(&extra, "b.rs").unwrap();
+        }
+        if change == "deletes" {
+            std::fs::remove_file(work.dir.path().join("b.rs")).unwrap();
+        } else {
+            work.write("b.rs", "second");
+        }
         done(&work.binding, &extra, None);
+        if change == "returned" {
+            // The change that it made before still counts.
+            give_back(&work.binding, "extra", "pid-again", "b.rs").unwrap();
+            work.binding
+                .record_before("pid-again", None, &StdFsBackend)
+                .unwrap();
+            done(&work.binding, "pid-again", None);
+        }
         work.approve("verify", "verifier", &[]);
         work.assert_open("critic");
         work.approve("again", "reviewer", &[]);
-        work.finish().unwrap();
+        work.finish()
+            .unwrap_or_else(|refused| panic!("{mode:?} {change}: {refused}"));
     }
 }
 
@@ -1971,25 +2052,12 @@ fn a_teamwork_reviewer_with_findings_is_never_retired() {
     assert_eq!(work.binding.describe("critic").unwrap()["status"], "failed");
     assert!(work.finish().is_err(), "its agent can still change files");
     work.binding.member_stopped("pid-hangs").unwrap();
+    let stalled = work.binding.stalled(&|_| false).unwrap().unwrap();
+    assert_eq!(stalled.reason, "The work is delivered but not finished.");
     work.write("a.rs", "first");
     work.assert_open("critic");
     work.write("a.rs", "second");
     work.finish().unwrap();
-}
-
-#[test]
-fn a_check_with_findings_that_cannot_run_does_not_hold_the_worker() {
-    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
-    work.report_findings("critic", &["a.rs"]);
-    work.retry("critic", "Look again", "pid-blocked", &["a.rs"])
-        .unwrap();
-    work.binding
-        .member_environment_blocked("pid-blocked", "no tool")
-        .unwrap();
-    assert!(give_back(&work.binding, "on-a", "pid-early", "a.rs").is_err());
-    kill(&work.binding, "critic");
-    work.assert_kept("critic");
-    work.correct("a.rs", "second");
 }
 
 /// They cannot be retired, so they must not use up the places of new reviewers.

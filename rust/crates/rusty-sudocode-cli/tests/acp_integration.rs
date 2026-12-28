@@ -7629,6 +7629,62 @@ async fn collaboration_admission_is_bound_to_one_session() {
     workspace.cleanup();
 }
 
+/// The run of an earlier version cannot go on. The client learns it once.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stopped_collaboration_is_reported_once() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("collaboration-stopped");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let spawn = || {
+        spawn_stdio_client_with_args_and_env(&workspace, &[], &[("SUDOCODE_EXPERIMENT_SWARM", "1")])
+    };
+    let task = format!("{SCENARIO_PREFIX}single_turn_text");
+    let mut client = spawn();
+    scenario_initialize(&mut client).await;
+    let sid = scenario_session_new(&mut client, &workspace.root).await;
+    let (running, _) = run_slash_command(&mut client, &sid, &format!("/swarm {task}")).await;
+    assert!(running.contains("/swarm Running"), "{running}");
+    client.shutdown().await;
+
+    let tasks = find_session_transcript(&workspace.root, &sid).with_extension("tasks.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&tasks).unwrap()).unwrap();
+    state["collaboration"]["posts"] = json!([]);
+    fs::write(&tasks, state.to_string()).unwrap();
+
+    let mut client = spawn();
+    scenario_initialize(&mut client).await;
+    let (_, loaded) = client
+        .send_request(
+            "session/load",
+            json!({"sessionId": sid, "cwd": workspace.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    let mut reported = Vec::new();
+    for _ in 0..2 {
+        let prompt = json!({"sessionId": sid, "prompt": [{"type": "text", "text": task}]});
+        let (updates, _) = client.send_request("session/prompt", prompt).await;
+        let run = |update: &Value| {
+            update["params"]["update"]["_meta"]["sudocode"]["collaboration"].clone()
+        };
+        reported.extend(updates.iter().map(run).filter(|run| !run.is_null()));
+    }
+    let [run] = reported.as_slice() else {
+        panic!("{reported:?}");
+    };
+    assert_eq!(
+        (&run["mode"], &run["status"]),
+        (&json!("swarm"), &json!("stopped"))
+    );
+    let reason = run["reason"].as_str().unwrap();
+    assert!(reason.contains("Start a new run"), "{run}");
+    assert!(run.get("resume").is_none(), "{run}");
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 #[tokio::test]
 async fn acp_initialize_negotiates_settings_enabled_collaboration() {
     let server = MockAnthropicService::spawn().await.unwrap();

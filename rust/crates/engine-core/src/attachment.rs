@@ -375,6 +375,12 @@ impl EngineDelegate for DeferredDelegate {
             None => Ok(None),
         }
     }
+    fn collaboration_stalled(
+        &self,
+        due: &dyn Fn(Option<&str>) -> bool,
+    ) -> Option<runtime::collaboration::Stalled> {
+        self.get().ok()?.collaboration_stalled(due)
+    }
     fn retire_goal(&self, source: engine_events::InputSource, failed: bool) {
         if let Ok(delegate) = self.get() {
             delegate.retire_goal(source, failed);

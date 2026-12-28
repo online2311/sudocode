@@ -27,6 +27,45 @@ pub(super) struct DeliveryState {
     flight: Option<(u64, String, Instant)>,
     retry_at: Option<Instant>,
     failures: u32,
+    pub(super) stall: StallCheck,
+}
+
+/// The stall check at the end of a turn trusts that an unacknowledged result
+/// starts the next one. When the client already had its turn with that result,
+/// nothing follows the acknowledgement, so the check has to be repeated.
+#[derive(Default)]
+pub(super) struct StallCheck {
+    /// The result that the client was offered last.
+    offered: Option<String>,
+    /// Whether a turn has begun since then.
+    prompted: bool,
+    /// The last turn counted on a result.
+    pub(super) withheld: bool,
+    pub(super) repeat: bool,
+}
+
+impl StallCheck {
+    /// The end of this turn checks again.
+    pub(super) fn begin_turn(&mut self) {
+        self.prompted = self.offered.is_some();
+        self.withheld = false;
+        self.repeat = false;
+    }
+
+    fn offer(&mut self, id: &str) {
+        if self.offered.as_deref() != Some(id) {
+            self.offered = Some(id.to_owned());
+            self.prompted = false;
+        }
+    }
+
+    /// The offered result no longer counts. Without a turn since it was offered,
+    /// the client still prompts with it.
+    fn settle(&mut self) {
+        self.repeat |= self.withheld && self.prompted;
+        self.offered = None;
+        self.prompted = false;
+    }
 }
 
 impl CompletionState {
@@ -315,6 +354,7 @@ impl CompletionState {
         if settled.is_ok() {
             delivery.failures = 0;
             delivery.retry_at = None;
+            delivery.stall.settle();
         } else {
             delivery.defer(&id);
         }
@@ -413,6 +453,7 @@ impl CompletionState {
             .expect("completion attempt exhausted");
         let attempt = delivery.sequence;
         delivery.flight = Some((attempt, payload.id().into(), now + Duration::from_secs(30)));
+        delivery.stall.offer(payload.id());
         let _ = sink.send(EngineEvent::CompletionRequest {
             attempt,
             tasks: delivery.tasks,

@@ -196,13 +196,17 @@ impl Host {
     }
 
     pub(crate) fn respond(&mut self, request: &Value, result: &Value) {
+        self.reply(&json!({"jsonrpc":"2.0","id":request["id"],"result":result}));
+    }
+
+    pub(crate) fn respond_error(&mut self, request: &Value, code: i32) {
+        let error = json!({"code":code,"message":"refused"});
+        self.reply(&json!({"jsonrpc":"2.0","id":request["id"],"error":error}));
+    }
+
+    fn reply(&mut self, message: &Value) {
         let newline = if cfg!(windows) { "\r" } else { "\n" };
-        self.terminal
-            .send(&format!(
-                "{}{newline}",
-                json!({"jsonrpc":"2.0","id":request["id"],"result":result})
-            ))
-            .unwrap();
+        self.terminal.send(&format!("{message}{newline}")).unwrap();
     }
 
     pub(crate) fn submit(&mut self, client: &str, text: &str, delivery: &str) -> Value {

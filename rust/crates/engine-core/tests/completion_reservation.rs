@@ -39,7 +39,7 @@ impl Host {
             started_at: None,
             completed_at: None,
             raw_output: None,
-            completion_notification: None,
+            completion_notification: (phase == SubagentPhase::Finished).then(|| "result".into()),
             outside_turn: true,
         };
         sink.emit_lifecycle(&self.scope, lifecycle);

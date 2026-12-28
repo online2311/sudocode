@@ -10,9 +10,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+const LOST: &str = "The run record lost events that this session refers to, so the board of this run cannot be used any more. The user has to stop the run with /swarm stop and start a new one with /swarm <task>.";
+const LATE: &str = "The run record does not show its last events yet. Try again once. If that fails too, the record lost events that this session refers to. The user then has to stop the run with /swarm stop and start a new one with /swarm <task>.";
+/// How long to wait for the next event of a replicated log, which can lag
+/// behind its own last append.
+const LAG: Duration = Duration::from_secs(1);
+const PAUSE: Duration = Duration::from_millis(20);
+
+/// How far this process has checked the records that need several reads. The name
+/// of a record is unique.
+static CHECKED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn failed(action: &str, error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotFound => format!("{LATE} ({error})"),
+        io::ErrorKind::InvalidData => format!("{LOST} ({error})"),
+        _ => format!("Cannot {action} the run record: {error}"),
+    }
+}
 
 /// The records of all runs of a session.
 pub(crate) fn directory(transcript: &Path) -> PathBuf {
@@ -140,22 +161,25 @@ impl Record {
         for event in events {
             let mut line = serde_json::to_vec(&event).map_err(|error| error.to_string())?;
             line.push(b'\n');
-            self.end = log
-                .append(&line)
-                .map_err(|error| format!("Cannot write the run record: {error}"))?;
+            let end = log.append(&line).map_err(|error| failed("write", &error))?;
+            if end <= self.end {
+                return Err(LOST.into());
+            }
+            self.end = end;
         }
         Ok(())
     }
 
-    /// The events that `references` name, in their order.
+    /// The events that `references` name, in their order, and how many reads of
+    /// the log returned any.
     fn read(
         &self,
         fs: &dyn FsBackend,
         transcript: &Path,
         references: &[&EventRef],
-    ) -> Result<Vec<Event>, String> {
+    ) -> Result<(Vec<Event>, usize), String> {
         let Some(mut cursor) = references.iter().map(|reference| reference.from).min() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         };
         let file = self.file.as_deref().ok_or("The run has no record")?;
         let log = open(fs, transcript, file, RecordLogMode::Existing)?;
@@ -163,14 +187,20 @@ impl Record {
             .iter()
             .map(|reference| (reference.id.as_str(), None))
             .collect();
+        let mut reads = 0;
+        let mut deadline = Instant::now() + LAG;
         while cursor < self.end {
-            let (lines, next) = log
-                .read(cursor)
-                .map_err(|error| format!("Cannot read the run record: {error}"))?;
+            let (lines, next) = log.read(cursor).map_err(|error| failed("read", &error))?;
             if lines.is_empty() {
-                break;
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(PAUSE);
+                continue;
             }
             cursor = next;
+            reads += 1;
+            deadline = Instant::now() + LAG;
             for line in lines.split(|byte| *byte == b'\n') {
                 let Ok(event) = serde_json::from_slice::<Event>(line) else {
                     continue;
@@ -180,21 +210,20 @@ impl Record {
                     Some(slot @ None) => *slot = Some(event),
                     Some(Some(first)) if first.same_content(&event) => {}
                     Some(Some(_)) => {
-                        return Err(format!(
-                            "The run record holds different content for event {}",
-                            event.id
-                        ))
+                        return Err(format!("{LOST} (different content for event {})", event.id))
                     }
                 }
             }
         }
-        references
+        let missing = if cursor < self.end { LATE } else { LOST };
+        let events: Result<_, _> = references
             .iter()
             .map(|reference| {
                 let event = found.get(reference.id.as_str()).cloned().flatten();
-                event.ok_or_else(|| format!("The run record has no event {}", reference.id))
+                event.ok_or_else(|| format!("{missing} (event {} is missing)", reference.id))
             })
-            .collect()
+            .collect();
+        Ok((events?, reads))
     }
 }
 
@@ -206,7 +235,41 @@ impl TaskStore {
         record: &Record,
         references: &[&EventRef],
     ) -> Result<Vec<Event>, String> {
-        record.read(self.collaboration_fs(), self.transcript(), references)
+        self.read_events(record, references)
+            .map(|(events, _)| events)
+    }
+
+    fn read_events(
+        &self,
+        record: &Record,
+        references: &[&EventRef],
+    ) -> Result<(Vec<Event>, usize), String> {
+        let events = record.read(self.collaboration_fs(), self.transcript(), references);
+        if let (Err(_), Some(file)) = (&events, &record.file) {
+            checked().remove(file);
+        }
+        events
+    }
+
+    /// Check that all events that `references` name, in the order of the record,
+    /// can be read. A native log comes in one read, so this checks all of it. A
+    /// stream needs a read for each event. Of what this process has checked, only
+    /// the last event is read again, because the stream can have been replaced.
+    pub(super) fn check_events(
+        &self,
+        record: &Record,
+        references: &[&EventRef],
+    ) -> Result<(), String> {
+        let Some(file) = &record.file else {
+            return Ok(());
+        };
+        let known = checked().get(file).copied().unwrap_or(0);
+        let new = references.partition_point(|reference| reference.from < known);
+        let (_, reads) = self.read_events(record, &references[new.saturating_sub(1)..])?;
+        if reads > 1 {
+            checked().insert(file.clone(), record.end);
+        }
+        Ok(())
     }
 }
 
@@ -217,6 +280,22 @@ fn open(
     mode: RecordLogMode,
 ) -> Result<Arc<dyn RecordLog>, String> {
     let path = directory(transcript).join(file);
-    fs.record_log(&path.to_string_lossy(), mode)
-        .map_err(|error| format!("Cannot open the run record: {error}"))
+    let deadline = Instant::now() + LAG;
+    loop {
+        match fs.record_log(&path.to_string_lossy(), mode) {
+            // A follower may not know a new stream yet.
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && mode == RecordLogMode::Existing
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(PAUSE);
+            }
+            log => return log.map_err(|error| failed("open", &error)),
+        }
+    }
+}
+
+fn checked() -> MutexGuard<'static, BTreeMap<String, u64>> {
+    CHECKED.lock().unwrap_or_else(PoisonError::into_inner)
 }

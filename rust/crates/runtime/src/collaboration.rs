@@ -31,7 +31,9 @@ use evidence::Observed;
 pub use goal::quote_commands;
 pub use peer::{check_peer, PEER_KIND};
 pub use reader::PageSlot;
+pub(crate) use reader::{first_post, is_page, CUT_PAGE};
 pub(crate) use record::directory as records;
+pub(crate) use stall::reporting;
 pub use stall::Stalled;
 pub(crate) use wake::remember;
 pub use wake::{EarlierWork, Waiting};
@@ -456,6 +458,9 @@ pub struct Run {
     /// Why a run that an earlier version saved cannot continue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unreadable: Option<String>,
+    /// The user does not know yet that this version stopped the run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stop_unreported: bool,
     /// Earlier versions kept the texts of the board here.
     #[serde(default, rename = "posts", skip_serializing)]
     old_posts: Option<serde::de::IgnoredAny>,
@@ -569,6 +574,7 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
         record: record::Record::default(),
         coordinator: reader::Reader::default(),
         unreadable: None,
+        stop_unreported: false,
         old_posts: None,
     })
 }
@@ -637,7 +643,7 @@ impl TaskStore {
             Some(run) if run.mode == mode => run.inspect_delivery(args, self.collaboration_fs()),
             _ => Ok(None),
         };
-        self.update_run(|slot| {
+        let (mut reply, board) = self.update_run(|slot| {
             if start {
                 if let Some(current) = slot.as_ref().filter(|r| r.busy()) {
                     let action = if current.phase == Phase::Stopped {
@@ -700,11 +706,16 @@ impl TaskStore {
             }
             if args == "status" {
                 reply.message.push_str(&self.resume_hint(run)?);
-            } else if args == "board" || args.starts_with("board ") {
-                reply.message.push_str(&self.board_page(run, args)?);
             }
-            Ok(reply)
-        })
+            let board = args == "board" || args.starts_with("board ");
+            let board = board.then(|| run.view_board(args)).transpose()?;
+            Ok((reply, board))
+        })?;
+        // Members go on posting while the texts are read.
+        if let Some(view) = board {
+            reply.message.push_str(&self.board_page(&view)?);
+        }
+        Ok(reply)
     }
 
     /// How the user continues a run that no live process executes.
@@ -1955,14 +1966,13 @@ impl Binding {
                     let check = run.mode == Mode::Teamwork && member.role != "worker";
                     // The run has to remember what a reviewer rejected.
                     if check && member.findings.is_some() {
-                        let working = member.status == "working";
-                        if !working && member.status != "environment_blocked" {
+                        if member.status != "working" {
                             return Err(format!("Reviewer {name} needs no retiring. Its findings stay on record, so that rejected content cannot come back. They do not block finish once a new reviewer approved corrected work. If they do not hold, retry the same check with a revised brief."));
                         }
                         // Only this attempt ends.
                         member.fail();
                         member.reason = Some("stopped, its findings stay on record".into());
-                        member.stopping |= working;
+                        member.stopping = true;
                         return Ok(member.agent_id.clone());
                     }
                     if check

@@ -133,14 +133,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                         tool_use_id,
                         tool_name,
                         output,
-                        is_error,
+                        ..
                     } = block
                     {
-                        let whole = super::offload_threshold_for(tool_name)
-                            .is_none_or(|limit| output.len() <= limit);
-                        if *is_error || !whole {
-                            scheduler.page(index).discard();
-                        }
                         if let (Some(reason), Some(observer)) =
                             (denial.as_ref(), observer.as_deref_mut())
                         {
@@ -155,6 +150,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                                 tool_name,
                                 std::mem::take(output),
                             );
+                        }
+                        if scheduler.page(index).settle(output) {
+                            output.push_str("\n\n");
+                            output.push_str(crate::collaboration::CUT_PAGE);
                         }
                     }
                 }
