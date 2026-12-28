@@ -21,7 +21,7 @@ pub(super) struct StorageBinding {
 
 #[derive(Default)]
 pub(super) struct DeliveryState {
-    connected: bool,
+    pub(super) connected: bool,
     tasks: bool,
     sequence: u64,
     flight: Option<(u64, String, Instant)>,

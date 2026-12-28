@@ -923,6 +923,18 @@ scode sends a `session_info_update` with `_meta.sudocode.collaboration`:
 It is sent once for each state of the run, but not while the run has no members. A
 prompt with the `resume` command continues the run.
 
+scode checks this only when a turn ends, and not while a member still works or its
+result waits for the next turn. With `_sudocode/session/input`, that result starts
+the next turn by itself. With `subagentCompletions` or `taskCompletions`, the client
+receives it and sends the next prompt. A result sent as `_sudocode/subagent/completed`
+or `_sudocode/task/completed` counts as waiting until the client acknowledges it,
+so a client that never does gets no notice.
+scode does not know what the client does with a result that it has acknowledged, or
+received without an acknowledgement. If another prompt comes first, the notice can
+appear although the client still holds a result. A client that uses none of these may
+see the notice only after its next prompt, because nothing starts a turn when a member
+ends.
+
 ### Slash commands
 
 A `session/prompt` whose text starts with `/` is a slash command, not a model

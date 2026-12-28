@@ -897,7 +897,11 @@ impl TaskStore {
         &self,
         f: impl FnOnce(&mut Option<crate::collaboration::Run>) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.change(|state| {
+        let mut unsaved = Vec::new();
+        let result = self.change(|state| {
+            if let Some(run) = &mut state.collaboration {
+                unsaved = run.settle_unsaved();
+            }
             let result = f(&mut state.collaboration)?;
             if state.tasks.ready()
                 && state
@@ -908,7 +912,11 @@ impl TaskStore {
                 return Err("Pause the active goal before starting collaboration".into());
             }
             Ok(result)
-        })
+        });
+        if result.is_err() {
+            crate::collaboration::remember(self, unsaved);
+        }
+        result
     }
 
     pub fn collaboration(&self) -> Result<Option<crate::collaboration::Run>, String> {

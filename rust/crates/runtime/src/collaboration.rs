@@ -32,6 +32,7 @@ pub use peer::{check_peer, PEER_KIND};
 pub use reader::PageSlot;
 pub(crate) use record::directory as records;
 pub use stall::Stalled;
+pub(crate) use wake::remember;
 pub use wake::{EarlierWork, Waiting};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,7 +139,7 @@ struct Member {
     /// Why the member was returned, could not start, or lacks an environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
-    /// Killed while it worked. Its last command can still change files.
+    /// Killed or stopped while it worked. Its last command can still change files.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopping: bool,
     /// Set when this worker ran and failed, to what it had to correct beside its
@@ -154,6 +155,9 @@ struct Member {
     /// Scopes of the returns that this worker worked on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     returned_for: Vec<String>,
+    /// The revision at which this worker delivered last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivered_revision: Option<u64>,
     /// The latest problems that this reviewer reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     findings: Option<findings::Findings>,
@@ -209,6 +213,7 @@ impl Member {
             failed_launches: 0,
             lost_launches: 0,
             returned_for: Vec::new(),
+            delivered_revision: None,
             findings: None,
         }
     }
@@ -231,11 +236,12 @@ impl Member {
     /// Whether the run cannot finish before this member's work is settled.
     fn unresolved(&self) -> bool {
         match self.status.as_str() {
-            "killed" => self.stopping,
+            _ if self.stopping => true,
+            "killed" => false,
             "working" | "queued" | "environment_blocked" => true,
             _ => {
                 (self.has_work() && (self.required || self.status == "waiting"))
-                    || (self.required && !self.delivered())
+                    || (self.required && !self.delivered() && !self.findings_ended())
             }
         }
     }
@@ -759,10 +765,11 @@ impl Run {
         self.request = request;
         self.phase = Phase::Interview;
         self.revision += 1;
-        // Verdicts judged the earlier spec, and a member that never started
-        // still has a brief written for it.
-        self.members
-            .retain(|_, m| m.generation > 0 || !matches!(m.status.as_str(), "queued" | "blocked"));
+        // Verdicts judged the earlier spec, and a member that never ran still
+        // has a brief written for it.
+        self.members.retain(|_, m| {
+            m.ran() || !matches!(m.status.as_str(), "queued" | "blocked" | "failed")
+        });
         for member in self.members.values_mut() {
             member.evidence = None;
         }
@@ -954,6 +961,8 @@ impl Run {
                 continue;
             };
             match upstream.status.as_str() {
+                // Its result does not cover the new work yet.
+                "delivered" | "waiting" if upstream.has_work() => state = DepState::Pending,
                 "delivered" | "waiting" => {}
                 "failed" | "blocked" | "killed" | "environment_blocked" => {
                     if upstream.required {
@@ -1143,7 +1152,7 @@ impl Run {
             if self
                 .members
                 .values()
-                .filter(|m| m.status != "killed" && m.role == role)
+                .filter(|m| m.status != "killed" && m.role == role && !m.findings_ended())
                 .count()
                 >= 32
             {
@@ -1687,7 +1696,8 @@ impl Binding {
             member.status = "environment_blocked".into();
             member.reason = Some(detail.to_owned());
             Ok(member.role.clone())
-        })?;
+        });
+        let role = role.inspect_err(|error| self.unrecorded(pid, error))?;
         self.record(CollaborationKind::EnvironmentBlocked, Some(&role));
         Ok(())
     }
@@ -1729,6 +1739,12 @@ impl Binding {
                     return Err("Member wake budget exhausted".into());
                 }
             } else {
+                if previous.stopping {
+                    return Err(
+                        "Wait until the stopped attempt of this check ended, then add it again"
+                            .into(),
+                    );
+                }
                 let same_check = previous.files.len() == files.len()
                     && previous
                         .files
@@ -1760,23 +1776,12 @@ impl Binding {
             Ok(checkpoint)
         })
     }
-    /// The agent of a killed member ended, so its files are free again. An
-    /// earlier agent can report late, while the latest one still works. The kill
-    /// itself waits for all of them.
-    pub fn member_stopped(&self, pid: &str) -> Result<(), String> {
-        self.update(|run| {
-            if let Some(member) = run.members.values_mut().find(|m| m.agent_id == pid) {
-                member.stopping = false;
-            }
-            Ok(())
-        })
-    }
 
-    pub fn set_member_stopping(&self, name: &str, stopping: bool) -> Result<(), String> {
+    /// Returns the earlier value.
+    pub fn set_member_stopping(&self, name: &str, stopping: bool) -> Result<bool, String> {
         self.update(|run| {
             let member = run.members.get_mut(name).ok_or("Unknown member")?;
-            member.stopping = stopping;
-            Ok(())
+            Ok(std::mem::replace(&mut member.stopping, stopping))
         })
     }
 
@@ -1832,6 +1837,7 @@ impl Binding {
                 // A post racing the checkpoint is either here or will update
                 // pending after us. Only acknowledge a contiguous saved page.
                 if role == "worker" {
+                    m.delivered_revision = Some(m.revision);
                     m.pending = reader::pending_post(&run.post_index, name, m.read, m.any_post);
                 }
             } else {
@@ -1847,7 +1853,8 @@ impl Binding {
                 }
             }
             Ok(failed.then_some(role))
-        })?;
+        });
+        let failed_check = failed_check.inspect_err(|error| self.unrecorded(pid, error))?;
         if let Some(role) = failed_check {
             self.record(CollaborationKind::CheckFailed, Some(&role));
         }
@@ -1920,13 +1927,23 @@ impl Binding {
                 "status" => {}
                 "title" => run.title = title(field(input, "title")?),
                 "kill" => {
-                    let member = run
-                        .members
-                        .get_mut(field(input, "name")?)
-                        .ok_or("Unknown member")?;
-                    if run.mode == Mode::Teamwork
-                        && member.role != "worker"
-                        && (member.revision == run.revision || member.has_findings())
+                    let name = field(input, "name")?;
+                    let member = run.members.get_mut(name).ok_or("Unknown member")?;
+                    let check = run.mode == Mode::Teamwork && member.role != "worker";
+                    // The run has to remember what a reviewer rejected.
+                    if check && member.findings.is_some() {
+                        let working = member.status == "working";
+                        if !working && member.status != "environment_blocked" {
+                            return Err(format!("Reviewer {name} needs no retiring. Its findings stay on record, so that rejected content cannot come back. They do not block finish once a new reviewer approved corrected work. If they do not hold, retry the same check with a revised brief."));
+                        }
+                        // Only this attempt ends.
+                        member.fail();
+                        member.reason = Some("stopped, its findings stay on record".into());
+                        member.stopping |= working;
+                        return Ok(member.agent_id.clone());
+                    }
+                    if check
+                        && member.revision == run.revision
                         && member.evidence.is_none()
                         && matches!(member.status.as_str(), "failed" | "delivered")
                     {

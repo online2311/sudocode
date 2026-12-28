@@ -347,9 +347,16 @@ fn calls_while_working_resume_once_after_a_partial_read() {
     let start = env.tool_batch_prompt(&json!([{
         "id":"start", "name":"swarm", "input":{"action":"add","name":"owner","brief":brief}
     }]));
-    let before = common::turn_status_marker(&cli);
-    cli.send(&format!("/swarm {start}\r")).unwrap();
-    common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "launch");
+    // The task itself is no script. The reminder of each later turn repeats it,
+    // and the model would take that for a request to post the last call again.
+    for (text, label) in [
+        ("/swarm PARITY_SCENARIO:single_turn_text start", "task"),
+        (start.as_str(), "launch"),
+    ] {
+        let before = common::turn_status_marker(&cli);
+        cli.send(&format!("{text}\r")).unwrap();
+        common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), label);
+    }
     // Each of these responses makes a post, even one that repeats the ID and the
     // text. Some providers number the calls of each response from zero.
     for (id, text) in [
@@ -374,8 +381,15 @@ fn calls_while_working_resume_once_after_a_partial_read() {
     }
     cli.send("/swarm status\r").unwrap();
     cli.expect("read #4").unwrap();
+    cli.send("/swarm board\r").unwrap();
+    cli.expect("Board end #4").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
+    let state = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"));
+    let state = std::fs::read(state.unwrap().with_extension("tasks.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+    let owner = &state["collaboration"]["members"]["owner"];
+    assert_eq!(owner["generation"], 2, "{owner:#}");
     let mut sessions = std::fs::read_dir(env.workspace_root().join(".sudocode-agents"))
         .unwrap()
         .flatten()

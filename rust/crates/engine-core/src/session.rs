@@ -1114,6 +1114,7 @@ async fn run_one_turn(
     if let Some(inbox) = &inbox {
         inbox.begin();
     }
+    evt_tx.completions.reserve_turn();
     if let Some(state) = evt_tx.inputs.reserve_turn() {
         let _ = evt_tx.send(EngineEvent::InputState(state));
     }
@@ -1711,8 +1712,8 @@ impl RuntimeObserver for ObserverAdapter {
             .send(EngineEvent::CollaborationStalled(stalled.clone()));
     }
 
-    fn completion_due(&self) -> bool {
-        self.tx.completions.due()
+    fn completion_due(&self, started: Option<&str>) -> bool {
+        self.tx.completions.due(started)
     }
 
     fn redact_assistant_history(&self, blocks: &mut [ContentBlock]) {

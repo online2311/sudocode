@@ -1248,24 +1248,28 @@ request the same way.
 
 The coordinator can add members before their turn comes. A member stays `queued`
 until the members in its `depends_on` list finish and no active member owns the
-same files. A check that reports problems has also finished. Reviews and checks
-also wait for active work to end. Then several reviewers and one verifier can run
-at the same time. A second verifier waits, and no worker starts while a check
-runs. Once the result of a member is saved, every member that can run now starts,
-also while the coordinator does something else. It gets the lower of two permission
-modes: that of the finished member and the session's current mode. If the result
-cannot be saved, the member has failed and starts nobody. A coordinator turn starts
-ready members too, with the session's current permissions and model.
+same files. A finished worker that got new work since has to finish that first. A
+check that reports problems has also finished. Reviews and checks also wait for
+active work to end. Then several reviewers and one verifier can run at the same
+time. A second verifier waits, and no worker starts while a check runs. Once the
+result of a member is saved, every member that can run now starts, also while the
+coordinator does something else. It gets the lower of two permission modes: that
+of the finished member and the session's current mode. A member that another one
+started, directly or through a chain of members, also uses the model and effort of
+the coordinator turn that began the chain. If the result cannot be saved, the
+member has failed and starts nobody. A coordinator turn starts ready members too,
+with the session's current permissions and model.
 
 ACP clients that record sub-agent completions start members only in a coordinator
-turn. A session that is paused or closing starts nobody, and neither does a finished member if one of the two modes is
-`prompt` and the other is not. The members then stay `queued` until a later
-coordinator turn.
+turn. A session that is paused or closing starts nobody, and neither does a
+finished member if one of the two modes is `prompt` and the other is not. The
+members then stay `queued` until a later coordinator turn.
 
 A member whose agent cannot start goes back to its place, and `/teamwork status`
 shows the reason. The next start is tried when something else happens, not in a
 loop. After three failed starts in a row, the member waits until the coordinator
-returns it. A finished Teamwork worker keeps its session and can get new work.
+returns it. A start that the session refuses, for example because it was paused,
+does not count. A finished Teamwork worker keeps its session and can get new work.
 `/teamwork status` still shows it as `delivered`.
 
 If a required member fails or is retired, its
@@ -1298,11 +1302,20 @@ Findings of a reviewer stay open for the content that it judged. An approval of 
 same content by another reviewer does not outweigh them, whichever came first.
 After the work changed, they end when one new reviewer approves all files that the
 findings cover. A reviewer without a file list covers all deliverables, so its
-findings need a later approval of all deliverables. A new commit alone ends no
-findings, and content that was corrected must not come back. Findings also end when
+findings need a later approval of all deliverables. scode cannot tell which file
+such findings mean. If a worker delivers any other file after them, a new approval
+of all deliverables ends them, although the file that they mean may be unchanged.
+A worker that failed or changed nothing, a corrected spec or a new commit ends no
+findings, and neither does a member that joins or leaves with files of its own.
+scode also does not see a correction in a file that no member declared or edited
+with a file tool. Then retry the same check.
+Content that was corrected must not come back. Findings also end when
 the same check is retried and passes. In Swarm the coordinator can instead retire
-the reviewer. In Teamwork it cannot retire a check with open findings. `finish`
-names the reviewer and its files.
+the reviewer. In Teamwork it never retires a reviewer that has findings, because
+the run must remember the rejected content. Such a reviewer does not block `finish`
+once the work is corrected and approved. If its retry hangs, the coordinator can
+stop it. The check is then `failed`, keeps its findings and can be retried. `finish`
+names each reviewer with open findings and its files.
 
 Rework has a limit. A round is a check that failed, changed work, and a check that
 failed again. Here a check is a review or a verification, and several failed
@@ -1316,8 +1329,11 @@ coordinator reports the open findings as unverified, and `/teamwork status` name
 the reason and the open checks. Only you can continue, with `/teamwork resume` or
 `/swarm resume`. This starts the count again.
 
-A verdict covers the files and the Git commit that the check started with. If a
-file or the commit changes during the check, the check fails. If one changes
+A verdict covers the files and the Git commit that the check started with. If one of
+these files or the commit changes during the check, the check fails. A member that
+joins meanwhile with other files does not end it. But the verifier and reviewers
+without a file list judge all deliverables, so before `finish` they must run again
+in full, not only for the new files. If a file or the commit changes
 afterwards, `finish` says what changed and the coordinator adds a new check.
 Committing only the checked files keeps the verdict. A review of named files
 covers only those files, not the commit. The run does not notice
@@ -1337,6 +1353,9 @@ Inspect the result and use `/teamwork confirm` to begin local verification.
 If a local check finds a problem, the coordinator can let local workers fix it.
 The digests described below then no longer apply to the files that these workers
 edited, were assigned or were returned for. All other delivered files must still match.
+A returned worker may also delete such a file. A review must then cover the deletion.
+If a worker has that file in its own file list, the file must exist, and all checks
+fail without it until that worker is retired.
 For file deliveries, both peers need access to the same contents at the same
 workspace-relative paths. The sender includes SHA-256 digests for recorded
 worker files. The receiving session checks them at confirmation, during
@@ -1381,15 +1400,17 @@ waiting worker at once, even while the caller goes on working. The started worke
 belongs to the session. It keeps running if its caller is stopped, and
 `/swarm stop` ends it. It gets the lower of two permission modes: the caller's
 mode and the session's current mode. If you switch the session to read-only, a
-worker that is called afterwards cannot change files.
+worker that is called afterwards cannot change files. It uses the caller's model
+and effort, even if you selected another one with `/model` after the caller started.
 
 The caller learns what became of its call. `running` means that the worker
 started. `queued` names what it waits for, for example its own current work, a
 check, or a failed worker that holds its files. It keeps the call and starts with
 the next saved result or coordinator turn that finds it ready. `refused` means
 that its agent could not start or that it was woken too often, with the reason.
-After a failed start it keeps the call as well. ACP clients that start members only
-in a coordinator turn report `queued`.
+After a failed start it keeps the call as well. A call is also `queued` if one of
+the two permission modes is `prompt` and the other is not, and for ACP clients
+that start members only in a coordinator turn.
 
 The coordinator requests a verifier to run a shell check before finishing.
 A reviewer is optional. If there is one, its findings block the finish until the
@@ -1410,8 +1431,8 @@ same `resume` command. Those members become `failed` with the reason
 `interrupted`, and nothing runs again by itself. The coordinator inspects their
 files first, since an edit may be incomplete and a command that they started may
 still be running. It then returns an interrupted worker. An interrupted Teamwork
-check runs again under the same name with a revised brief, or is retired once the
-work was revised. In Swarm, the coordinator retires the check and adds one with a
+check runs again under the same name with a revised brief. If it has no findings, it
+can also be retired once the work was revised. In Swarm, the coordinator retires the check and adds one with a
 new name. `resume` is refused while the earlier process may still be alive.
 
 Start a new assignment after stopping. Existing file edits remain in place.

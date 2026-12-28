@@ -39,9 +39,13 @@ impl Binding {
                 if !reworked.includes(path) {
                     return true;
                 }
+                // They may be gone too, unless a worker declared that they exist.
                 let key = super::path_key(path);
-                if !paths.keys().any(|known| super::path_key(known) == key) {
-                    paths.insert(path.clone(), false);
+                let known = paths.iter_mut().find(|(p, _)| super::path_key(p) == key);
+                if let Some((_, may_be_absent)) = known {
+                    *may_be_absent |= !reworked.declared.contains(key.as_ref());
+                } else {
+                    paths.insert(path.clone(), true);
                 }
                 false
             });
@@ -49,6 +53,23 @@ impl Binding {
         // A peer chooses some of the names an error can quote to the model.
         Artifacts::capture(fs, revision, paths, delivery.as_ref())
             .map_err(|error| neutralize_untrusted_markup(&error))
+    }
+
+    /// Why a check that began with `baseline` cannot count, if it cannot. Only
+    /// what it judged matters. `finish` asks for a check of any other file that
+    /// became a deliverable meanwhile.
+    pub fn outdated_check(&self, baseline: &Artifacts, fs: &dyn FsBackend) -> Option<String> {
+        let now = self
+            .update(|run| Ok(run.revision))
+            .and_then(|revision| {
+                let paths = baseline.files.keys().map(|path| (path.clone(), true));
+                Artifacts::capture(fs, revision, paths.collect(), None)
+            })
+            .map_err(|error| neutralize_untrusted_markup(&error));
+        match now {
+            Ok(now) => baseline.outdated_with(&now, |head| now.moved_from(head, fs)),
+            Err(error) => Some(error),
+        }
     }
 }
 
@@ -151,6 +172,12 @@ impl Run {
             let scopes = member.returned_for.iter();
             let latest = member.return_scope.iter().flatten();
             reworked.scopes.extend(scopes.chain(latest).cloned());
+            if member.status != "killed" {
+                let declared = member.files.iter();
+                reworked
+                    .declared
+                    .extend(declared.map(|path| super::path_key(path).into_owned()));
+            }
         }
         reworked
     }
@@ -160,6 +187,8 @@ impl Run {
 #[derive(Default)]
 struct Reworked {
     files: BTreeSet<String>,
+    /// Files that must exist, because a worker declared them.
+    declared: BTreeSet<String>,
     /// Files or directories that a worker was returned for.
     scopes: Vec<String>,
 }
@@ -267,11 +296,6 @@ impl Artifacts {
     /// Why a verdict on this snapshot does not cover `now`, if it does not.
     /// Committing the checked files keeps it. Moving to a commit that changes
     /// anything else does not, because the check ran against other code.
-    pub fn outdated(&self, now: &Self, fs: &dyn FsBackend) -> Option<String> {
-        self.outdated_with(now, |head| now.moved_from(head, fs))
-    }
-
-    /// `outdated` for a caller that must not wait for Git.
     pub(super) fn outdated_with(
         &self,
         now: &Self,

@@ -155,7 +155,9 @@ impl Binding {
                 && run.stalls(reporting)
                 && run.stall_notice.as_ref() != Some(&run.stall_state())
         };
-        if !self.store.collaboration()?.as_ref().is_some_and(due) {
+        // Members that end without a saved change look busy until the next one.
+        let look = |run: &Run| run.has_unsaved() || due(run);
+        if !self.store.collaboration()?.as_ref().is_some_and(look) {
             return Ok(None);
         }
         self.store.update_run(|slot| {

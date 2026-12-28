@@ -248,6 +248,73 @@ fn late_earlier_spawn_cannot_overtake_unacknowledged_completion() {
     assert_eq!(journal.pending()[0].agent_id, "agent-1");
 }
 
+/// A client receives the results of one turn one after the other.
+#[test]
+fn a_published_result_is_due_until_it_is_acknowledged() {
+    for settle in ["acknowledge", "quarantine"] {
+        let store = Store::new();
+        let journal = store.open(true);
+        Store::seed_source(&journal);
+        let mut second = lifecycle(SubagentPhase::Started);
+        second.tool_call_id = "spawn-2".into();
+        second.agent.agent_id = "agent-2".into();
+        journal
+            .register(second.clone(), "child-2.json".into())
+            .unwrap();
+        journal
+            .tool_result(None, "spawn-2", "agent_spawn", r#"{"status":"running"}"#)
+            .unwrap();
+        assert!(!journal.due(None, true), "both still work");
+        second.phase = SubagentPhase::Finished;
+        second.status = Some("completed".into());
+        second.completion_notification = Some("second".into());
+        journal
+            .lifecycle(&lifecycle(SubagentPhase::Finished))
+            .unwrap();
+        journal.lifecycle(&second).unwrap();
+        journal.commit("run:1").unwrap();
+        let results = journal.pending();
+        assert_eq!(results.len(), 2);
+
+        // The client prompts with the first one.
+        journal
+            .acknowledge(&results[0].completion_id, "stored")
+            .unwrap();
+        journal.begin("run:2", None).unwrap();
+        assert!(journal.due(None, true), "the second is on its way");
+        assert!(!journal.due(None, false), "nobody receives it");
+        journal.commit("run:2").unwrap();
+        let last = &results[1].completion_id;
+        if settle == "acknowledge" {
+            journal.acknowledge(last, "stored").unwrap();
+        } else {
+            journal.quarantine(last, "invalid_ack").unwrap();
+        }
+        journal.begin("run:3", None).unwrap();
+        assert!(!journal.due(None, true), "{settle}");
+    }
+}
+
+/// The terminal manifest could not be written, so no result will follow by itself.
+#[test]
+fn an_agent_without_a_saved_result_is_not_due_but_stays_recoverable() {
+    let store = Store::new();
+    let journal = store.open(true);
+    Store::seed_source(&journal);
+    assert!(journal.due(Some("agent-1"), true));
+    let mut lost = lifecycle(SubagentPhase::Finished);
+    lost.completion_notification = None;
+    journal.lifecycle(&lost).unwrap();
+    assert!(!journal.due(Some("agent-1"), true));
+    journal.commit("run:1").unwrap();
+    assert!(!journal.due(Some("agent-1"), true));
+    let status = journal
+        .reconcile(|_, _| Ok(Some(lifecycle(SubagentPhase::Finished))))
+        .unwrap();
+    assert_eq!(status.pending, 1);
+    assert!(journal.due(None, true));
+}
+
 #[test]
 fn terminal_manifest_recovers_a_lost_finished_event_without_an_engine() {
     let store = Store::new();

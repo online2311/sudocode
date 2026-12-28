@@ -384,8 +384,12 @@ fn a_client_with_durable_completions_starts_a_called_member_in_its_next_turn() {
     prompt(&mut host, &format!("/swarm {START}"));
     prompt(&mut host, &add("idle", TEXT));
     wait("idle", 1);
-    let brief = env.tool_batch_prompt(&json!([post("@idle look")]));
+    // Every step of a turn starts called members, so the post waits until the
+    // turn that adds its author has ended.
+    let _release = ReleaseOnDrop(root.clone());
+    let brief = env.tool_batch_prompt(&json!([block("posting", "go"), post("@idle look")]));
     prompt(&mut host, &add("poster", &brief));
+    std::fs::write(root.join("go"), "").unwrap();
     wait("poster", 1);
     assert_eq!(tasks()["post_index"][0]["actor"], "poster");
     assert_eq!(wait("idle", 1)["pending"], 1);
@@ -399,13 +403,24 @@ fn a_client_with_durable_completions_starts_a_called_member_in_its_next_turn() {
     wait("idle", 2);
     assert_eq!(outcomes(&root), ["completed"; 3]);
 
+    // The run stands still only once the client has stored every result. scode
+    // sends one at a time, and again after a prompt that came first.
     let update = r#""collaboration":{"mode":"swarm""#;
     prompt(&mut host, SETTLE);
-    if !host.last_read.contains(update) {
-        // The result arrived during that turn, so it was still to be delivered.
+    assert!(!host.last_read.contains(update), "{}", host.last_read);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !host.last_read.contains(update) {
+        assert!(std::time::Instant::now() < deadline, "{}", host.last_read);
+        while let Some(result) = host.take_incoming("_sudocode/subagent/completed") {
+            let id = &result["params"]["completionId"];
+            host.respond(
+                &result,
+                &json!({"completionId": id, "disposition": "stored"}),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
         prompt(&mut host, SETTLE);
     }
-    assert!(host.last_read.contains(update), "{}", host.last_read);
     assert!(host.last_read.contains(r#""resume":"/swarm resume""#));
     prompt(&mut host, SETTLE);
     assert!(!host.last_read.contains(update), "{}", host.last_read);

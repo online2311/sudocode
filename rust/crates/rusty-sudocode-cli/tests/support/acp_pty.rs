@@ -170,14 +170,17 @@ impl Host {
         }
     }
 
+    /// A request that was already read, if any.
+    pub(crate) fn take_incoming(&mut self, method: &str) -> Option<Value> {
+        let mut incoming = self.incoming.iter();
+        let index = incoming.position(|value| value["method"] == method)?;
+        Some(self.incoming.remove(index))
+    }
+
     #[track_caller]
     pub(crate) fn incoming_request(&mut self, method: &str) -> Value {
-        if let Some(index) = self
-            .incoming
-            .iter()
-            .position(|value| value["method"] == method)
-        {
-            return self.incoming.remove(index);
+        if let Some(request) = self.take_incoming(method) {
+            return request;
         }
         let message = self
             .expect_line(&format!(

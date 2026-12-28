@@ -9,7 +9,9 @@ impl Completions {
     fn observe(&mut self, event: &EngineEvent) -> Vec<SubagentLifecycle> {
         match event {
             EngineEvent::TurnStarted { .. } => self.0.begin(),
-            EngineEvent::TurnComplete(_) | EngineEvent::TurnFailed { .. } => self.0.close(),
+            EngineEvent::TurnComplete(_)
+            | EngineEvent::TurnFailed { .. }
+            | EngineEvent::PromptRejected { .. } => self.0.close(),
             EngineEvent::Subagent(event) if event.stream.is_none() => {
                 if let SubagentUpdate::Lifecycle(lifecycle) = &event.update {
                     self.0.lifecycle(lifecycle);
@@ -75,17 +77,37 @@ impl CompletionState {
             .clone()
     }
 
-    /// Whether a finished agent's result waits for the end of this turn.
-    pub(crate) fn due(&self) -> bool {
+    /// See [`runtime::subagent_completion::Completions::due`].
+    pub(crate) fn due(&self, started: Option<&str>) -> bool {
         if let Some(journal) = self.journal() {
-            return journal.due();
+            let connected = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .connected;
+            return journal.due(started, connected);
         }
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .volatile
             .0
-            .due()
+            .due(started)
+    }
+
+    /// A result that arrives from here on waits for the end of the turn, also if
+    /// the turn has not started yet. A journal keeps results until they are
+    /// acknowledged, and its writes must not delay the next command here.
+    pub(crate) fn reserve_turn(&self) {
+        if self.journal().is_some() {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .volatile
+            .0
+            .begin();
     }
 
     pub(crate) fn begin(&self, context: Option<&PromptContext>) -> Result<(), String> {

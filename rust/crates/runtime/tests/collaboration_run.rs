@@ -894,11 +894,12 @@ fn multi_generation_member_retains_past_agent_ids_and_stopping_reserves_files() 
 }
 
 /// Post as the working member `pid` and return the sequence number.
+/// An empty `pid` stands for the coordinator.
 fn post(binding: &Binding, pid: &str, text: &str) -> u64 {
     let key = format!("{pid}-{text}");
     let receipt = binding
         .board(
-            Some(pid),
+            (!pid.is_empty()).then_some(pid),
             "swarm_post_message",
             &json!({ "text": text }),
             &call(&key),
@@ -992,6 +993,17 @@ fn a_failed_launch_gives_the_place_back_a_few_times() {
     assert_eq!(binding.ready_members().unwrap(), ["idle"]);
 }
 
+/// Run `test` while the state of the session cannot be read or written.
+fn without_storage(dir: &std::path::Path, test: impl FnOnce()) {
+    let saved = dir.join("session.tasks.json");
+    let aside = dir.join("aside");
+    std::fs::rename(&saved, &aside).unwrap();
+    std::fs::create_dir(&saved).unwrap();
+    test();
+    std::fs::remove_dir(&saved).unwrap();
+    std::fs::rename(&aside, &saved).unwrap();
+}
+
 /// Otherwise the member would look busy until the process ends.
 #[test]
 fn a_claim_that_could_not_be_released_is_released_later() {
@@ -1002,23 +1014,189 @@ fn a_claim_that_could_not_be_released_is_released_later() {
     post(&binding, &poster, "@idle look");
     wake(&binding, "idle", "pid-lost").unwrap();
     binding.activate_queued("new", "pid-new").unwrap();
+    without_storage(dir.path(), || {
+        assert!(binding.release_launch("pid-lost", "no model").is_err());
+        assert!(binding.fail_launch("pid-new", "no model").is_err());
+        assert!(binding.ready_members().is_err());
+    });
 
-    let saved = dir.path().join("session.tasks.json");
-    let aside = dir.path().join("aside");
-    std::fs::rename(&saved, &aside).unwrap();
-    std::fs::create_dir(&saved).unwrap();
-    assert!(binding.release_launch("pid-lost", "no model").is_err());
-    assert!(binding.fail_launch("pid-new", "no model").is_err());
-    assert!(binding.ready_members().is_err());
-    std::fs::remove_dir(&saved).unwrap();
-    std::fs::rename(&aside, &saved).unwrap();
-
-    assert_eq!(binding.describe("idle").unwrap()["status"], "working");
     assert_eq!(binding.ready_members().unwrap(), ["idle"]);
     assert_eq!(binding.describe("new").unwrap()["status"], "failed");
     // It is done once, and never to a later claim.
     wake(&binding, "idle", "pid-idle-2").unwrap();
     assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+}
+
+/// Nobody else reports for a member whose agent ended.
+#[test]
+fn a_result_that_could_not_be_recorded_fails_the_member_later() {
+    let (dir, store, binding) = swarm();
+    let one = start(&binding, "one", "worker", &["a.txt"]);
+    let two = start(&binding, "two", "worker", &["b.txt"]);
+    enqueue(&binding, "same", "worker", &["b.txt"]);
+    without_storage(dir.path(), || {
+        let saved = binding.member_done(&one, Some(one.clone()), None);
+        assert!(saved.is_err());
+        assert!(binding.member_done(&two, None, None).is_err());
+    });
+    // Nothing runs, so the check for a stalled run settles them.
+    let stalled = binding.stalled(&|_| false).unwrap().unwrap();
+    assert!(stalled.reason.contains("Worker one failed"), "{stalled:?}");
+    let member = binding.describe("one").unwrap();
+    assert_eq!(member["status"], "failed");
+    let reason = member["reason"].to_string();
+    assert!(reason.contains("could not be saved"), "{reason}");
+    // Its agent ran, so its files stay held until somebody decides.
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    give_back(&binding, "one", "pid-one-2", "a.txt").unwrap();
+    done(&binding, "pid-one-2", None);
+    kill(&binding, "two");
+    assert_eq!(binding.ready_members().unwrap(), ["same"]);
+
+    let check = start(&binding, "check", "verifier", &[]);
+    without_storage(dir.path(), || {
+        let blocked = binding.member_environment_blocked(&check, "no cargo");
+        assert!(blocked.is_err());
+    });
+    // The next change settles it, whatever that is.
+    post(&binding, "", "still here");
+    assert!(status(&store).contains("check (verifier) failed"));
+}
+
+/// The end of a killed agent frees its files, also if the run learns it late.
+#[test]
+fn a_killed_member_whose_end_could_not_be_saved_frees_its_files_later() {
+    let (dir, store, binding) = swarm();
+    let old = start(&binding, "old", "worker", &["a.txt"]);
+    enqueue(&binding, "heir", "worker", &["a.txt"]);
+    kill(&binding, "old");
+    // Its agent still runs, and nothing may free the files before it ends.
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    assert!(status(&store).contains("old (worker) killed · pid-old · read #0 · stopping"));
+    assert_eq!(binding.stalled(&|_| false).unwrap(), None);
+    without_storage(dir.path(), || {
+        assert!(binding.member_done(&old, None, None).is_err());
+        assert!(binding.member_stopped(&old).is_err());
+    });
+    // Nobody else runs, so the check for a stalled run settles it.
+    let stalled = binding.stalled(&|_| false).unwrap().unwrap();
+    assert_eq!(stalled.reason, "Ready but not started: heir.");
+    let report = status(&store);
+    assert!(report.contains("old (worker) killed"), "{report}");
+    assert!(!report.contains("stopping"), "{report}");
+    assert_eq!(binding.ready_members().unwrap(), ["heir"]);
+
+    // Another process saves the session, so this one can only read it.
+    let heir = "pid-heir";
+    binding.activate_queued("heir", heir).unwrap();
+    kill(&binding, "heir");
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(dir.path().join("session.writer.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let busy = binding.member_stopped(heir).unwrap_err();
+    assert_eq!(busy, "session_commit_busy");
+    drop(lock);
+    assert!(binding.stalled(&|_| false).unwrap().is_some());
+    let report = status(&store);
+    assert!(report.contains("heir (worker) killed"), "{report}");
+    assert!(!report.contains("stopping"), "{report}");
+}
+
+/// The host refused these starts, so they say nothing about the member.
+#[test]
+fn a_postponed_start_is_no_failed_launch() {
+    let (_dir, store, binding) = swarm();
+    enqueue(&binding, "new", "worker", &[]);
+    for attempt in 0..5 {
+        assert_eq!(binding.ready_members().unwrap(), ["new"], "{attempt}");
+        let pid = format!("pid-{attempt}");
+        binding.activate_queued("new", &pid).unwrap();
+        binding.postpone_launch(&pid, "The user controls").unwrap();
+    }
+    let report = status(&store);
+    assert!(report.contains("new (worker) queued"), "{report}");
+    let reason = binding.describe("new").unwrap()["reason"].to_string();
+    assert!(reason.contains("The user controls"), "{reason}");
+}
+
+#[test]
+fn a_dependent_waits_while_its_upstream_has_new_work() {
+    for mode in [Mode::Teamwork, Mode::Swarm] {
+        let work = Work::delivered(mode, &["a.rs"]);
+        let binding = &work.binding;
+        let mut next = binding.assignment("on-a").unwrap();
+        next.name = "next".into();
+        next.files = vec!["b.rs".into()];
+        next.depends_on = vec!["on-a".into()];
+        binding.enqueue(&next).unwrap();
+        assert_eq!(binding.ready_members().unwrap(), ["next"]);
+        binding.call_worker("on-a").unwrap();
+        assert_eq!(binding.ready_members().unwrap(), ["on-a"]);
+        assert!(binding.activate_queued("next", "pid-early").is_err());
+        if mode == Mode::Swarm {
+            let seq = post(binding, "", "@next look");
+            let called = binding.called_since(seq).unwrap();
+            let reason = called[0].reason.as_deref();
+            assert_eq!(reason, Some("It waits for on-a."));
+        }
+        wake(binding, "on-a", "pid-again").unwrap();
+        done(binding, "pid-again", None);
+        assert_eq!(binding.ready_members().unwrap(), ["next"]);
+    }
+}
+
+/// Their briefs were written for the earlier task.
+#[test]
+fn a_corrected_task_drops_members_that_never_ran() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    for (name, launches) in [("waits", 1), ("failed", 3)] {
+        enqueue(&work.binding, name, "worker", &[name]);
+        for attempt in 0..launches {
+            let pid = format!("pid-{name}-{attempt}");
+            work.binding.activate_queued(name, &pid).unwrap();
+            work.binding.release_launch(&pid, "no model").unwrap();
+        }
+    }
+    let failed = work.binding.describe("failed").unwrap();
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let command = |args: &str| work.store.collaborate(Mode::Teamwork, args).unwrap();
+    command(r#"spec {"objective":"another task"}"#);
+    let report = command("status").message;
+    assert!(report.contains("on-a (worker)"), "{report}");
+    command("approve 2");
+    let turn = TaskTurn::begin(work.store.clone(), None).unwrap().0;
+    let binding = turn.collaboration.unwrap();
+    for name in ["waits", "failed"] {
+        assert!(!report.contains(&format!("{name} (worker)")), "{report}");
+        let mut again = binding.assignment("on-a").unwrap();
+        again.name = name.into();
+        again.brief = "Do the other task".into();
+        again.files = vec![name.into()];
+        binding.enqueue(&again).unwrap();
+    }
+    assert_eq!(binding.ready_members().unwrap(), ["failed", "waits"]);
+}
+
+/// The user can go on as soon as the session can be saved again.
+#[test]
+fn a_command_settles_what_could_not_be_saved() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    let ran = start(&work.binding, "ran", "worker", &["b.rs"]);
+    let killed = start(&work.binding, "killed", "worker", &["c.rs"]);
+    kill(&work.binding, "killed");
+    without_storage(work.dir.path(), || {
+        assert!(work.binding.member_done(&ran, None, None).is_err());
+        assert!(work.binding.member_stopped(&killed).is_err());
+    });
+    let correction = r#"spec {"objective":"another task"}"#;
+    work.store.collaborate(Mode::Teamwork, correction).unwrap();
+    let report = work.store.collaborate(Mode::Teamwork, "status").unwrap();
+    let report = report.message;
+    assert!(report.contains("ran (worker) failed"), "{report}");
+    assert!(report.contains("killed (worker) killed"), "{report}");
+    assert!(!report.contains("stopping"), "{report}");
 }
 
 #[test]
@@ -1122,6 +1300,37 @@ fn new_work_starts_a_delivered_teamwork_worker_once() {
     assert_eq!(binding.ready_members().unwrap(), [""; 0]);
 }
 
+/// A finished member and the coordinator can look for ready members at once.
+#[test]
+fn one_of_several_starters_gets_a_member() {
+    for mode in [Mode::Teamwork, Mode::Swarm] {
+        let work = Work::delivered(mode, &["a.rs"]);
+        let binding = &work.binding;
+        binding.call_worker("on-a").unwrap();
+        enqueue(binding, "new", "worker", &["b.rs"]);
+        let barrier = std::sync::Barrier::new(6);
+        let won = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..6)
+                .map(|starter| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let woke = wake(binding, "on-a", &format!("pid-woke-{starter}"));
+                        let new = binding.activate_queued("new", &format!("pid-new-{starter}"));
+                        (usize::from(woke.is_ok()), usize::from(new.is_ok()))
+                    })
+                })
+                .collect();
+            starts
+                .into_iter()
+                .map(|start| start.join().unwrap())
+                .fold((0, 0), |sum, won| (sum.0 + won.0, sum.1 + won.1))
+        });
+        assert_eq!(won, (1, 1));
+        assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    }
+}
+
 /// The launch asks for its actor after the session knows the agent.
 #[test]
 fn a_stop_between_reservation_and_registration_ends_the_launch() {
@@ -1210,6 +1419,122 @@ fn a_stall_is_reported_once_per_state() {
     assert_eq!(reason().as_deref(), Some(failed));
     store.collaborate(Mode::Swarm, "stop").unwrap();
     assert_eq!(reason(), None);
+}
+
+/// A coordinator turn whose model only says "ok".
+struct Coordinator;
+
+#[async_trait::async_trait]
+impl runtime::ApiClient for Coordinator {
+    async fn stream(
+        &mut self,
+        _request: runtime::ApiRequest,
+    ) -> Result<runtime::AssistantEventStream, runtime::RuntimeError> {
+        use runtime::AssistantEvent::{MessageStop, TextDelta};
+        let events = [Ok(TextDelta("ok".into())), Ok(MessageStop)];
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+struct Host {
+    tasks: runtime::background_tasks::BackgroundTasks,
+    completions: runtime::subagent_completion::Completions,
+    stalls: Vec<String>,
+}
+
+impl runtime::RuntimeObserver for Host {
+    fn background_tasks(&self) -> Option<runtime::background_tasks::BackgroundTasks> {
+        Some(self.tasks.clone())
+    }
+
+    fn completion_due(&self, started: Option<&str>) -> bool {
+        self.completions.due(started)
+    }
+
+    fn on_collaboration_stalled(&mut self, stalled: &runtime::collaboration::Stalled) {
+        self.stalls.push(stalled.reason.clone());
+    }
+}
+
+/// The task of an agent ends before the session has its result.
+#[tokio::test]
+async fn a_result_on_its_way_is_no_stall() {
+    use runtime::background_tasks::{BackgroundTask, BackgroundTaskKind, BackgroundTaskStatus};
+    use runtime::{SubagentIdentity, SubagentLifecycle, SubagentPhase};
+    let dir = tempfile::tempdir().unwrap();
+    init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
+    let session = Session::new()
+        .with_persistence_path(dir.path().join("session.jsonl"))
+        .with_workspace_root(dir.path().to_path_buf());
+    let store = session.task_store().unwrap();
+    store.collaborate(Mode::Swarm, "split the work").unwrap();
+    let turn = TaskTurn::begin(store, None).unwrap().0;
+    let binding = turn.collaboration.unwrap();
+    let owner = start(&binding, "owner", "worker", &[]);
+    done(&binding, &owner, None);
+
+    let mut host = Host {
+        tasks: runtime::background_tasks::BackgroundTasks::default(),
+        completions: runtime::subagent_completion::Completions::default(),
+        stalls: Vec::new(),
+    };
+    let lifecycle = |phase| SubagentLifecycle {
+        tool_call_id: "add".into(),
+        assistant_message_id: None,
+        phase,
+        seq: 0,
+        agent: SubagentIdentity {
+            agent_id: owner.clone(),
+            name: "owner".into(),
+            description: "worker owner".into(),
+            subagent_type: None,
+            model: None,
+            color: None,
+            background: true,
+        },
+        status: None,
+        started_at: None,
+        completed_at: None,
+        raw_output: None,
+        completion_notification: None,
+        outside_turn: true,
+    };
+    host.completions.begin();
+    host.completions
+        .lifecycle(&lifecycle(SubagentPhase::Started));
+    let task = BackgroundTask::new(owner.clone(), BackgroundTaskKind::Agent, "owner".into());
+    host.tasks.register(task, runtime::HookAbortSignal::new());
+    host.tasks.update(&owner, |task| {
+        task.status = BackgroundTaskStatus::Completed;
+    });
+
+    let mut coordinator = runtime::ConversationRuntime::new(
+        session,
+        Coordinator,
+        runtime::StaticToolExecutor::new(),
+        runtime::PermissionPolicy::new(runtime::PermissionMode::ReadOnly),
+        runtime::SystemPrompt::default(),
+    );
+    let prompt = |text: &str| vec![runtime::ContentBlock::Text { text: text.into() }];
+    coordinator
+        .run_turn_with_blocks(prompt("the result is on its way"), None, Some(&mut host))
+        .await
+        .unwrap();
+    assert_eq!(host.stalls, [""; 0]);
+    host.completions
+        .lifecycle(&lifecycle(SubagentPhase::Finished));
+    coordinator
+        .run_turn_with_blocks(prompt("it waits for the next turn"), None, Some(&mut host))
+        .await
+        .unwrap();
+    assert_eq!(host.stalls, [""; 0]);
+    host.completions.close();
+    assert_eq!(host.completions.drain().len(), 1);
+    coordinator
+        .run_turn_with_blocks(prompt("here it is"), None, Some(&mut host))
+        .await
+        .unwrap();
+    assert_eq!(host.stalls, ["No verifier has approved the work yet."]);
 }
 
 /// Local work replaces a delivered file. Nothing else excuses a difference.
@@ -1324,6 +1649,23 @@ impl Work {
         done(&self.binding, &pid, None);
     }
 
+    fn retry(&self, name: &str, brief: &str, pid: &str, files: &[&str]) -> Result<(), String> {
+        let files: Vec<_> = files.iter().map(ToString::to_string).collect();
+        self.binding
+            .reserve(name, "reviewer", pid, brief, &files, false)?;
+        self.judge(pid);
+        Ok(())
+    }
+
+    /// The coordinator cannot retire this check.
+    fn assert_kept(&self, name: &str) {
+        let kill = self
+            .binding
+            .manage("kill", &json!({"name": name}), &StdFsBackend);
+        let refused = kill.unwrap_err();
+        assert!(refused.contains("needs no retiring"), "{refused}");
+    }
+
     fn finish(&self) -> Result<String, String> {
         self.binding.manage("finish", &json!({}), &StdFsBackend)
     }
@@ -1366,7 +1708,7 @@ fn an_approval_does_not_outweigh_findings_on_the_same_content() {
             .binding
             .manage("kill", &json!({"name": "critic"}), &StdFsBackend);
         if mode == Mode::Teamwork {
-            assert!(kill.unwrap_err().contains("Retry the unresolved check"));
+            assert!(kill.unwrap_err().contains("needs no retiring"));
             work.assert_open("critic");
         } else {
             work.finish().unwrap();
@@ -1457,24 +1799,248 @@ fn a_file_that_was_removed_or_restored_counts_as_changed() {
 
 #[test]
 fn a_retry_that_passes_ends_its_findings_and_one_that_breaks_does_not() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs", "c.rs"]);
+    work.report_findings("critic", &["a.rs"]);
+    work.retry("critic", "Look again", "pid-breaks", &["a.rs"])
+        .unwrap();
+    work.binding.member_done("pid-breaks", None, None).unwrap();
+    // After other work, only open findings keep a check from being retired.
+    work.correct("c.rs", "second");
+    work.assert_kept("critic");
+    work.retry("critic", "Look once more", "pid-passes", &["a.rs"])
+        .unwrap();
+    done(&work.binding, "pid-passes", Some("ok"));
+    work.approve("rest", "reviewer", &["c.rs"]);
+    work.approve("verify", "verifier", &[]);
+    work.finish().unwrap();
+}
+
+/// Members that join or leave change the set of deliverables, not the work.
+#[test]
+fn other_members_do_not_end_findings() {
+    for mode in [Mode::Swarm, Mode::Teamwork] {
+        for joins in [true, false] {
+            let work = Work::delivered(mode, &["a.rs"]);
+            work.write("docs.md", "docs");
+            if joins {
+                work.report_findings("critic", &[]);
+                work.approve("friend", "reviewer", &["a.rs", "docs.md"]);
+            } else {
+                work.approve("friend", "reviewer", &["docs.md"]);
+                work.report_findings("critic", &[]);
+                kill(&work.binding, "friend");
+                work.approve("again", "reviewer", &[]);
+            }
+            work.approve("verify", "verifier", &[]);
+            work.assert_open("critic");
+        }
+    }
+}
+
+/// Nobody corrected anything, so a new reviewer cannot outweigh the findings.
+#[test]
+fn work_without_a_result_does_not_end_findings_on_everything() {
+    let cases = [
+        (Mode::Swarm, "failed"),
+        (Mode::Teamwork, "failed"),
+        (Mode::Swarm, "unchanged"),
+        (Mode::Teamwork, "unchanged"),
+        (Mode::Teamwork, "spec"),
+        (Mode::Swarm, "earlier"),
+        (Mode::Teamwork, "earlier"),
+    ];
+    let mut ended = Vec::new();
+    for (mode, event) in cases {
+        let mut work = Work::delivered(mode, &["a.rs"]);
+        work.write("b.rs", "first");
+        if event == "earlier" {
+            let extra = start(&work.binding, "extra", "worker", &["b.rs"]);
+            done(&work.binding, &extra, None);
+            kill(&work.binding, "extra");
+        }
+        work.report_findings("critic", &[]);
+        match event {
+            "failed" => {
+                let extra = start(&work.binding, "extra", "worker", &["b.rs"]);
+                work.binding.member_done(&extra, None, None).unwrap();
+                kill(&work.binding, "extra");
+            }
+            "unchanged" => work.correct("a.rs", "first"),
+            "earlier" => work.approve("friend", "reviewer", &["b.rs"]),
+            _ => {
+                for command in [r#"spec {"constraints": "Keep it small"}"#, "approve 2"] {
+                    work.store.collaborate(mode, command).unwrap();
+                }
+                let turn = TaskTurn::begin(work.store.clone(), None).unwrap().0;
+                work.binding = turn.collaboration.unwrap();
+            }
+        }
+        work.approve("again", "reviewer", &[]);
+        work.approve("verify", "verifier", &[]);
+        match work.finish() {
+            Ok(_) => ended.push((mode, event)),
+            Err(refused) => assert!(refused.contains("Reviewer critic has open findings")),
+        }
+    }
+    assert_eq!(ended, []);
+}
+
+/// Nobody knows which file such findings mean, so any new result counts.
+#[test]
+fn a_later_result_lets_a_new_review_end_findings_on_everything() {
+    for mode in [Mode::Swarm, Mode::Teamwork] {
+        let work = Work::delivered(mode, &["a.rs"]);
+        work.report_findings("critic", &[]);
+        work.write("b.rs", "first");
+        let extra = start(&work.binding, "extra", "worker", &["b.rs"]);
+        done(&work.binding, &extra, None);
+        work.approve("verify", "verifier", &[]);
+        work.assert_open("critic");
+        work.approve("again", "reviewer", &[]);
+        work.finish().unwrap();
+    }
+}
+
+/// A retry that hangs must not hold the run, nor lose what the check found.
+#[test]
+fn a_stopped_retry_keeps_the_findings_and_can_be_retried() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs", "c.rs"]);
+    work.report_findings("critic", &["a.rs"]);
+    work.retry("critic", "Look again", "pid-hangs", &["a.rs"])
+        .unwrap();
+    kill(&work.binding, "critic");
+    assert_eq!(
+        work.binding.describe("critic").unwrap()["status"],
+        "failed",
+        "stopped, not retired"
+    );
+    // Its files stay reserved until its agent ends.
+    enqueue(&work.binding, "next", "worker", &["b.rs"]);
+    assert_eq!(work.binding.ready_members().unwrap(), Vec::<String>::new());
+    let early = work.retry("critic", "Look once more", "pid-early", &["a.rs"]);
+    assert!(early.unwrap_err().contains("Wait until the stopped"));
+    assert!(work.finish().is_err());
+    work.binding.member_stopped("pid-hangs").unwrap();
+    assert_eq!(work.binding.ready_members().unwrap(), ["next"]);
+    kill(&work.binding, "next");
+
+    work.correct("c.rs", "second");
+    work.assert_kept("critic");
+    work.retry("critic", "Look once more", "pid-passes", &["a.rs"])
+        .unwrap();
+    done(&work.binding, "pid-passes", Some("ok"));
+    work.approve("rest", "reviewer", &["c.rs"]);
+    work.approve("verify", "verifier", &[]);
+    work.finish().unwrap();
+}
+
+/// Without findings nothing is lost, and a swarm may always retire a check.
+#[test]
+fn a_running_check_without_open_findings_is_retired() {
+    for (mode, findings) in [(Mode::Teamwork, false), (Mode::Swarm, true)] {
+        let work = Work::delivered(mode, &["a.rs"]);
+        if findings {
+            work.report_findings("critic", &["a.rs"]);
+        } else {
+            work.check("critic", "reviewer", &["a.rs"]);
+        }
+        kill(&work.binding, "critic");
+        assert_eq!(work.binding.describe("critic").unwrap()["status"], "killed");
+    }
+}
+
+/// Somebody has to remember the rejected content, also while it is corrected.
+#[test]
+fn a_teamwork_reviewer_with_findings_is_never_retired() {
     let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
     work.report_findings("critic", &["a.rs"]);
-    let files = ["a.rs".to_owned()];
-    let retry = |brief: &str, pid: &str| {
-        work.binding
-            .reserve("critic", "reviewer", pid, brief, &files, false)
-            .unwrap();
-        work.judge(pid);
-    };
-    retry("Look again", "pid-breaks");
-    work.binding.member_done("pid-breaks", None, None).unwrap();
+    work.assert_kept("critic");
+    work.correct("a.rs", "second");
+    work.approve("again", "reviewer", &["a.rs"]);
     work.approve("verify", "verifier", &[]);
-    assert!(work.finish().is_err());
-    let status = work.store.collaborate(Mode::Teamwork, "status").unwrap();
-    assert!(status.message.contains("critic"), "{}", status.message);
-    retry("Look once more", "pid-passes");
-    done(&work.binding, "pid-passes", Some("ok"));
+    work.assert_kept("critic");
+    work.write("a.rs", "first");
+    work.assert_open("critic");
+    work.assert_kept("critic");
+    work.write("a.rs", "second");
+
+    // A stopped retry keeps the record as well, and nothing waits for another.
+    work.retry("critic", "Look again", "pid-hangs", &["a.rs"])
+        .unwrap();
+    kill(&work.binding, "critic");
+    assert_eq!(work.binding.describe("critic").unwrap()["status"], "failed");
+    assert!(work.finish().is_err(), "its agent can still change files");
+    work.binding.member_stopped("pid-hangs").unwrap();
+    work.write("a.rs", "first");
+    work.assert_open("critic");
+    work.write("a.rs", "second");
     work.finish().unwrap();
+}
+
+#[test]
+fn a_check_with_findings_that_cannot_run_does_not_hold_the_worker() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    work.report_findings("critic", &["a.rs"]);
+    work.retry("critic", "Look again", "pid-blocked", &["a.rs"])
+        .unwrap();
+    work.binding
+        .member_environment_blocked("pid-blocked", "no tool")
+        .unwrap();
+    assert!(give_back(&work.binding, "on-a", "pid-early", "a.rs").is_err());
+    kill(&work.binding, "critic");
+    work.assert_kept("critic");
+    work.correct("a.rs", "second");
+}
+
+/// They cannot be retired, so they must not use up the places of new reviewers.
+#[test]
+fn reviewers_whose_findings_ended_take_no_place() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    for number in 0..31 {
+        work.report_findings(&format!("critic-{number}"), &["a.rs"]);
+    }
+    work.correct("a.rs", "second");
+    work.approve("again", "reviewer", &["a.rs"]);
+    work.approve("last", "reviewer", &["a.rs"]);
+    work.approve("verify", "verifier", &[]);
+    work.finish().unwrap();
+}
+
+/// A member with new files can join while a check runs.
+#[test]
+fn a_check_ends_by_the_files_that_it_began_with() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    let (review, verify) = (
+        start(&work.binding, "review", "reviewer", &[]),
+        start(&work.binding, "verify", "verifier", &[]),
+    );
+    let baseline = work.binding.artifacts(&StdFsBackend).unwrap();
+    let outdated = || work.binding.outdated_check(&baseline, &StdFsBackend);
+    assert_eq!(outdated(), None);
+    work.write("docs.md", "docs");
+    let friend = work.check("friend", "reviewer", &["docs.md"]);
+    assert_eq!(outdated(), None);
+
+    work.write("a.rs", "second");
+    assert!(outdated().unwrap().contains("\"a.rs\" changed"));
+    std::fs::remove_file(work.dir.path().join("a.rs")).unwrap();
+    assert!(outdated().unwrap().contains("\"a.rs\" changed"));
+    work.write("a.rs", "first");
+    assert_eq!(outdated(), None);
+
+    for pid in [&review, &verify] {
+        let judged = baseline.clone();
+        work.binding.record_artifacts(pid, judged).unwrap();
+        done(&work.binding, pid, Some("ok"));
+    }
+    done(&work.binding, &friend, Some("ok"));
+    // The run still needs a verifier that saw the new file.
+    let refused = work.finish().unwrap_err();
+    assert!(refused.contains("\"docs.md\""), "{refused}");
+    work.approve("verify-all", "verifier", &[]);
+    work.approve("review-all", "reviewer", &[]);
+    work.finish().unwrap();
+    assert!(outdated().is_some(), "the run is over");
 }
 
 /// A new commit alone corrects nothing.
@@ -1563,6 +2129,42 @@ fn a_return_scope_may_differ_from_a_peer_delivery() {
             let error = artifacts.unwrap_err();
             assert!(error.contains("Peer artifact mismatch"), "{error}");
         }
+    }
+}
+
+/// A returned worker can delete a delivered file with a shell command.
+#[test]
+fn a_deleted_file_of_a_peer_delivery_needs_a_review() {
+    for reviewer_files in [&["src/report.txt"][..], &[]] {
+        let (_dir, root, _scope, binding) = confirmed_peer_run();
+        let report = root.join("src/report.txt");
+        std::fs::write(root.join("notes.txt"), "notes").unwrap();
+        let fixer = start(&binding, "fixer", "worker", &["notes.txt"]);
+        done(&binding, &fixer, None);
+        let delivered = std::fs::read(&report).unwrap();
+        std::fs::remove_file(&report).unwrap();
+        let error = binding.artifacts(&StdFsBackend).unwrap_err();
+        assert!(error.contains("Cannot check"), "{error}");
+        std::fs::write(&report, delivered).unwrap();
+
+        give_back(&binding, "fixer", "pid-fixer-2", "src").unwrap();
+        std::fs::remove_file(&report).unwrap();
+        done(&binding, "pid-fixer-2", None);
+        let approve = |name: &str, role: &str, files: &[&str]| {
+            let pid = start(&binding, name, role, files);
+            let judged = binding.artifacts(&StdFsBackend).unwrap();
+            assert!(judged.digests()["src/report.txt"].is_none());
+            binding.record_artifacts(&pid, judged).unwrap();
+            done(&binding, &pid, Some("ok"));
+        };
+        approve("notes", "reviewer", &["notes.txt"]);
+        approve("verify", "verifier", &[]);
+        let finish = || binding.manage("finish", &json!({}), &StdFsBackend);
+        let refused = finish().unwrap_err();
+        let expected = "No valid review covers \"src/report.txt\"";
+        assert!(refused.contains(expected), "{refused}");
+        approve("deletion", "reviewer", reviewer_files);
+        finish().unwrap();
     }
 }
 

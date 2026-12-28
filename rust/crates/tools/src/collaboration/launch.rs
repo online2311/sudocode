@@ -2,13 +2,14 @@
 //! launch leaves no job behind.
 use super::super::{
     agent_session_path, agent_store_dir, from_value, make_agent_id, prepare_unregistered_agent_job,
-    spawn_agent_job_on, spawn_prepared_agent, AgentJob, PreparedAgent, FINITE_TASK_MODE,
+    spawn_agent_job_on, spawn_prepared_agent, AgentJob, PreparedAgent,
 };
 use super::{Assignment, Binding, FsBackend, Mode, NewMember, PermissionMode, ToolDispatchContext};
 use runtime::{shell_check::bare_command, ConversationMessage, Session, WorkspaceRootHandoff};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::fmt::Write as _;
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 
 /// What members get from the turn that dispatched them. A member that another
 /// one starts belongs to the session as well, and not to its starter.
@@ -53,9 +54,6 @@ impl Route {
         &self,
         starter: Option<PermissionMode>,
     ) -> Result<PermissionMode, &'static str> {
-        if FINITE_TASK_MODE.load(Ordering::SeqCst) {
-            return Err("This process ends with the coordinator's turn");
-        }
         let tasks = self.settings.background_tasks.as_ref();
         let session = tasks
             .ok_or("The session cannot stop a member that starts now")?
@@ -195,7 +193,7 @@ pub(super) fn start_member(
         }
     }
     let queued = binding.is_queued(name);
-    let claimed = std::cell::Cell::new(false);
+    let claimed = Cell::new(false);
     let claim = |pid: &str| {
         let checkpoint = if queued {
             binding.activate_queued(name, pid).map(|()| None)
@@ -261,6 +259,8 @@ pub(super) struct Launch<'a> {
     /// coordinator turn.
     direct: Option<&'a Route>,
     returned: Option<Returned<'a>>,
+    /// The host refused the start after the claim.
+    refused: Cell<bool>,
 }
 
 impl<'a> Launch<'a> {
@@ -279,6 +279,7 @@ impl<'a> Launch<'a> {
             fs,
             direct: None,
             returned: None,
+            refused: Cell::new(false),
         }
     }
 
@@ -316,7 +317,12 @@ impl<'a> Launch<'a> {
             Err(error) => {
                 let member = &self.member.name;
                 tracing::warn!(member, %error, "could not start a member");
-                if let Err(error) = undo(self.binding, &pid, &error) {
+                let released = if self.refused.get() {
+                    self.binding.postpone_launch(&pid, &error)
+                } else {
+                    undo(self.binding, &pid, &error)
+                };
+                if let Err(error) = released {
                     tracing::warn!(member, %error, "could not release the claim of a member");
                 }
                 Err(error)
@@ -390,8 +396,8 @@ impl<'a> Launch<'a> {
         let baseline = (member.role != "worker")
             .then(|| binding.artifacts(fs.as_ref()))
             .transpose()?;
-        // The task can have changed since a returned worker's last turn.
-        if saved.is_none() || self.returned.is_some() {
+        // The task can have changed since the last turn of a Teamwork worker.
+        if saved.is_none() || self.returned.is_some() || binding.mode == Mode::Teamwork {
             let contract = binding.contract(&member.name, fs.as_ref())?;
             let _ = write!(job.prompt, "\n\n{contract}");
         }
@@ -460,10 +466,16 @@ impl<'a> Launch<'a> {
         // the registered agent.
         self.binding.actor(&job.manifest.agent_id)?;
         if direct {
-            job.permission_mode = route.outside_turn(self.ctx.parent_permission_mode)?;
-            if job.abort_signal.is_aborted() {
-                return Err("The session stopped this member before it started".into());
-            }
+            // The session can have changed since the claim.
+            let admitted = route.outside_turn(self.ctx.parent_permission_mode);
+            let admitted = admitted.and_then(|mode| {
+                let aborted = job.abort_signal.is_aborted();
+                (!aborted)
+                    .then_some(mode)
+                    .ok_or("The session stopped this member before it started")
+            });
+            self.refused.set(admitted.is_err());
+            job.permission_mode = admitted?;
             if let Some(link) = &job.subagent {
                 link.emit_started(&job.manifest);
             }

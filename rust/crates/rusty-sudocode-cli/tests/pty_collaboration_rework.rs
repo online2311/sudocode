@@ -69,7 +69,8 @@ fn swarm_findings_block_finish_until_approval_or_kill() {
                 "Retired member",
             );
         } else {
-            give_back(&mut team, TEXT);
+            let correction = write(&team, "a.txt", "corrected");
+            give_back(&mut team, &correction);
             team.check("-new", "true");
             // The corrected work has no approval yet.
             team.finish("has open findings on");
@@ -246,6 +247,89 @@ fn reviewers_and_one_verifier_run_together() {
     assert_eq!(team.member("later")["status"], "queued");
     std::fs::write(root.join("reviewed"), "").unwrap();
     team.wait_for_status("later", "waiting");
+    exit(team.cli);
+}
+
+/// Read `path` once the file `gate` exists, then end without an approval.
+fn gated_read(team: &Team, path: &str, gate: &Path) -> String {
+    team.env.tool_batch_prompt(&json!([{
+        "id": "look", "name": "read_file", "input": {"path": path},
+        "stream_wait_for": gate, "stream_pause_at": "arguments"
+    }]))
+}
+
+#[test]
+fn a_member_with_new_files_does_not_end_the_running_checks() {
+    let env = TestEnv::new_mock("rework-joining-member");
+    let root = env.workspace_root().to_path_buf();
+    for file in ["a.txt", "docs.md"] {
+        std::fs::write(root.join(file), "text").unwrap();
+    }
+    let mut team = Team::start(env, "teamwork", START);
+    let _release = ["reviewed", "verified"].map(|name| ReleaseOnDrop(root.join(name)));
+    team.call(
+        &json!({"action": "add", "name": "builder", "files": ["a.txt"], "brief": TEXT}),
+        "Sub-agent worker builder: completed",
+    );
+    let looks = gated_read(&team, "a.txt", &root.join("reviewed"));
+    add(
+        &mut team,
+        "critic",
+        &json!({"role": "reviewer", "brief": looks}),
+    );
+    wait_for(&root.join("reviewed.ready"));
+    let check = team.runs(&block("verifying", "verified"));
+    add(
+        &mut team,
+        "verify",
+        &json!({"role": "verifier", "brief": check}),
+    );
+    wait_for(&root.join("verifying"));
+    team.call(
+        &json!({"action": "add", "name": "friend", "role": "reviewer", "files": ["docs.md"], "brief": APPROVE}),
+        "Sub-agent reviewer friend: completed",
+    );
+    for name in ["reviewed", "verified"] {
+        std::fs::write(root.join(name), "").unwrap();
+    }
+    for name in ["critic", "verify"] {
+        team.wait_for_status(name, "delivered");
+    }
+    team.finish("Reviewer critic has open findings on");
+    exit(team.cli);
+}
+
+#[test]
+fn a_hanging_retry_is_stopped_and_its_findings_stay() {
+    let env = TestEnv::new_mock("rework-hanging-retry");
+    let root = env.workspace_root().to_path_buf();
+    std::fs::write(root.join("a.txt"), "text").unwrap();
+    let mut team = Team::start(env, "teamwork", START);
+    team.add("builder", "worker", TEXT, "completed");
+    team.add("review", "reviewer", TEXT, "completed");
+    let gate = root.join("gate");
+    let _release = ReleaseOnDrop(gate.clone());
+    let hangs = gated_read(&team, "a.txt", &gate);
+    add(
+        &mut team,
+        "review",
+        &json!({"role": "reviewer", "brief": hangs}),
+    );
+    wait_for(&root.join("gate.ready"));
+    team.submit(&json!({"action": "kill", "name": "review"}));
+    team.wait_for_status("review", "failed");
+    team.turn("PARITY_SCENARIO:single_turn_text settle");
+    let told = requests(&team);
+    let expected = "Stopped the latest attempt of review, but did not retire it";
+    assert!(told.contains(expected), "{told}");
+    assert!(!told.contains("Retired member"), "{told}");
+    assert!(team.member("review")["stopping"].is_null());
+    team.finish("Unverified work");
+
+    team.add("review", "reviewer", APPROVE, "completed");
+    let check = team.runs("true");
+    team.add("verify", "verifier", &check, "completed");
+    team.finish("/teamwork Verified");
     exit(team.cli);
 }
 

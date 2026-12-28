@@ -677,15 +677,21 @@ fn kill(
         || pids
             .iter()
             .any(|pid| !agents.await_end(pid, Some(std::time::Duration::ZERO)));
-    if live {
-        binding.set_member_stopping(name, true)?;
-    }
+    let stopping = live && binding.set_member_stopping(name, true)?;
     if let Err(error) = binding.manage("kill", input, fs.as_ref()) {
-        if live {
+        // An earlier kill can still wait for the agent.
+        if live && !stopping {
             binding.set_member_stopping(name, false)?;
         }
         return Err(error);
     }
+    let member = binding.describe(name)?;
+    let latest = member["agentId"].as_str().unwrap_or_default().to_owned();
+    let ended = if member["status"] == "killed" {
+        format!("Retired member {name}")
+    } else {
+        format!("Stopped the latest attempt of {name}, but did not retire it, because its findings stay on record. To retry it, add the same name, role and files with a revised brief")
+    };
     let pids = binding.member_agent_ids(name)?;
     let deadline = std::time::Instant::now() + KILL_WAIT;
     request_stop_for_pids(tasks.as_ref(), &pids);
@@ -693,17 +699,17 @@ fn kill(
         let _ = super::abort_registered_agent(pid);
     }
     if await_member_end(tasks.as_ref(), &pids, Some(deadline)) {
-        binding.set_member_stopping(name, false)?;
-        return Ok(format!("Retired member {name}"));
+        // If this cannot be saved, the next saved change frees the files.
+        let _ = binding.member_stopped(&latest);
+        return Ok(ended);
     }
     let binding = binding.clone();
-    let member = name.to_owned();
     std::thread::spawn(move || {
         while !await_member_end(tasks.as_ref(), &pids, None) {}
-        let _ = binding.set_member_stopping(&member, false);
+        let _ = binding.member_stopped(&latest);
     });
     Ok(format!(
-        "Retired member {name}. Its last command has not ended yet, so its files stay reserved until then"
+        "{ended}. Its last command has not ended yet, so its files stay reserved until then"
     ))
 }
 
@@ -928,11 +934,7 @@ fn evidence(job: &AgentJob, a: &Assignment, reply: &str) -> Result<Option<String
         _ => None,
     };
     if let Some(baseline) = &a.baseline {
-        let changed = match a.binding.artifacts(fs) {
-            Ok(now) => baseline.outdated(&now, fs),
-            Err(error) => Some(error),
-        };
-        if let Some(reason) = changed {
+        if let Some(reason) = a.binding.outdated_check(baseline, fs) {
             return Err(format!(
                 "The workspace changed during verification: {reason}. Review the changes and rerun checks."
             ));

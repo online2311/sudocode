@@ -25,6 +25,10 @@ struct Worker {
     agent_id: String,
     background: bool,
     finished: Option<SubagentLifecycle>,
+    /// It ended, but its result could not be saved. Only `reconcile` can still
+    /// find one, so nobody waits for it in this process.
+    #[serde(skip)]
+    lost: bool,
 }
 
 /// Shared qualification rules for volatile and durable engine sessions.
@@ -125,12 +129,15 @@ impl Completions {
         });
     }
 
-    /// Whether the result of a finished background agent waits for `close`.
+    /// Whether the result of a finished background agent waits for `close`. The
+    /// result of the agent `started` counts even before it arrives.
     #[must_use]
-    pub fn due(&self) -> bool {
-        self.workers
-            .values()
-            .any(|worker| worker.background && worker.finished.is_some())
+    pub fn due(&self, started: Option<&str>) -> bool {
+        self.workers.values().any(|worker| {
+            worker.background
+                && (worker.finished.is_some()
+                    || (!worker.lost && started == Some(worker.agent_id.as_str())))
+        })
     }
 
     pub fn close(&mut self) {
@@ -195,6 +202,12 @@ struct Source {
     payload: Option<TaskCompletion>,
     ack: Option<String>,
     blocked: Option<String>,
+}
+
+impl Source {
+    fn undelivered(&self) -> bool {
+        !self.settled && self.ack.is_none() && self.blocked.is_none()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -526,15 +539,24 @@ impl CompletionJournal {
     }
 
     pub fn lifecycle(&self, event: &SubagentLifecycle) -> Result<(), String> {
+        if event.phase == SubagentPhase::Started {
+            return Ok(()); // registration is already durable
+        }
         if event.completion_notification.is_none()
-            || event.phase == SubagentPhase::Started
             || !matches!(
                 event.status.as_deref(),
                 Some("completed" | "failed" | "killed" | "cancelled")
             )
         {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "completion journal poisoned")?;
+            if let Some(worker) = state.reducer.workers.get_mut(&event.source_key()) {
+                worker.lost = true;
+            }
             return Ok(());
-        } // registration is already durable
+        }
         self.change(|state| {
             let key = event.source_key();
             if !state.sources.contains_key(&key) {
@@ -738,14 +760,20 @@ impl CompletionJournal {
         Ok(state.context.clone())
     }
 
-    /// See [`Completions::due`].
+    /// See [`Completions::due`]. While a client is `connected`, a published result
+    /// counts until it acknowledges it, because it is delivered one at a time.
     #[must_use]
-    pub fn due(&self) -> bool {
-        self.state
+    pub fn due(&self, started: Option<&str>, connected: bool) -> bool {
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reducer
-            .due()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.reducer.due(started)
+            || (connected
+                && state.sources.values().any(|source| {
+                    source.undelivered()
+                        && matches!(source.payload, Some(TaskCompletion::Subagent(_)))
+                }))
     }
 
     pub fn pending(&self) -> Vec<Completion> {
@@ -763,11 +791,7 @@ impl CompletionJournal {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut sources: Vec<_> = state
-            .sources
-            .values()
-            .filter(|s| !s.settled && s.ack.is_none() && s.blocked.is_none())
-            .collect();
+        let mut sources: Vec<_> = state.sources.values().filter(|s| s.undelivered()).collect();
         sources.sort_by_key(|s| s.ordinal);
         sources
             .into_iter()

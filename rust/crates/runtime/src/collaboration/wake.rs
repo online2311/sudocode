@@ -1,5 +1,5 @@
 //! Which members can start now, and what became of a call.
-use super::{admits, Binding, DepState, Member, Mode, Run, ROLES};
+use super::{admits, Binding, DepState, Member, Mode, Run, TaskStore, ROLES};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use uuid::Uuid;
@@ -45,20 +45,64 @@ impl Work {
     }
 }
 
-/// A claim whose agent never ran.
-struct Claim {
+/// How a generation ended, other than with a result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Its agent never ran. The member goes back to where it was.
+    Released,
+    /// The same, but the host refused the start, so this is no failed launch.
+    Postponed,
+    /// Its agent never ran, and the coordinator decides what comes next.
+    Returned,
+    /// Its agent ran, but the run could not record how it ended.
+    Unrecorded,
+    /// The agent of a stopped or killed member ended, which frees its files.
+    Stopped,
+}
+
+/// A generation without an agent that the run may still show at work.
+pub(crate) struct Ended {
     run: Uuid,
     pid: String,
     reason: String,
-    /// The member fails instead of going back to where it was.
-    fails: bool,
+    end: End,
 }
 
-/// Claims that could not be undone, because the session could not be saved.
-/// Without this their members would look busy until the process ends.
-fn unsaved() -> MutexGuard<'static, Vec<Claim>> {
-    static UNSAVED: Mutex<Vec<Claim>> = Mutex::new(Vec::new());
+impl Ended {
+    /// Whether `member` still waits for this.
+    fn is_open(&self, member: &Member) -> bool {
+        let open = match self.end {
+            End::Stopped => member.stopping,
+            _ => member.status == "working",
+        };
+        open && member.agent_id == self.pid
+    }
+}
+
+/// What could not be saved in a run. Without this its members would look busy
+/// until the process ends.
+fn unsaved() -> MutexGuard<'static, Vec<Ended>> {
+    static UNSAVED: Mutex<Vec<Ended>> = Mutex::new(Vec::new());
     UNSAVED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keep what a storage error left open. A stop or a kill settles the member
+/// itself, so nothing remains then.
+pub(crate) fn remember(store: &TaskStore, mut ended: Vec<Ended>) {
+    if ended.is_empty() {
+        return;
+    }
+    if let Ok(run) = store.collaboration() {
+        ended.retain(|ended| {
+            run.as_ref().is_some_and(|run| {
+                run.id == ended.run && run.members.values().any(|m| ended.is_open(m))
+            })
+        });
+    }
+    for ended in &ended {
+        tracing::warn!(pid = %ended.pid, reason = %ended.reason, "could not save the end of a member");
+    }
+    unsaved().extend(ended);
 }
 
 /// Launches in a row that may fail before a member needs the coordinator.
@@ -113,24 +157,56 @@ impl Run {
         ready
     }
 
-    fn undo(&mut self, claim: &Claim) -> Result<(), String> {
-        let member = self
-            .members
-            .values_mut()
-            .find(|m| m.agent_id == claim.pid && m.status == "working")
-            .ok_or("Stale member generation")?;
+    pub(super) fn has_unsaved(&self) -> bool {
+        unsaved().iter().any(|ended| ended.run == self.id)
+    }
+
+    /// Settle what could not be saved earlier. The caller has to
+    /// [`remember`] it again if this change is not saved either.
+    pub(crate) fn settle_unsaved(&mut self) -> Vec<Ended> {
+        let mut all = unsaved();
+        let (own, others): (Vec<_>, _) = all.drain(..).partition(|ended| ended.run == self.id);
+        *all = others;
+        drop(all);
+        for ended in &own {
+            // A stop or a kill can have settled it already.
+            let _ = self.end(ended);
+        }
+        if !own.is_empty() {
+            self.settle_blocks();
+        }
+        own
+    }
+
+    fn end(&mut self, ended: &Ended) -> Result<(), String> {
+        let member = self.members.values_mut().find(|m| ended.is_open(m));
+        if ended.end == End::Stopped {
+            // Its status is settled already. Most members end without a kill.
+            if let Some(member) = member {
+                member.stopping = false;
+            }
+            return Ok(());
+        }
+        let member = member.ok_or("Stale member generation")?;
+        if ended.end == End::Unrecorded {
+            member.fail();
+            member.reason = Some(ended.reason.clone());
+            return Ok(());
+        }
         // The generation stays counted. Nothing ran, so this neither adds nor
         // ends a hold on its files.
         member.failed_launches += 1;
         member.staged_read = None;
         member.return_scope = None;
         member.work.keep();
-        if claim.fails {
+        if ended.end == End::Returned {
             member.status = "failed".into();
-            member.reason = Some(claim.reason.clone());
+            member.reason = Some(ended.reason.clone());
             return Ok(());
         }
-        member.lost_launches += 1;
+        if ended.end == End::Released {
+            member.lost_launches += 1;
+        }
         let launches = member.check_launches();
         member.status = match &launches {
             _ if member.checkpoint.is_some() => "waiting",
@@ -140,8 +216,8 @@ impl Run {
         .into();
         member.agent_id = member.past_agent_ids.pop().unwrap_or_default();
         member.reason = Some(match launches {
-            Ok(()) => format!("Could not start: {}", claim.reason),
-            Err(limit) => format!("{limit} {}", claim.reason),
+            Ok(()) => format!("Could not start: {}", ended.reason),
+            Err(limit) => format!("{limit} {}", ended.reason),
         });
         Ok(())
     }
@@ -205,7 +281,9 @@ impl Run {
         }
         let open = |name: &&String| {
             let upstream = self.members.get(*name);
-            upstream.is_some_and(|m| matches!(m.status.as_str(), "working" | "queued"))
+            upstream.is_some_and(|m| {
+                matches!(m.status.as_str(), "working" | "queued") || (m.delivered() && m.has_work())
+            })
         };
         let names: Vec<_> = member.depends_on.iter().filter(open).cloned().collect();
         Some(format!("It waits for {}.", names.join(", ")))
@@ -235,49 +313,55 @@ impl Binding {
     /// woken. Launching one that would be refused leaves a failed job behind, so
     /// conflicting members stay as they are. Checks come after the work.
     pub fn ready_members(&self) -> Result<Vec<String>, String> {
-        let undone = self.take_undone();
-        let ready = self.update(|run| {
-            for claim in &undone {
-                // A stop or a kill can have settled it already.
-                let _ = run.undo(claim);
-            }
-            Ok(run.ready())
-        });
-        if ready.is_err() {
-            unsaved().extend(undone);
-        }
-        ready
+        self.update(|run| Ok(run.ready()))
     }
 
     /// Undo a claim whose agent never ran. The member goes back to where it was
     /// and keeps its work. One that never worked fails after some attempts, so
     /// that nothing waits for it.
     pub fn release_launch(&self, pid: &str, reason: &str) -> Result<(), String> {
-        self.undo_claim(pid, reason, false)
+        self.end_generation(pid, reason, End::Released)
+    }
+
+    /// The same for a start that the host refused after the claim. That says
+    /// nothing about the member, so it does not count as a failed launch.
+    pub fn postpone_launch(&self, pid: &str, reason: &str) -> Result<(), String> {
+        self.end_generation(pid, reason, End::Postponed)
     }
 
     /// Undo the claim of a returned worker or a retried check. The coordinator
     /// sees the error and decides, so the member fails. Its checkpoint stays.
     pub fn fail_launch(&self, pid: &str, reason: &str) -> Result<(), String> {
-        self.undo_claim(pid, reason, true)
+        self.end_generation(pid, reason, End::Returned)
     }
 
-    fn undo_claim(&self, pid: &str, reason: &str, fails: bool) -> Result<(), String> {
-        let claim = Claim {
+    /// The agent of a killed member ended, so its files are free again. An
+    /// earlier agent can report late, while the latest one still works. The kill
+    /// itself waits for all of them.
+    pub fn member_stopped(&self, pid: &str) -> Result<(), String> {
+        self.end_generation(pid, "Its agent has ended", End::Stopped)
+    }
+
+    fn end_generation(&self, pid: &str, reason: &str, end: End) -> Result<(), String> {
+        let ended = self.ended(pid, reason, end);
+        self.update(|run| run.end(&ended))
+            .inspect_err(|_| remember(&self.store, vec![ended]))
+    }
+
+    fn ended(&self, pid: &str, reason: &str, end: End) -> Ended {
+        Ended {
             run: self.id,
             pid: pid.to_owned(),
             reason: reason.chars().take(200).collect(),
-            fails,
-        };
-        self.update(|run| run.undo(&claim))
-            .inspect_err(|_| unsaved().push(claim))
+            end,
+        }
     }
 
-    fn take_undone(&self) -> Vec<Claim> {
-        let mut claims = unsaved();
-        let (own, others) = claims.drain(..).partition(|claim| claim.run == self.id);
-        *claims = others;
-        own
+    /// The run could not record how the agent `pid` ended.
+    pub(super) fn unrecorded(&self, pid: &str, error: &str) {
+        let reason = format!("Its result could not be saved: {error}");
+        let ended = self.ended(pid, &reason, End::Unrecorded);
+        remember(&self.store, vec![ended]);
     }
 
     pub fn earlier_work(&self, name: &str) -> Result<EarlierWork, String> {

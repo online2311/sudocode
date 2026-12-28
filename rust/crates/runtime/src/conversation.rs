@@ -623,9 +623,11 @@ pub trait RuntimeObserver {
     /// Nobody works on the session's collaboration run after this turn.
     fn on_collaboration_stalled(&mut self, _stalled: &crate::collaboration::Stalled) {}
 
-    /// Whether a finished sub-agent's result still waits for the end of this
-    /// turn. It starts the next one.
-    fn completion_due(&self) -> bool {
+    /// Whether a sub-agent's result still waits for the end of this turn. It
+    /// starts the next one. The task of an agent ends before its result arrives
+    /// here, so `started` names an agent that this session ran, and its result
+    /// counts from its start on.
+    fn completion_due(&self, _started: Option<&str>) -> bool {
         false
     }
 
@@ -885,7 +887,8 @@ fn collaboration_stalled(
     let tasks = observer.background_tasks();
     let reporting = |pid: &str| {
         let task = tasks.as_ref().and_then(|tasks| tasks.get(pid));
-        task.is_some_and(|task| task.status.is_active()) || observer.completion_due()
+        task.as_ref().is_some_and(|task| task.status.is_active())
+            || observer.completion_due(task.is_some().then_some(pid))
     };
     turn.collaboration
         .as_ref()?
