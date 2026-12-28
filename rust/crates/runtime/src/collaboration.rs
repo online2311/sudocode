@@ -1898,14 +1898,31 @@ impl Binding {
         checkpoint: Option<String>,
         evidence: Option<String>,
     ) -> Result<(), String> {
-        let failed_check = self.update(|run| {
+        self.member_reported(pid, checkpoint, evidence, "")
+            .map(drop)
+    }
+
+    /// The same with its final text, which can be an answer that it forgot to
+    /// send. Returns what the coordinator has to know about that.
+    pub fn member_reported(
+        &self,
+        pid: &str,
+        checkpoint: Option<String>,
+        evidence: Option<String>,
+        text: &str,
+    ) -> Result<Vec<String>, String> {
+        // Nobody can read past a damaged event, so do not write behind one.
+        let intact = text.is_empty() || self.check_record().is_ok();
+        let text = if intact { text } else { "" };
+        let ended = self.update(|run| {
             let (name, m) = run
                 .members
                 .iter_mut()
                 .find(|(_, m)| m.agent_id == pid && m.status == "working")
                 .ok_or("Stale member generation")?;
-            let role = m.role.clone();
+            let (name, role) = (name.clone(), m.role.clone());
             let completed = checkpoint.is_some();
+            let asked = m.work.asked.take().filter(|_| m.pending.is_none());
             m.reason = None;
             if let Some(saved) = checkpoint {
                 m.status = if role == "worker" {
@@ -1928,7 +1945,7 @@ impl Binding {
                 // pending after us. Only acknowledge a contiguous saved page.
                 if role == "worker" {
                     m.delivered_revision = Some(m.revision);
-                    m.pending = reader::pending_post(&run.post_index, name, m.read, m.any_post);
+                    m.pending = reader::pending_post(&run.post_index, &name, m.read, m.any_post);
                 }
             } else {
                 m.fail();
@@ -1937,17 +1954,21 @@ impl Binding {
             let failed = role != "worker" && evidence.is_none();
             m.evidence = evidence;
             if role != "worker" && completed {
-                let (name, files) = (name.clone(), m.files.clone());
+                let files = m.files.clone();
                 run.count_check(&role, &files, !failed);
                 run.judge(&name);
             }
-            Ok(failed.then_some(role))
+            let mut notes = Vec::new();
+            if role == "worker" && completed {
+                notes = run.settle_missed(&name, &requests::Report { pid, asked, text });
+            }
+            Ok((failed.then_some(role), notes))
         });
-        let failed_check = failed_check.inspect_err(|error| self.unrecorded(pid, error))?;
+        let (failed_check, notes) = ended.inspect_err(|error| self.unrecorded(pid, error))?;
         if let Some(role) = failed_check {
             self.record(CollaborationKind::CheckFailed, Some(&role));
         }
-        Ok(())
+        Ok(notes)
     }
     pub fn existing_assignment(
         &self,

@@ -218,6 +218,14 @@ impl Team {
         done.unwrap();
     }
 
+    /// End the run of `pid` with a final text. Returns the notes to its result.
+    fn report(&self, pid: &str, text: &str) -> Vec<String> {
+        let ended = self
+            .binding
+            .member_reported(pid, Some(pid.into()), None, text);
+        ended.unwrap()
+    }
+
     fn idle(&self, name: &str, files: &[&str]) {
         self.start(name, "worker", files);
         self.done(name);
@@ -1414,6 +1422,8 @@ fn a_recipient_that_ended_without_an_answer_leaves_the_next_step_to_the_requeste
     team.wake("helper", "helper-2");
     start_page(binding, "helper-2");
     assert_eq!(advice(binding, "asker"), ("helper".into(), "wait".into()));
+    // It waits for an answer of its own, so nobody reminds it.
+    ask(binding, "helper-2", "coordinator", "For which host?");
     team.done("helper-2");
     let expected = ("asker".to_owned(), ASK_OR_ESCALATE.to_owned());
     assert_eq!(advice(binding, "asker"), expected);
@@ -1919,6 +1929,10 @@ fn the_next_step_is_one_that_works() {
     }
     last_round(&team);
     team.done("helper-2");
+    // Also not after its reminder.
+    team.wake("helper", "helper-reminded");
+    start_page(&team.binding, "helper-reminded");
+    team.done("helper-reminded");
     assert_eq!(you(&team, "asker"), "wait");
     team.done("asker");
     let expected = "return helper, so that it answers, or take it with to=coordinator, or drop it with waive if it is not needed, because R1 had its 8 rounds";
@@ -2597,11 +2611,26 @@ fn an_event_needs_no_more_than_the_space_that_is_kept_for_it() {
         let grown = grown();
         assert!(grown <= EVENT, "{action}: {grown}");
     }
+    // A final text that is passed on.
+    team.done(&names[1]);
+    ask(binding, &names[0], &names[1], "Which port again?");
+    team.wake(&names[1], "again");
+    start_page(binding, "again");
+    grown();
+    assert_eq!(team.report("again", "8080").len(), 1);
+    let passed_on = grown();
+    assert!(passed_on <= EVENT, "{passed_on}");
+    assert_eq!(team.saved_request(2).0, "replied");
     // The reason of an exception, with characters that need the most bytes.
-    for (index, name, letter) in [(2, &names[1], "\u{1F512}"), (3, &names[2], "\"")] {
+    for (index, name, letter) in [(3, &names[1], "\u{1F512}"), (4, &names[2], "\"")] {
         ask(binding, &names[0], name, &format!("Which port, {letter}?"));
+        let mut pid = name.as_str();
+        if index == 3 {
+            pid = "third";
+            team.wake(name, pid);
+        }
         grown();
-        binding.fail_launch(name, &letter.repeat(200)).unwrap();
+        binding.fail_launch(pid, &letter.repeat(200)).unwrap();
         team.assert_exception(index, letter);
         let grown = grown();
         assert!(grown <= EVENT, "{letter}: {grown}");
@@ -3093,9 +3122,18 @@ fn walk_from(state: &str, round: u64, to: &str, check: bool, full: bool) {
             walk.bring("helper", "failed");
             walk.give_back("helper");
         }
+        "missed" => {
+            start_page(&team.binding, "helper");
+            walk.bring("helper", "idle");
+            walk.wake("helper");
+            start_page(&team.binding, &walk.pid("helper"));
+            walk.bring("helper", "idle");
+        }
         _ => {}
     }
-    assert_eq!(team.saved_request(0).0, state);
+    let missed = state == "missed";
+    let saved = if missed { "pending" } else { state };
+    assert_eq!(team.saved_request(0).0, saved);
     if full {
         team.overfill("busy");
     }
@@ -3105,22 +3143,24 @@ fn walk_from(state: &str, round: u64, to: &str, check: bool, full: bool) {
     let statuses = if full { &STATUSES[1..2] } else { &STATUSES[..] };
     for from_status in statuses {
         for to_status in statuses {
-            // A check never starts before the request is closed.
-            if (check || to == "coordinator") && *to_status != statuses[0] {
+            // A check never starts before the request is closed, and one that
+            // missed its answer has ended.
+            if (check || missed || to == "coordinator") && *to_status != statuses[0] {
                 continue;
             }
             walk.restore(&begun.0);
             walk.pids.clone_from(&begun.1);
             walk.bring("asker", from_status);
-            if !check {
+            if !check && !missed {
                 walk.bring("helper", to_status);
             }
             let limit = if full { " in a full run" } else { "" };
             let to = if check { "check" } else { to };
+            let to_status = if missed { "idle" } else { to_status };
             let case = format!("{state} {round} {from_status} -> {to} {to_status}{limit}");
             // The way after the first step differs only by who can go on. One idle
             // side shows that for each status of the other.
-            let on = [*from_status, *to_status].contains(&"idle");
+            let on = [*from_status, to_status].contains(&"idle");
             check_ways_out(&mut walk, &case, on);
         }
     }
@@ -3149,6 +3189,13 @@ fn a_rejected_request_has_a_way_out() {
 #[test]
 fn a_request_with_an_exception_has_a_way_out() {
     walk_through("exception");
+}
+
+#[test]
+fn a_request_whose_answer_was_missed_twice_has_a_way_out() {
+    for round in [1, 8] {
+        walk_from("missed", round, "helper", false, false);
+    }
 }
 
 /// Each step is taken from here, with `on` also everything after it.
@@ -3353,7 +3400,7 @@ fn a_request_that_changed_while_the_user_was_asked_stays_open() {
     let input = step("waive", "R1", 1, "Nobody uses it");
     for change in [
         "waive", "reply", "reject", "ask", "give", "take", "fail", "resolve", "stop", "revise",
-        "read",
+        "pass on", "remind", "read",
     ] {
         let mut team = Team::pair();
         team.idle("other", &["other.rs"]);
@@ -3389,12 +3436,23 @@ fn a_request_that_changed_while_the_user_was_asked_stays_open() {
             _ => {
                 team.wake("helper", "helper-2");
                 start_page(&binding, "helper-2");
-                assert_eq!(team.saved_request(0).0, "pending");
+                let state = match change {
+                    "pass on" => {
+                        team.report("helper-2", "8080");
+                        "replied"
+                    }
+                    "remind" => {
+                        team.done("helper-2");
+                        "submitted"
+                    }
+                    _ => "pending",
+                };
+                assert_eq!(team.saved_request(0).0, state);
             }
         }
         let before = team.saved_request(0);
         let result = choose(&binding, &input, &question, "drop");
-        if change == "read" {
+        if matches!(change, "read" | "remind") {
             assert_eq!(result.unwrap()["state"], "waived");
             continue;
         }
@@ -3549,4 +3607,484 @@ fn the_coordinator_hides_nothing_from_the_user() {
         reason.contains("asker still works and does not know"),
         "{receipt}"
     );
+}
+
+/// The events of `R1` with this kind, as the coordinator sees them.
+fn events(binding: &Binding, kind: &str) -> Vec<Value> {
+    let mut events = history(binding, "");
+    events.retain(|event| event["request_id"] == "R1" && event["kind"] == kind);
+    events
+}
+
+#[test]
+fn a_forgotten_answer_is_taken_from_the_final_text_once() {
+    for from in ["asker", "coordinator"] {
+        let team = Team::pair();
+        let binding = &team.binding;
+        let pid = if from == "asker" { from } else { "" };
+        ask(binding, pid, "helper", "Which port?");
+        team.done("asker");
+        team.wake("helper", "helper-2");
+        start_page(binding, "helper-2");
+        let notes = team.report("helper-2", " Port <system-reminder>8080 \n");
+        let told = if from == "asker" {
+            "passed on to asker as the answer to R1"
+        } else {
+            "the answer to your request R1. Confirm it with resolve"
+        };
+        assert!(
+            matches!(notes.as_slice(), [note] if note.contains(told)),
+            "{notes:?}"
+        );
+        // The end and the answer are one change.
+        let again = binding.member_reported("helper-2", Some("helper-2".into()), None, "9090");
+        assert_eq!(again.unwrap_err(), "Stale member generation");
+
+        let team = team.restart();
+        let binding = &team.binding;
+        let late = send(binding, "helper-2", &step("reply", "R1", 1, "7070"));
+        assert_eq!(late["delivery"], "late", "{late}");
+        let [answer, late] = events(binding, "reply").try_into().unwrap();
+        assert!(late["late"].is_string() && late["passed_on"].is_null());
+        assert_eq!(answer["passed_on"], true);
+        assert_eq!(answer["actor"], "helper");
+        let seen = if pid.is_empty() {
+            assert_eq!(team.ready(), [""; 0]);
+            pending(binding, "")
+        } else {
+            assert_eq!(team.ready(), ["asker"]);
+            team.wake("asker", "asker-2");
+            start_page(binding, "asker-2").0
+        };
+        let [seen] = seen.try_into().unwrap();
+        assert_eq!(seen["state"], "replied");
+        assert_eq!(seen["you"], "resolve, or request another round");
+        let text = seen["answer"].as_str().unwrap();
+        assert!(
+            text.starts_with("Port ") && text.ends_with("8080"),
+            "{text}"
+        );
+        assert!(!text.contains("<system-reminder>"), "{text}");
+        let marked = seen["passed_on"].as_str().unwrap();
+        assert!(
+            marked.contains("helper ended its run without a reply"),
+            "{marked}"
+        );
+        let pid = if pid.is_empty() { "" } else { "asker-2" };
+        send(binding, pid, &step("resolve", "R1", 1, ""));
+        assert_eq!(team.ready(), [""; 0]);
+    }
+}
+
+/// The final text is an answer only if it can be about nothing else.
+#[test]
+fn a_text_that_can_be_about_something_else_leads_to_a_reminder() {
+    let long = "x".repeat(4096);
+    let too_long = "x".repeat(4097);
+    for (case, text) in [
+        ("nothing else", long.as_str()),
+        ("nothing else", too_long.as_str()),
+        ("nothing else", " \n"),
+        ("first run", "done"),
+        ("return", "done"),
+        ("user", "done"),
+        ("post", "done"),
+        ("refused post", "done"),
+        ("wait", "done"),
+        ("call", "done"),
+        ("refused reply", "done"),
+        ("own question", "done"),
+        ("other request", "done"),
+    ] {
+        let team = Team::new(Mode::Swarm);
+        let binding = &team.binding;
+        team.start("asker", "worker", &["asker.rs"]);
+        team.start("helper", "worker", &["helper.rs"]);
+        let mut pid = "helper";
+        if case != "first run" {
+            team.done(pid);
+            pid = "helper-2";
+        }
+        ask(binding, "asker", "helper", "Which port?");
+        match case {
+            "first run" => {}
+            "return" => team.give_back("helper", pid),
+            "user" => {
+                team.wake("helper", "helper-1");
+                let pause = binding.take_over("helper-1", &StdFsBackend);
+                binding.pause("helper-1", &pause).unwrap();
+                binding.continue_member("helper", pid).unwrap();
+            }
+            _ => team.wake("helper", pid),
+        }
+        start_page(binding, pid);
+        let board =
+            |pid, tool, input: &Value| binding.board(Some(pid), tool, input, &context(tool));
+        match case {
+            "post" => {
+                let input = json!({"text": "Port 8080"});
+                board(pid, "swarm_post_message", &input).unwrap();
+            }
+            "refused post" => {
+                let input = json!({"text": too_long});
+                board(pid, "swarm_post_message", &input).unwrap_err();
+            }
+            "wait" => {
+                let waits = board(pid, "swarm_wait", &json!({"since": 0})).unwrap();
+                assert!(waits.contains("parked"), "{waits}");
+            }
+            "call" => {
+                let input = json!({"text": "@helper stop that"});
+                board("asker", "swarm_post_message", &input).unwrap();
+            }
+            "refused reply" => {
+                let answer = step("reply", "R1", 1, &too_long);
+                refuse(binding, pid, &answer);
+            }
+            "own question" => {
+                ask(binding, pid, "coordinator", "May I?");
+                send(binding, "", &step("reply", "R2", 1, "yes"));
+                send(binding, pid, &step("resolve", "R2", 1, ""));
+            }
+            "other request" => drop(ask(binding, "asker", "helper", "Which host?")),
+            _ => {}
+        }
+        let notes = team.report(pid, text);
+        if text == long {
+            assert_eq!(team.saved_request(0).0, "replied");
+            continue;
+        }
+        assert_eq!(
+            notes,
+            ["helper did not answer R1. It is reminded once."],
+            "{case}"
+        );
+        assert_eq!(events(binding, "reply"), [json!(null); 0], "{case}");
+        assert_eq!(team.ready(), ["helper"], "{case}");
+        team.wake("helper", "helper-3");
+        let (told, _) = start_page(binding, "helper-3");
+        let reminder = told[0]["reminder"].as_str().unwrap();
+        assert!(
+            reminder.contains("Only reply or reject reaches asker"),
+            "{reminder}"
+        );
+    }
+}
+
+/// It can be the answer, and then the final text says that it did not arrive.
+#[test]
+fn a_handoff_call_without_a_known_action_keeps_the_text_and_a_look_does_not() {
+    for (input, refused) in [
+        (json!({"request_id": "R1", "text": "8080"}), true),
+        (step("answer", "R1", 1, "8080"), true),
+        (json!({"action": "members"}), false),
+        (json!({"action": "pending"}), false),
+        (json!({"action": "history"}), false),
+    ] {
+        let team = Team::pair();
+        let binding = &team.binding;
+        ask(binding, "asker", "helper", "Which port?");
+        team.wake("helper", "helper-2");
+        start_page(binding, "helper-2");
+        let result = binding.handoff(Some("helper-2"), &input, &context("call"));
+        assert_eq!(result.is_err(), refused, "{input}");
+        team.report("helper-2", "I could not send my answer");
+        let state = if refused { "submitted" } else { "replied" };
+        assert_eq!(team.saved_request(0).0, state, "{input}");
+    }
+}
+
+#[test]
+fn a_member_is_reminded_once_in_a_round_and_then_the_coordinator_decides() {
+    let mut team = Team::pair();
+    ask(&team.binding, "asker", "helper", "Which port?");
+    team.done("asker");
+    for round in 1..3 {
+        let [first, second] = [1, 2].map(|run| format!("helper-{round}-{run}"));
+        team.wake("helper", &first);
+        let (told, _) = start_page(&team.binding, &first);
+        assert_eq!(told[0]["reminder"], Value::Null);
+        assert_eq!(team.report(&first, "").len(), 1);
+        // The reminder is saved, and its run ends without one of its own.
+        team = team.restart();
+        team.wake("helper", &second);
+        let (told, _) = start_page(&team.binding, &second);
+        assert!(told[0]["reminder"].is_string(), "{told:?}");
+        let notes = team.report(&second, "Port 8080");
+        let left = "helper ended again without an answer to R1. That request waits for you now.";
+        assert!(
+            matches!(notes.as_slice(), [note] if note.starts_with(left)),
+            "{notes:?}"
+        );
+        team = team.restart();
+        let binding = &team.binding;
+        assert_eq!(team.ready(), [""; 0]);
+        assert_eq!(events(binding, "reply"), [json!(null); 0]);
+        let seen = pending(binding, "");
+        assert_eq!(seen[0]["responsible"], "coordinator");
+        let reason = "It was reminded and ended again without an answer.";
+        assert_eq!(seen[0]["reason"], reason);
+        send(binding, "", &step("request", "R1", round, "Which port?"));
+    }
+}
+
+/// The coordinator decides, although the one that asked still works.
+#[test]
+fn a_missed_answer_does_not_wait_for_the_one_that_asked() {
+    let team = Team::pair();
+    let binding = &team.binding;
+    ask(binding, "asker", "helper", "Which port?");
+    for pid in ["helper-2", "helper-3"] {
+        team.wake("helper", pid);
+        start_page(binding, pid);
+        team.done(pid);
+    }
+    assert_eq!(
+        advice(binding, "asker"),
+        ("coordinator".into(), "wait".into())
+    );
+    send(binding, "", &give("R1", 1, "coordinator"));
+    send(binding, "", &step("reply", "R1", 2, "8080"));
+    assert_eq!(advice(binding, "asker").0, "asker");
+}
+
+/// Whoever waits for an answer of its own is not reminded. If two wait for each
+/// other, the one that asked first is.
+#[test]
+fn a_member_that_waits_for_its_own_answer_is_not_reminded() {
+    let team = Team::pair();
+    let binding = &team.binding;
+    ask(binding, "asker", "helper", "Which port?");
+    team.wake("helper", "helper-2");
+    start_page(binding, "helper-2");
+    ask(binding, "helper-2", "asker", "For which host?");
+    assert_eq!(team.report("helper-2", "I wait"), [""; 0]);
+    assert_eq!(team.ready(), [""; 0]);
+    // The asker does the same, and now nobody would go on.
+    assert_eq!(team.report("asker", "I wait"), [""; 0]);
+    team.wake("asker", "asker-2");
+    start_page(binding, "asker-2");
+    let notes = team.report("asker-2", "I wait");
+    assert_eq!(notes, ["asker did not answer R2. It is reminded once."]);
+    team.wake("asker", "asker-3");
+    send(binding, "asker-3", &step("reply", "R2", 1, "All"));
+    team.wake("helper", "helper-3");
+    let (told, _) = start_page(binding, "helper-3");
+    assert_eq!(told.len(), 2);
+    send(binding, "helper-3", &step("resolve", "R2", 1, ""));
+    let notes = team.report("helper-3", "done");
+    assert_eq!(notes, ["helper did not answer R1. It is reminded once."]);
+}
+
+/// The one that it asked can end in the meantime, because it waits as well.
+#[test]
+fn a_member_that_waits_for_a_waiting_member_is_not_reminded() {
+    let team = Team::pair();
+    let binding = &team.binding;
+    team.start("other", "worker", &["other.rs"]);
+    team.done("other");
+    ask(binding, "asker", "helper", "Which port?");
+    team.done("asker");
+    team.wake("helper", "helper-2");
+    start_page(binding, "helper-2");
+    ask(binding, "helper-2", "other", "For which host?");
+    team.wake("other", "other-2");
+    start_page(binding, "other-2");
+    ask(binding, "other-2", "coordinator", "Which environment?");
+    assert_eq!(team.report("other-2", "I wait"), [""; 0]);
+    assert_eq!(team.report("helper-2", "I wait"), [""; 0]);
+    assert_eq!(team.ready(), [""; 0]);
+
+    // Each answer starts the one that waits for it.
+    send(binding, "", &step("reply", "R3", 1, "Staging"));
+    assert_eq!(team.ready(), ["other"]);
+    team.wake("other", "other-3");
+    start_page(binding, "other-3");
+    send(binding, "other-3", &step("reply", "R2", 1, "All"));
+    assert_eq!(team.ready(), ["helper"]);
+    team.wake("helper", "helper-3");
+    let (told, _) = start_page(binding, "helper-3");
+    assert!(told.iter().all(|item| item["reminder"].is_null()));
+}
+
+/// Another round for a request that has no answer yet is not a newer request.
+#[test]
+fn a_member_that_waits_is_not_reminded_after_another_round() {
+    let team = Team::pair();
+    let binding = &team.binding;
+    ask(binding, "asker", "helper", "Which port?");
+    team.wake("helper", "helper-2");
+    start_page(binding, "helper-2");
+    ask(binding, "helper-2", "coordinator", "For which host?");
+    assert_eq!(team.report("helper-2", "I wait"), [""; 0]);
+    send(
+        binding,
+        "asker",
+        &step("request", "R1", 1, "Which port? Hurry"),
+    );
+    team.wake("helper", "helper-3");
+    start_page(binding, "helper-3");
+    assert_eq!(team.report("helper-3", "I wait"), [""; 0]);
+}
+
+/// For the new recipient it is new, however long somebody else had it.
+#[test]
+fn a_question_from_before_the_member_got_the_request_does_not_excuse_it() {
+    let team = Team::new(Mode::Teamwork);
+    let binding = &team.binding;
+    for name in ["asker", "helper", "other"] {
+        team.start(name, "worker", &[&format!("{name}.rs")]);
+    }
+    ask(binding, "asker", "other", "Which port?");
+    ask(binding, "helper", "coordinator", "Which style?");
+    team.done("helper");
+    send(binding, "", &give("R1", 1, "helper"));
+    team.wake("helper", "helper-2");
+    start_page(binding, "helper-2");
+    let notes = team.report("helper-2", "I wait for the style");
+    assert_eq!(notes, ["helper did not answer R1. It is reminded once."]);
+}
+
+/// Two that ask each other again and again would wait forever.
+#[test]
+fn another_round_does_not_excuse_a_missed_answer() {
+    let team = Team::pair();
+    let binding = &team.binding;
+    ask(binding, "asker", "helper", "Which port?");
+    team.wake("helper", "helper-2");
+    start_page(binding, "helper-2");
+    ask(binding, "helper-2", "asker", "For which host?");
+    assert_eq!(team.report("helper-2", "I wait"), [""; 0]);
+    team.done("asker");
+    team.wake("asker", "asker-2");
+    start_page(binding, "asker-2");
+    send(
+        binding,
+        "asker-2",
+        &step("request", "R1", 1, "Which port? Any host"),
+    );
+    let notes = team.report("asker-2", "I wait");
+    assert_eq!(notes, ["asker did not answer R2. It is reminded once."]);
+    team.wake("helper", "helper-3");
+    start_page(binding, "helper-3");
+    assert_eq!(team.report("helper-3", "I wait"), [""; 0]);
+}
+
+/// A question that it asked before this one came has nothing to do with it.
+#[test]
+fn an_older_question_of_the_member_does_not_excuse_a_missed_answer() {
+    let team = Team::new(Mode::Teamwork);
+    let binding = &team.binding;
+    team.start("helper", "worker", &["helper.rs"]);
+    ask(binding, "helper", "coordinator", "Which style?");
+    team.done("helper");
+    team.start("asker", "worker", &["asker.rs"]);
+    ask(binding, "asker", "helper", "Which port?");
+    team.wake("helper", "helper-2");
+    start_page(binding, "helper-2");
+    // The text can still be about the older question.
+    let notes = team.report("helper-2", "I wait for the style");
+    assert_eq!(notes, ["helper did not answer R2. It is reminded once."]);
+    assert_eq!(team.saved_request(1).0, "submitted");
+    assert_eq!(team.ready(), ["helper"]);
+
+    // Somebody else gets the older question later. The member did not ask then.
+    send(binding, "", &give("R1", 1, "asker"));
+    team.wake("helper", "helper-3");
+    start_page(binding, "helper-3");
+    let notes = team.report("helper-3", "8080");
+    let left = "helper ended again without an answer to R2.";
+    assert!(
+        matches!(notes.as_slice(), [note] if note.starts_with(left)),
+        "{notes:?}"
+    );
+}
+
+/// The member was started before that, so it can still write that it waits.
+#[test]
+fn a_text_is_no_answer_if_an_older_question_ended_during_the_run() {
+    for case in ["answered", "exception", "waived"] {
+        let team = Team::new(Mode::Teamwork);
+        let binding = &team.binding;
+        for name in ["asker", "helper", "other"] {
+            team.start(name, "worker", &[&format!("{name}.rs")]);
+        }
+        ask(binding, "helper", "other", "Which style?");
+        team.done("helper");
+        ask(binding, "asker", "helper", "Which port?");
+        team.wake("helper", "helper-2");
+        start_page(binding, "helper-2");
+        match case {
+            "answered" => {
+                send(binding, "other", &step("reply", "R1", 1, "Any"));
+            }
+            "exception" => team.kill("other"),
+            _ => {
+                let input = step("waive", "R1", 1, "It does not matter");
+                let question = propose(binding, &input);
+                choose(binding, &input, &question, "drop").unwrap();
+            }
+        }
+        let state = if case == "answered" { "replied" } else { case };
+        assert_eq!(team.saved_request(0).0, state);
+        let notes = team.report("helper-2", "I wait for the style");
+        let reminded = "helper did not answer R2. It is reminded once.";
+        assert_eq!(notes, [reminded], "{case}");
+        assert_eq!(team.saved_request(1).0, "submitted", "{case}");
+    }
+}
+
+/// The coordinator decides, and it is told what the member waits for.
+#[test]
+fn a_reminded_member_that_asks_somebody_names_its_question() {
+    let team = Team::pair();
+    let binding = &team.binding;
+    ask(binding, "asker", "helper", "Which port?");
+    team.wake("helper", "helper-2");
+    start_page(binding, "helper-2");
+    team.done("helper-2");
+    team.wake("helper", "helper-3");
+    start_page(binding, "helper-3");
+    ask(binding, "helper-3", "coordinator", "For which host?");
+    let notes = team.report("helper-3", "I wait");
+    let left =
+        "helper waits for R2 and ended again without an answer to R1. That request waits for you now.";
+    assert!(
+        matches!(notes.as_slice(), [note] if note.starts_with(left)),
+        "{notes:?}"
+    );
+    let [seen, _] = pending(binding, "").try_into().unwrap();
+    assert_eq!(seen["responsible"], "coordinator");
+    let reason = "It was reminded and ended again without an answer. It waits for R2.";
+    assert_eq!(seen["reason"], reason);
+    // With that answer it goes on, and nobody has to take its request.
+    send(binding, "", &step("reply", "R2", 1, "All"));
+    assert_eq!(team.ready(), ["helper"]);
+    team.wake("helper", "helper-4");
+    start_page(binding, "helper-4");
+    send(binding, "helper-4", &step("reply", "R1", 1, "8080"));
+    assert_eq!(advice(binding, "asker").0, "asker");
+}
+
+/// Somebody has to confirm the answer, and that is the coordinator then.
+#[test]
+fn a_text_passed_on_for_a_member_that_cannot_act_is_left_to_the_coordinator() {
+    for case in ["retired", "paused"] {
+        let team = Team::pair();
+        let binding = &team.binding;
+        ask(binding, "asker", "helper", "Which port?");
+        team.wake("helper", "helper-2");
+        start_page(binding, "helper-2");
+        if case == "retired" {
+            team.kill("asker");
+        } else {
+            binding.pause("asker", &quota()).unwrap();
+        }
+        let notes = team.report("helper-2", "8080");
+        let left = "This result counts as the answer to R1 of asker, which cannot act on it now. Confirm it with resolve, or request another round.";
+        assert_eq!(notes, [left], "{case}");
+        assert_eq!(advice(binding, "").0, "coordinator", "{case}");
+        send(binding, "", &step("resolve", "R1", 1, "It answers"));
+        assert_eq!(team.saved_request(0).0, "resolved", "{case}");
+    }
 }

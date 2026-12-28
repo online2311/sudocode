@@ -6223,6 +6223,7 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, AgentFailure> {
     let mut forwarder = job.subagent.as_ref().map(SubagentLink::observer);
     let mut permission_sink = job.permission_sink.clone();
     let mut quota = None;
+    let mut had_turn = false;
     let final_text = run_multi_turn_loop(
         &mailbox,
         &job.abort_signal,
@@ -6249,6 +6250,14 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, AgentFailure> {
             cumulative_telemetry.tool_uses = cumulative_telemetry
                 .tool_uses
                 .saturating_add(turn_tool_uses);
+            // At the step limit it reports what it has, and it had no tool to answer.
+            let at_limit = u32::try_from(summary.iterations).unwrap_or(u32::MAX) > job.step_budget;
+            // A later turn is for messages from outside of the run.
+            let later = std::mem::replace(&mut had_turn, true);
+            let unclear = at_limit || later || conv_runtime.api_client().cut_off;
+            if let Some(member) = job.collaboration.as_ref().filter(|_| unclear) {
+                member.binding.keep_report(&member.pid)?;
+            }
             Ok(final_assistant_text(&summary))
         },
     );
@@ -7869,6 +7878,8 @@ pub(crate) struct ProviderRuntimeClient {
     tool_definitions: std::sync::OnceLock<Vec<ToolDefinition>>,
     /// Resolved by [`ParentExecution::for_child`] at spawn time.
     execution: ParentExecution,
+    /// The latest response did not end by itself, for example at the output limit.
+    cut_off: bool,
 }
 
 impl ProviderRuntimeClient {
@@ -7986,6 +7997,7 @@ impl ProviderRuntimeClient {
             allowed_tools,
             tool_definitions: std::sync::OnceLock::new(),
             execution: ParentExecution::default(),
+            cut_off: false,
         })
     }
 }
@@ -8238,7 +8250,10 @@ impl ProviderRuntimeClient {
 
             let model = entry.model.clone();
             let error = match stream_with_provider(&entry.client, &message_request).await {
-                Ok(events) => {
+                Ok((events, stop_reason)) => {
+                    let ended =
+                        matches!(stop_reason.as_deref(), Some("end_turn" | "stop_sequence"));
+                    self.cut_off = !ended;
                     let route = Some(entry.route());
                     if route != self.serving {
                         let mut skipped = self.chain[..index].iter().map(ProviderEntry::route);
@@ -8283,12 +8298,13 @@ impl ProviderRuntimeClient {
 async fn stream_with_provider(
     client: &ProviderClient,
     message_request: &MessageRequest,
-) -> Result<Vec<AssistantEvent>, Box<ApiError>> {
+) -> Result<(Vec<AssistantEvent>, Option<String>), Box<ApiError>> {
     let mut stream = client.stream_message(message_request, None).await?;
     let mut events = Vec::new();
     let mut pending_tools: BTreeMap<u32, (String, String, String, Option<String>)> =
         BTreeMap::new();
     let mut saw_stop = false;
+    let mut stop_reason = None;
 
     while let Some(event) = stream.next_event().await? {
         match event {
@@ -8352,6 +8368,7 @@ async fn stream_with_provider(
                 }
             }
             ApiStreamEvent::MessageDelta(delta) => {
+                stop_reason = delta.delta.stop_reason.or(stop_reason);
                 events.push(AssistantEvent::Usage(delta.usage.token_usage()));
             }
             ApiStreamEvent::HistoryMigration { .. } => {}
@@ -8377,7 +8394,7 @@ async fn stream_with_provider(
         .iter()
         .any(|event| matches!(event, AssistantEvent::MessageStop))
     {
-        return Ok(events);
+        return Ok((events, stop_reason));
     }
 
     // Nothing usable came out of the stream. Ask once more — same request,
@@ -8388,10 +8405,11 @@ async fn stream_with_provider(
     // (measured: `stream: false` died at 50.3s where `stream: true` had its
     // first byte at 1.7s and ran 201.8s to completion). A sub-agent's request
     // carries a whole conversation, so it is exactly the slow kind.
-    let response = client.send_message_streamed(message_request, None).await?;
+    let mut response = client.send_message_streamed(message_request, None).await?;
+    let stop_reason = response.stop_reason.take();
     let mut events = response_to_events(response);
     push_prompt_cache_record(client, &mut events);
-    Ok(events)
+    Ok((events, stop_reason))
 }
 
 struct SubagentToolExecutor {
@@ -8436,6 +8454,17 @@ impl SubagentToolExecutor {
         self.enforcer = Some(enforcer);
         self
     }
+
+    /// The error of a call whose arguments are no JSON. It can be an answer that did
+    /// not arrive, and then the final text says so.
+    fn broken_input(&self, tool_name: &str, error: &serde_json::Error) -> ToolError {
+        let member = self.collaboration.as_ref();
+        let member = member.filter(|_| is_collaboration_tool(tool_name));
+        match member.map_or(Ok(()), |m| m.binding.keep_report(&m.pid)) {
+            Ok(()) => ToolError::invalid_input(format!("invalid tool input JSON: {error}")),
+            Err(error) => ToolError::new(error),
+        }
+    }
 }
 
 impl ToolExecutor for SubagentToolExecutor {
@@ -8465,9 +8494,8 @@ impl ToolExecutor for SubagentToolExecutor {
                 "tool `{tool_name}` is not enabled for this sub-agent"
             )));
         }
-        let mut value: Value = serde_json::from_str(input).map_err(|error| {
-            ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
-        })?;
+        let mut value: Value =
+            serde_json::from_str(input).map_err(|error| self.broken_input(tool_name, &error))?;
         if let Some(member) = &self.collaboration {
             // The run keeps a late answer of an agent that it replaced.
             if tool_name == "handoff" {
@@ -10213,6 +10241,7 @@ mod tests {
             allowed_tools: BTreeSet::new(),
             tool_definitions: std::sync::OnceLock::new(),
             execution: super::ParentExecution::default(),
+            cut_off: false,
         }
         .with_parent_execution(inherited.clone());
         assert_eq!(client.execution, inherited);

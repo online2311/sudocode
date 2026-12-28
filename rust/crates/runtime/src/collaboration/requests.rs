@@ -18,8 +18,10 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 mod advice;
+mod missed;
 mod waiver;
 use advice::Room;
+pub(super) use missed::Report;
 pub use waiver::{Waiver, WaiverQuestion};
 
 /// Rounds of one request. A repeated event is no new round.
@@ -191,6 +193,9 @@ struct Entry {
     /// Why it came too late. It is kept, but changed nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     late: Option<String>,
+    /// The runtime took it from the final text of the actor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    passed_on: bool,
     #[serde(flatten)]
     event: EventRef,
 }
@@ -214,6 +219,9 @@ struct Request {
     /// to act now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seen: Option<u32>,
+    /// The round whose recipient ended without an answer and was reminded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reminded: Option<u32>,
     /// Why the recipient cannot answer, or why this request is closed without a
     /// confirmed answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -441,6 +449,8 @@ struct Submission<'a> {
     call: &'a Call<'a>,
     /// The consent of the user, which only the host can give.
     waiver: Option<&'a Waiver>,
+    /// The agent whose final text this is.
+    passed_on: Option<&'a str>,
 }
 
 impl<'a> Submission<'a> {
@@ -467,6 +477,7 @@ impl<'a> Submission<'a> {
             target,
             call,
             waiver: None,
+            passed_on: None,
         })
     }
 
@@ -768,8 +779,10 @@ impl Run {
             }
             return to;
         }
-        // Only the coordinator can go on after the last round.
-        let over = request.round >= ROUNDS && request.state != State::Replied;
+        // Only the coordinator can go on after the last round, and it decides about
+        // a recipient that ended again after its reminder.
+        let over =
+            (request.round >= ROUNDS && request.state != State::Replied) || request.is_reminded();
         if over || self.is_absent(from) {
             COORDINATOR
         } else {
@@ -1098,6 +1111,7 @@ impl Run {
             spec_revision: self.specs.len(),
             state: State::Submitted,
             seen: None,
+            reminded: None,
             reason: None,
             entries: Vec::new(),
         });
@@ -1203,6 +1217,9 @@ impl Run {
         if let Some(late) = &late {
             body["late"] = json!(late);
         }
+        if let Some(agent) = new.passed_on {
+            body["passed_on"] = json!({ "agent": agent });
+        }
         if let Some(waiver) = new.waiver {
             body["question"] = json!(waiver.question);
             body["answer"] = json!(waiver.answer);
@@ -1226,6 +1243,7 @@ impl Run {
             call: new.call.key(self.id, actor),
             content: new.digest(),
             late,
+            passed_on: new.passed_on.is_some(),
             event,
         };
         self.requests.list[index].entries.push(entry);
@@ -1356,8 +1374,15 @@ impl Run {
         match member.status.as_str() {
             "working" if seen => ("running", None),
             "waiting" if seen => {
-                let silent = "It ended its run without an answer.";
-                ("finished", asks.then(|| silent.into()))
+                let silent = if request.is_reminded() {
+                    "It was reminded and ended again without an answer."
+                } else {
+                    "It ended its run without an answer."
+                };
+                let waits = self
+                    .own_question(request)
+                    .map_or_else(String::new, |own| format!(" It waits for {}.", own.id()));
+                ("finished", asks.then(|| format!("{silent}{waits}")))
             }
             status => {
                 if let Some(circle) = self.blocks(request) {
@@ -1611,8 +1636,14 @@ impl Binding {
         input: &Value,
         ctx: &ToolDispatchContext,
     ) -> Result<Handoff, String> {
+        let action = field(input, "action");
+        // A call that is refused later can be what the final text is about.
+        let reads = matches!(action, Ok("members" | "pending" | "history"));
+        if let Some(pid) = pid.filter(|_| !reads) {
+            self.keep_report(pid)?;
+        }
         let kind =
-            match field(input, "action")? {
+            match action? {
                 "members" => {
                     let list = |run: &mut Run| run.list_members(&run.participant(pid)?, input);
                     return self.update(list).map(Handoff::Page);
@@ -1743,6 +1774,12 @@ impl Binding {
                 }
             }
             run.call_for_requests(&name);
+            if starts {
+                let asked = run.sole_request(&name, &listed, page.remaining);
+                if let Some(member) = run.members.get_mut(&name) {
+                    member.work.asked = asked;
+                }
+            }
             Ok(run.unseen(&name).count())
         })?;
         Ok((page, remaining))
@@ -1773,6 +1810,9 @@ impl Binding {
                 });
                 if let Some(late) = &entry.late {
                     view["late"] = json!(late);
+                }
+                if entry.passed_on {
+                    view["passed_on"] = json!(true);
                 }
                 // A waiver also has what the user saw and chose.
                 let parts: &[(&str, usize)] = match entry.kind {
@@ -1894,6 +1934,9 @@ impl Run {
             };
             if let Some(reason) = reason.filter(|_| !request.state.is_answered()) {
                 view["reason"] = json!(one_line(&reason));
+            }
+            if let Some((field, note)) = request.missed(name) {
+                view[field] = json!(note);
             }
             let mut texts = Vec::new();
             if latest.kind != Kind::Request {

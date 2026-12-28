@@ -38,11 +38,16 @@ pub(super) struct Work {
     /// The latest generation with a saved result.
     #[serde(default)]
     settled: u32,
+    /// The request and its round that the current generation was started for, as
+    /// long as its final text can be about nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) asked: Option<(u64, u32)>,
 }
 
 impl Work {
     pub(super) fn take(&mut self) {
         self.taken |= std::mem::take(&mut self.new);
+        self.asked = None;
     }
 
     /// Give back what the current generation took but did not settle.

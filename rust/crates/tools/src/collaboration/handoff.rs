@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 const DESCRIPTION: &str = "Ask a member of this run, or the coordinator, something that has to be answered. The run cannot finish while a request is open.
 - `request` asks one participant: `to` and `text` with the question and the result you expect. It returns a receipt with `request_id` and `revision`. To ask again in the same request, send `request_id`, the current `revision` and `text`. To give a request to another participant, add `to`. Only the new one can answer then. If the earlier one had answered, the receipt names that answer as `unused_answer`.
-- `reply` answers a request to you, and `reject` says why you cannot. Both need `request_id`, `revision` and `text`.
+- `reply` answers a request to you, and `reject` says why you cannot. Both need `request_id`, `revision` and `text`. Nothing else that you write reaches the one that asked. If you end your turn without an answer, you are reminded once, and then the coordinator decides.
 - `resolve` confirms an answer to your own request: `request_id` and `revision`. You cannot confirm your own answer. The coordinator can confirm for a member that is done or cannot go on, and then says in `text` how it checked the answer.
 - The coordinator can give every open request to another worker, or take it with to=coordinator and answer it. After 8 rounds, only the coordinator can do that, and a new request takes the place of the old one.
 - `waive` asks the user to drop a request that is not needed any more: `request_id`, `revision` and the reason in `text`. Only the coordinator can use it. The user decides, so do not ask first, and do not repeat it after a refusal. It replaces no review or check.
-- `pending` lists the open requests that concern you, with their texts. In each, `you` says what you have to do.
+- `pending` lists the open requests that concern you, with their texts. In each, `you` says what you have to do. An answer with `passed_on` comes from the final report of a member that did not reply, so check that it answers the question.
 - `history` lists all events of your requests, or of one with `request_id`.
 - `members` lists who works on what. Filter with `name`, `role` or `file`, for example to find who has a file now.
 A request or an answer continues an idle worker in its own session. A busy one gets it after its current work. Do not wait or ask twice: end your turn, and the answer continues you. In a receipt, `delivery` says whether your event is saved, and `execution` whether the recipient is `queued`, `running`, `blocked` or `finished`, with the `reason`. If an error says that the result is unknown, look at `history` first. Lists come in pages: while `has_more` is true, call again with `after` set to `next`.";

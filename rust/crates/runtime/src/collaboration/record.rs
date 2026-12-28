@@ -59,6 +59,13 @@ impl<'a> Call<'a> {
     }
 }
 
+impl<'a> Call<'a> {
+    /// What the runtime does by itself. `id` has to be the same if it repeats.
+    pub(super) const fn of_runtime(id: &'a str) -> Self {
+        Self { message: None, id }
+    }
+}
+
 impl Call<'_> {
     /// Tells this call of `actor` from all others, whatever it says.
     pub(super) fn key(&self, run: Uuid, actor: &str) -> String {

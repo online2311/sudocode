@@ -256,8 +256,13 @@ fn a_call_brings_the_result_of_its_sender_along() {
     place.binding.requests_for("one").unwrap();
     place.post("one", "@coordinator [done] It works.");
     place.done("one");
+    // It is reminded first, and that needs nobody else.
+    assert!(!place.reports("one"));
+    place.binding.reserve("one", "one-2").unwrap();
+    place.binding.requests_for("one-2").unwrap();
+    place.done("one-2");
     assert!(place.status().contains("responsible: coordinator"));
-    assert!(place.reports("one"));
+    assert!(place.reports("one-2"));
 
     // A host that starts no turn for the call has nothing to merge.
     let place = Place::without_turns(&["one", "two"]);

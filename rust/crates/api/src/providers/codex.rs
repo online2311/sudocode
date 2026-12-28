@@ -797,7 +797,7 @@ impl StreamState {
                     stop_reason: Some(
                         self.stop_reason
                             .clone()
-                            .unwrap_or_else(|| "end_turn".to_string()),
+                            .unwrap_or_else(|| "incomplete".to_string()),
                     ),
                     stop_sequence: None,
                 },
@@ -991,6 +991,30 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(matches!(&events[0], StreamEvent::MessageDelta(_)));
         assert!(matches!(&events[1], StreamEvent::MessageStop(_)));
+    }
+
+    /// The text of a stream without an end event can be cut off anywhere.
+    #[test]
+    fn a_stream_that_only_closes_has_no_normal_stop_reason() {
+        for (end, expected) in [
+            (None, "incomplete"),
+            (Some("response.completed"), "end_turn"),
+        ] {
+            let mut state = StreamState::new("gpt-5.4".to_string());
+            let created = ("response.created", r#"{"id":"cut","model":"gpt-5.4"}"#);
+            for (event_type, data) in std::iter::once(created).chain(end.map(|end| (end, "{}"))) {
+                let frame = SseFrame {
+                    event_type: event_type.to_string(),
+                    data: data.to_string(),
+                };
+                state.ingest_frame(&frame).unwrap();
+            }
+            let events = state.finish();
+            let StreamEvent::MessageDelta(delta) = &events[0] else {
+                panic!("expected MessageDelta");
+            };
+            assert_eq!(delta.delta.stop_reason.as_deref(), Some(expected));
+        }
     }
 
     #[test]

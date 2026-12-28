@@ -8,6 +8,9 @@ mod team;
 
 use acp_pty::Host;
 use common::TestEnv;
+use runtime::agent_mailbox::{kinds, MailboxEnvelope};
+use runtime::mailbox::Mailbox;
+use runtime::turn_input::InputDelivery;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -472,7 +475,8 @@ fn the_limits_refuse_new_questions_and_keep_the_others() {
         step("refusal", "reject", "R3", "no")
     ]));
     release(&root, "helper");
-    wait_generation(&team, "helper", 3, "waiting");
+    // Two pages with all questions, and two with those that it leaves open.
+    wait_generation(&team, "helper", 5, "waiting");
     let pages: Vec<_> = told(&team).iter().map(Vec::len).collect();
     assert_eq!(pages[0], 50, "{pages:?}");
     assert_eq!(receipt(&team, "answer")["state"], "replied");
@@ -512,19 +516,22 @@ fn a_mention_and_repeated_questions_start_a_busy_member_once_more() {
     assert_eq!(team.member("helper")["generation"], 1);
     helper.set(&json!([]));
     release(&root, "helper");
-    wait_generation(&team, "helper", 2, "waiting");
+    // One run for all of that, and one more because it did not answer.
+    wait_generation(&team, "helper", 3, "waiting");
     let (texts, _) = received(&team.env);
     let woken = texts.iter().find(|text| text.contains(WAITING)).unwrap();
     assert!(woken.contains("@helper look"), "{woken}");
     let told = told(&team);
-    assert_eq!(told.len(), 1, "{told:#?}");
+    assert_eq!(told.len(), 2, "{told:#?}");
     assert_eq!(told[0].len(), 1, "{told:#?}");
     assert_eq!(told[0][0]["revision"], 2);
-    // It ended without an answer, and nothing starts it a third time.
+    assert!(told[0][0]["reminder"].is_null(), "{told:#?}");
+    assert!(told[1][0]["reminder"].is_string(), "{told:#?}");
+    // It ended again without an answer, and nothing starts it once more.
     for _ in 0..2 {
         team.turn(SETTLE);
     }
-    assert_eq!(team.member("helper")["generation"], 2);
+    assert_eq!(team.member("helper")["generation"], 3);
     exit(team.cli);
 }
 
@@ -1147,7 +1154,8 @@ fn a_question_stays_open_if_no_client_lets_the_user_drop_it() {
     host.respond(&asked, &drop);
     for (id, answer, expected) in answers {
         let (turn, asked) = propose_for(&mut host, &env, id);
-        assert_eq!(state(), "pending");
+        // The final text of the helper was passed on.
+        assert_eq!(state(), "replied");
         if answer.is_null() {
             host.respond_error(&asked, -32601);
         } else {
@@ -1238,6 +1246,7 @@ fn an_answer_starts_the_one_that_asked_once_and_waiting_needs_no_model() {
         let name = if early { "early" } else { "late" };
         let (mut team, root, _release) = start(name, "teamwork");
         let helper = delivered(&mut team, "helper", &["helper.txt"]);
+        let first = team.member("helper")["agent_id"].clone();
         helper.set(&json!([
             hold("helper"),
             step("answer", "reply", "R1", "blue")
@@ -1259,7 +1268,16 @@ fn an_answer_starts_the_one_that_asked_once_and_waiting_needs_no_model() {
         } else {
             release(&root, "asker");
             wait_generation(&team, "asker", 1, "waiting");
+            // The notice of a result comes after the end of the run, and it starts a
+            // turn. The model gets the line below after that, so then no turn is left.
+            for pid in [first, team.member("asker")["agent_id"].clone()] {
+                wait_note(&team, pid.as_str().unwrap());
+            }
             team.turn(SETTLE);
+            wait_until("the last turn", &team, || {
+                let (texts, _) = received(&team.env);
+                texts.iter().any(|text| text.contains(SETTLE))
+            });
             let before = team.env.captured_message_bodies().len();
             std::thread::sleep(Duration::from_secs(1));
             assert_eq!(team.env.captured_message_bodies().len(), before);
@@ -1279,4 +1297,295 @@ fn an_answer_starts_the_one_that_asked_once_and_waiting_needs_no_model() {
         assert!(answers.any(|r| r["answer"].to_string().contains("blue")));
         exit(team.cli);
     }
+}
+
+/// The members that ended, with the notes that the coordinator got to each result.
+fn notifications(team: &Team) -> Vec<String> {
+    let (mut texts, _) = received(&team.env);
+    texts.retain(|text| text.contains("<task-notification>"));
+    texts
+}
+
+fn wait_note(team: &Team, note: &str) {
+    wait_until(note, team, || {
+        notifications(team).iter().any(|text| text.contains(note))
+    });
+}
+
+/// The member reports its result only to the coordinator. The one that asked gets
+/// it, and nobody has to repeat it.
+#[test]
+fn a_result_without_a_reply_goes_to_the_asker_once() {
+    for tool in ["teamwork", "swarm"] {
+        let (mut team, root, _release) = start("passed-on", tool);
+        let helper = delivered(&mut team, "helper", &["helper.txt"]);
+        helper.set(&json!([hold("helper")]));
+        let calls = json!([ask("ask", "helper", "Which color?")]);
+        let asker = Script::new(&team, "asker", &calls);
+        let brief = asker.brief(&team);
+        add(&mut team, "asker", &["asker.txt"], &brief);
+        wait_for(&root.join("at-helper"));
+        wait_generation(&team, "asker", 1, "waiting");
+        asker.set(&json!([step("confirm", "resolve", "R1", "")]));
+        release(&root, "helper");
+        wait_request(&team, 0, "resolved");
+        wait_generation(&team, "asker", 2, "waiting");
+        wait_note(
+            &team,
+            "This result was passed on to asker as the answer to R1.",
+        );
+
+        let told = told(&team);
+        let [question, answer] = told.as_slice() else {
+            panic!("{told:#?}");
+        };
+        assert_eq!(question[0]["reminder"], Value::Null);
+        assert_eq!(answer[0]["answer"], "Concurrency batch done.");
+        let marked = answer[0]["passed_on"].as_str().unwrap();
+        assert!(marked.contains("helper ended its run"), "{marked}");
+        team.turn(SETTLE);
+        let run = team.run();
+        let entries = run["requests"]["list"][0]["entries"].as_array().unwrap();
+        let kinds: Vec<_> = entries.iter().map(|e| [&e["kind"], &e["actor"]]).collect();
+        assert_eq!(
+            json!(kinds),
+            json!([
+                ["request", "asker"],
+                ["reply", "helper"],
+                ["resolve", "asker"]
+            ])
+        );
+        for name in ["helper", "asker"] {
+            assert_eq!(team.member(name)["generation"], 2, "{name}");
+        }
+        exit(team.cli);
+    }
+}
+
+/// One text cannot answer two questions, so the member is told how to answer. The
+/// one that asked still works, but the coordinator decides then.
+#[test]
+fn an_unclear_result_is_reminded_once_then_escalated() {
+    let (mut team, root, _release) = start("reminded", "teamwork");
+    let helper = Script::new(&team, "helper", &json!([hold("helper")]));
+    let brief = helper.brief(&team);
+    add(&mut team, "helper", &["helper.txt"], &brief);
+    wait_for(&root.join("at-helper"));
+    let calls = json!([
+        ask("color", "helper", "Which color?"),
+        ask("size", "helper", "Which size?"),
+        hold("asker")
+    ]);
+    let asker = Script::new(&team, "asker", &calls);
+    let brief = asker.brief(&team);
+    add(&mut team, "asker", &["asker.txt"], &brief);
+    wait_for(&root.join("at-asker"));
+    helper.set(&json!([]));
+    release(&root, "helper");
+    // Its assignment, both questions, and both again with the reminder.
+    wait_generation(&team, "helper", 3, "waiting");
+    wait_note(&team, "helper did not answer R2. It is reminded once.");
+    wait_note(
+        &team,
+        "helper ended again without an answer to R2. That request waits for you now.",
+    );
+    let told = told(&team);
+    let [first, second] = told.as_slice() else {
+        panic!("{told:#?}");
+    };
+    assert_eq!((first.len(), second.len()), (2, 2));
+    for (before, after) in first.iter().zip(second) {
+        assert_eq!(before["reminder"], Value::Null);
+        let reminder = after["reminder"].as_str().unwrap();
+        assert!(
+            reminder.contains("Only reply or reject reaches asker"),
+            "{reminder}"
+        );
+    }
+    assert_eq!(team.member("asker")["generation"], 1);
+    team.turn(SETTLE);
+    assert_eq!(team.member("helper")["generation"], 3);
+    let answer = step("mine", "request", "R1", "Mine");
+    let mut take = answer["input"].clone();
+    take["to"] = json!("coordinator");
+    let sent = coordinate(&mut team, "mine", &take);
+    assert!(sent.contains("\"recipient\":\"coordinator\""), "{sent}");
+    release(&root, "asker");
+    wait_generation(&team, "asker", 1, "waiting");
+    exit(team.cli);
+}
+
+/// Its final text tells the coordinator that it waits, and that is no answer.
+#[test]
+fn a_recipient_that_waits_for_its_own_answer_is_not_reminded() {
+    let (mut team, _root, _release) = start("waits", "teamwork");
+    let helper = delivered(&mut team, "helper", &["helper.txt"]);
+    helper.set(&json!([ask("which", "coordinator", "For which page?")]));
+    let brief = Script::new(
+        &team,
+        "asker",
+        &json!([ask("ask", "helper", "Which color?")]),
+    );
+    let brief = brief.brief(&team);
+    add(&mut team, "asker", &["asker.txt"], &brief);
+    wait_generation(&team, "asker", 1, "waiting");
+    wait_generation(&team, "helper", 2, "waiting");
+    team.turn(SETTLE);
+    assert_eq!(team.member("helper")["generation"], 2);
+    helper.set(&json!([
+        step("page", "resolve", "R2", ""),
+        step("answer", "reply", "R1", "blue")
+    ]));
+    let answer = step("login", "reply", "R2", "The login page");
+    coordinate(&mut team, "login", &answer["input"]);
+    wait_request(&team, 0, "replied");
+    wait_generation(&team, "helper", 3, "waiting");
+    let told = told(&team);
+    assert!(
+        told.iter().flatten().all(|r| r["reminder"].is_null()),
+        "{told:#?}"
+    );
+    exit(team.cli);
+}
+
+/// A command that still runs is not in the final text yet.
+#[test]
+fn a_text_before_the_end_of_a_command_is_no_answer() {
+    let (mut team, root, _release) = start("background", "teamwork");
+    let helper = delivered(&mut team, "helper", &["helper.txt"]);
+    let mut command = hold("helper");
+    command["input"]["run_in_background"] = json!(true);
+    let until = command["input"]["command"].as_str().unwrap();
+    command["input"]["command"] = json!(format!("{until}; touch ended"));
+    helper.set(&json!([command]));
+    let calls = json!([ask("ask", "helper", "Which color?")]);
+    let brief = Script::new(&team, "asker", &calls).brief(&team);
+    add(&mut team, "asker", &["asker.txt"], &brief);
+    wait_note(&team, "helper did not answer R1. It is reminded once.");
+    wait_generation(&team, "helper", 3, "waiting");
+    assert_eq!(team.run()["requests"]["list"][0]["state"], "pending");
+    release(&root, "helper");
+    wait_for(&root.join("ended"));
+    exit(team.cli);
+}
+
+/// The member says that it waits for the result, as the tool tells it, and ends.
+/// The command was faster, so nothing runs any more when that text is judged.
+#[test]
+fn a_text_after_the_end_of_a_background_command_is_no_answer() {
+    let (mut team, root, _release) = start("detached", "teamwork");
+    let helper = delivered(&mut team, "helper", &["helper.txt"]);
+    let command = json!({"command": "touch ended", "run_in_background": true});
+    helper.set(&json!([
+        {"id": "detached", "name": "bash", "input": command},
+        hold("helper")
+    ]));
+    let calls = json!([ask("ask", "helper", "Which color?")]);
+    let brief = Script::new(&team, "asker", &calls).brief(&team);
+    add(&mut team, "asker", &["asker.txt"], &brief);
+    wait_for(&root.join("at-helper"));
+    wait_for(&root.join("ended"));
+    std::thread::sleep(Duration::from_millis(500));
+    helper.set(&json!([]));
+    release(&root, "helper");
+    wait_note(&team, "helper did not answer R1. It is reminded once.");
+    wait_generation(&team, "helper", 3, "waiting");
+    assert_eq!(team.run()["requests"]["list"][0]["state"], "pending");
+    exit(team.cli);
+}
+
+/// Without a tool left, the member can only report what it has. That is no answer.
+#[test]
+fn a_report_at_the_step_limit_is_no_answer() {
+    let env = TestEnv::new_mock("handoff-step-limit");
+    let settings = env.workspace_root().join(".nexus/sudocode");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join("settings.json"), r#"{"maxSteps": 2}"#).unwrap();
+    let mut team = Team::start(env, "teamwork", START);
+    delivered(&mut team, "helper", &["helper.txt"]);
+    let question = "Which color? PARITY_SCENARIO:step_budget please";
+    let input = json!({"action": "request", "to": "helper", "text": question});
+    let brief = Script::new(&team, "asker", &json!([handoff("ask", &input)])).brief(&team);
+    add(&mut team, "asker", &["asker.txt"], &brief);
+    wait_note(&team, "helper did not answer R1. It is reminded once.");
+    wait_generation(&team, "helper", 3, "waiting");
+    assert_eq!(team.run()["requests"]["list"][0]["state"], "pending");
+    let limits = notifications(&team);
+    let reported = |text: &String| text.contains("Step budget reached.");
+    assert!(limits.iter().any(reported), "{limits:#?}");
+    exit(team.cli);
+}
+
+/// Another session in the same process can write to a member by its pid. The
+/// member reads that after its turn, and then its last text is about that.
+#[test]
+fn a_text_about_a_message_from_outside_is_no_answer() {
+    let (mut team, root, _release) = start("mail", "teamwork");
+    let helper = delivered(&mut team, "helper", &["helper.txt"]);
+    helper.set(&json!([hold("helper")]));
+    let calls = json!([ask("ask", "helper", "Which color?")]);
+    let brief = Script::new(&team, "asker", &calls).brief(&team);
+    add(&mut team, "asker", &["asker.txt"], &brief);
+    wait_for(&root.join("at-helper"));
+    let agent = team.member("helper")["agent_id"].clone();
+    Mailbox::workspace_local(&root, "elsewhere".into())
+        .send(MailboxEnvelope {
+            send_id: None,
+            delivery: InputDelivery::Steer,
+            from: "elsewhere".into(),
+            to: agent.as_str().unwrap().into(),
+            body: "What is 2 + 2? PARITY_SCENARIO:single_turn_text please".into(),
+            summary: None,
+            timestamp: 0,
+            color: None,
+            kind: kinds::MESSAGE.into(),
+            request_id: None,
+        })
+        .unwrap();
+    helper.set(&json!([]));
+    release(&root, "helper");
+    wait_note(&team, "helper did not answer R1. It is reminded once.");
+    wait_generation(&team, "helper", 3, "waiting");
+    assert_eq!(team.run()["requests"]["list"][0]["state"], "pending");
+    let results = notifications(&team);
+    let reported = |text: &String| text.contains("The answer is 4");
+    assert!(results.iter().any(reported), "{results:#?}");
+    exit(team.cli);
+}
+
+/// The member can report then that its answer did not arrive.
+#[test]
+fn a_text_after_an_answer_with_broken_arguments_is_no_answer() {
+    let (mut team, _root, _release) = start("broken", "teamwork");
+    let helper = delivered(&mut team, "helper", &["helper.txt"]);
+    let mut broken = step("broken", "reply", "R1", "blue");
+    broken["stream_input"] = json!(r#"{"action": "reply", "request_id": "R1", "text": "bl"#);
+    helper.set(&json!([broken]));
+    let calls = json!([ask("ask", "helper", "Which color?")]);
+    let brief = Script::new(&team, "asker", &calls).brief(&team);
+    add(&mut team, "asker", &["asker.txt"], &brief);
+    let refused = result(&team, "broken");
+    assert!(refused.contains("invalid tool input JSON"), "{refused}");
+    wait_note(&team, "helper did not answer R1. It is reminded once.");
+    wait_generation(&team, "helper", 3, "waiting");
+    assert_eq!(team.run()["requests"]["list"][0]["state"], "pending");
+    exit(team.cli);
+}
+
+/// What the output limit cut off can say the opposite of the whole text.
+#[test]
+fn a_text_that_the_output_limit_cut_off_is_no_answer() {
+    let (mut team, _root, _release) = start("cut-off", "teamwork");
+    delivered(&mut team, "helper", &["helper.txt"]);
+    let question = "Which color? PARITY_SCENARIO:cut_off_text please";
+    let input = json!({"action": "request", "to": "helper", "text": question});
+    let brief = Script::new(&team, "asker", &json!([handoff("ask", &input)])).brief(&team);
+    add(&mut team, "asker", &["asker.txt"], &brief);
+    wait_note(&team, "helper did not answer R1. It is reminded once.");
+    wait_generation(&team, "helper", 3, "waiting");
+    assert_eq!(team.run()["requests"]["list"][0]["state"], "pending");
+    let results = notifications(&team);
+    let reported = |text: &String| text.contains("The color is not");
+    assert!(results.iter().any(reported), "{results:#?}");
+    exit(team.cli);
 }

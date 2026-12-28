@@ -374,6 +374,49 @@ fn request(binding: &Binding, input: &Value) {
     assert!(matches!(sent, Handoff::Saved { .. }));
 }
 
+/// The process ends after the answer is in the record and before the snapshot
+/// that refers to it. Then the run of the member did not end either.
+#[test]
+fn a_final_text_is_passed_on_in_the_save_that_ends_the_run() {
+    let (_dir, path) = workspace();
+    let fs = Interrupted::default();
+    let session = load(&path, &fs);
+    let binding = bind(&session, "split the work");
+    let member = NewMember {
+        name: "helper".into(),
+        role: "worker".into(),
+        brief: "Do it".into(),
+        files: vec!["helper.rs".into()],
+        depends_on: Vec::new(),
+        required: true,
+    };
+    binding.enqueue(&member).unwrap();
+    binding.activate_queued("helper", "helper").unwrap();
+    let done = |pid: &str, text| binding.member_reported(pid, Some(pid.into()), None, text);
+    done("helper", "").unwrap();
+    let input = json!({"action": "request", "to": "helper", "text": "Which port?"});
+    request(&binding, &input);
+    binding.reserve("helper", "helper-2").unwrap();
+    assert!(binding.requests_for("helper-2").unwrap().is_some());
+    let saved = || std::fs::read(path.with_extension("tasks.json")).unwrap();
+    let before = saved();
+    fs.arm(Stop::AfterAppend);
+    let error = done("helper-2", "8080").unwrap_err();
+    assert!(error.contains("interrupted"), "{error}");
+    assert!(before == saved());
+    drop((binding, session));
+
+    let session = load(&path, &fs);
+    let binding = bind(&session, "resume");
+    let history = json!({"action": "history"});
+    let Handoff::Page(history) = binding.handoff(None, &history, &call(&response())).unwrap()
+    else {
+        panic!("a page");
+    };
+    assert!(history.contains("Which port?"), "{history}");
+    assert!(!history.contains("8080"), "{history}");
+}
+
 /// The texts of a page are read without the session lock. A round that comes in
 /// then is not on the page, so it still has to start the member.
 #[test]

@@ -191,7 +191,9 @@ impl Run {
                 Kind::Request if entry.actor == request.from => format!("{actor} asked{place}"),
                 Kind::Request => format!("{actor} asked instead"),
                 kind => {
-                    let did = if kind == Kind::Reply {
+                    let did = if entry.passed_on {
+                        "answered with its final report"
+                    } else if kind == Kind::Reply {
                         "answered"
                     } else {
                         "refused"

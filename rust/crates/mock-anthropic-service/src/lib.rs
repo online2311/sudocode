@@ -232,6 +232,8 @@ enum Scenario {
     AutoCompactTriggered,
     TokenCostReporting,
     SingleTurnText,
+    /// A text that ends at the output limit.
+    CutOffText,
     MultiTurnContext,
     EditFileRoundtrip,
     GlobSearchRoundtrip,
@@ -393,6 +395,7 @@ impl Scenario {
             "auto_compact_triggered" => Some(Self::AutoCompactTriggered),
             "token_cost_reporting" => Some(Self::TokenCostReporting),
             "single_turn_text" => Some(Self::SingleTurnText),
+            "cut_off_text" => Some(Self::CutOffText),
             "multi_turn_context" => Some(Self::MultiTurnContext),
             "edit_file_roundtrip" => Some(Self::EditFileRoundtrip),
             "glob_search_roundtrip" => Some(Self::GlobSearchRoundtrip),
@@ -483,6 +486,7 @@ impl Scenario {
             Self::AutoCompactTriggered => "auto_compact_triggered",
             Self::TokenCostReporting => "token_cost_reporting",
             Self::SingleTurnText => "single_turn_text",
+            Self::CutOffText => "cut_off_text",
             Self::MultiTurnContext => "multi_turn_context",
             Self::EditFileRoundtrip => "edit_file_roundtrip",
             Self::GlobSearchRoundtrip => "glob_search_roundtrip",
@@ -1018,6 +1022,8 @@ struct ConcurrencyCall {
     id: String,
     name: String,
     input: Value,
+    /// Sent in place of `input`, for arguments that are no JSON.
+    stream_input: Option<String>,
 }
 
 // The PTY fixture supplies the provider's batch, then drives actual tools.
@@ -1124,6 +1130,7 @@ fn pending_concurrency_calls(request: &MessageRequest) -> Vec<ConcurrencyCall> {
             id: call["id"].as_str().expect("call id").to_string(),
             name: call["name"].as_str().expect("call name").to_string(),
             input: call["input"].clone(),
+            stream_input: call["stream_input"].as_str().map(str::to_string),
         })
         .collect()
 }
@@ -2063,6 +2070,7 @@ fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
         Scenario::ToolLoopContextGrowth => stream_tool_loop_context_growth,
         Scenario::TokenCostReporting => stream_token_cost_reporting,
         Scenario::SingleTurnText => stream_single_turn_text,
+        Scenario::CutOffText => stream_cut_off_text,
         Scenario::MultiTurnContext => stream_multi_turn_context,
         Scenario::EditFileRoundtrip => stream_edit_file_roundtrip,
         Scenario::GlobSearchRoundtrip => stream_glob_search_roundtrip,
@@ -2131,7 +2139,11 @@ fn stream_tool_concurrency(request: &MessageRequest, _scenario: Scenario) -> Str
     if calls.is_empty() {
         final_text_sse("Concurrency batch done.")
     } else {
-        let inputs: Vec<_> = calls.iter().map(|call| call.input.to_string()).collect();
+        let input = |call: &ConcurrencyCall| {
+            let raw = call.stream_input.clone();
+            raw.unwrap_or_else(|| call.input.to_string())
+        };
+        let inputs: Vec<_> = calls.iter().map(input).collect();
         let chunks: Vec<_> = inputs.iter().map(|input| [input.as_str()]).collect();
         let uses: Vec<_> = calls
             .iter()
@@ -2528,6 +2540,10 @@ fn stream_single_turn_text(request: &MessageRequest, _scenario: Scenario) -> Str
         return final_text_sse("APPROVED");
     }
     final_text_sse("The answer is 4")
+}
+
+fn stream_cut_off_text(_request: &MessageRequest, _scenario: Scenario) -> String {
+    final_text_sse("The color is not").replace(r#""end_turn""#, r#""max_tokens""#)
 }
 
 fn stream_multi_turn_context(request: &MessageRequest, _scenario: Scenario) -> String {
@@ -3320,6 +3336,10 @@ fn build_message_response(request: &MessageRequest, scenario: Scenario) -> Messa
         Scenario::SingleTurnText => {
             text_message_response("msg_single_turn_text", "The answer is 4")
         }
+        Scenario::CutOffText => MessageResponse {
+            stop_reason: Some("max_tokens".into()),
+            ..text_message_response("msg_cut_off_text", "The color is not")
+        },
         Scenario::MultiTurnContext => {
             let turn_count = request.messages.iter().filter(|m| m.role == "user").count();
             if turn_count <= 1 {
@@ -3779,6 +3799,7 @@ fn request_id_for(scenario: Scenario) -> &'static str {
         Scenario::AutoCompactTriggered => "req_auto_compact_triggered",
         Scenario::TokenCostReporting => "req_token_cost_reporting",
         Scenario::SingleTurnText => "req_single_turn_text",
+        Scenario::CutOffText => "req_cut_off_text",
         Scenario::MultiTurnContext => "req_multi_turn_context",
         Scenario::EditFileRoundtrip => "req_edit_file_roundtrip",
         Scenario::GlobSearchRoundtrip => "req_glob_search_roundtrip",

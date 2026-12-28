@@ -1057,8 +1057,11 @@ impl StreamState {
                     "max_tokens"
                 } else if self.has_tool_calls {
                     "tool_use"
-                } else {
+                } else if reason == "STOP" {
                     "end_turn"
+                } else {
+                    // Such as SAFETY or RECITATION: the text stops in the middle.
+                    "incomplete"
                 }
                 .into(),
             );
@@ -1100,7 +1103,7 @@ impl StreamState {
             let stop_reason = if self.has_tool_calls {
                 "tool_use"
             } else {
-                "end_turn"
+                "incomplete"
             };
 
             events.push(StreamEvent::MessageDelta(MessageDeltaEvent {
@@ -1339,7 +1342,7 @@ mod tests {
         // Usage in final chunk.
         let events = state
             .ingest_frame(&frame(
-                r#"{"candidates":[{"content":{"parts":[{"text":"!"}],"role":"model"}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}"#,
+                r#"{"candidates":[{"content":{"parts":[{"text":"!"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}"#,
             ))
             .unwrap();
         assert_eq!(events.len(), 1);
@@ -1354,6 +1357,34 @@ mod tests {
             assert_eq!(md.delta.stop_reason.as_deref(), Some("end_turn"));
             assert_eq!(md.usage.input_tokens, 10);
             assert_eq!(md.usage.output_tokens, 5);
+        }
+    }
+
+    /// A filter stops the text anywhere, and so does a stream that only closes.
+    #[test]
+    fn only_stop_is_a_normal_stop_reason() {
+        for (finish, expected) in [
+            (None, "incomplete"),
+            (Some("FINISH_REASON_UNSPECIFIED"), "incomplete"),
+            (Some("SAFETY"), "incomplete"),
+            (Some("RECITATION"), "incomplete"),
+            (Some("MAX_TOKENS"), "max_tokens"),
+            (Some("STOP"), "end_turn"),
+        ] {
+            let mut state = StreamState::new("gemini-3.1-pro-preview".to_string());
+            let data = serde_json::json!({"candidates": [{
+                "content": {"parts": [{"text": "The color is not"}], "role": "model"},
+                "finishReason": finish,
+            }]});
+            let frame = SseFrame {
+                data: data.to_string(),
+            };
+            state.ingest_frame(&frame).unwrap();
+            let events = state.finish();
+            let StreamEvent::MessageDelta(delta) = &events[1] else {
+                panic!("expected MessageDelta");
+            };
+            assert_eq!(delta.delta.stop_reason.as_deref(), Some(expected));
         }
     }
 

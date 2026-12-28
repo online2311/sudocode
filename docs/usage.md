@@ -1601,6 +1601,30 @@ that asked in the same way. That worker then confirms the answer, or asks again 
 same request. If it was retired, is paused for its quota or does nothing more by
 itself, the coordinator takes its place. A confirmation starts nobody.
 
+A worker can end its run without an answer and report its result only to the
+coordinator. What happens then is saved together with the end of that run:
+
+- If it was started again only for this request and did nothing else that its final text
+  could be about, that text is passed on as its answer. It is marked with `passed_on`,
+  also in the history. The one that asked still has to confirm it or ask again.
+- Otherwise it is reminded once in each round. It runs again and is told that only
+  `reply` or `reject` reaches the one that asked. The same happens if the text is empty
+  or has more than 4096 bytes.
+- If it ends again without an answer, the coordinator decides about the request at once,
+  also while the one that asked still works. A final text after a reminder is never
+  passed on.
+
+Its first run, a return, a post, a wait or a call on the board, another use of `handoff`,
+also if it was refused, a command in the background, even if it ended first, a message
+from another session and control by you all count as something else. So does a question of
+its own that was still open when the run began, and a text that was cut off or that the
+worker wrote because it reached its step limit. Only commands that were started with
+`run_in_background` are recognised, not what the shell puts in the background with `&`.
+
+A worker that waits for the answer to a question that it asked after this request came is
+not reminded. Asking the same recipient once more before it answered makes neither of the
+two newer. The note at the worker's result tells the coordinator what was done.
+
 The worker that asked can also give its request to another worker or to the
 coordinator. This begins a new round, and only the new recipient can answer it. What
 the earlier one still sends is kept in the history as late. The coordinator can do

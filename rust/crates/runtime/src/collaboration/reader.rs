@@ -332,6 +332,9 @@ impl Binding {
         if self.mode != Mode::Swarm {
             return Err("A swarm is required".into());
         }
+        if let Some(pid) = pid.filter(|_| tool != "swarm_read_board") {
+            self.keep_report(pid)?;
+        }
         if tool == "swarm_post_message" {
             return self.post(pid, field(input, "text")?, ctx);
         }

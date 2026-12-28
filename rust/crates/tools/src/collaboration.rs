@@ -158,18 +158,24 @@ impl Assignment {
         let result = output.map(|text| serde_json::from_str::<Value>(text).unwrap_or_default());
         match started {
             Started::Check(index) => {
-                let check = &mut self.checks()[*index];
+                let mut detached = None;
+                let mut checks = self.checks();
+                let check = &mut checks[*index];
                 match result {
                     Ok(result) => {
+                        detached = result["backgroundTaskId"].as_str().map(str::to_owned);
                         check.exit_code = result["exit_code"].as_i64();
-                        check.background = tasks
-                            .cloned()
-                            .zip(result["backgroundTaskId"].as_str().map(str::to_owned));
+                        check.background = tasks.cloned().zip(detached.clone());
                         check.failure_kind = result["failure_kind"]
                             .as_str()
                             .and_then(ToolFailureKind::from_str_value);
                     }
                     Err(error) => check.failure_kind = Some(error.kind()),
+                }
+                drop(checks);
+                // The final text can come before its outcome, also if it ends first.
+                if detached.is_some() {
+                    self.binding.keep_report(&self.pid)?;
                 }
             }
             Started::Write {
@@ -994,10 +1000,19 @@ fn settle(
         Ok(evidence) => {
             let note = (evidence.is_none() && a.role == "verifier")
                 .then(|| missing_evidence(a, outcome.as_deref().unwrap_or_default()));
-            if let Err(error) = binding.member_done(&a.pid, Some(a.pid.clone()), evidence) {
-                return (Err(error.into()), Vec::new());
+            // What it left in the background is not in its text yet.
+            let tasks = job.subagent.as_ref().and_then(|s| s.tasks.as_ref());
+            let unfinished = has_active_child_tasks(tasks, std::slice::from_ref(&a.pid));
+            let text = outcome.as_deref().ok().filter(|_| !unfinished);
+            let checkpoint = Some(a.pid.clone());
+            let text = text.unwrap_or_default();
+            match binding.member_reported(&a.pid, checkpoint, evidence, text) {
+                Ok(missed) => {
+                    let notes = note.into_iter().chain(missed).collect();
+                    (outcome.map_err(Into::into), notes)
+                }
+                Err(error) => (Err(error.into()), Vec::new()),
             }
-            (outcome.map_err(Into::into), note.into_iter().collect())
         }
         Err(error) => {
             if let Err(done_err) = binding.member_done(&a.pid, None, None) {

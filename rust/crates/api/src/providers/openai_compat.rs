@@ -534,6 +534,7 @@ impl MessageStream {
                             // The preceding usage-only chunk must be consumed
                             // before the final normalized events are emitted.
                             self.done = parser.done;
+                            state.done_marker = parser.done;
                         }
                         (
                             MessageStreamParser::Responses(parser),
@@ -563,6 +564,7 @@ impl MessageStream {
                             self.progress.sse_events_read += 1;
                             self.pending.extend(state.ingest_chunk(parsed)?);
                         }
+                        state.done_marker = parser.done;
                     }
                     self.done = true;
                 }
@@ -843,6 +845,8 @@ struct ChatStreamState {
     text_finished: bool,
     finished: bool,
     stop_reason: Option<String>,
+    /// Whether `[DONE]` came. Some gateways send it without a `finish_reason`.
+    done_marker: bool,
     usage: Option<Usage>,
     tool_calls: BTreeMap<u32, ToolCallState>,
     thinking_started: bool,
@@ -862,6 +866,7 @@ impl ChatStreamState {
             text_finished: false,
             finished: false,
             stop_reason: None,
+            done_marker: false,
             usage: None,
             tool_calls: BTreeMap::new(),
             thinking_started: false,
@@ -1011,11 +1016,14 @@ impl ChatStreamState {
         if self.message_started {
             events.push(StreamEvent::MessageDelta(MessageDeltaEvent {
                 delta: MessageDelta {
-                    stop_reason: Some(
-                        self.stop_reason
-                            .clone()
-                            .unwrap_or_else(|| "end_turn".to_string()),
-                    ),
+                    stop_reason: Some(self.stop_reason.clone().unwrap_or_else(|| {
+                        let reason = if self.done_marker {
+                            "end_turn"
+                        } else {
+                            "incomplete"
+                        };
+                        reason.to_string()
+                    })),
                     stop_sequence: None,
                 },
                 usage: self.usage.clone().unwrap_or_default(),
@@ -1600,7 +1608,7 @@ impl ResponsesStreamState {
                     stop_reason: Some(
                         self.stop_reason
                             .clone()
-                            .unwrap_or_else(|| "end_turn".to_string()),
+                            .unwrap_or_else(|| "incomplete".to_string()),
                     ),
                     stop_sequence: None,
                 },
