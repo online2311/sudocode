@@ -472,6 +472,12 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                     {
                         eprintln!("{}", stalled.notice());
                     }
+                    // Another model or a pause changes what the user pays and gets.
+                    EngineEvent::Subagent(event) => {
+                        if let Some(notice) = event.update.notice() {
+                            eprintln!("{notice}");
+                        }
+                    }
                     _ => {}
                 }
             }

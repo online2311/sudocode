@@ -540,6 +540,7 @@ async fn provider_client_dispatches_xai_requests() {
     )
     .await;
     let resolved = ResolvedProvider {
+        account: "api-key/test".into(),
         kind: ProviderKind::Xai,
         api_format: ApiFormat::OpenAiCompletions,
         base_url: server.base_url(),
@@ -762,6 +763,7 @@ async fn capture_chat_completion_body(
     .await;
 
     let resolved = ResolvedProvider {
+        account: "api-key/test".into(),
         kind: ProviderKind::Xai,
         api_format: ApiFormat::OpenAiCompletions,
         base_url: server.base_url(),

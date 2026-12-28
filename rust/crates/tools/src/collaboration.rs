@@ -1,12 +1,15 @@
 //! Collaboration uses the normal background job and permission path.
-use super::{agent_session_path, agent_store_dir, from_value, AgentJob, ToolSpec};
+use super::{
+    agent_session_path, agent_store_dir, from_value, AgentFailure, AgentJob, SubagentLink, ToolSpec,
+};
 use launch::{start_member, start_ready, Launch, Returned, Starter};
 use runtime::{
     background_tasks::BackgroundTasks,
-    collaboration::{artifact_path, field, quote_commands, Binding, Mode, NewMember},
+    collaboration::{artifact_path, field, quote_commands, Binding, Mode, NewMember, Pause},
     fs_backend::FsBackend,
     shell_check::{bare_command, hidden_failure},
-    ContentBlock, PermissionMode, Session, ToolDispatchContext, ToolError, ToolFailureKind,
+    ContentBlock, PermissionMode, Session, SubagentUpdate, ToolDispatchContext, ToolError,
+    ToolFailureKind,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -482,7 +485,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
         }
         specs.push(ToolSpec {
             name: &mode.slash()[1..],
-            description: "Add a named member with a self-contained brief. Reviewers inspect changes. Verifiers run checks. A member waits for its depends_on and for conflicting work. Several reviewers and one verifier can run at the same time. A failed worker keeps its files, and checks wait, until you return or kill it. Use return for scoped rework, status to inspect work, and finish after verification.",
+            description: "Add a named member with a self-contained brief. Reviewers inspect changes. Verifiers run checks. A member waits for its depends_on and for conflicting work. Several reviewers and one verifier can run at the same time. A failed or paused worker keeps its files, and checks wait, until you return or kill it. Use return for scoped rework, status to inspect work, and finish after verification.",
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -693,7 +696,7 @@ fn kill(
     let ended = if member["status"] == "killed" {
         format!("Retired member {name}")
     } else {
-        format!("Stopped the latest attempt of {name}, but did not retire it, because its findings stay on record. To retry it, add the same name, role and files with a revised brief")
+        format!("Stopped the latest attempt of {name}, but did not retire it, because its earlier result stays on record. To retry it, add the same name, role and files with a revised brief")
     };
     let pids = binding.member_agent_ids(name)?;
     let deadline = std::time::Instant::now() + KILL_WAIT;
@@ -845,10 +848,10 @@ pub(super) fn append_note(text: String, note: Option<&str>) -> String {
 
 pub(super) fn complete(
     job: &AgentJob,
-    outcome: Result<String, String>,
-) -> (Result<String, String>, Option<String>) {
+    outcome: Result<String, AgentFailure>,
+) -> (Result<String, AgentFailure>, Option<String>) {
     let Some(a) = &job.collaboration else {
-        return (outcome, None);
+        return (outcome.map_err(|failure| failure.message.into()), None);
     };
     let (outcome, mut notes) = settle(job, a, outcome);
     let saved = outcome.is_ok() && !job.abort_signal.is_aborted();
@@ -884,7 +887,10 @@ pub(super) fn complete(
     let combined = (!notes.is_empty()).then(|| notes.join("\n\n"));
     match outcome {
         Ok(text) => (Ok(text), combined),
-        Err(error) => (Err(append_note(error, combined.as_deref())), None),
+        Err(AgentFailure { message, quota }) => {
+            let message = append_note(message, combined.as_deref());
+            (Err(AgentFailure { message, quota }), None)
+        }
     }
 }
 
@@ -892,18 +898,36 @@ pub(super) fn complete(
 fn settle(
     job: &AgentJob,
     a: &Assignment,
-    outcome: Result<String, String>,
-) -> (Result<String, String>, Vec<String>) {
+    outcome: Result<String, AgentFailure>,
+) -> (Result<String, AgentFailure>, Vec<String>) {
+    let outcome = match outcome {
+        Err(AgentFailure {
+            message,
+            quota: Some(quota),
+        }) if !job.abort_signal.is_aborted() => {
+            // A run that stopped meanwhile has nothing to pause.
+            let Ok(note) = a.binding.pause(&a.pid, &Pause::Quota(quota.clone())) else {
+                return (Err(message.into()), Vec::new());
+            };
+            if let Some(sink) = job.subagent.as_ref().and_then(SubagentLink::sink) {
+                let reason = note.clone();
+                sink.emit_in_scope(SubagentUpdate::Paused { reason });
+            }
+            let quota = Some(quota);
+            return (Err(AgentFailure { message, quota }), vec![note]);
+        }
+        outcome => outcome.map_err(|failure| failure.message),
+    };
     if outcome.is_err() || job.abort_signal.is_aborted() {
         let _ = a.binding.member_done(&a.pid, None, None);
-        return (outcome, Vec::new());
+        return (outcome.map_err(Into::into), Vec::new());
     }
     if let Some(detail) = environment_failure(a) {
         if let Err(error) = a.binding.member_environment_blocked(&a.pid, &detail) {
-            return (Err(error), Vec::new());
+            return (Err(error.into()), Vec::new());
         }
         return (
-            outcome,
+            outcome.map_err(Into::into),
             vec![format!("Check stopped by its environment: {detail}. Repair it, then add the same check again. If the work itself is at fault, kill the check and return the work.")],
         );
     }
@@ -912,15 +936,15 @@ fn settle(
             let note = (evidence.is_none() && a.role == "verifier")
                 .then(|| missing_evidence(a, outcome.as_deref().unwrap_or_default()));
             if let Err(error) = a.binding.member_done(&a.pid, Some(a.pid.clone()), evidence) {
-                return (Err(error), Vec::new());
+                return (Err(error.into()), Vec::new());
             }
-            (outcome, note.into_iter().collect())
+            (outcome.map_err(Into::into), note.into_iter().collect())
         }
         Err(error) => {
             if let Err(done_err) = a.binding.member_done(&a.pid, None, None) {
-                return (Err(done_err), Vec::new());
+                return (Err(done_err.into()), Vec::new());
             }
-            (Err(error), Vec::new())
+            (Err(error.into()), Vec::new())
         }
     }
 }

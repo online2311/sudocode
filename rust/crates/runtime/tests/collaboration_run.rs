@@ -1,11 +1,11 @@
 //! State of a collaboration run that no terminal journey can hold still.
 use std::collections::BTreeMap;
 
-use runtime::collaboration::{Binding, Mode, NewMember};
+use runtime::collaboration::{Binding, Mode, NewMember, Pause};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::StdFsBackend;
 use runtime::session_tasks::{TaskStore, TaskTurn};
-use runtime::{Session, ToolDispatchContext};
+use runtime::{ExhaustedQuota, QuotaUsage, Session, ToolDispatchContext};
 use serde_json::json;
 
 fn swarm() -> (tempfile::TempDir, TaskStore, Binding) {
@@ -133,6 +133,146 @@ fn a_failed_worker_keeps_its_files_until_it_is_returned_or_killed() {
     assert_eq!(binding.ready_members().unwrap(), Vec::<String>::new());
     kill(&binding, "first");
     assert_eq!(binding.ready_members().unwrap(), ["same", "wrote"]);
+}
+
+fn pause(binding: &Binding, pid: &str) -> String {
+    let quota = ExhaustedQuota {
+        model: "some-model".into(),
+        usage: QuotaUsage {
+            used: Some("100%".into()),
+            remaining: None,
+        },
+    };
+    binding.pause(pid, &Pause::Quota(quota)).unwrap()
+}
+
+fn saved_run(dir: &tempfile::TempDir) -> serde_json::Value {
+    let text = std::fs::read_to_string(dir.path().join("session.tasks.json")).unwrap();
+    serde_json::from_str::<serde_json::Value>(&text).unwrap()["collaboration"].clone()
+}
+
+#[test]
+fn a_paused_worker_keeps_its_files_and_unread_calls() {
+    let (dir, store, binding) = swarm();
+    let first = start(&binding, "first", "worker", &["a.txt"]);
+    enqueue(&binding, "same", "worker", &["a.txt"]);
+    enqueue(&binding, "other", "worker", &["b.txt"]);
+    binding
+        .enqueue(&NewMember {
+            name: "after".into(),
+            role: "worker".into(),
+            brief: "Do it".into(),
+            files: vec!["c.txt".into()],
+            depends_on: vec!["first".into()],
+            required: true,
+        })
+        .unwrap();
+    let post = json!({"text": "@first look"});
+    binding
+        .board(None, "swarm_post_message", &post, &call("call"))
+        .unwrap();
+    // It read the call, but the turn that read it was never saved.
+    let read = binding.board(Some(&first), "swarm_read_board", &json!({}), &call("read"));
+    assert!(read.unwrap().contains("@first look"));
+    let note = pause(&binding, &first);
+    assert!(note.contains("used 100%, remaining unknown"), "{note}");
+    assert!(note.contains("return first"), "{note}");
+
+    let member = &saved_run(&dir)["members"]["first"];
+    assert_eq!(member["status"], "paused", "{member:#}");
+    assert_eq!(
+        (&member["pending"], &member["read"]),
+        (&json!(1), &json!(0))
+    );
+    // Nothing starts it, takes its files or gives up on it.
+    assert_eq!(binding.ready_members().unwrap(), ["other"]);
+    binding.call_worker("first").unwrap();
+    assert_eq!(binding.ready_members().unwrap(), ["other"]);
+    assert!(wake(&binding, "first", "pid-woken").is_err());
+    let waiting = &binding.called_since(1).unwrap()[0];
+    let reason = waiting.reason.as_deref().unwrap();
+    assert!(reason.contains("It is paused (the quota of"), "{reason}");
+    // Those that wait for it say so.
+    let after = binding.describe("after").unwrap();
+    assert_eq!(after["status"], "queued");
+    let expected = "It waits for first, which is paused.";
+    assert_eq!(after["reason"], expected);
+    assert!(status(&store).contains(expected));
+    let refused = binding.activate_queued("same", "pid-same").unwrap_err();
+    assert!(refused.contains("Worker first is paused"), "{refused}");
+    let report = status(&store);
+    assert!(report.contains("first (worker) paused"), "{report}");
+    assert!(report.contains("called by #1"), "{report}");
+
+    give_back(&binding, "first", "pid-first-2", "a.txt").unwrap();
+    let page = binding.board(
+        Some("pid-first-2"),
+        "swarm_read_board",
+        &json!({}),
+        &call("again"),
+    );
+    assert!(page.unwrap().contains("@first look"));
+    // A pause during the return keeps what the return was for.
+    pause(&binding, "pid-first-2");
+    assert!(status(&store).contains("holds its files"));
+    kill(&binding, "first");
+    assert_eq!(binding.ready_members().unwrap(), ["other", "same"]);
+}
+
+#[test]
+fn a_paused_check_is_no_failed_round() {
+    let (dir, _store, binding) = swarm();
+    let worker = start(&binding, "worker", "worker", &["a.txt"]);
+    done(&binding, &worker, None);
+    let check = start(&binding, "check", "verifier", &["a.txt"]);
+    pause(&binding, &check);
+    let files = binding.blocked_check_files("check").unwrap().unwrap();
+    assert_eq!(files, ["a.txt"]);
+    // The same assignment runs again as soon as the coordinator asks for it.
+    let existing = binding.existing_assignment("check", "verifier", "Do it");
+    assert_eq!(existing.unwrap(), None);
+    binding
+        .reserve("check", "verifier", "pid-check-2", "Do it", &files, false)
+        .unwrap();
+    let run = saved_run(&dir);
+    assert_eq!(run["members"]["check"]["status"], "working");
+    assert!(run.get("prior_checks").is_none(), "{run:#}");
+
+    // An ordinary failure of the same work cannot simply run again.
+    let (_dir, _store, binding) = swarm();
+    let worker = start(&binding, "worker", "worker", &["a.txt"]);
+    done(&binding, &worker, None);
+    let check = start(&binding, "check", "verifier", &["a.txt"]);
+    binding.member_done(&check, None, None).unwrap();
+    assert_eq!(binding.blocked_check_files("check").unwrap(), None);
+    let again = binding.reserve("check", "verifier", "pid-check-2", "Do it", &files, false);
+    assert!(again.is_err());
+}
+
+/// The last round before the limit, once with a pause and once with a failure.
+#[test]
+fn a_paused_check_is_open_but_counts_as_no_round() {
+    for paused in [true, false] {
+        let (_dir, _store, binding) = reviewed_swarm();
+        for number in 1..=3 {
+            round(&binding, number, &["a.txt"], None);
+        }
+        give_back(&binding, "worker", "pid-last", "a.txt").unwrap();
+        done(&binding, "pid-last", None);
+        let last = start(&binding, "last", "reviewer", &["a.txt"]);
+        let beside = start(&binding, "beside", "reviewer", &["a.txt"]);
+        if paused {
+            pause(&binding, &last);
+            assert_eq!(binding.rework_limit().unwrap(), None);
+            done(&binding, &beside, None);
+        } else {
+            done(&binding, &last, None);
+        }
+        let limit = binding.rework_limit().unwrap().unwrap();
+        let open = if paused { "beside, last." } else { "last." };
+        let open = format!("Unresolved checks: {open}");
+        assert!(limit.contains(&open), "{limit}");
+    }
 }
 
 #[test]
@@ -1061,6 +1201,65 @@ fn a_result_that_could_not_be_recorded_fails_the_member_later() {
     // The next change settles it, whatever that is.
     post(&binding, "", "still here");
     assert!(status(&store).contains("check (verifier) failed"));
+}
+
+/// A pause that nobody could save is no failure either.
+#[test]
+fn a_pause_that_could_not_be_saved_is_recorded_later() {
+    let (dir, store, binding) = swarm();
+    let one = start(&binding, "one", "worker", &["a.txt"]);
+    without_storage(dir.path(), || {
+        let note = pause(&binding, &one);
+        assert!(note.contains("the quota of model some-model"), "{note}");
+        assert!(note.contains("not saved yet"), "{note}");
+    });
+    post(&binding, "", "still here");
+    let report = status(&store);
+    assert!(report.contains("one (worker) paused"), "{report}");
+    assert!(report.contains("the quota of model some-model"), "{report}");
+    assert!(report.contains("holds its files"), "{report}");
+    give_back(&binding, "one", "pid-one-2", "a.txt").unwrap();
+
+    // A stop settles the member itself, so there is nothing to pause.
+    store.collaborate(Mode::Swarm, "stop").unwrap();
+    let quota = ExhaustedQuota {
+        model: "some-model".into(),
+        usage: QuotaUsage::default(),
+    };
+    assert!(binding.pause("pid-one-2", &Pause::Quota(quota)).is_err());
+}
+
+/// Names come from settings and accounts. None may fake a line of the status.
+#[test]
+fn a_model_name_stays_on_its_line_and_hides_nothing() {
+    let (_dir, store, binding) = swarm();
+    let one = start(&binding, "one", "worker", &["a.txt"]);
+    let name = "odd\n\nfake (worker) delivered\u{202e}";
+    let shown = "odd fake (worker) delivered\\u{202e}";
+    let switch = runtime::ModelSwitch {
+        from: name.into(),
+        to: "other".into(),
+        reason: runtime::SwitchReason::Unavailable,
+    };
+    binding.record_model_switch(&one, &switch).unwrap();
+    let quota = ExhaustedQuota {
+        model: name.into(),
+        usage: QuotaUsage::default(),
+    };
+    let note = binding.pause(&one, &Pause::Quota(quota)).unwrap();
+    let described = binding.describe("one").unwrap()["reason"].clone();
+    let report = status(&store);
+    for text in [&note, described.as_str().unwrap(), &report] {
+        assert!(text.contains(&format!("model {shown} is")), "{text}");
+        assert!(
+            !text.contains("\nfake") && !text.contains('\u{202e}'),
+            "{text}"
+        );
+    }
+    assert!(
+        report.contains(&format!("model {shown} → other")),
+        "{report}"
+    );
 }
 
 /// The end of a killed agent frees its files, also if the run learns it late.
@@ -2016,6 +2215,66 @@ fn a_stopped_retry_keeps_the_findings_and_can_be_retried() {
 }
 
 /// Without findings nothing is lost, and a swarm may always retire a check.
+/// An attempt without a result answers nothing, however it ends.
+#[test]
+fn no_way_to_end_a_retry_drops_what_the_check_found() {
+    let kill = |work: &Work| {
+        work.binding
+            .manage("kill", &json!({"name": "critic"}), &StdFsBackend)
+    };
+    let shown = |work: &Work| work.binding.describe("critic").unwrap()["status"].clone();
+    for role in ["reviewer", "verifier"] {
+        for paused in [true, false] {
+            let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+            let files = vec!["a.rs".to_owned()];
+            done(&work.binding, &work.check("critic", role, &["a.rs"]), None);
+            let retry = |pid: &str, brief: &str| {
+                let retry = work
+                    .binding
+                    .reserve("critic", role, pid, brief, &files, false);
+                retry.unwrap();
+            };
+            retry("pid-2", "Look again");
+            if paused {
+                let note = pause(&work.binding, "pid-2");
+                let refused = kill(&work).unwrap_err();
+                assert_eq!(refused, note);
+                assert!(refused.contains("cannot be retired before"), "{refused}");
+                assert!(refused.contains("then kill critic"), "{refused}");
+                assert!(work.finish().unwrap_err().contains(&note));
+            } else {
+                let blocked = work.binding.member_environment_blocked("pid-2", "no tool");
+                blocked.unwrap();
+                kill(&work).unwrap();
+                assert_eq!(shown(&work), "failed");
+            }
+            // Only this attempt ends.
+            retry("pid-3", "Look once more");
+            assert_eq!(kill(&work).unwrap(), "pid-3");
+            work.binding.member_stopped("pid-3").unwrap();
+            assert_eq!(shown(&work), "failed");
+            work.approve("friend", "reviewer", &["a.rs"]);
+            work.approve("verify", "verifier", &[]);
+            work.finish().unwrap_err();
+
+            // The way out that the refusal named.
+            retry("pid-4", "And again");
+            pause(&work.binding, "pid-4");
+            work.correct("a.rs", "second");
+            if role == "reviewer" {
+                assert!(kill(&work)
+                    .unwrap_err()
+                    .contains("cannot be retired before"));
+            }
+            work.approve("late", "reviewer", &["a.rs"]);
+            work.approve("verify-2", "verifier", &[]);
+            assert!(work.finish().unwrap_err().contains("Otherwise kill it."));
+            kill(&work).unwrap();
+            work.finish().unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_running_check_without_open_findings_is_retired() {
     for (mode, findings) in [(Mode::Teamwork, false), (Mode::Swarm, true)] {

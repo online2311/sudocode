@@ -166,6 +166,11 @@ pub enum CompactionError {
     NothingToCompact,
     /// The LLM call failed.
     ApiError(String),
+    /// The model has no quota left, so another attempt cannot succeed.
+    QuotaExhausted {
+        message: String,
+        quota: crate::ExhaustedQuota,
+    },
     /// Empty, incomplete, or non-shrinking replacement.
     InvalidSummary(String),
     /// A replacement could not be durably saved.
@@ -196,6 +201,9 @@ impl fmt::Display for CompactionError {
             Self::NotSupported => write!(f, "compaction not supported by this API client"),
             Self::NothingToCompact => write!(f, "session too small to compact"),
             Self::ApiError(msg) => write!(f, "compaction API error: {msg}; history preserved"),
+            Self::QuotaExhausted { message, .. } => {
+                write!(f, "{COMPACTION_FAILED}: {message}; history preserved")
+            }
             Self::InvalidSummary(msg) => {
                 write!(f, "invalid compaction summary: {msg}; history preserved")
             }

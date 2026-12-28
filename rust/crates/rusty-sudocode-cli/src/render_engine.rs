@@ -566,6 +566,10 @@ impl EngineEventRenderer {
             EngineEvent::CollaborationStalled(stalled) => {
                 self.render(EngineEvent::Notice { text: stalled.notice() })
             }
+            EngineEvent::Subagent(event) => {
+                let text = event.update.notice().unwrap_or_default();
+                self.render(EngineEvent::Notice { text })
+            }
             EngineEvent::Notice { text } => {
                 if !text.is_empty() {
                     self.write_block(&text, OutputBlock::Notice);
@@ -652,7 +656,6 @@ impl EngineEventRenderer {
             | EngineEvent::CommandResult { .. }
             | EngineEvent::CompletionRequest { .. }
             | EngineEvent::CompletionIdle
-            | EngineEvent::Subagent(_)
             | EngineEvent::BackgroundTask(_)
             | EngineEvent::BackgroundTaskError { .. } => RenderOutcome::Continue,
         }

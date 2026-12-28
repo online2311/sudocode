@@ -53,6 +53,11 @@ pub(super) fn line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A name for a sentence or a status field, on one line and with nothing hidden.
+pub(crate) fn name(text: &str) -> String {
+    reveal(&line(text))
+}
+
 /// An indented code block. Nothing in `text` can end it, unlike a fence, and
 /// it also reads well where Markdown is not rendered.
 pub(super) fn code_block(text: &str) -> String {

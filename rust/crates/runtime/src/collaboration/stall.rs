@@ -81,6 +81,10 @@ impl Run {
             let reason = m.reason.as_ref();
             reason.map_or_else(String::new, |reason| format!(": {reason}"))
         };
+        // The notice of the pause already gave the reason and the way out.
+        if let Some((name, m)) = find(&Member::paused) {
+            return format!("The {} {name} is paused.", m.role);
+        }
         if let Some((name, _)) = find(&Member::holding) {
             return format!(
                 "Worker {name} failed and holds its files until it is returned or retired."

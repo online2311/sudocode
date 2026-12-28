@@ -291,10 +291,11 @@ use runtime::{
     BashCommandOutput, BranchFreshness, ConfigLoader, ContentBlock, ConversationMessage,
     ConversationRuntime, FsBackend, GrepSearchInput, HookAbortSignal, LaneCommitProvenance,
     LaneEvent, LaneEventBlocker, LaneEventName, LaneEventStatus, LaneFailureClass,
-    McpDegradedReport, MessageRole, PermissionMode, PermissionPolicy, PromptCacheEvent,
-    ProviderFallbackConfig, RuntimeError, RuntimeObserver, Session, StdFsBackend, SubagentIdentity,
-    SubagentLifecycle, SubagentPhase, SubagentScope, SubagentSink, SubagentUpdate, SystemPrompt,
-    ToolDispatchContext, ToolError, ToolExecutor, WorkspaceRootHandoff, FORK_BOILERPLATE_TAG,
+    McpDegradedReport, MessageRole, ModelSwitch, PermissionMode, PermissionPolicy,
+    PromptCacheEvent, ProviderFallbackConfig, RuntimeError, RuntimeObserver, Session, StdFsBackend,
+    SubagentIdentity, SubagentLifecycle, SubagentPhase, SubagentScope, SubagentSink,
+    SubagentUpdate, SwitchReason, SystemPrompt, ToolDispatchContext, ToolError, ToolExecutor,
+    WorkspaceRootHandoff, FORK_BOILERPLATE_TAG,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -504,7 +505,10 @@ fn read_manifest_from_store(agent_id: &str, fs: &dyn FsBackend) -> Result<AgentO
     let manifest = read_agent_manifest(agent_id, fs)?.ok_or_else(|| {
         format!("agent {agent_id} not found (no in-process record, no manifest file)")
     })?;
-    if manifest.status == "completed" || manifest.status == "failed" {
+    if matches!(
+        manifest.status.as_str(),
+        "completed" | "failed" | PAUSED_AGENT_STATUS
+    ) {
         Ok(manifest)
     } else {
         Err(format!(
@@ -2725,7 +2729,7 @@ pub fn recover_subagent_completion(
     }
     if !matches!(
         manifest.status.as_str(),
-        "completed" | "failed" | "killed" | "cancelled"
+        "completed" | "failed" | "killed" | "cancelled" | PAUSED_AGENT_STATUS
     ) {
         return Ok(None);
     }
@@ -2741,6 +2745,7 @@ pub fn recover_subagent_completion(
 /// tag. Shape mirrors CC-fork's `renderTaskNotification` output:
 /// - `completed` → `Agent "{description}" completed`
 /// - `failed`    → `Agent "{description}" failed: {error}`
+/// - `paused`    → `Agent "{description}" is paused: {error}`
 /// - `killed`    → `Agent "{description}" was stopped`
 ///
 /// The status here is the normalized (three-value) form; caller must
@@ -2754,12 +2759,19 @@ fn build_notification_summary(manifest: &AgentOutput, normalized_status: &str) -
     match normalized_status {
         "completed" => format!("Agent \"{label}\" completed"),
         "killed" => format!("Agent \"{label}\" was stopped"),
-        _ => match manifest.error.as_deref() {
-            Some(err) if !err.trim().is_empty() => {
-                format!("Agent \"{label}\" failed: {err}")
+        _ => {
+            let end = if manifest.status == PAUSED_AGENT_STATUS {
+                "is paused"
+            } else {
+                "failed"
+            };
+            match manifest.error.as_deref() {
+                Some(err) if !err.trim().is_empty() => {
+                    format!("Agent \"{label}\" {end}: {err}")
+                }
+                _ => format!("Agent \"{label}\" {end}"),
             }
-            _ => format!("Agent \"{label}\" failed"),
-        },
+        }
     }
 }
 
@@ -4553,6 +4565,8 @@ struct AgentJob {
     /// config as the parent, regardless of CWD changes.
     sudocode_config: SudoCodeConfig,
     fallback_config: ProviderFallbackConfig,
+    /// Not asked again for the rest of this job, also not for its summary.
+    exhausted: ExhaustedRoutes,
     /// Tool rounds per turn before the subagent winds down and answers.
     step_budget: u32,
     /// Auth mode captured at spawn time so the subagent uses the same
@@ -4655,13 +4669,16 @@ impl SubagentLink {
         })
     }
 
+    /// The sink of this agent's own stream.
+    fn sink(&self) -> Option<SubagentSink> {
+        let spawner = self.spawner.as_ref()?;
+        Some(spawner.scoped(Arc::clone(&self.scope)))
+    }
+
     /// The observer the child runtime reports through.
     fn observer(&self) -> SubagentForwarder {
         SubagentForwarder {
-            sink: self
-                .spawner
-                .as_ref()
-                .map(|sink| sink.scoped(Arc::clone(&self.scope))),
+            sink: self.sink(),
             tasks: self
                 .tasks
                 .as_ref()
@@ -4751,6 +4768,8 @@ impl SubagentLink {
                     runtime::background_tasks::BackgroundTaskStatus::Cancelled
                 } else if status == "completed" {
                     runtime::background_tasks::BackgroundTaskStatus::Completed
+                } else if status == PAUSED_AGENT_STATUS {
+                    runtime::background_tasks::BackgroundTaskStatus::Paused
                 } else {
                     runtime::background_tasks::BackgroundTaskStatus::Failed
                 };
@@ -5811,6 +5830,7 @@ fn prepare_unregistered_agent_job(
         allowed_tools,
         sudocode_config,
         fallback_config,
+        exhausted: ExhaustedRoutes::default(),
         step_budget,
         auth_mode,
         inherited_messages,
@@ -5970,7 +5990,8 @@ where
     if threshold.is_none() && !session_prompts {
         // Auto-bg disabled — original fully-sync path.
         let abort_signal = job.abort_signal.clone();
-        let outcome = persist_agent_outcome(&manifest, work_fn(job), &abort_signal, fs.as_ref());
+        let outcome = work_fn(job).map_err(AgentFailure::from);
+        let outcome = persist_agent_outcome(&manifest, outcome, &abort_signal, fs.as_ref());
         if let Some(link) = &subagent {
             link.emit_finished(&manifest, abort_signal.is_aborted(), fs.as_ref());
         }
@@ -5994,6 +6015,7 @@ where
         let _workspace = workspace.enter();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work_fn(job)));
         let outcome = result.unwrap_or_else(|_| Err("sub-agent thread panicked".into()));
+        let outcome = outcome.map_err(AgentFailure::from);
         let _ = persist_agent_outcome(&bg_manifest, outcome, &bg_abort_signal, bg_fs.as_ref());
         // Before the completion notice: that is what releases the waiting
         // parent, whose own tool result must come after this agent's end.
@@ -6085,7 +6107,7 @@ fn run_spawned_agent_job(job: AgentJob) {
     let raw_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_agent_job_unsummarized(&job)
     }))
-    .unwrap_or_else(|_| Err("sub-agent thread panicked".into()));
+    .unwrap_or_else(|_| Err(String::from("sub-agent thread panicked").into()));
     let (settled, note) = collaboration::complete(&job, raw_outcome);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         settled.map(|final_text| {
@@ -6093,7 +6115,7 @@ fn run_spawned_agent_job(job: AgentJob) {
             collaboration::append_note(parent_text, note.as_deref())
         })
     }))
-    .unwrap_or_else(|_| Err("sub-agent thread panicked".into()));
+    .unwrap_or_else(|_| Err(String::from("sub-agent thread panicked").into()));
     let _ = persist_agent_outcome(&job.manifest, outcome, &job.abort_signal, job.fs.as_ref());
     if let Some(link) = &job.subagent {
         link.emit_finished(
@@ -6143,11 +6165,31 @@ fn subagent_max_multi_turns() -> usize {
 }
 
 fn run_agent_job_returning_text(job: &AgentJob) -> Result<String, String> {
-    let final_text = run_agent_job_unsummarized(job)?;
+    let final_text = run_agent_job_unsummarized(job).map_err(|failure| failure.message)?;
     Ok(summarize_agent_result_for_parent(job, final_text))
 }
 
-fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, String> {
+/// The terminal status of an agent whose work is paused, not failed.
+const PAUSED_AGENT_STATUS: &str = "paused";
+
+/// Why an agent ended without a result.
+struct AgentFailure {
+    message: String,
+    /// Set when the model it needs has no quota left. After
+    /// [`collaboration::complete`], set only if that paused the member.
+    quota: Option<runtime::ExhaustedQuota>,
+}
+
+impl From<String> for AgentFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            quota: None,
+        }
+    }
+}
+
+fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, AgentFailure> {
     let mailbox = Arc::new(
         runtime::mailbox::Mailbox::workspace(Arc::clone(&job.fs), job.manifest.agent_id.clone())
             .map_err(|error| error.to_string())?,
@@ -6166,6 +6208,7 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, String> {
     let mut cumulative_telemetry = AgentRunTelemetry::default();
     let mut forwarder = job.subagent.as_ref().map(SubagentLink::observer);
     let mut permission_sink = job.permission_sink.clone();
+    let mut quota = None;
     let final_text = run_multi_turn_loop(
         &mailbox,
         &job.abort_signal,
@@ -6180,7 +6223,11 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, String> {
                 prompt,
                 observer,
                 permission_sink.as_mut(),
-            )?;
+            )
+            .map_err(|error| {
+                quota = error.exhausted_quota().cloned();
+                error.to_string()
+            })?;
             let (turn_tokens, turn_tool_uses) = telemetry_from_turn(&summary);
             cumulative_telemetry.total_tokens = cumulative_telemetry
                 .total_tokens
@@ -6196,11 +6243,13 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, String> {
         persist_agent_session(&job.manifest, conv_runtime.session(), job.fs.as_ref())
     {
         if job.collaboration.is_some() {
-            return Err(format!("Failed to save the member's checkpoint: {error}"));
+            // Without quota the member pauses, whatever became of this session.
+            let message = format!("Failed to save the member's checkpoint: {error}");
+            return Err(AgentFailure { message, quota });
         }
         eprintln!("sudocode: failed to persist agent session: {error}");
     }
-    let final_text = final_text?;
+    let final_text = final_text.map_err(|message| AgentFailure { message, quota })?;
 
     // Fold telemetry into the on-disk manifest BEFORE any downstream
     // step (summarizer, persist) reads it, so the terminal-state
@@ -6411,7 +6460,9 @@ fn run_agent_summarizer(job: &AgentJob, final_text: &str) -> Result<String, Stri
         job.execution
             .clone()
             .with_conversation_session(&session.session_id),
-    );
+    )
+    .sharing_exhausted(Arc::clone(&job.exhausted))
+    .on_model_switch(model_switch_reporter(job));
     let permission_policy = agent_permission_policy(job.permission_mode);
     let tool_executor = SubagentToolExecutor::new(empty_tools);
     let mut system_prompt = SystemPrompt::default();
@@ -6435,7 +6486,8 @@ fn run_agent_summarizer(job: &AgentJob, final_text: &str) -> Result<String, Stri
     let prompt = format!(
         "Summarize this agent's output for the parent coordinator in \u{2264}500 words:\n\n{final_text}"
     );
-    let summary = run_single_turn(&mut summarizer, prompt, None, None)?;
+    let summary =
+        run_single_turn(&mut summarizer, prompt, None, None).map_err(|error| error.to_string())?;
     if summary.cancelled {
         return Err("the agent was stopped".into());
     }
@@ -6533,26 +6585,25 @@ fn run_single_turn(
     prompt: String,
     observer: Option<&mut (dyn RuntimeObserver + Send)>,
     permission_sink: Option<&mut runtime::PermissionPromptSink>,
-) -> Result<runtime::TurnSummary, String> {
+) -> Result<runtime::TurnSummary, RuntimeError> {
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|s| {
             s.spawn(|| {
                 let observer = observer.map(|observer| observer as &mut dyn RuntimeObserver);
-                let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                let rt =
+                    tokio::runtime::Runtime::new().map_err(|e| RuntimeError::new(e.to_string()))?;
                 let prompter =
                     permission_sink.map(|sink| sink as &mut dyn runtime::PermissionPrompter);
                 rt.block_on(conv_runtime.run_turn(prompt, prompter, observer))
-                    .map_err(|e| e.to_string())
             })
             .join()
-            .map_err(|_| String::from("sub-agent thread panicked"))?
+            .map_err(|_| RuntimeError::new("sub-agent thread panicked"))?
         })
     } else {
         let observer = observer.map(|observer| observer as &mut dyn RuntimeObserver);
-        let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+        let rt = tokio::runtime::Runtime::new().map_err(|e| RuntimeError::new(e.to_string()))?;
         let prompter = permission_sink.map(|sink| sink as &mut dyn runtime::PermissionPrompter);
         rt.block_on(conv_runtime.run_turn(prompt, prompter, observer))
-            .map_err(|e| e.to_string())
     }
 }
 
@@ -6596,7 +6647,9 @@ fn build_agent_runtime(
         job.execution
             .clone()
             .with_conversation_session(&session.session_id),
-    );
+    )
+    .sharing_exhausted(Arc::clone(&job.exhausted))
+    .on_model_switch(model_switch_reporter(job));
     let permission_policy = agent_permission_policy(job.permission_mode);
     // ConversationRuntime authorizes every child call against the inherited
     // policy before dispatch, including the parent's one-call approval. A
@@ -6615,6 +6668,27 @@ fn build_agent_runtime(
     .with_session_known_date(runtime::today_local())
     .with_session_known_model(model)
     .with_hook_abort_signal(job.abort_signal.clone()))
+}
+
+/// Show the user which model answers the agent, also in a member's status.
+fn model_switch_reporter(job: &AgentJob) -> ModelSwitchReporter {
+    let link = job.subagent.clone();
+    let member = job.collaboration.as_ref();
+    let member = member.map(|a| (a.binding.clone(), a.pid.clone()));
+    let agent = job.manifest.description.clone();
+    Box::new(move |switch| {
+        if let Some((binding, pid)) = &member {
+            // A run that stopped meanwhile has no status to update.
+            let _ = binding.record_model_switch(pid, &switch);
+        }
+        match link.as_ref().and_then(SubagentLink::sink) {
+            Some(sink) => sink.emit_in_scope(SubagentUpdate::ModelSwitched {
+                agent: agent.clone(),
+                switch,
+            }),
+            None => eprintln!("Sub-agent {agent} · {switch}"),
+        }
+    })
 }
 
 fn build_agent_system_prompt(
@@ -6765,7 +6839,7 @@ fn write_agent_manifest(manifest: &AgentOutput, fs: &dyn FsBackend) -> Result<()
 /// Every worker path persists the same completion/cancellation contract.
 fn persist_agent_outcome(
     manifest: &AgentOutput,
-    outcome: Result<String, String>,
+    outcome: Result<String, AgentFailure>,
     abort: &HookAbortSignal,
     fs: &dyn FsBackend,
 ) -> Result<(), String> {
@@ -6778,15 +6852,14 @@ fn persist_agent_outcome(
             None,
             fs,
         ),
-        Err(error) => {
-            persist_agent_terminal_state(
-                manifest,
-                if cancelled { "cancelled" } else { "failed" },
-                None,
-                Some(error.clone()),
-                fs,
-            )?;
-            Err(format!("sub-agent failed: {error}"))
+        Err(AgentFailure { message, quota }) => {
+            let status = match quota {
+                _ if cancelled => "cancelled",
+                Some(_) => PAUSED_AGENT_STATUS,
+                None => "failed",
+            };
+            persist_agent_terminal_state(manifest, status, None, Some(message.clone()), fs)?;
+            Err(format!("sub-agent failed: {message}"))
         }
     }
 }
@@ -6857,9 +6930,11 @@ fn persist_agent_terminal_state_with_telemetry(
         next_manifest
             .lane_events
             .push(LaneEvent::blocked(iso8601_now(), &blocker));
-        next_manifest
-            .lane_events
-            .push(LaneEvent::failed(iso8601_now(), &blocker));
+        if status != PAUSED_AGENT_STATUS {
+            next_manifest
+                .lane_events
+                .push(LaneEvent::failed(iso8601_now(), &blocker));
+        }
     } else {
         next_manifest.current_blocker = None;
         let mut finished_summary = build_lane_finished_summary(&next_manifest, result);
@@ -7638,7 +7713,46 @@ fn classify_lane_failure(error: &str) -> LaneFailureClass {
 
 struct ProviderEntry {
     model: String,
+    /// `ResolvedProvider::account`
+    account: String,
     client: ProviderClient,
+}
+
+impl ProviderEntry {
+    fn route(&self) -> Route {
+        Route {
+            model: self.model.clone(),
+            account: self.account.clone(),
+        }
+    }
+}
+
+/// One model on one account, which is what a quota belongs to. An account has
+/// one endpoint, and two wire formats of it draw on the same quota.
+#[derive(Clone, PartialEq, Eq)]
+struct Route {
+    model: String,
+    account: String,
+}
+
+impl Route {
+    /// The model, and the name of its account if `other` has the same model.
+    fn label(&self, other: &Self) -> String {
+        if self.model == other.model {
+            format!("{} ({})", self.model, self.account)
+        } else {
+            self.model.clone()
+        }
+    }
+}
+
+/// Models that ran out of quota during one agent job.
+type ExhaustedRoutes = Arc<Mutex<Vec<Route>>>;
+
+fn lock_routes(routes: &ExhaustedRoutes) -> std::sync::MutexGuard<'_, Vec<Route>> {
+    routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What a spawned subagent inherits from the turn that spawned it.
@@ -7710,8 +7824,17 @@ impl ParentExecution {
     }
 }
 
+type ModelSwitchReporter = Box<dyn Fn(ModelSwitch) + Send + Sync>;
+
 pub(crate) struct ProviderRuntimeClient {
+    /// Models in the order they are asked. One without quota leaves the chain.
     chain: Vec<ProviderEntry>,
+    /// The model that the user knows to answer.
+    serving: Option<Route>,
+    /// Set when `serving` has no quota left and no other model answered yet.
+    serving_usage: Option<runtime::QuotaUsage>,
+    exhausted: ExhaustedRoutes,
+    on_model_switch: Option<ModelSwitchReporter>,
     allowed_tools: BTreeSet<String>,
     tool_definitions: std::sync::OnceLock<Vec<ToolDefinition>>,
     /// Resolved by [`ParentExecution::for_child`] at spawn time.
@@ -7739,6 +7862,54 @@ impl ProviderRuntimeClient {
     fn with_parent_execution(mut self, execution: ParentExecution) -> Self {
         self.execution = execution;
         self
+    }
+
+    fn on_model_switch(mut self, report: ModelSwitchReporter) -> Self {
+        self.on_model_switch = Some(report);
+        self
+    }
+
+    /// Leave out the models that `exhausted` names, and add those that turn out
+    /// to have no quota left.
+    fn sharing_exhausted(mut self, exhausted: ExhaustedRoutes) -> Self {
+        let known = lock_routes(&exhausted).clone();
+        self.chain.retain(|entry| !known.contains(&entry.route()));
+        self.serving = self.chain.first().map(ProviderEntry::route);
+        self.exhausted = exhausted;
+        self
+    }
+
+    /// Tell the user that `to` answers instead of the model that did so far.
+    fn report_switch(&mut self, to: &Route, reason: SwitchReason) {
+        let Some(from) = self.serving.replace(to.clone()) else {
+            return;
+        };
+        let switch = ModelSwitch {
+            from: from.label(to),
+            to: to.label(&from),
+            reason,
+        };
+        if let Some(report) = &self.on_model_switch {
+            report(switch);
+        }
+    }
+
+    /// Never ask the model at `index` again, because it has no quota left.
+    /// Returns where the chain continues, or `None` if no model is left.
+    fn drop_exhausted(&mut self, index: usize, usage: &runtime::QuotaUsage) -> Option<usize> {
+        let exhausted = self.chain[index].route();
+        lock_routes(&self.exhausted).push(exhausted.clone());
+        // A fallback that never answered is no news to the user.
+        if self.serving.as_ref() == Some(&exhausted) {
+            self.serving_usage = Some(usage.clone());
+        }
+        let has_quota = |entry: &&ProviderEntry| entry.route() != exhausted;
+        let next = self.chain[..index].iter().filter(has_quota).count();
+        if !self.chain.iter().any(|entry| has_quota(&entry)) {
+            return None;
+        }
+        self.chain.retain(|entry| has_quota(&entry));
+        Some(next)
     }
 
     /// Build a client using explicitly provided configs instead of loading from
@@ -7773,7 +7944,11 @@ impl ProviderRuntimeClient {
             }
         }
         Ok(Self {
+            serving: chain.first().map(ProviderEntry::route),
+            serving_usage: None,
+            exhausted: ExhaustedRoutes::default(),
             chain,
+            on_model_switch: None,
             allowed_tools,
             tool_definitions: std::sync::OnceLock::new(),
             execution: ParentExecution::default(),
@@ -7790,10 +7965,12 @@ fn build_provider_entry_with_config(
     let resolved_provider = resolve_provider_from_config(model, auth_mode, sudocode_config)
         .map_err(|e| e.to_string())?;
     let wire_model = resolved_provider.model_id.clone();
+    let account = resolved_provider.account.clone();
     let client = ProviderClient::from_resolved_with_access(&resolved_provider, auth_mode, access)
         .map_err(|e| e.to_string())?;
     Ok(ProviderEntry {
         model: wire_model,
+        account,
         client,
     })
 }
@@ -7831,9 +8008,11 @@ fn load_sudocode_config() -> SudoCodeConfig {
 /// classification, so the runtime's compact-and-resend salvage can recognise
 /// a context-window rejection instead of treating it as a fatal generic
 /// failure. Subagent turns run the same tool loop and overflow the same way.
-fn runtime_error_from_api(error: &ApiError) -> RuntimeError {
+fn runtime_error_from_api(model: &str, error: &ApiError) -> RuntimeError {
     if error.is_context_window_failure() {
         RuntimeError::context_window_blocked(error.to_string())
+    } else if let Some(usage) = error.exhausted_quota() {
+        RuntimeError::quota_exhausted(error.to_string(), model, usage.clone())
     } else {
         RuntimeError::new(error.to_string()).retryable(error.is_retryable())
     }
@@ -7937,7 +8116,7 @@ impl ApiClient for ProviderRuntimeClient {
             .first()
             .ok_or_else(|| RuntimeError::new("no completion provider"))?;
         let tools = options.include_tools.then(|| self.definitions().to_vec());
-        entry
+        let result = entry
             .client
             .complete_text(
                 &entry.model,
@@ -7952,7 +8131,17 @@ impl ApiClient for ProviderRuntimeClient {
                     reasoning_effort: self.execution.reasoning_effort.clone(),
                 },
             )
-            .await
+            .await;
+        result.map_err(|error| {
+            let quota = error.exhausted_quota();
+            let switched = quota.and_then(|quota| self.drop_exhausted(0, &quota.usage));
+            // The caller sizes its request for the head of the chain, so it has
+            // to ask the fallback itself.
+            match switched {
+                Some(_) => RuntimeError::new(error.to_string()).retryable(true),
+                None => error,
+            }
+        })
     }
 
     async fn stream_final_answer(
@@ -7996,11 +8185,16 @@ impl ProviderRuntimeClient {
         message_request.tool_choice =
             (allow_tools && !self.allowed_tools.is_empty()).then_some(ToolChoice::Auto);
 
-        let chain = &self.chain;
-        let mut last_error: Option<Box<ApiError>> = None;
-        for (index, entry) in chain.iter().enumerate() {
+        let mut index = 0;
+        let mut switched = false;
+        let mut temporary = None;
+        loop {
+            let entry = self
+                .chain
+                .get(index)
+                .ok_or_else(|| RuntimeError::new("no completion provider"))?;
             // A fallback can use a different model or wire protocol.
-            if index > 0 {
+            if switched {
                 message_request.messages = entry
                     .client
                     .conversation_messages(&entry.model, &request.messages);
@@ -8008,26 +8202,46 @@ impl ProviderRuntimeClient {
             message_request.model.clone_from(&entry.model);
             message_request.max_tokens = max_tokens_for_model(&entry.model);
 
-            let attempt = stream_with_provider(&entry.client, &message_request).await;
-            match attempt {
+            let model = entry.model.clone();
+            let error = match stream_with_provider(&entry.client, &message_request).await {
                 Ok(events) => {
+                    let route = Some(entry.route());
+                    if route != self.serving {
+                        let mut skipped = self.chain[..index].iter().map(ProviderEntry::route);
+                        let reason = if let Some(usage) = self.serving_usage.take() {
+                            SwitchReason::QuotaExhausted { usage }
+                        } else if skipped.any(|earlier| Some(earlier) == self.serving) {
+                            SwitchReason::Unavailable
+                        } else {
+                            SwitchReason::Recovered
+                        };
+                        self.report_switch(&entry.route(), reason);
+                    }
                     return Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))));
                 }
-                Err(error) if error.is_retryable() && index + 1 < chain.len() => {
-                    eprintln!(
-                        "provider {} failed with retryable error, falling back: {error}",
-                        entry.model
-                    );
-                    last_error = Some(error);
-                }
-                Err(error) => return Err(runtime_error_from_api(&error)),
+                Err(error) => error,
+            };
+            let next = match error.exhausted_quota() {
+                Some(usage) => self.drop_exhausted(index, usage),
+                None if error.is_retryable() => Some(index + 1),
+                None => None,
+            };
+            let failure = runtime_error_from_api(&model, &error);
+            let Some(next) = next else {
+                return Err(failure);
+            };
+            if next >= self.chain.len() {
+                // A fallback without quota does not make the temporary failure
+                // of the model before it a lasting one.
+                let own = temporary.filter(|_| failure.exhausted_quota().is_some());
+                return Err(own.unwrap_or(failure));
             }
+            if error.is_retryable() {
+                temporary = Some(failure);
+            }
+            index = next;
+            switched = true;
         }
-
-        Err(last_error.map_or_else(
-            || RuntimeError::new("provider chain exhausted with no attempts"),
-            |error| runtime_error_from_api(&error),
-        ))
     }
 }
 
@@ -9954,6 +10168,10 @@ mod tests {
         };
         let client = super::ProviderRuntimeClient {
             chain: Vec::new(),
+            serving: None,
+            serving_usage: None,
+            exhausted: super::ExhaustedRoutes::default(),
+            on_model_switch: None,
             allowed_tools: BTreeSet::new(),
             tool_definitions: std::sync::OnceLock::new(),
             execution: super::ParentExecution::default(),

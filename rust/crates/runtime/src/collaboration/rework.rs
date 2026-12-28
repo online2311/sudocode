@@ -1,5 +1,5 @@
 //! Stop a run whose checks keep failing although the work changes.
-use super::{path_key, Run};
+use super::{path_key, pause::PAUSED, Run};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -124,7 +124,7 @@ impl Run {
                     && m.evidence.is_none()
                     && matches!(
                         m.status.as_str(),
-                        "delivered" | "failed" | "environment_blocked"
+                        "delivered" | "failed" | "environment_blocked" | PAUSED
                     )
             })
             .map(|(name, _)| name.as_str())

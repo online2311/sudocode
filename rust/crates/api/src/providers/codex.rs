@@ -208,27 +208,23 @@ async fn check_codex_response(response: reqwest::Response) -> Result<reqwest::Re
         return Ok(response);
     }
     let retry_after = parse_retry_after(response.headers());
+    let usage = crate::quota::usage(response.headers());
     let body = response.text().await.unwrap_or_default();
-    let (error_type, message) = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|v| {
-            let e = v.get("error")?;
-            Some((
-                e.get("type").and_then(Value::as_str).map(String::from),
-                e.get("message").and_then(Value::as_str).map(String::from),
-            ))
-        })
-        .unwrap_or((None, None));
-    Err(ApiError::Api {
+    let raw = serde_json::from_str::<Value>(&body).unwrap_or_default();
+    let error = ApiError::Api {
         status,
-        error_type,
-        message,
+        error_type: raw["error"]["type"].as_str().map(String::from),
+        message: raw["error"]["message"].as_str().map(String::from),
         request_id: None,
         body,
         retryable: crate::error::is_retryable_http_status(status.as_u16()),
         suggested_action: None,
         retry_after,
-    })
+    };
+    Err(crate::quota::with_usage(
+        crate::quota::classify(error, &raw),
+        usage,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +497,13 @@ impl MessageStream {
             match self.response.chunk().await? {
                 Some(chunk) => {
                     for frame in self.parser.push(&chunk) {
-                        self.pending.extend(self.state.ingest_frame(&frame)?);
+                        let events = self.state.ingest_frame(&frame).map_err(|error| {
+                            crate::quota::with_usage(
+                                error,
+                                crate::quota::usage(self.response.headers()),
+                            )
+                        })?;
+                        self.pending.extend(events);
                     }
                 }
                 None => {
@@ -688,6 +690,8 @@ impl StreamState {
                 }
             }
 
+            "error" => return Err(crate::sse::responses_error(&json)),
+
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let resp = json.get("response").unwrap_or(&json);
                 if let Some(u) = resp.get("usage") {
@@ -704,6 +708,9 @@ impl StreamState {
                 runtime::compaction_scope::record_completed_response()
                     .map_err(|error| ApiError::Configuration(error.to_string()))?;
                 let event_type = frame.event_type.as_str();
+                if let Some(error) = crate::sse::failed_response(event_type, resp) {
+                    return Err(error);
+                }
                 let refusal = resp
                     .get("output")
                     .and_then(Value::as_array)

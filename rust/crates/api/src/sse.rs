@@ -278,7 +278,11 @@ impl SseParser {
             // re-upload the whole conversation eight times to be told the same
             // thing. Reachable for any JSON body now that `push` holds those
             // back for this method rather than frame-splitting them.
-            Err(error @ (ApiError::Api { .. } | ApiError::ProviderRefusal { .. })) => Err(error),
+            Err(
+                error @ (ApiError::Api { .. }
+                | ApiError::QuotaExhausted { .. }
+                | ApiError::ProviderRefusal { .. }),
+            ) => Err(error),
             // The tail did not parse. If it is the *start* of a terminal frame
             // (a `message_stop` — the last event Anthropic emits), the stream
             // reached its logical end and only the closing `}\n\n` bytes were
@@ -710,7 +714,7 @@ fn decode_error(raw: &serde_json::Value, body: &str, anthropic_stream: bool) -> 
     } else {
         None
     };
-    Some(ApiError::Api {
+    let error = ApiError::Api {
         status,
         error_type: error_type.map(str::to_owned),
         message: Some(message),
@@ -719,7 +723,70 @@ fn decode_error(raw: &serde_json::Value, body: &str, anthropic_stream: bool) -> 
         retryable,
         suggested_action: None,
         retry_after,
-    })
+    };
+    Some(crate::quota::classify(error, raw))
+}
+
+/// The error of an `error` event in a Responses stream. The HTTP stream puts its
+/// `code` and `message` at the top level. The `WebSocket` form, which gateways
+/// also send, nests them in `error` and can add the HTTP `status`. Without one,
+/// the documented codes and types give it. An error that names neither is not
+/// known to come from the request, so it counts as temporary.
+pub(crate) fn responses_error(event: &serde_json::Value) -> ApiError {
+    let error = match event.get("error").filter(|error| error.is_object()) {
+        Some(error) => error.clone(),
+        None => serde_json::json!({"code": event["code"], "message": event["message"]}),
+    };
+    let raw = serde_json::json!({ "error": error });
+    let error = &raw["error"];
+    let text = |field: &str| error[field].as_str().map(str::to_owned);
+    let kind = text("code").or_else(|| text("type"));
+    let status = event["status"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok())
+        .and_then(|status| reqwest::StatusCode::from_u16(status).ok())
+        .unwrap_or_else(|| {
+            let is = |names: &[&str]| {
+                let fields = [&error["code"], &error["type"]];
+                let mut names_given = fields.iter().filter_map(|field| field.as_str());
+                names_given.any(|name| names.contains(&name))
+            };
+            if crate::quota::is_reported(&raw)
+                || is(&["rate_limit_exceeded", "rate_limit_error", "slow_down"])
+            {
+                reqwest::StatusCode::TOO_MANY_REQUESTS
+            } else if is(&["server_is_overloaded", "overloaded_error"]) {
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            } else if kind.is_none() || is(&["server_error"]) {
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                reqwest::StatusCode::BAD_REQUEST
+            }
+        });
+    let error = ApiError::Api {
+        status,
+        error_type: kind,
+        message: text("message"),
+        request_id: None,
+        body: crate::error::truncate_body_snippet(&event.to_string(), 500),
+        retryable: crate::error::is_retryable_http_status(status.as_u16()),
+        suggested_action: None,
+        retry_after: None,
+    };
+    crate::quota::classify(error, &raw)
+}
+
+/// The error of a Responses stream whose final `response` failed. A compaction
+/// reports a failure that is not temporary as its own refusal instead.
+pub(crate) fn failed_response(event_type: &str, response: &serde_json::Value) -> Option<ApiError> {
+    if event_type != "response.failed" && !response["error"].is_object() {
+        return None;
+    }
+    let error = responses_error(response);
+    let refusal = runtime::compaction_scope::is_active()
+        && !error.is_retryable()
+        && error.exhausted_quota().is_none();
+    (!refusal).then_some(error)
 }
 
 #[cfg(test)]

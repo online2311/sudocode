@@ -5,7 +5,10 @@ use super::super::{
     spawn_agent_job_on, spawn_prepared_agent, AgentJob, PreparedAgent,
 };
 use super::{Assignment, Binding, FsBackend, Mode, NewMember, PermissionMode, ToolDispatchContext};
-use runtime::{shell_check::bare_command, ConversationMessage, Session, WorkspaceRootHandoff};
+use runtime::{
+    shell_check::bare_command, ConversationMessage, ProviderFallbackConfig, Session,
+    WorkspaceRootHandoff,
+};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -441,6 +444,10 @@ impl<'a> Launch<'a> {
                 json!(required_checks)
             );
         }
+        // The primary model of the fallback settings would replace the model that
+        // this member was given.
+        let fallbacks = job.fallback_config.fallbacks().to_vec();
+        job.fallback_config = ProviderFallbackConfig::new(None, fallbacks);
         job.collaboration = Some(Assignment {
             required_checks,
             baseline,

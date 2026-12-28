@@ -100,6 +100,7 @@ impl ProviderClient {
         resolved: &ResolvedProvider,
         mode: Option<AuthMode>,
     ) -> Result<Self, ApiError> {
+        let dashscope = crate::quota::is_dashscope(&resolved.account, &resolved.base_url);
         match resolved.api_format {
             ApiFormat::AnthropicMessages => {
                 let auth = match &resolved.credential {
@@ -130,6 +131,7 @@ impl ProviderClient {
                 };
                 let mut client = AnthropicClient::from_auth_with_mode(auth, mode)
                     .with_base_url(resolved.base_url.clone());
+                client.set_dashscope(dashscope);
                 // `sudocode.json: cache_ttl_1h` overrides the default the auth
                 // mode picked. This is the starting value; the engine may switch
                 // it later through the client's shared `CacheTtl`.
@@ -240,10 +242,11 @@ impl ProviderClient {
                     }
                 };
                 let config = OpenAiCompatConfig::openai();
-                let client = OpenAiCompatClient::new(api_key, config)
+                let mut client = OpenAiCompatClient::new(api_key, config)
                     .with_api_format(resolved.api_format)
                     .with_base_url(resolved.base_url.clone())
                     .with_extra_body(resolved.extra_body.clone());
+                client.set_dashscope(dashscope);
                 match resolved.kind {
                     ProviderKind::Xai => Ok(Self::Xai(client)),
                     _ => Ok(Self::OpenAi(client)),
@@ -360,19 +363,28 @@ impl ProviderClient {
         }
     }
 
+    const fn dashscope(&self) -> bool {
+        match self {
+            Self::Anthropic(client) => client.dashscope(),
+            Self::Xai(client) | Self::OpenAi(client) => client.dashscope(),
+            Self::Codex(_) | Self::Gemini(_) => false,
+        }
+    }
+
     pub async fn send_message(
         &self,
         request: &MessageRequest,
         trace_id: Option<&str>,
     ) -> Result<MessageResponse, ApiError> {
-        match self {
+        let result = match self {
             Self::Anthropic(client) => client.send_message(request, trace_id).await,
             Self::Xai(client) | Self::OpenAi(client) => {
                 client.send_message(request, trace_id).await
             }
             Self::Codex(client) => client.send_message(request, trace_id).await,
             Self::Gemini(client) => client.send_message(request, trace_id).await,
-        }
+        };
+        result.map_err(|error| crate::quota::for_endpoint(error, self.dashscope()))
     }
 
     pub async fn stream_message(
@@ -399,6 +411,7 @@ impl ProviderClient {
             replayed: false,
             done: false,
             last_request_id: None,
+            dashscope: self.dashscope(),
         })
     }
 
@@ -543,6 +556,7 @@ pub struct MessageStream {
     replayed: bool,
     done: bool,
     last_request_id: Option<String>,
+    dashscope: bool,
 }
 
 struct ReplayRequest {
@@ -606,6 +620,7 @@ impl MessageStream {
                     return Ok(None);
                 }
                 Err(error) => {
+                    let error = crate::quota::for_endpoint(error, self.dashscope);
                     self.last_request_id = self.request_id().map(ToOwned::to_owned);
                     let error = if self.events_seen > 0
                         && error.is_retryable()

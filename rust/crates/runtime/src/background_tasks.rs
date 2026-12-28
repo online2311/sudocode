@@ -26,6 +26,8 @@ pub enum BackgroundTaskStatus {
     ExecutionUnconfirmed,
     Completed,
     Failed,
+    /// The agent ended, but its work waits for the user, for example for quota.
+    Paused,
     Cancelled,
 }
 
@@ -44,6 +46,7 @@ impl BackgroundTaskStatus {
             Self::ExecutionUnconfirmed => "execution_unconfirmed",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Paused => "paused",
             Self::Cancelled => "cancelled",
         }
     }

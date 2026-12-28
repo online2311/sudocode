@@ -52,6 +52,9 @@ pub enum Credential {
 /// Fully resolved provider information — everything needed to build a client.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedProvider {
+    /// `<auth mode>/<provider name>` from `sudocode.json`. It tells accounts on
+    /// one endpoint apart and never holds a credential.
+    pub account: String,
     pub kind: ProviderKind,
     pub api_format: ApiFormat,
     pub base_url: String,
@@ -660,6 +663,7 @@ pub fn resolve_provider_from_config(
     let base_url = adjust_base_url_for_format(&connection.base_url, api_format);
 
     Ok(ResolvedProvider {
+        account: format!("{auth_mode_str}/{provider_name}"),
         kind,
         api_format,
         base_url,
@@ -707,6 +711,7 @@ fn try_proxy_passthrough(
     let base_url = adjust_base_url_for_format(&connection.base_url, api_format);
 
     Ok(Some(ResolvedProvider {
+        account: format!("proxy/{provider_name}"),
         kind,
         api_format,
         base_url,

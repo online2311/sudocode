@@ -943,6 +943,25 @@ ends.
 A run that an earlier version saved can be impossible to continue. The first completed
 turn after loading such a session sends the update once with `status` `stopped` and no `resume`.
 
+When a sub-agent changes to another model, scode sends a `session_info_update`
+with `_meta.sudocode.modelSwitch`. `agent` is its name:
+
+```json
+{"agent": "parser", "from": "claude-sonnet", "to": "claude-opus",
+ "reason": {"kind": "quota_exhausted", "usage": {"used": "100%", "remaining": null}}}
+```
+
+`reason.kind` is `quota_exhausted`, `unavailable` or `recovered`. In `usage`,
+`null` means that the provider did not report the amount. If both accounts offer
+the same model, `from` and `to` also name the account, as in
+`claude-sonnet (proxy/second)`. If the
+quota of a `/teamwork` or `/swarm` member is used up and no other model can take
+over, the member is paused and the key is `agentPaused`, with
+`{"reason": "…"}`. Both are sent to every client, also without the
+[`subagentEvents`](#sub-agent-events-clientcapabilities_metasudocodesubagentevents)
+opt-in. If a call spawned the agent, `_meta.sudocode.subagent` names its stream
+and the update takes a `seq` there.
+
 ### Slash commands
 
 A `session/prompt` whose text starts with `/` is a slash command, not a model
@@ -1264,8 +1283,8 @@ client that wants to show what the sub-agent is doing opts in at
 ```
 
 scode then echoes `result._meta.sudocode.subagentEvents = {"version": 1,
-"cancel": true}`. **Without the opt-in nothing changes — the `initialize`
-result included** (`acp_subagent_events_off_matches_pre_contract_output`
+"cancel": true}`. **Without the opt-in this stream is absent and the `initialize`
+result is unchanged** (`acp_subagent_events_off_matches_pre_contract_output`
 compares the wire against fixtures captured before this existed). The opt-in
 is per connection and applies to the sessions that connection creates or
 loads.
@@ -1286,7 +1305,7 @@ keys under the update's own `_meta.sudocode` tell them apart:
 - Each agent gets two **lifecycle** updates on its spawning call — status-less
   `tool_call_update`s with `agentSpawn.lifecycle.phase` `started` and
   `finished`. `finished` carries `lifecycle.status` (`completed` / `failed` /
-  `cancelled`), `startedAt` / `completedAt` (the manifest's Unix-seconds
+  `paused` / `cancelled`), `startedAt` / `completedAt` (the manifest's Unix-seconds
   strings) and, as `rawOutput`, the final agent manifest with the result text.
   A background agent's stream and `finished` may arrive after the
   `session/prompt` response; they go out on the connection that last prompted
@@ -1359,7 +1378,8 @@ The agent sends a JSON-RPC **request** `_sudocode/subagent/completed`:
  "status":"completed","message":"<task-notification>...</task-notification>"}
 ```
 
-Status is `completed`, `failed`, or `cancelled`. The message uses the existing
+Status is `completed`, `failed`, or `cancelled`. A paused agent is reported as
+`failed`, and its message says that it is paused. The message uses the existing
 XML-escaped tool-result renderer, bounded to 64 KiB UTF-8 before delivery. It is
 untrusted tool output, not a system instruction. Completion identity is derived
 from version/session/tool/agent; payload freezes before the first send. Publication

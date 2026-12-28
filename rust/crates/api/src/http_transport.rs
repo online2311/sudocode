@@ -115,6 +115,8 @@ pub struct HttpTransport {
     nexus: Option<crate::nexus_transport::NexusTransport>,
     session_tracer: Option<SessionTracer>,
     retry_notifier: Option<std::sync::Arc<dyn RetryNotifier>>,
+    /// Whether the endpoint is Alibaba `DashScope` (see `crate::quota`).
+    dashscope: bool,
 }
 
 /// Freeze response metadata before provider-specific validation consumes it.
@@ -166,7 +168,16 @@ impl HttpTransport {
             nexus: None,
             session_tracer: None,
             retry_notifier: None,
+            dashscope: false,
         }
+    }
+
+    pub(crate) fn set_dashscope(&mut self, dashscope: bool) {
+        self.dashscope = dashscope;
+    }
+
+    pub(crate) const fn dashscope(&self) -> bool {
+        self.dashscope
     }
 
     pub(crate) fn add_session_header(
@@ -303,6 +314,7 @@ impl HttpTransport {
                     check_response(response)
                         .await
                         .map(|response| (response, response_start))
+                        .map_err(|error| crate::quota::for_endpoint(error, self.dashscope))
                 }
                 Err(error) => Err(error),
             };

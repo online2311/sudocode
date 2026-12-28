@@ -1,0 +1,52 @@
+//! Give up a member. The run must not lose what a check found.
+use super::{pause::PAUSED, wake, Member, Mode, Run};
+
+impl Run {
+    /// Whether the check `name` still needs an answer: it reported findings, or
+    /// an attempt at this work ended without an approval. A later attempt that
+    /// ends without a result answers neither.
+    pub(super) fn unanswered(&self, name: &str) -> bool {
+        let open = |attempt: &Member| {
+            attempt.revision == self.revision
+                && attempt.evidence.is_none()
+                && matches!(attempt.status.as_str(), "failed" | "delivered")
+        };
+        let retried = || {
+            let mut prior = self.prior_checks.iter();
+            prior.any(|(check, attempt)| check == name && open(attempt))
+        };
+        let check = self.members.get(name).filter(|m| m.role != "worker");
+        self.mode == Mode::Teamwork
+            && check.is_some_and(|check| {
+                check.findings.is_some() || open(check) || (check.evidence.is_none() && retried())
+            })
+    }
+
+    /// Retire `name`, or end only its present attempt if the check still needs
+    /// an answer. Returns the agent to stop.
+    pub(super) fn retire(&mut self, name: &str) -> Result<String, String> {
+        let unanswered = self.unanswered(name);
+        let pause = self.describe_pause(name);
+        let member = self.members.get_mut(name).ok_or("Unknown member")?;
+        let working = member.status == "working";
+        if unanswered {
+            match member.status.as_str() {
+                "working" | "environment_blocked" => {}
+                PAUSED if member.findings_ended() => {}
+                PAUSED => return Err(pause.unwrap_or_default()),
+                _ if member.findings.is_some() => {
+                    return Err(format!("Reviewer {name} needs no retiring. Its findings stay on record, so that rejected content cannot come back. They do not block finish once a new reviewer approved corrected work. If they do not hold, retry the same check with a revised brief."));
+                }
+                _ => return Err("Retry the unresolved check before retiring it".into()),
+            }
+            member.fail();
+            member.reason = Some("stopped, its earlier result stays on record".into());
+        } else {
+            member.status = "killed".into();
+            member.pending = None;
+            member.work = wake::Work::default();
+        }
+        member.stopping |= working;
+        Ok(member.agent_id.clone())
+    }
+}

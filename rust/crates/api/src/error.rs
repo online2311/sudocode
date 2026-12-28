@@ -117,6 +117,12 @@ pub enum ApiError {
         /// compact; the retry loop honors this over plain exponential backoff.
         retry_after: Option<NonZeroU32>,
     },
+    /// The provider reported that the quota of this model is used up. Only the
+    /// user or a renewal of the quota can help, so nothing retries it.
+    QuotaExhausted {
+        usage: runtime::QuotaUsage,
+        source: Box<ApiError>,
+    },
     RetriesExhausted {
         attempts: u32,
         last_error: Box<ApiError>,
@@ -171,7 +177,8 @@ pub enum ApiError {
 /// variant in every method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ErrorCategory {
-    /// `Http`, `Api`, or `RetriesExhausted` — callers inspect these directly.
+    /// `Http`, `Api`, `QuotaExhausted` or `RetriesExhausted` — callers inspect
+    /// these directly.
     Structured,
     /// `IncompleteStream`, `InvalidSseFrame`, `BackoffOverflow`.
     Transport,
@@ -278,8 +285,9 @@ impl ApiError {
             }
 
             // Human: only a person can supply credentials / fix config / shrink
-            // a request that is too large to ever fit.
+            // a request that is too large to ever fit / raise a used up quota.
             Self::PartialStream { .. }
+            | Self::QuotaExhausted { .. }
             | Self::MissingCredentials { .. }
             | Self::ExpiredOAuthToken
             | Self::Auth(_)
@@ -380,6 +388,7 @@ impl ApiError {
             // short-circuit before reaching categorize().
             Self::Http(_)
             | Self::Api { .. }
+            | Self::QuotaExhausted { .. }
             | Self::RetriesExhausted { .. }
             | Self::ProviderRefusal { .. } => ErrorCategory::Structured,
             // Transport failures: retryable, safe_failure_class = "provider_transport".
@@ -419,6 +428,7 @@ impl ApiError {
             Self::Api { request_id, .. }
             | Self::StreamStalled { request_id, .. }
             | Self::PartialStream { request_id, .. } => request_id.as_deref(),
+            Self::QuotaExhausted { source, .. } => source.request_id(),
             Self::RetriesExhausted { last_error, .. } => last_error.request_id(),
             _ => None,
         }
@@ -444,6 +454,7 @@ impl ApiError {
         match self {
             Self::ToolCallingUnsupported { .. } => "unsupported_model_capability",
             Self::ProviderRefusal { .. } => "provider_refusal",
+            Self::QuotaExhausted { .. } => "provider_quota",
             Self::RetriesExhausted { .. } if self.is_context_window_failure() => "context_window",
             Self::RetriesExhausted { .. } if self.is_generic_fatal_wrapper() => {
                 "provider_retry_exhausted"
@@ -505,6 +516,16 @@ impl ApiError {
             }
             Self::RetriesExhausted { last_error, .. } => last_error.is_context_window_failure(),
             _ => false,
+        }
+    }
+
+    /// What the provider reported about a quota that is used up. `None` for
+    /// every other failure, ordinary rate limiting included.
+    #[must_use]
+    pub fn exhausted_quota(&self) -> Option<&runtime::QuotaUsage> {
+        match self {
+            Self::QuotaExhausted { usage, .. } => Some(usage),
+            _ => None,
         }
     }
 
@@ -666,6 +687,7 @@ impl Display for ApiError {
                 attempts,
                 last_error,
             } => write!(f, "api failed after {attempts} attempts: {last_error}"),
+            Self::QuotaExhausted { source, .. } => write!(f, "quota exhausted: {source}"),
             Self::InvalidSseFrame(message) => write!(f, "invalid sse frame: {message}"),
             Self::BackoffOverflow {
                 attempt,

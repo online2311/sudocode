@@ -863,6 +863,8 @@ fn runtime_error_from_api(
         RuntimeError::thinking_replay_rejected(message)
     } else if error.is_interrupted_stream() {
         RuntimeError::stream_interrupted(message, error.retry_after())
+    } else if let Some(usage) = error.exhausted_quota() {
+        RuntimeError::quota_exhausted(message, model, usage.clone())
     } else {
         RuntimeError::new(message).retryable(error.is_retryable())
     }

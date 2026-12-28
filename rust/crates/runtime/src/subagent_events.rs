@@ -60,7 +60,29 @@ pub enum SubagentUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure_kind: Option<crate::ToolFailureKind>,
     },
+    /// A fallback model answers the agent from now on, or its own one again.
+    ModelSwitched {
+        /// The agent's description, for a person.
+        agent: String,
+        switch: crate::ModelSwitch,
+    },
+    /// The agent's work is paused, not failed, although its process ends.
+    Paused {
+        reason: String,
+    },
     Lifecycle(Box<SubagentLifecycle>),
+}
+
+impl SubagentUpdate {
+    /// One line for a person, for an update that every renderer must show.
+    #[must_use]
+    pub fn notice(&self) -> Option<String> {
+        match self {
+            Self::ModelSwitched { agent, switch } => Some(format!("Sub-agent {agent} · {switch}")),
+            Self::Paused { reason } => Some(reason.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// Start or end of one spawned agent, reported against the call that spawned
@@ -75,7 +97,7 @@ pub struct SubagentLifecycle {
     /// Position in the spawned agent's own sequence (0 for `Started`).
     pub seq: u64,
     pub agent: SubagentIdentity,
-    /// `completed` | `failed` | `cancelled`; `None` for `Started`.
+    /// `completed` | `failed` | `paused` | `cancelled`; `None` for `Started`.
     pub status: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,

@@ -9,6 +9,7 @@ use api::{
 #[test]
 fn provider_client_routes_xai_through_from_resolved() {
     let resolved = ResolvedProvider {
+        account: "api-key/test".into(),
         kind: ProviderKind::Xai,
         api_format: ApiFormat::OpenAiCompletions,
         base_url: "https://api.x.ai/v1".to_string(),
@@ -36,6 +37,7 @@ fn provider_client_routes_xai_through_from_resolved() {
 fn resolved_cache_ttl_reaches_the_client_both_ways() {
     for pinned in [Some(true), Some(false), None] {
         let resolved = ResolvedProvider {
+            account: "api-key/test".into(),
             kind: ProviderKind::Anthropic,
             api_format: ApiFormat::AnthropicMessages,
             base_url: "https://api.anthropic.com".to_string(),
@@ -62,6 +64,7 @@ fn resolved_cache_ttl_reaches_the_client_both_ways() {
 #[test]
 fn provider_client_routes_generic_openai_responses_through_from_resolved() {
     let resolved = ResolvedProvider {
+        account: "api-key/test".into(),
         kind: ProviderKind::OpenAi,
         api_format: ApiFormat::OpenAiResponses,
         base_url: "https://api.openai.com/v1".to_string(),
@@ -80,6 +83,7 @@ fn provider_client_routes_generic_openai_responses_through_from_resolved() {
 #[test]
 fn provider_client_routes_anthropic_through_from_resolved() {
     let resolved = ResolvedProvider {
+        account: "api-key/test".into(),
         kind: ProviderKind::Anthropic,
         api_format: ApiFormat::AnthropicMessages,
         base_url: "https://api.anthropic.com".to_string(),

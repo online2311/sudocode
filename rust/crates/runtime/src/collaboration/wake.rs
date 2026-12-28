@@ -1,5 +1,5 @@
 //! Which members can start now, and what became of a call.
-use super::{admits, Binding, DepState, Member, Mode, Run, TaskStore, ROLES};
+use super::{admits, Binding, DepState, Member, Mode, Pause, Run, TaskStore, ROLES};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use uuid::Uuid;
@@ -46,7 +46,7 @@ impl Work {
 }
 
 /// How a generation ended, other than with a result.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum End {
     /// Its agent never ran. The member goes back to where it was.
     Released,
@@ -56,6 +56,8 @@ enum End {
     Returned,
     /// Its agent ran, but the run could not record how it ended.
     Unrecorded,
+    /// The same for an agent that ended with this pause.
+    Paused(Pause),
     /// The agent of a stopped or killed member ended, which frees its files.
     Stopped,
 }
@@ -87,10 +89,10 @@ fn unsaved() -> MutexGuard<'static, Vec<Ended>> {
 }
 
 /// Keep what a storage error left open. A stop or a kill settles the member
-/// itself, so nothing remains then.
-pub(crate) fn remember(store: &TaskStore, mut ended: Vec<Ended>) {
+/// itself, so nothing remains then. Returns whether something does.
+pub(crate) fn remember(store: &TaskStore, mut ended: Vec<Ended>) -> bool {
     if ended.is_empty() {
-        return;
+        return false;
     }
     if let Ok(run) = store.collaboration() {
         ended.retain(|ended| {
@@ -102,7 +104,9 @@ pub(crate) fn remember(store: &TaskStore, mut ended: Vec<Ended>) {
     for ended in &ended {
         tracing::warn!(pid = %ended.pid, reason = %ended.reason, "could not save the end of a member");
     }
+    let remains = !ended.is_empty();
     unsaved().extend(ended);
+    remains
 }
 
 /// Launches in a row that may fail before a member needs the coordinator.
@@ -187,6 +191,9 @@ impl Run {
             }
             return Ok(());
         }
+        if let End::Paused(pause) = &ended.end {
+            return self.pause(&ended.pid, pause).map(|_| ());
+        }
         let member = member.ok_or("Stale member generation")?;
         if ended.end == End::Unrecorded {
             member.fail();
@@ -248,7 +255,19 @@ impl Run {
         self.blocked_by(member)
             .or_else(|| self.limit().filter(|_| waits))
             .or_else(|| self.held_up(member))
+            .or_else(|| self.awaits_pause(member))
             .or_else(|| member.reason.clone())
+    }
+
+    /// The paused member that a queued one depends on. Nothing starts before
+    /// the user or the coordinator acts.
+    pub(super) fn awaits_pause(&self, member: &Member) -> Option<String> {
+        let mut upstream = member.depends_on.iter();
+        let paused = |name: &&String| self.members.get(*name).is_some_and(Member::paused);
+        let name = upstream
+            .find(paused)
+            .filter(|_| member.status == "queued")?;
+        Some(format!("It waits for {name}, which is paused."))
     }
 
     fn waiting(&self, name: &str, member: &Member) -> Waiting {
@@ -262,7 +281,8 @@ impl Run {
                 .or_else(|| self.upstream(member))
                 .or_else(|| self.admits(&member.role, &member.paths()).err()),
             _ => {
-                let why = member.reason.as_ref();
+                let why = member.notes().next().filter(|_| member.paused());
+                let why = why.or_else(|| member.reason.clone());
                 let why = why.map_or_else(String::new, |why| format!(" ({why})"));
                 Some(format!("It is {status}{why}. Return it to continue."))
             }
@@ -344,8 +364,9 @@ impl Binding {
 
     fn end_generation(&self, pid: &str, reason: &str, end: End) -> Result<(), String> {
         let ended = self.ended(pid, reason, end);
-        self.update(|run| run.end(&ended))
-            .inspect_err(|_| remember(&self.store, vec![ended]))
+        self.update(|run| run.end(&ended)).inspect_err(|_| {
+            remember(&self.store, vec![ended]);
+        })
     }
 
     fn ended(&self, pid: &str, reason: &str, end: End) -> Ended {
@@ -362,6 +383,13 @@ impl Binding {
         let reason = format!("Its result could not be saved: {error}");
         let ended = self.ended(pid, &reason, End::Unrecorded);
         remember(&self.store, vec![ended]);
+    }
+
+    /// The run could not record that this pause ended the agent `pid`. Returns
+    /// whether that is still to be done.
+    pub(super) fn unrecorded_pause(&self, pid: &str, pause: &Pause) -> bool {
+        let ended = self.ended(pid, &pause.to_string(), End::Paused(pause.clone()));
+        remember(&self.store, vec![ended])
     }
 
     pub fn earlier_work(&self, name: &str) -> Result<EarlierWork, String> {

@@ -1201,7 +1201,7 @@ pub struct RuntimeError {
 
 /// Coarse classification of a [`RuntimeError`], for the few failures the
 /// runtime can recover from itself rather than surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RuntimeErrorKind {
     Generic,
     ThinkingReplayRejected,
@@ -1217,6 +1217,8 @@ enum RuntimeErrorKind {
     /// The request was rejected — locally by the API client's preflight or
     /// by the provider — because it does not fit the model's context window.
     ContextWindowBlocked,
+    /// The provider reported that the model has no quota left.
+    QuotaExhausted(crate::ExhaustedQuota),
 }
 
 impl RuntimeError {
@@ -1283,6 +1285,31 @@ impl RuntimeError {
         }
     }
 
+    /// The quota of `model` is used up. Another attempt cannot succeed.
+    #[must_use]
+    pub fn quota_exhausted(
+        message: impl Into<String>,
+        model: impl Into<String>,
+        usage: crate::QuotaUsage,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            kind: RuntimeErrorKind::QuotaExhausted(crate::ExhaustedQuota {
+                model: model.into(),
+                usage,
+            }),
+            retryable: false,
+        }
+    }
+
+    #[must_use]
+    pub fn exhausted_quota(&self) -> Option<&crate::ExhaustedQuota> {
+        match &self.kind {
+            RuntimeErrorKind::QuotaExhausted(quota) => Some(quota),
+            _ => None,
+        }
+    }
+
     /// A request that needs compaction while `autoCompactEnabled` is off.
     #[must_use]
     pub fn auto_compaction_off() -> Self {
@@ -1342,6 +1369,19 @@ impl Display for RuntimeError {
 }
 
 impl std::error::Error for RuntimeError {}
+
+impl From<CompactionError> for RuntimeError {
+    fn from(error: CompactionError) -> Self {
+        let message = error.to_string();
+        match error {
+            CompactionError::QuotaExhausted { quota, .. } => Self {
+                kind: RuntimeErrorKind::QuotaExhausted(quota),
+                ..Self::new(message)
+            },
+            _ => Self::new(message),
+        }
+    }
+}
 
 /// Summary of one completed (or cancelled) runtime turn, including tool
 /// results and usage.
@@ -3195,7 +3235,13 @@ where
                         }
                         continue;
                     }
-                    return Err(CompactionError::ApiError(message));
+                    return Err(match error.exhausted_quota() {
+                        Some(quota) => CompactionError::QuotaExhausted {
+                            message,
+                            quota: quota.clone(),
+                        },
+                        None => CompactionError::ApiError(message),
+                    });
                 }
             }
         }
@@ -3414,8 +3460,7 @@ where
                 CompactionTrigger::PostTurnUsage,
                 observer,
             )
-            .await
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+            .await?;
         if event.is_some() {
             // Success → reset the noop counter so the breaker only trips on
             // SUSTAINED inability to shrink, not on transient threshold dance.

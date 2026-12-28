@@ -47,6 +47,9 @@ mod pty_grill_me;
 #[path = "../pty_member_contract.rs"]
 mod pty_member_contract;
 
+#[path = "../pty_member_quota.rs"]
+mod pty_member_quota;
+
 #[path = "../pty_memory_provenance_staleness.rs"]
 mod pty_memory_provenance_staleness;
 

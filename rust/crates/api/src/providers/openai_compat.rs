@@ -151,6 +151,14 @@ impl OpenAiCompatClient {
         self
     }
 
+    pub(crate) fn set_dashscope(&mut self, dashscope: bool) {
+        self.http.set_dashscope(dashscope);
+    }
+
+    pub(crate) const fn dashscope(&self) -> bool {
+        self.http.dashscope()
+    }
+
     pub(crate) fn set_nexus_transport(
         &mut self,
         transport: crate::nexus_transport::NexusTransport,
@@ -249,7 +257,7 @@ impl OpenAiCompatClient {
                     .get("code")
                     .and_then(serde_json::Value::as_u64)
                     .map(|c| c as u16);
-                return Err(ApiError::Api {
+                let error = ApiError::Api {
                     status: reqwest::StatusCode::from_u16(code.unwrap_or(400))
                         .unwrap_or(reqwest::StatusCode::BAD_REQUEST),
                     error_type: ProviderErrorBody::kind_from_json(err_obj),
@@ -262,7 +270,8 @@ impl OpenAiCompatClient {
                             .unwrap_or(reqwest::StatusCode::BAD_REQUEST),
                     ),
                     retry_after: None,
-                });
+                };
+                return Err(crate::quota::classify(error, &raw));
             }
         }
         let payload = serde_json::from_str::<ChatCompletionResponse>(&body).map_err(|error| {
@@ -761,7 +770,7 @@ impl OpenAiSseParser {
             // rather than marking it a retryable truncation and re-uploading the
             // conversation to be told the same thing. Reachable for any JSON
             // body now that `push` holds those back for this method.
-            Err(error @ ApiError::Api { .. }) => Err(error),
+            Err(error @ (ApiError::Api { .. } | ApiError::QuotaExhausted { .. })) => Err(error),
             Err(_) => Err(ApiError::incomplete_stream(
                 &self.provider,
                 &self.model,
@@ -1451,6 +1460,7 @@ impl ResponsesStreamState {
                     }
                 }
             }
+            "error" => return Err(crate::sse::responses_error(&json)),
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let resp = json.get("response").unwrap_or(&json);
                 if let Some(u) = resp.get("usage") {
@@ -1463,6 +1473,9 @@ impl ResponsesStreamState {
                 runtime::compaction_scope::record_completed_response()
                     .map_err(|error| ApiError::Configuration(error.to_string()))?;
                 let event_type = frame.event_type.as_str();
+                if let Some(error) = crate::sse::failed_response(event_type, resp) {
+                    return Err(error);
+                }
                 let refusal = responses_refusal(resp);
                 if runtime::compaction_scope::is_active()
                     && (event_type == "response.failed"
@@ -2711,7 +2724,7 @@ fn parse_sse_frame(frame: &str, provider: &str, model: &str) -> Result<ChatSseFr
                 .map(|c| c as u16);
             let status = reqwest::StatusCode::from_u16(code.unwrap_or(400))
                 .unwrap_or(reqwest::StatusCode::BAD_REQUEST);
-            return Err(ApiError::Api {
+            let error = ApiError::Api {
                 status,
                 error_type: ProviderErrorBody::kind_from_json(err_obj),
                 message: Some(msg),
@@ -2720,7 +2733,8 @@ fn parse_sse_frame(frame: &str, provider: &str, model: &str) -> Result<ChatSseFr
                 retryable: false,
                 suggested_action: suggested_action_for_status(status),
                 retry_after: None,
-            });
+            };
+            return Err(crate::quota::classify(error, &raw));
         }
     }
     serde_json::from_str::<ChatCompletionChunk>(&payload)
@@ -2775,13 +2789,14 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     let request_id = request_id_from_headers(response.headers());
     let retry_after = parse_retry_after(response.headers());
     let body = response.text().await.unwrap_or_default();
+    let raw = serde_json::from_str(&body).unwrap_or_default();
     let parsed_error = serde_json::from_str::<ProviderErrorEnvelope>(&body).ok();
     let retryable = crate::error::is_retryable_http_status(status.as_u16())
         || crate::error::is_retryable_masked_400(status, &body);
 
     let suggested_action = suggested_action_for_status(status);
 
-    Err(ApiError::Api {
+    let error = ApiError::Api {
         status,
         error_type: parsed_error.as_ref().and_then(|error| error.error.kind()),
         message: parsed_error
@@ -2792,7 +2807,8 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         retryable,
         suggested_action,
         retry_after,
-    })
+    };
+    Err(crate::quota::classify(error, &raw))
 }
 
 /// Generate a suggested user action based on the HTTP status code and error context.

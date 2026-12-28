@@ -98,6 +98,7 @@ pub mod cron_schedule;
 pub mod cron_scheduler;
 pub mod cron_service;
 pub mod plan_store;
+mod quota;
 pub mod shell_check;
 pub mod spawn_task;
 mod sse;
@@ -250,6 +251,7 @@ pub use prompt::{
     SystemPrompt, SystemPromptBuilder, SystemPromptOverrides, NEXUS_FILESYSTEM_PLATFORM,
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
+pub use quota::{ExhaustedQuota, ModelSwitch, QuotaUsage, SwitchReason};
 pub use recovery_recipes::{
     attempt_recovery, recipe_for, EscalationPolicy, FailureScenario, RecoveryContext,
     RecoveryEvent, RecoveryRecipe, RecoveryResult, RecoveryStep,

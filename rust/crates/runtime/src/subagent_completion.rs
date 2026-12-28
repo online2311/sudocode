@@ -104,7 +104,7 @@ impl Completions {
             if let Some(value) = value {
                 if matches!(
                     value["status"].as_str(),
-                    Some("completed" | "failed" | "killed" | "cancelled")
+                    Some("completed" | "failed" | "paused" | "killed" | "cancelled")
                 ) {
                     if let Some(agent_id) = value["agentId"]
                         .as_str()
@@ -546,7 +546,7 @@ impl CompletionJournal {
         if event.completion_notification.is_none()
             || !matches!(
                 event.status.as_deref(),
-                Some("completed" | "failed" | "killed" | "cancelled")
+                Some("completed" | "failed" | "paused" | "killed" | "cancelled")
             )
         {
             let mut state = self

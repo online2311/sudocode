@@ -1330,9 +1330,9 @@ fn status_color(status: BackgroundTaskStatus) -> crossterm::style::Color {
     match status {
         // Running work wears the brand accent, as the status row does.
         BackgroundTaskStatus::Running => theme().color(TextRole::Brand),
-        BackgroundTaskStatus::Stopping | BackgroundTaskStatus::ExecutionUnconfirmed => {
-            theme().color(TextRole::Warning)
-        }
+        BackgroundTaskStatus::Stopping
+        | BackgroundTaskStatus::ExecutionUnconfirmed
+        | BackgroundTaskStatus::Paused => theme().color(TextRole::Warning),
         BackgroundTaskStatus::Completed => theme().color(TextRole::Info),
         BackgroundTaskStatus::Failed | BackgroundTaskStatus::Cancelled => {
             theme().color(TextRole::Error)

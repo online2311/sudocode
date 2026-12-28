@@ -495,9 +495,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 {
                     return Ok(false);
                 }
-                if let Some(event) =
-                    attempt.map_err(|error| RuntimeError::new(error.to_string()))?
-                {
+                if let Some(event) = attempt? {
                     self.record_turn_compaction(state, event)?;
                 } else {
                     return Err(RuntimeError::context_window_blocked(
@@ -602,9 +600,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                         {
                             return Ok(TurnStream::Cancelled);
                         }
-                        if let Some(event) =
-                            attempt.map_err(|error| RuntimeError::new(error.to_string()))?
-                        {
+                        if let Some(event) = attempt? {
                             self.record_turn_compaction(state, event)?;
                             return Ok(TurnStream::Yielded);
                         }

@@ -1294,6 +1294,59 @@ files and all checks wait until the coordinator returns or retires the failed
 worker. Workers with other files start as usual. `/teamwork status` shows which
 worker holds its files.
 
+If a provider reports that the quota of a model is used up, scode does not ask
+that model again. The member becomes `paused`. The status names the model and the
+used and remaining quota, or `unknown` for an amount that the provider did not
+report. A paused worker keeps its files and its unread calls. A pause is not a
+failure and does not count as rework, but the run cannot finish while a member is
+paused, whether or not the member is required. When quota is available again, or
+after you switch the session to another model, send `/teamwork resume` or
+`/swarm resume`. That confirms it to the coordinator, which then returns the
+worker or adds the same check again. It can also retire the member. Nothing else
+starts a paused member, and members that depend on it say in the status that they
+wait for it. Ordinary rate limiting only delays a member.
+
+A pause does not answer what a Teamwork check found before it. A reviewer with
+findings cannot be retired until they end, also after the work has changed. Another
+check that did not approve the work cannot be retired before the work changes. To
+go on without the paused check, the coordinator returns the work to its worker. For
+a reviewer with findings, a reviewer with a new name then approves the corrected
+files. After that the coordinator retires the paused check. `finish` names these
+steps.
+
+To let another model take over instead, configure `providerFallbacks` in
+`settings.json`:
+
+```json
+{"providerFallbacks": {"fallbacks": ["claude-opus"]}}
+```
+
+A line in the terminal and the status name both models and the reason for every
+switch, also when a model is only unavailable for a moment. `scode --print` writes
+that line and the notice of a pause to stderr, also without `--verbose`. A
+fallback can be the same model on another account. The line then also names the
+accounts, for example `claude-sonnet-4-6 (proxy/second)`. This needs one alias for
+each account in `sudocode.json`. If `auth_profile` selects a proxy account, that
+account pays for every alias, so such a fallback stays on the same account and
+cannot take over.
+Two aliases that differ only in their `api` format draw on one quota. scode treats
+them as one model and shows no switch between them.
+
+Members run on the session's model. A configured `providerFallbacks.primary` used
+to replace it and no longer does. `primary` is not a fallback either: no member
+moves to it unless `fallbacks` also lists it. It still replaces the model of
+ordinary sub-agents.
+
+scode reads used up quota only from the status and the error codes of a provider,
+never from the text of a message. Some providers give no separate signal, so their
+used up quota is treated as ordinary rate limiting:
+
+- The Gemini API for its daily limits.
+- Alibaba Cloud DashScope, which sends `insufficient_quota` both for too many
+  tokens per minute and for a used up free quota.
+- A new-api gateway that reports its own used up balance on the Anthropic protocol
+  only as `new_api_error`.
+
 To correct one result, the coordinator returns it to its worker with a reason
 and a list of files. The worker continues its last saved session, so it still
 knows its earlier work. It also gets the current task, and it must read a file
@@ -1326,9 +1379,10 @@ Content that was corrected must not come back. Findings also end when
 the same check is retried and passes. In Swarm the coordinator can instead retire
 the reviewer. In Teamwork it never retires a reviewer that has findings, because
 the run must remember the rejected content. Such a reviewer does not block `finish`
-once the work is corrected and approved. If its retry hangs, the coordinator can
-stop it. The check is then `failed`, keeps its findings and can be retried. `finish`
-names each reviewer with open findings and its files.
+once the work is corrected and approved. If the retry of a check hangs or cannot run,
+the coordinator can stop it. The check is then `failed`, its earlier result still
+counts and it can be retried. This also applies to a verifier that did not approve
+the present work. `finish` names each reviewer with open findings and its files.
 
 Rework has a limit. A round is a check that failed, changed work, and a check that
 failed again. Here a check is a review or a verification, and several failed

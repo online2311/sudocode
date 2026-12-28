@@ -182,6 +182,8 @@ impl ProviderClient {
                     RuntimeError::compaction_path_not_supported(error.to_string())
                 } else if error.is_context_window_failure() {
                     RuntimeError::context_window_blocked(error.to_string())
+                } else if let Some(usage) = error.exhausted_quota() {
+                    RuntimeError::quota_exhausted(error.to_string(), model, usage.clone())
                 } else {
                     RuntimeError::new(error.to_string()).retryable(error.is_retryable())
                 }

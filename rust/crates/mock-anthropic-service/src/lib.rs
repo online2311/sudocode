@@ -611,16 +611,17 @@ async fn handle_connection(
         return Ok(());
     };
 
+    let scripted_error = scripted_model_error(&request, &captured.headers);
     let path_for_count = captured.path.clone();
     captured.scenario = scenario.name().to_string();
     requests.lock().await.push(captured);
 
-    if scenario == Scenario::ToolConcurrency
-        && pending_concurrency_calls(&request).is_empty()
-        && request.messages.iter().flat_map(|m| &m.content).any(|block| {
-            matches!(block, InputContentBlock::Text { text } if text.contains("FAIL_AFTER_TOOLS"))
-        })
-    {
+    if let Some(response) = scripted_error {
+        socket.write_all(response.as_bytes()).await?;
+        return Ok(());
+    }
+
+    if scenario == Scenario::ToolConcurrency && fails_after_tools(&request) {
         let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"mock: parent failed after tool handoff"}}"#;
         socket
             .write_all(http_response("400 Bad Request", "application/json", body, &[]).as_bytes())
@@ -956,6 +957,50 @@ fn normalize_system_field(raw_body: &str) -> String {
     } else {
         raw_body.to_string()
     }
+}
+
+/// Whether the turn that ran these tools has to fail afterwards.
+fn fails_after_tools(request: &MessageRequest) -> bool {
+    pending_concurrency_calls(request).is_empty()
+        && request.messages.iter().flat_map(|m| &m.content).any(|block| {
+            matches!(block, InputContentBlock::Text { text } if text.contains("FAIL_AFTER_TOOLS"))
+        })
+}
+
+/// The error response that this model gives now. A prompt names a file that maps
+/// model names to `{status, body}`, so a test can change it between requests.
+/// `<model> <API key>` names the model on one account only.
+fn scripted_model_error(
+    request: &MessageRequest,
+    headers: &HashMap<String, String>,
+) -> Option<String> {
+    let mut blocks = request.messages.iter().flat_map(|message| &message.content);
+    let path = blocks.find_map(|block| {
+        let InputContentBlock::Text { text } = block else {
+            return None;
+        };
+        let (_, path) = text.split_once("MODEL_ERRORS_FILE:")?;
+        serde_json::Deserializer::from_str(path)
+            .into_iter::<String>()
+            .next()?
+            .ok()
+    })?;
+    let errors = std::fs::read_to_string(path).expect("model error file");
+    let errors: Value = serde_json::from_str(&errors).expect("model error JSON");
+    let model = &request.model;
+    let on_account = |key| errors.get(format!("{model} {key}"));
+    let error = errors
+        .get(model)
+        .or_else(|| headers.get("x-api-key").and_then(on_account))?;
+    let status = error["status"].as_str().expect("scripted error status");
+    let body = error["body"].to_string();
+    // A provider can also fail after it accepted the request.
+    Some(if status.starts_with("200") {
+        let frame = format!("event: error\ndata: {body}\n\n");
+        http_response(status, "text/event-stream", &frame, &[])
+    } else {
+        http_response(status, "application/json", &body, &[])
+    })
 }
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {

@@ -395,26 +395,18 @@ async fn check_gemini_response(response: reqwest::Response) -> Result<reqwest::R
     }
     let retry_after = parse_retry_after(response.headers());
     let body = response.text().await.unwrap_or_default();
-    let (error_type, message) = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|v| {
-            let e = v.get("error")?;
-            Some((
-                e.get("status").and_then(Value::as_str).map(String::from),
-                e.get("message").and_then(Value::as_str).map(String::from),
-            ))
-        })
-        .unwrap_or((None, None));
-    Err(ApiError::Api {
+    let raw = serde_json::from_str::<Value>(&body).unwrap_or_default();
+    let error = ApiError::Api {
         status,
-        error_type,
-        message,
+        error_type: raw["error"]["status"].as_str().map(String::from),
+        message: raw["error"]["message"].as_str().map(String::from),
         request_id: None,
         body,
         retryable: crate::error::is_retryable_http_status(status.as_u16()),
         suggested_action: None,
         retry_after,
-    })
+    };
+    Err(crate::quota::classify(error, &raw))
 }
 
 // ---------------------------------------------------------------------------

@@ -371,6 +371,14 @@ impl AnthropicClient {
         self
     }
 
+    pub(crate) fn set_dashscope(&mut self, dashscope: bool) {
+        self.http.set_dashscope(dashscope);
+    }
+
+    pub(crate) const fn dashscope(&self) -> bool {
+        self.http.dashscope()
+    }
+
     pub(crate) fn set_nexus_transport(
         &mut self,
         transport: crate::nexus_transport::NexusTransport,
@@ -1538,6 +1546,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     let retry_after = parse_retry_after(response.headers());
     let retry_disabled = retry_disabled(response.headers());
     let body = response.text().await.unwrap_or_else(|_| String::new());
+    let raw = serde_json::from_str(&body).unwrap_or_default();
     let parsed_error = serde_json::from_str::<ProviderErrorEnvelope>(&body).ok();
     let mut error_type = parsed_error.as_ref().and_then(|error| error.error.kind());
     let message = parsed_error.and_then(|error| error.error.message);
@@ -1555,7 +1564,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         && (crate::error::is_retryable_http_status(status.as_u16())
             || crate::error::is_retryable_masked_400(status, &body));
 
-    Err(ApiError::Api {
+    let error = ApiError::Api {
         status,
         error_type,
         message,
@@ -1564,7 +1573,8 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         retryable,
         suggested_action: None,
         retry_after,
-    })
+    };
+    Err(crate::quota::classify(error, &raw))
 }
 
 /// Anthropic API keys (`sk-ant-*`) are accepted over the `x-api-key` header

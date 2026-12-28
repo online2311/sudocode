@@ -3387,6 +3387,7 @@ fn run_repl_iocraft_dispatch(
     let completion_tx = coord_tx.clone();
     let task_ui = repl_ui_cmd.clone();
     let activity = repl_spinner.clone();
+    let notices = repl_output.clone();
     let mut prompts = SessionPrompts::new(
         repl_ui_cmd.clone(),
         pending_question_answer.clone(),
@@ -3503,6 +3504,12 @@ fn run_repl_iocraft_dispatch(
                         {
                             return;
                         }
+                    }
+                }
+                if let EngineEvent::Subagent(event) = &event {
+                    // An agent can switch its model while the parent is idle.
+                    if let Some(notice) = event.update.notice() {
+                        notices.println(&format!("{DIM}{notice}{RESET}"));
                     }
                 }
                 // Child streams belong to their own context. Completion above is

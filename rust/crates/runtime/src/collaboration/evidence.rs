@@ -444,9 +444,10 @@ impl Binding {
             let holder = run.members.iter().find(|(_, m)| {
                 m.holding() && m.paths().any(|held| super::paths_overlap(held, path))
             });
-            if let Some((name, _)) = holder.filter(|_| !returned) {
+            if let Some((name, m)) = holder.filter(|_| !returned) {
+                let state = if m.paused() { "is paused" } else { "failed" };
                 return Err(format!(
-                    "Worker {name} failed and holds this artifact until the coordinator returns or kills {name}"
+                    "Worker {name} {state} and holds this artifact until the coordinator returns or kills {name}"
                 ));
             }
             let member = run
