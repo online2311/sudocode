@@ -10,6 +10,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod calls;
+pub(crate) use calls::Event;
+
 pub const TASK_OUTPUT_TAIL_BYTES: usize = 24 * 1024;
 const COMPLETED_TASK_LIMIT: usize = 50;
 
@@ -153,6 +156,7 @@ struct Registry {
     returning: usize,
     /// See [`BackgroundTasks::take_returned`].
     returned: bool,
+    calls: calls::Calls,
     operations: usize,
     /// The session's own setting, not a copy. The user can change it while
     /// children run.
@@ -301,8 +305,9 @@ impl BackgroundTasks {
     }
 
     /// Fence admission before signalling every current child, including late producers.
-    /// A child that something else already stops was not taken over.
-    pub fn begin_pause(&self) -> u64 {
+    /// A child that something else already stops was not taken over. The turn stops
+    /// before the children, or it could go on with the result of one.
+    pub fn begin_pause(&self, stop_turn: impl FnOnce()) -> u64 {
         let ids = {
             let mut registry = self
                 .registry
@@ -323,6 +328,7 @@ impl BackgroundTasks {
                 registry.tasks.keys().cloned().collect::<Vec<_>>(),
             )
         };
+        stop_turn();
         for id in ids.1 {
             let _ = self.stop(&id);
         }
@@ -392,10 +398,22 @@ impl BackgroundTasks {
         Ok(())
     }
 
-    /// Whether the user has control, or what waited for the return still decides
-    /// who continues. Until then nobody can say that work stands still.
+    /// Whether the user has control, what waited for the return still decides who
+    /// continues, or a call is on its way to the coordinator. Until then nobody
+    /// can say that work stands still.
     #[must_use]
     pub fn is_unsettled(&self) -> bool {
+        let registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.paused || registry.returning > 0 || registry.calls.is_due()
+    }
+
+    /// Whether the user has control, or not everybody who can continue after the
+    /// return has started.
+    #[must_use]
+    pub fn withholds_tools(&self) -> bool {
         let registry = self
             .registry
             .lock()
@@ -842,7 +860,10 @@ impl BackgroundTasks {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             registry.closing = true;
             // They can own this registry, so drop them without its lock.
-            let dropped = std::mem::take(&mut registry.on_return);
+            let dropped = (
+                std::mem::take(&mut registry.on_return),
+                std::mem::take(&mut registry.calls),
+            );
             let ids = registry.tasks.keys().cloned().collect::<Vec<_>>();
             drop(registry);
             drop(dropped);

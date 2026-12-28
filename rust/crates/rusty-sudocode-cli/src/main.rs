@@ -2585,7 +2585,7 @@ struct SlashSelectionHandler(Box<SlashSelectionCallback>);
 ///
 /// Multi-producer single-consumer: iocraft UI produces `Human`, the
 /// A2A poller produces `PeerMessage`, the engine event bridge produces
-/// `SubagentCompleted`, and the turn runner produces `TurnComplete`.
+/// `SubagentCompleted` and `Called`, and the turn runner produces `TurnComplete`.
 enum CoordinatorEvent {
     Human(repl_ui::InputEvent),
     Interactions(engine_events::InteractionSnapshot),
@@ -2605,6 +2605,12 @@ enum CoordinatorEvent {
     /// cursor. Dropping the sender is a refusal and re-delivers.
     PeerMessage(runtime::agent_mailbox::MailboxEnvelope, mpsc::Sender<()>),
     SubagentCompleted {
+        prompt: String,
+        display: String,
+    },
+    /// Members of a run call the coordinator, scheduled like their results.
+    Called {
+        id: String,
         prompt: String,
         display: String,
     },
@@ -3474,6 +3480,14 @@ fn run_repl_iocraft_dispatch(
                         task_ui.background_task_error(message.clone());
                         continue;
                     }
+                    EngineEvent::CoordinatorCalled(called) => {
+                        let _ = completion_tx.send(CoordinatorEvent::Called {
+                            id: called.id.clone(),
+                            prompt: called.prompt.clone(),
+                            display: called.display.clone(),
+                        });
+                        continue;
+                    }
                     _ => {}
                 }
                 match &event {
@@ -3817,12 +3831,14 @@ fn run_repl_iocraft_dispatch(
             }
             event @ (CoordinatorEvent::PeerMessage(..)
             | CoordinatorEvent::SubagentCompleted { .. }
+            | CoordinatorEvent::Called { .. }
             | CoordinatorEvent::InteractionInput(_)
             | CoordinatorEvent::BackgroundTaskCompleted { .. }) => {
                 // Peer messages, sub-agent results and background completions
                 // share human input's scheduling: steer active work or queue the next
                 // turn. Keep their origin distinct in the UI and history.
                 let mut delivery = engine_events::InputDelivery::Steer;
+                let mut call = None;
                 let (prompt, display, kind, ack) = match event {
                     CoordinatorEvent::PeerMessage(msg, ack) => {
                         if msg.kind == runtime::collaboration::PEER_KIND {
@@ -3852,6 +3868,14 @@ fn run_repl_iocraft_dispatch(
                     CoordinatorEvent::SubagentCompleted { prompt, display } => {
                         (prompt, display, input_queue::QueuedKind::Subagent, None)
                     }
+                    CoordinatorEvent::Called {
+                        id,
+                        prompt,
+                        display,
+                    } => {
+                        call = Some(id);
+                        (prompt, display, input_queue::QueuedKind::Subagent, None)
+                    }
                     CoordinatorEvent::BackgroundTaskCompleted { prompt, display } => {
                         (prompt, display, input_queue::QueuedKind::Background, None)
                     }
@@ -3860,6 +3884,8 @@ fn run_repl_iocraft_dispatch(
                     }
                     _ => unreachable!(),
                 };
+                let mut input = input_queue::QueuedInput::new(prompt, display, kind, ack);
+                input.input.call = call;
                 if coord.lock().unwrap().can_start() {
                     // A picker on screen holds the queue: this waits behind it
                     // and runs with the settings it chooses.
@@ -3869,7 +3895,7 @@ fn run_repl_iocraft_dispatch(
                     {
                         stage_turn_input(
                             &coord,
-                            input_queue::QueuedInput::new(prompt, display.clone(), kind, ack),
+                            input,
                             engine_events::InputDelivery::Queue,
                             &commands,
                             &repl_ui_cmd,
@@ -3877,16 +3903,7 @@ fn run_repl_iocraft_dispatch(
                         let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
                         continue;
                     }
-                    let next =
-                        coord
-                            .lock()
-                            .unwrap()
-                            .submit_when_idle(input_queue::QueuedInput::new(
-                                prompt,
-                                display.clone(),
-                                kind,
-                                ack,
-                            ));
+                    let next = coord.lock().unwrap().submit_when_idle(input);
                     for echo in &next.echoes {
                         echo_input(&repl_output, echo);
                     }
@@ -3905,13 +3922,7 @@ fn run_repl_iocraft_dispatch(
                     } else {
                         engine_events::InputDelivery::Queue
                     };
-                    stage_turn_input(
-                        &coord,
-                        input_queue::QueuedInput::new(prompt, display.clone(), kind, ack),
-                        delivery,
-                        &commands,
-                        &repl_ui_cmd,
-                    );
+                    stage_turn_input(&coord, input, delivery, &commands, &repl_ui_cmd);
                 }
             }
             CoordinatorEvent::Human(input_event) => match input_event {

@@ -26,6 +26,9 @@ mod pty_collaboration_rework;
 #[path = "../pty_collaboration_schedule.rs"]
 mod pty_collaboration_schedule;
 
+#[path = "../pty_coordinator_wake.rs"]
+mod pty_coordinator_wake;
+
 #[path = "../pty_experimental_gating.rs"]
 mod pty_experimental_gating;
 

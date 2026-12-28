@@ -52,6 +52,8 @@ pub struct TurnInput {
     pub source: InputSource,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
+    /// The ID of the calls that it brings to the coordinator. It is not saved.
+    pub call: Option<String>,
     /// Native image blocks travel with the input through queueing and steering.
     pub attachments: Vec<crate::ContentBlock>,
 }
@@ -64,6 +66,8 @@ pub struct InputView {
     pub source: InputSource,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
+    /// The ID of the calls that it brings to the coordinator. It is not saved.
+    pub call: Option<String>,
 }
 
 /// How an input was drawn in scrollback. It is saved with the message the
@@ -76,6 +80,8 @@ pub struct InputEcho {
     pub display: String,
     /// Byte ranges of `display` that were pasted rather than typed.
     pub pasted: Vec<std::ops::Range<usize>>,
+    /// The ID of the calls that it brings to the coordinator. It is not saved.
+    pub call: Option<String>,
 }
 
 impl TurnInput {
@@ -87,6 +93,7 @@ impl TurnInput {
             display: self.display.clone(),
             source: self.source,
             pasted: self.pasted.clone(),
+            call: self.call.clone(),
         }
     }
 }
@@ -98,6 +105,7 @@ impl InputView {
             source: self.source,
             display: self.display.clone(),
             pasted: self.pasted.clone(),
+            call: self.call.clone(),
         }
     }
 }
@@ -186,6 +194,7 @@ impl InputEcho {
             source,
             display,
             pasted,
+            call: None,
         })
     }
 }

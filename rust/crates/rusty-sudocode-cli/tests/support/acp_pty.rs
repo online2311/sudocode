@@ -16,6 +16,8 @@ pub(crate) struct Host {
     trace: PathBuf,
     responses: std::collections::VecDeque<Value>,
     incoming: Vec<Value>,
+    /// Every `session_info_update` read so far.
+    pub(crate) infos: Vec<Value>,
 }
 
 impl Host {
@@ -67,6 +69,7 @@ impl Host {
             trace,
             responses: std::collections::VecDeque::new(),
             incoming: Vec::new(),
+            infos: Vec::new(),
         };
         let init = host.request(
             "initialize",
@@ -166,6 +169,8 @@ impl Host {
                 && (value.get("result").is_some() || value.get("error").is_some())
             {
                 self.responses.push_back(value);
+            } else if value["params"]["update"]["sessionUpdate"] == "session_info_update" {
+                self.infos.push(value["params"]["update"].clone());
             }
         }
     }

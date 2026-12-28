@@ -214,7 +214,10 @@ impl Assignment {
             serde_json::from_str(&output).map_err(|error| ToolError::new(error.to_string()))?;
         let seq = receipt["seq"].as_u64().unwrap_or(u64::MAX);
         let starter = Starter::Member(self, ctx.parent_permission_mode);
-        let wakes = start_ready(&self.binding, &starter, fs).receipts(&self.binding, seq);
+        let mut wakes = start_ready(&self.binding, &starter, fs).receipts(&self.binding, seq);
+        if let Some(coordinator) = receipt["wakes"].as_array() {
+            wakes.extend(coordinator.iter().cloned());
+        }
         if !wakes.is_empty() {
             receipt["wakes"] = json!(wakes);
         }
@@ -503,7 +506,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
         };
         specs.push(ToolSpec {
             name: &mode.slash()[1..],
-            description: "Add a named member with a self-contained brief. Reviewers inspect changes, and one without files checks all deliverables. Verifiers run checks. A member waits for its depends_on and for conflicting work. Several reviewers and one verifier can run at the same time. A failed or paused worker keeps its files, and checks wait, until you return or kill it. Use return for scoped rework, status to inspect work, and finish after verification.",
+            description: "Add a named member with a self-contained brief. In the brief of a worker, name who acts next, not the coordinator by default. Reviewers inspect changes, and one without files checks all deliverables. Verifiers run checks. A member waits for its depends_on and for conflicting work. Several reviewers and one verifier can run at the same time. A failed or paused worker keeps its files, and checks wait, until you return or kill it. Use return for scoped rework, status to inspect work, and finish after verification.",
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -530,7 +533,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
         for (name, description, schema) in [
             (
                 "swarm_post_message",
-                "Post a message. Mention @name only for a worker that has to act, and say what it has to do. Use @all only for what concerns everyone. Refer to a post with #seq and do not repeat it. If you need an answer, use handoff instead. In the result, `wakes` lists each member that this post started or calls: `running`, `queued` with what it waits for, or `refused` with the reason. `unmatched` lists the mentions that reach no worker.",
+                "Post a message. Mention @name only for a worker that has to act, and say what it has to do and what you expect. A mention never starts a reviewer or verifier. Mention @coordinator only for the final delivery, a blocker, a decision, or if no worker has to act next. Write a name without @ if nobody has to act. Use @all only for rules, decisions or interface changes that concern everyone. Refer to a post with #seq and do not repeat it. Do not answer a confirmation or thanks. In a final post, write [done] and one sentence after the mention. If you need an answer, use handoff instead. In the result, `wakes` lists what became of each call: `running`, `queued` with the reason, or `refused` with the reason. `unmatched` lists the mentions that reach nobody.",
                 json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
             ),
             (
@@ -869,12 +872,22 @@ pub(super) fn append_note(text: String, note: Option<&str>) -> String {
     }
 }
 
-pub(super) fn complete(
-    job: &AgentJob,
-    outcome: Result<String, AgentFailure>,
-) -> (Result<String, AgentFailure>, Option<String>) {
+/// How the end of an agent is reported.
+pub(super) struct Completed {
+    pub(super) outcome: Result<String, AgentFailure>,
+    pub(super) note: Option<String>,
+    /// The coordinator needs no turn for it.
+    pub(super) merged: bool,
+}
+
+pub(super) fn complete(job: &AgentJob, outcome: Result<String, AgentFailure>) -> Completed {
     let Some(a) = &job.collaboration else {
-        return (outcome.map_err(|failure| failure.message.into()), None);
+        let outcome = outcome.map_err(|failure| failure.message.into());
+        return Completed {
+            outcome,
+            note: None,
+            merged: false,
+        };
     };
     let (outcome, mut notes) = settle(job, a, outcome);
     let saved = outcome.is_ok() && !job.abort_signal.is_aborted();
@@ -899,7 +912,14 @@ pub(super) fn complete(
             ));
         }
     }
+    let mut merged = false;
     if let Some(tasks) = tasks {
+        merged = tasks.merge_result(&a.binding, &a.pid);
+        if !tasks.delivers_results() {
+            if let Err(error) = a.binding.keep_result(&a.pid) {
+                tracing::warn!(%error, "could not mark a result as unread");
+            }
+        }
         takeover::start_on_return(a, Some(job.permission_mode), &job.fs, tasks);
     }
     let blocked = a.binding.blocked_dependents(&a.pid).unwrap_or_default();
@@ -911,12 +931,17 @@ pub(super) fn complete(
     }
     notes.extend(a.binding.rework_limit().ok().flatten());
     let combined = (!notes.is_empty()).then(|| notes.join("\n\n"));
-    match outcome {
+    let (outcome, note) = match outcome {
         Ok(text) => (Ok(text), combined),
         Err(failure) => {
             let message = append_note(failure.message, combined.as_deref());
             (Err(AgentFailure { message, ..failure }), None)
         }
+    };
+    Completed {
+        outcome,
+        note,
+        merged,
     }
 }
 

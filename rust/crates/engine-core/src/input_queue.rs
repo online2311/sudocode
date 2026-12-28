@@ -97,6 +97,7 @@ impl<R> QueuedInput<R> {
                 display: display.into(),
                 source,
                 pasted: Vec::new(),
+                call: None,
                 attachments: Vec::new(),
             },
             receipt,

@@ -400,6 +400,7 @@ impl EventSink {
                 | EngineEvent::InputDeferred(_)
                 | EngineEvent::InteractionDeliveryReturned(_)
                 | EngineEvent::BackgroundTask(_)
+                | EngineEvent::CoordinatorCalled(_)
                 | EngineEvent::ToolResult { .. }
         ) || matches!(&event, EngineEvent::Subagent(event) if matches!(event.update, SubagentUpdate::Lifecycle(_)))
         {

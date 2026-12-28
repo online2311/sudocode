@@ -1782,14 +1782,15 @@ fn peer_input_action(
     engine_core::engine_events::InputAction::Submit {
         client_id,
         draft: None,
-        input: engine_core::engine_events::TurnInput {
+        input: Box::new(engine_core::engine_events::TurnInput {
             id: 0,
             text: text.to_owned(),
             display: text.to_owned(),
             source: engine_core::engine_events::InputSource::Peer,
             pasted: Vec::new(),
+            call: None,
             attachments: Vec::new(),
-        },
+        }),
         delivery: message.delivery,
         context: None,
     }
@@ -2749,8 +2750,7 @@ impl SessionRegistry {
             .engine
             .begin_tool_pause()
             .map_err(AcpError::internal)?;
-        let _ = entry.driver.send(engine_core::EngineCommand::Cancel);
-        entry.abort.abort();
+        let _ = entry.driver.send(engine_core::EngineCommand::TakeControl);
         Ok((Arc::clone(&entry.engine), epoch))
     }
 

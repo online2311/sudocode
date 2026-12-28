@@ -650,8 +650,9 @@ impl EngineEventRenderer {
             | EngineEvent::AutoCompaction(_)
             | EngineEvent::ModelChanged { .. }
             | EngineEvent::PermissionModeChanged { .. }
-            // Background completions are scheduled by the REPL event bridge.
+            // Background completions and calls are scheduled by the REPL event bridge.
             | EngineEvent::SubagentCompletionReady(_)
+            | EngineEvent::CoordinatorCalled(_)
             | EngineEvent::ContextCommitted(_)
             | EngineEvent::CommandResult { .. }
             | EngineEvent::CompletionRequest { .. }

@@ -2,6 +2,7 @@
 use super::record::{Call, EventRef, Record};
 use super::{field, Binding, Mode, Phase, Run, TaskStore};
 use crate::agent_mailbox::neutralize_untrusted_markup;
+use crate::background_tasks::Event;
 use crate::conversation::OFFLOAD_THRESHOLD_DEFAULT;
 use crate::{ContentBlock, ToolDispatchContext};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,13 @@ pub(super) struct Post {
     calls: Vec<String>,
     #[serde(flatten)]
     event: EventRef,
+}
+
+impl Post {
+    /// Whether it calls `name`, which did not write it.
+    fn calls(&self, name: &str) -> bool {
+        self.actor != name && self.calls.iter().any(|call| call == name || call == "all")
+    }
 }
 
 /// How far the coordinator has read. A member has the same state, but it counts
@@ -325,7 +333,7 @@ impl Binding {
             return Err("A swarm is required".into());
         }
         if tool == "swarm_post_message" {
-            return self.post(pid, field(input, "text")?, &Call::of(ctx)?);
+            return self.post(pid, field(input, "text")?, ctx);
         }
         let page = self.page(pid, input, tool == "swarm_wait")?;
         ctx.page.set(page.posts, page.receipt);
@@ -353,14 +361,21 @@ impl Binding {
         self.store.check_events(&run.record, events)
     }
 
-    fn post(&self, pid: Option<&str>, text: &str, call: &Call<'_>) -> Result<String, String> {
+    fn post(
+        &self,
+        pid: Option<&str>,
+        text: &str,
+        ctx: &ToolDispatchContext,
+    ) -> Result<String, String> {
+        let call = Call::of(ctx)?;
         self.check_record()?;
-        self.update(|run| {
+        let mut calls_coordinator = None;
+        let mut receipt = self.update(|run| {
             let actor = run.participant(pid)?;
-            let event = run.event(&actor, call, "post", json!({ "text": text }));
+            let event = run.event(&actor, &call, "post", json!({ "text": text }));
             let mut posts = run.post_index.iter();
             if let Some(post) = posts.find(|post| post.event.id == event.id) {
-                return Ok(json!({"seq": post.seq}).to_string());
+                return Ok(json!({"seq": post.seq}));
             }
             if text.len() > 4096 || run.post_index.len() >= 256 {
                 return Err("Board capacity exceeded (256 posts, 4096 bytes each)".into());
@@ -372,15 +387,25 @@ impl Binding {
                 receipt["unmatched"] = json!(unmatched);
             }
             let event = run.record.append(event);
-            run.post_index.push(Post {
+            let post = Post {
                 seq,
                 actor,
                 calls,
                 event,
-            });
+            };
+            calls_coordinator = post.calls(COORDINATOR).then_some(seq);
+            run.post_index.push(post);
             run.check_room()?;
-            Ok(receipt.to_string())
-        })
+            Ok(receipt)
+        })?;
+        if let Some(seq) = calls_coordinator.filter(|_| pid.is_some()) {
+            let tasks = ctx.background_tasks.as_ref();
+            if let Some(reason) = self.call_coordinator(Event::Post(seq), tasks) {
+                receipt["wakes"] =
+                    json!([{"name": COORDINATOR, "status": "queued", "reason": reason}]);
+            }
+        }
+        Ok(receipt.to_string())
     }
 
     fn page(&self, pid: Option<&str>, input: &Value, waits: bool) -> Result<Page, String> {
@@ -486,11 +511,16 @@ pub(super) fn pending_post(posts: &[Post], name: &str, read: u64, any_post: bool
         .iter()
         .rev()
         .take_while(|post| post.seq > read)
-        .find(|post| {
-            post.actor != name
-                && (any_post || post.calls.iter().any(|call| call == name || call == "all"))
-        })
+        .find(|post| post.calls(name) || (any_post && post.actor != name))
         .map(|post| post.seq)
+}
+
+/// The posts behind `read` that call the coordinator, with their senders.
+pub(super) fn unread_calls(posts: &[Post], read: u64) -> impl Iterator<Item = (u64, &str)> {
+    let unread = posts.iter().filter(move |post| post.seq > read);
+    unread
+        .filter(|post| post.calls(COORDINATOR))
+        .map(|post| (post.seq, post.actor.as_str()))
 }
 
 /// The names that `text` calls with `@`, outside of code.

@@ -149,6 +149,10 @@ pub(crate) fn engine_event_to_session_update(
         }
         EngineEvent::GoalStopped(goal) => session_info("goal", json!(goal)),
         EngineEvent::CollaborationStalled(stalled) => collaboration_stalled(&stalled),
+        // Otherwise the call is an input, and the client sees that one.
+        EngineEvent::CoordinatorCalled(called) if !called.starts_turn => {
+            coordinator_called(&called)
+        }
         // Usage/ModelResolved/PromptCache/AutoCompaction/ToolProgress/HookProgress/
         // State/TurnStarted/Notice/etc. have no ACP session/update equivalent:
         // usage rides the prompt response `_meta`, the rest are REPL-only.
@@ -187,6 +191,22 @@ fn collaboration_stalled(stalled: &runtime::collaboration::Stalled) -> SessionUp
     });
     if stalled.can_resume {
         run["resume"] = json!(format!("{} resume", stalled.mode.slash()));
+    }
+    session_info("collaboration", run)
+}
+
+/// A call that no turn follows. The client learns where it is, not its text.
+fn coordinator_called(called: &engine_core::engine_events::CoordinatorCalled) -> SessionUpdate {
+    let mut run = json!({
+        "mode": called.mode.tool(),
+        "status": "called",
+        "startsTurn": false,
+    });
+    if !called.posts.is_empty() {
+        run["posts"] = json!(called.posts);
+    }
+    if !called.requests.is_empty() {
+        run["requests"] = json!(called.requests);
     }
     session_info("collaboration", run)
 }

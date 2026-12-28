@@ -592,7 +592,8 @@ fn board_broadcast_keeps_completed_verifier_evidence_and_killed_members_free_cap
         &mut cli,
         "add-announcer",
         json!({"action": "add", "name": "announcer", "brief": worker_bcast}),
-        "Sub-agent worker announcer: completed",
+        // Its broadcast calls the coordinator too, and its result adds nothing.
+        "Call for the coordinator: #2 from @announcer",
     );
     cli.expect("Sub-agent worker alice: completed").unwrap();
 

@@ -1523,6 +1523,44 @@ After a failed start it keeps the call as well. A call is also `queued` if one o
 the two permission modes is `prompt` and the other is not, and for ACP clients
 that start members only in a coordinator turn.
 
+#### Calls of the coordinator
+
+A post of a member with `@coordinator` or `@all` gets the coordinator a turn. If one
+is running, the call reaches it before its next model request. Otherwise a new turn
+starts. Several calls that wait become one input, and it only names the posts, so the
+coordinator reads them on the board. While you control the tools, the call waits for
+their return. If you cancel a turn while other inputs wait, a call waits behind them
+until you go on. Nobody is called once the run is stopped, finished or at its rework
+limit.
+
+If the caller delivers its result before the coordinator has read the post or taken up
+the request, and others are still at work, that starts no second turn. The coordinator
+is told in its next turn that it has not read this result. An answer still waits for the
+coordinator after it has read it, until it confirms the answer or asks again. In all
+other cases the result starts a turn as usual, for example if the coordinator has dealt
+with the call, if nobody else is at work, or if the caller failed.
+
+If the coordinator then reads the last result by itself, for example because its turn
+waited for that member, no result follows any more. It gets one more input that names
+the results that it has not read.
+
+In terminals and in ACP clients that use the session's input queue, the turn starts by
+itself. In other clients the coordinator sees the call in its next turn, and the caller
+is told so. `/swarm status` shows how far the coordinator has read the board and which
+calls it has not read, for example `coordinator read #2 · unread calls #5, #7`. This
+stays until it has read those posts, also after a restart.
+
+The coordinator and the members follow the same rules for posts:
+
+- Mention only who has to act next, and say what to do and what you expect.
+- Mention `@coordinator` only for the final delivery, a blocker, a decision, or if no
+  worker has to act next.
+- Write a name without `@` if nobody has to act, and use `@all` only for rules,
+  decisions or interface changes that concern everyone.
+- Refer to a post with `#seq` instead of repeating it, and do not answer thanks.
+- End the final post with `[done]` and one sentence.
+- A mention never starts a reviewer or verifier.
+
 The coordinator requests a verifier to run a shell check before finishing.
 A reviewer is optional. If there is one, its findings block the finish until the
 corrected work is approved or the coordinator retires that reviewer. Every
@@ -1576,7 +1614,8 @@ replaced. In a run that has almost no space left, the coordinator can still take
 request and settle it.
 
 `/teamwork status` and `/swarm status` count the requests and list the open ones. A
-question to the coordinator waits for its next turn and does not start one.
+question or an answer to the coordinator gets it a turn, like a
+[call on the board](#calls-of-the-coordinator).
 
 ### Status and recovery
 

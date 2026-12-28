@@ -111,6 +111,10 @@ pub(super) fn run(
     } else if receipt["execution"] == "queued" && receipt["reason"].is_null() {
         receipt["reason"] = json!(outcome.later());
     }
+    let tasks = ctx.background_tasks.as_ref();
+    if let Some(reason) = pid.and_then(|_| binding.call_for_request(event, tasks)) {
+        receipt["reason"] = json!(reason);
+    }
     let wakes = outcome.receipts(binding, u64::MAX);
     if !outcome.members.is_empty() {
         // The session reads this to know that the call left jobs behind.

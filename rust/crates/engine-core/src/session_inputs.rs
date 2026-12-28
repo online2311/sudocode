@@ -31,6 +31,8 @@ struct State {
     inbox: Option<TurnInputInbox>,
     interaction_controls: usize,
     interaction_bindings: usize,
+    /// The queue is paused only because the user took control of the tools.
+    paused_by_control: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +54,7 @@ impl Default for State {
             active_turn_id: None,
             interaction_controls: 0,
             interaction_bindings: 0,
+            paused_by_control: false,
             inbox: None,
         }
     }
@@ -155,7 +158,7 @@ impl State {
                 is_command,
             };
             if item.input.source == engine_events::InputSource::Human && delivery.is_steer() {
-                self.queue.resume();
+                self.resume();
             }
             let id = if delivery.is_steer() && !item.is_command && self.queue.can_deliver() {
                 let input = self.queue.steer(item);
@@ -196,6 +199,16 @@ impl State {
                     )
                 })
             }
+            EngineEvent::CoordinatorCalled(called) if self.native && called.starts_turn => Some((
+                called.id.clone(),
+                called.prompt.clone(),
+                called.display.clone(),
+                engine_events::InputSource::Subagent,
+            )),
+            _ => None,
+        };
+        let call = match event {
+            EngineEvent::CoordinatorCalled(called) => Some(called.id.clone()),
             _ => None,
         };
         if let Some((client_id, text, display, source)) = notification {
@@ -209,6 +222,7 @@ impl State {
                     display,
                     source,
                     pasted: Vec::new(),
+                    call,
                     attachments: Vec::new(),
                 },
                 receipt: Some(Receipt {
@@ -235,6 +249,32 @@ impl State {
             return true;
         }
         false
+    }
+
+    fn resume(&mut self) {
+        self.queue.resume();
+        self.paused_by_control = false;
+    }
+
+    fn holds_human(&self) -> bool {
+        let human = |(item, _): (&QueuedInput<Receipt>, _)| {
+            item.input.source == engine_events::InputSource::Human
+        };
+        self.queue.entries().any(human)
+    }
+
+    fn pause(&mut self, by_control: bool) {
+        let paused = self.queue.is_paused();
+        if self.queue.is_running() {
+            self.queue.cancel_turn();
+        } else if self.queue.has_pending_input() {
+            // Cancel can arrive after admission but before the first worker starts.
+            self.queue.cancel_turn();
+            self.queue.finish_turn();
+        }
+        // What the user has paused stays paused.
+        self.paused_by_control = by_control && (self.paused_by_control || !paused);
+        self.revision += 1;
     }
 
     fn admit(&mut self, inputs: Vec<TurnInput>, inbox: Option<&TurnInputInbox>) {
@@ -297,7 +337,7 @@ impl SessionInputs {
                 receipt["id"] = json!(state.submit(
                     client_id,
                     draft,
-                    input,
+                    *input,
                     delivery,
                     context.map(|context| *context),
                     inbox
@@ -305,7 +345,7 @@ impl SessionInputs {
             }
             InputAction::Flush | InputAction::FlushOrCancel => {
                 if state.queue.has_pending_followup() {
-                    state.queue.resume();
+                    state.resume();
                     if state.queue.can_deliver() {
                         let inputs = state.queue.flush();
                         if !inputs.is_empty() {
@@ -315,7 +355,7 @@ impl SessionInputs {
                 } else if matches!(action, InputAction::FlushOrCancel) {
                     cancel = state.queue.is_running();
                     if cancel {
-                        state.queue.cancel_turn();
+                        state.pause(false);
                     }
                 }
                 receipt["cancelled"] = json!(cancel);
@@ -362,6 +402,27 @@ impl SessionInputs {
 
     pub(crate) async fn changed(&self) {
         self.1.notified().await;
+    }
+
+    /// The user does not have control, so a queue that a takeover paused goes on
+    /// once no input of the user waits there.
+    pub(crate) fn return_control(&self) -> Option<InputState> {
+        let mut state = self.lock();
+        if !state.paused_by_control || state.holds_human() {
+            return None;
+        }
+        state.resume();
+        state.revision += 1;
+        state.native.then(|| state.snapshot())
+    }
+
+    /// Whether a call of the coordinator waits until the user resumes the queue.
+    pub(crate) fn holds_call(&self) -> bool {
+        let state = self.lock();
+        let call = |(item, _): (&QueuedInput<Receipt>, _)| item.input.call.is_some();
+        state.queue.is_paused()
+            && (!state.paused_by_control || state.holds_human())
+            && state.queue.entries().any(call)
     }
 
     pub(crate) fn can_start_goal(&self) -> bool {
@@ -478,16 +539,11 @@ impl SessionInputs {
         true
     }
 
-    pub(crate) fn cancel(&self) -> Option<InputState> {
+    /// Cancel the turn and hold what is queued, because the user wants that or
+    /// takes control of the tools.
+    pub(crate) fn pause(&self, by_control: bool) -> Option<InputState> {
         let mut state = self.lock();
-        if state.queue.is_running() {
-            state.queue.cancel_turn();
-        } else if state.queue.has_pending_input() {
-            // Cancel can arrive after admission but before the first worker starts.
-            state.queue.cancel_turn();
-            state.queue.finish_turn();
-        }
-        state.revision += 1;
+        state.pause(by_control);
         state.native.then(|| state.snapshot())
     }
 
@@ -503,13 +559,16 @@ impl SessionInputs {
                 | EngineEvent::InteractionDeliveryReturned(_)
                 | EngineEvent::BackgroundTask(_)
                 | EngineEvent::SubagentCompletionReady(_)
+                | EngineEvent::CoordinatorCalled(_)
         ) {
             return None;
         }
         let mut state = self.lock();
         if matches!(
             event,
-            EngineEvent::BackgroundTask(_) | EngineEvent::SubagentCompletionReady(_)
+            EngineEvent::BackgroundTask(_)
+                | EngineEvent::SubagentCompletionReady(_)
+                | EngineEvent::CoordinatorCalled(_)
         ) {
             // Output chunks are not queue changes. Publish only a newly admitted completion.
             if !state.observe_notification(event) {
@@ -518,7 +577,9 @@ impl SessionInputs {
             self.1.notify_one();
         }
         match event {
-            EngineEvent::BackgroundTask(_) | EngineEvent::SubagentCompletionReady(_) => {}
+            EngineEvent::BackgroundTask(_)
+            | EngineEvent::SubagentCompletionReady(_)
+            | EngineEvent::CoordinatorCalled(_) => {}
             EngineEvent::TurnStarted { .. } => {
                 if state.queue.can_start() {
                     state.queue.start_turn();

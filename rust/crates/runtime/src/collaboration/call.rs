@@ -1,0 +1,265 @@
+//! What waits for the coordinator: calls on the board, requests and the results
+//! of members that no turn brought to it.
+use super::reader::{unread_calls, COORDINATOR};
+use super::{Binding, Member, Mode, Phase, Run};
+use crate::background_tasks::{BackgroundTasks, Event};
+use std::fmt::Write as _;
+
+/// Calls that became one input for the coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Called {
+    /// The same for the same calls.
+    pub id: String,
+    pub mode: Mode,
+    /// The numbers of the board posts.
+    pub posts: Vec<u64>,
+    /// The requests, such as `R1`.
+    pub requests: Vec<String>,
+    pub prompt: String,
+    /// One line for a person.
+    pub display: String,
+    /// False if the user or the client has to start the turn.
+    pub starts_turn: bool,
+}
+
+impl Run {
+    /// How far the coordinator has read the board, for the status.
+    pub(super) fn describe_reading(&self, status: &mut String) {
+        if self.mode != Mode::Swarm {
+            return;
+        }
+        let read = self.read_position(COORDINATOR);
+        let _ = write!(status, "\n{COORDINATOR} read #{read}");
+        let calls: Vec<_> = unread_calls(&self.post_index, read)
+            .map(|(seq, _)| format!("#{seq}"))
+            .collect();
+        if !calls.is_empty() {
+            let _ = write!(status, " · unread calls {}", calls.join(", "));
+        }
+    }
+
+    /// The agents whose results no turn brought to the coordinator, with their
+    /// members.
+    fn unread_agents(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.members.iter().flat_map(|(name, m)| {
+            let pids = m.unread_results.iter();
+            pids.map(move |pid| (name.as_str(), pid.as_str()))
+        })
+    }
+
+    /// The hint at `unread_agents` for the reminder.
+    pub(super) fn unread_results(&self) -> String {
+        let unread: Vec<_> = self.unread_agents().map(result_of).collect();
+        if unread.is_empty() {
+            return String::new();
+        }
+        format!(
+            " These agents ended, and you have not read their results: {}. Read each one with pid_output(pid).",
+            unread.join(", ")
+        )
+    }
+}
+
+fn result_of((name, pid): (&str, &str)) -> String {
+    format!("{name} (pid {pid})")
+}
+
+impl Binding {
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
+    /// The run as it is now, also after a revision of its task.
+    fn run_now(&self) -> Option<Run> {
+        let run = self.store.collaboration().unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not look for calls of the coordinator");
+            None
+        });
+        run.filter(|run| run.id == self.id)
+    }
+
+    /// The input for those of `events` that the coordinator has not dealt with.
+    pub(crate) fn called(
+        &self,
+        events: &[Event],
+        starts_turn: bool,
+    ) -> Result<Option<Called>, String> {
+        let run = self.store.collaboration()?.filter(|run| run.id == self.id);
+        let Some(run) = run.filter(|run| run.running_in(self.store.workspace())) else {
+            return Ok(None);
+        };
+        if run.limit().is_some() {
+            return Ok(None);
+        }
+        let (mut posts, mut from, mut requests) = (Vec::new(), Vec::new(), Vec::new());
+        for (seq, actor) in unread_calls(&run.post_index, run.read_position(COORDINATOR)) {
+            if events.contains(&Event::Post(seq)) {
+                posts.push(seq);
+                from.push(format!("#{seq} from @{actor}"));
+            }
+        }
+        let mut id = format!("called:{}", self.id);
+        for seq in &posts {
+            let _ = write!(id, ":{seq}");
+        }
+        for event in events {
+            let Event::Request(seq) = event else { continue };
+            if let Some(request) = run.awaits_coordinator(*seq) {
+                let _ = write!(id, ":r{seq}");
+                requests.push(request);
+            }
+        }
+        let mut results = Vec::new();
+        for (name, pid) in run.unread_agents() {
+            if events.contains(&Event::Result(pid.to_owned())) {
+                let _ = write!(id, ":{pid}");
+                results.push(result_of((name, pid)));
+            }
+        }
+        if posts.is_empty() && requests.is_empty() && results.is_empty() {
+            return Ok(None);
+        }
+        let mut prompt = String::new();
+        if !from.is_empty() {
+            let _ = write!(
+                prompt,
+                "Board posts that call you: {}. Read the board with swarm_read_board. ",
+                from.join(", ")
+            );
+        }
+        if !requests.is_empty() {
+            let _ = write!(
+                prompt,
+                "Requests that wait for you: {}. Read them with handoff(action=pending). ",
+                requests.join(", ")
+            );
+        }
+        if !results.is_empty() {
+            let _ = write!(
+                prompt,
+                "Results that you have not read: {}. Read each one with pid_output(pid). ",
+                results.join(", ")
+            );
+        }
+        prompt.push_str("Then decide. If you have already dealt with this, end your turn.");
+        let results = results.iter().map(|result| format!("result of {result}"));
+        let what = from.into_iter().chain(requests.iter().cloned());
+        let what: Vec<_> = what.chain(results).collect();
+        Ok(Some(Called {
+            id,
+            mode: self.mode,
+            posts,
+            requests,
+            prompt,
+            display: format!("Call for the coordinator: {}", what.join(", ")),
+            starts_turn,
+        }))
+    }
+
+    /// Mark the result of the agent `pid` as unread if it needs no turn. If nobody
+    /// is at work any more, no later result would continue the run.
+    pub(crate) fn merge_result(&self, pid: &str) -> Result<bool, String> {
+        self.update_any(|run| {
+            let mut members = run.members.iter();
+            let ended = members.find(|(_, m)| m.agent_id == pid && m.delivered());
+            let Some(name) = ended.map(|(name, _)| name.clone()) else {
+                return Ok(false);
+            };
+            let read = run.read_position(COORDINATOR);
+            let calls = unread_calls(&run.post_index, read).any(|(_, actor)| actor == name);
+            let merged = (calls || run.awaits_answer_to(&name))
+                && run.phase == Phase::Running
+                && run.working()
+                && run.limit().is_none()
+                && !run.leaves_request(&name);
+            if let Some(member) = run.members.get_mut(&name).filter(|_| merged) {
+                member.unread_results.push(pid.to_owned());
+            }
+            Ok(merged)
+        })
+    }
+
+    /// Tell the session if the event `seq` of a member needs the coordinator. Returns what becomes of that.
+    #[must_use]
+    pub fn call_for_request(
+        &self,
+        seq: u64,
+        tasks: Option<&BackgroundTasks>,
+    ) -> Option<&'static str> {
+        self.run_now()?.awaits_coordinator(seq)?;
+        self.call_coordinator(Event::Request(seq), tasks)
+    }
+
+    pub(super) fn call_coordinator(
+        &self,
+        event: Event,
+        tasks: Option<&BackgroundTasks>,
+    ) -> Option<&'static str> {
+        let tasks = tasks?;
+        if self.run_now()?.limit().is_some() {
+            return Some(
+                "The rework limit stopped the run. The coordinator sees it in its next turn.",
+            );
+        }
+        // The call can continue the run before the answer to its sender is read.
+        let outcome = tasks.call_outcome();
+        tasks.call_coordinator(self, event);
+        Some(outcome)
+    }
+
+    /// The coordinator has read a result by itself, so no turn follows for that.
+    /// If nobody is at work any more, nothing else would tell it of the results
+    /// that it has not read.
+    pub fn call_for_results(&self, tasks: Option<&BackgroundTasks>) {
+        let Some(tasks) = tasks.filter(|tasks| tasks.starts_turns()) else {
+            return;
+        };
+        let run = self.run_now().filter(|run| !run.working());
+        let Some(run) = run.filter(|run| run.limit().is_none()) else {
+            return;
+        };
+        for (_, pid) in run.unread_agents() {
+            tasks.call_coordinator(self, Event::Result(pid.to_owned()));
+        }
+    }
+
+    /// No turn brings the coordinator the result of the agent `pid`.
+    pub fn keep_result(&self, pid: &str) -> Result<(), String> {
+        self.mark_result(pid, true)
+    }
+
+    /// The coordinator has read the result of the agent `pid`.
+    pub fn result_read(&self, pid: &str) -> Result<(), String> {
+        self.mark_result(pid, false)
+    }
+
+    fn mark_result(&self, pid: &str, unread: bool) -> Result<(), String> {
+        let is_unread = |m: &Member| m.unread_results.iter().any(|known| known == pid);
+        // One that stopped has no result, and one that is paused continues.
+        let has_result = |m: &Member| {
+            m.past_agent_ids.iter().any(|past| past == pid)
+                || (m.agent_id == pid
+                    && matches!(
+                        m.status.as_str(),
+                        "waiting" | "delivered" | "failed" | "environment_blocked"
+                    ))
+        };
+        let changes = |m: &Member| is_unread(m) != unread && (!unread || has_result(m));
+        if !self
+            .run_now()
+            .is_some_and(|run| run.members.values().any(changes))
+        {
+            return Ok(());
+        }
+        self.update_any(|run| {
+            if let Some(member) = run.members.values_mut().find(|m| changes(m)) {
+                if unread {
+                    member.unread_results.push(pid.to_owned());
+                } else {
+                    member.unread_results.retain(|known| known != pid);
+                }
+            }
+            Ok(())
+        })
+    }
+}

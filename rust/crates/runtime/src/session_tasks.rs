@@ -981,6 +981,7 @@ impl TaskStore {
             display: String::new(),
             source: crate::turn_input::InputSource::Goal(ticket),
             pasted: Vec::new(),
+            call: None,
             attachments: Vec::new(),
         }))
     }

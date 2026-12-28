@@ -60,6 +60,7 @@ impl WireAction {
                         text,
                         source: InputSource::Human,
                         pasted: Vec::new(),
+                        call: None,
                         attachments: images
                             .into_iter()
                             .map(|(data, mime_type)| {
@@ -75,7 +76,7 @@ impl WireAction {
                 InputAction::Submit {
                     client_id,
                     draft,
-                    input,
+                    input: Box::new(input),
                     delivery,
                     context: context.map(Box::new),
                 }

@@ -262,6 +262,10 @@ the run, or close the session. After `resume_tools`:
 - If nobody works, no turn is due and the run is not finished,
   `_meta.sudocode.collaboration` reports `stalled` once, with the reason. This
   update never comes while the user has control.
+- Completions and calls in the input queue go on by themselves. If an input of the
+  user waits in the queue, it stays paused until the input is recalled or the client
+  resumes the queue. It also stays paused if a cancel or a failed turn had paused it
+  before.
 
 If the process ends before the return, the members do not continue by themselves.
 After `/teamwork resume` or `/swarm resume` the coordinator decides about them.
@@ -974,6 +978,35 @@ received without an acknowledgement. If another prompt comes first, the notice c
 appear although the client still holds a result. A client that uses none of these may
 see the notice only after its next prompt, because nothing starts a turn when a member
 ends.
+
+If a client uses none of these, no turn brings the coordinator the result of a member.
+The next prompt tells it which members ended, that it has not read their results, and
+how to read them. This stays until it has read them, also after `session/load`.
+
+When a member [calls the coordinator](usage.md#calls-of-the-coordinator) with a post or
+a request, a session that uses `_sudocode/session/input` gives the call to the running
+turn or starts one. The call is an input with the source `subagent`. In every other
+session no turn starts by itself, and scode sends a `session_info_update` with
+`_meta.sudocode.collaboration`:
+
+```json
+{"mode": "swarm", "status": "called", "posts": [5], "startsTurn": false}
+```
+
+`posts` has the numbers of the board posts. A call by a request has `requests` instead,
+such as `["R1"]`, and an update for several calls can have both. The update has no text of the
+member. It is sent once for each call, not again after `session/load`, and it waits
+while the user has [control of the tools](#members-during-a-takeover). No update comes
+for a call that the coordinator has already dealt with. The caller learns that this
+client starts no turn for its call. The coordinator sees the call in its next turn, so
+send a prompt to let it go on. The behaviour depends on what the client uses:
+
+| Client uses | A call of the coordinator | The result of a member |
+|---|---|---|
+| `_sudocode/session/input` | reaches the running turn or starts one | reaches the running turn or starts one |
+| `_sudocode/session/input` and `subagentCompletions` or `taskCompletions` | the same | an input as soon as no turn runs |
+| only `subagentCompletions` or `taskCompletions` | the update `called` | its own completion request, also after a call |
+| none of these | the update `called` | the next prompt names it as unread |
 
 A run that an earlier version saved can be impossible to continue. The first completed
 turn after loading such a session sends the update once with `status` `stopped` and no `resume`.

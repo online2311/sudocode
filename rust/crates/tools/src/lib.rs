@@ -4741,6 +4741,11 @@ impl SubagentLink {
     /// means the agent was stopped from outside (cancel / shutdown request),
     /// used only if no terminal manifest could be read.
     fn emit_finished(&self, fallback: &AgentOutput, aborted: bool, fs: &dyn FsBackend) {
+        self.emit_end(fallback, aborted, true, fs);
+    }
+
+    /// The same. The model gets no notice of its own if `reported` is false.
+    fn emit_end(&self, fallback: &AgentOutput, aborted: bool, reported: bool, fs: &dyn FsBackend) {
         // The manifest is in the store, so it is read on the store's filesystem —
         // a co-hosted agent's lifecycle event would otherwise report the fallback
         // status forever, having looked for the manifest on the daemon's disk.
@@ -4790,7 +4795,7 @@ impl SubagentLink {
             return;
         };
         let completion_notification =
-            terminal_persisted.then(|| render_manifest_task_notification(&manifest));
+            (terminal_persisted && reported).then(|| render_manifest_task_notification(&manifest));
         spawner.emit_lifecycle(
             &self.scope,
             SubagentLifecycle {
@@ -6108,19 +6113,22 @@ fn run_spawned_agent_job(job: AgentJob) {
         run_agent_job_unsummarized(&job)
     }))
     .unwrap_or_else(|_| Err(String::from("sub-agent thread panicked").into()));
-    let (settled, note) = collaboration::complete(&job, raw_outcome);
+    let completed = collaboration::complete(&job, raw_outcome);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        settled.map(|final_text| {
+        completed.outcome.map(|final_text| {
             let parent_text = summarize_agent_result_for_parent(&job, final_text);
-            collaboration::append_note(parent_text, note.as_deref())
+            collaboration::append_note(parent_text, completed.note.as_deref())
         })
     }))
     .unwrap_or_else(|_| Err(String::from("sub-agent thread panicked").into()));
+    // The merge was decided for the result, not for a failure to report it.
+    let merged = completed.merged && outcome.is_ok();
     let _ = persist_agent_outcome(&job.manifest, outcome, &job.abort_signal, job.fs.as_ref());
     if let Some(link) = &job.subagent {
-        link.emit_finished(
+        link.emit_end(
             &job.manifest,
             job.abort_signal.is_aborted(),
+            !merged,
             job.fs.as_ref(),
         );
     }
@@ -15139,7 +15147,19 @@ impl ToolInvocation<'_> {
                 }
             }
         }
-        run_pid_output(input, fs.as_ref())
+        let pid = input.agent_id.clone().or_else(|| input.task_id.clone());
+        let result = run_pid_output(input, fs.as_ref())?;
+        let run = ctx.and_then(|ctx| ctx.task_turn.as_ref()?.collaboration.as_ref());
+        let ended = result.starts_with("<task-notification>")
+            || serde_json::from_str::<Value>(&result)
+                .is_ok_and(|result| result["retrieval_status"] == "success");
+        if let Some((run, pid)) = run.zip(pid).filter(|_| ended) {
+            if let Err(error) = run.result_read(pid.trim()) {
+                tracing::warn!(%error, "a result stays marked as unread");
+            }
+            run.call_for_results(ctx.and_then(|ctx| ctx.background_tasks.as_ref()));
+        }
+        Ok(result)
     }
 }
 

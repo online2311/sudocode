@@ -856,14 +856,15 @@ impl SessionDriver {
         let action = InputAction::Submit {
             client_id: format!("completion:{completion_id}"),
             draft: None,
-            input: TurnInput {
+            input: Box::new(TurnInput {
                 id: 0,
                 text,
                 display,
                 source,
                 pasted: Vec::new(),
+                call: None,
                 attachments: Vec::new(),
-            },
+            }),
             delivery: InputDelivery::Queue,
             context: None,
         };

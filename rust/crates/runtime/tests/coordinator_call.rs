@@ -1,0 +1,490 @@
+//! Calls of the coordinator between the run that keeps them and the session that
+//! gives them a turn.
+use runtime::background_tasks::BackgroundTasks;
+use runtime::collaboration::{Binding, Called, Handoff, Mode, NewMember};
+use runtime::experiments::init_workspace_flags;
+use runtime::fs_backend::StdFsBackend;
+use runtime::session_tasks::{TaskStore, TaskTurn};
+use runtime::{Session, ToolDispatchContext};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+const NOW: &str = "The coordinator gets it in its current turn, or in the next one. That starts by itself, unless the user paused the inputs.";
+
+/// A swarm whose workers have the names of their agents.
+struct Place {
+    dir: tempfile::TempDir,
+    store: TaskStore,
+    binding: Binding,
+    tasks: BackgroundTasks,
+}
+
+fn bind(store: &TaskStore) -> (Binding, String) {
+    let (turn, reminder) = TaskTurn::begin(store.clone(), None).unwrap();
+    (turn.collaboration.unwrap(), reminder.unwrap())
+}
+
+impl Place {
+    /// In a host that starts turns by itself.
+    fn new(workers: &[&str]) -> Self {
+        let place = Self::without_turns(workers);
+        place.tasks.set_sink(|_| {});
+        place
+    }
+
+    fn without_turns(workers: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
+        let path = dir.path().join("session.jsonl");
+        let session = Session::new()
+            .with_persistence_path(&path)
+            .with_workspace_root(dir.path().to_path_buf());
+        session.save_to_path(&path).unwrap();
+        let store = session.task_store().unwrap();
+        store.collaborate(Mode::Swarm, "split the work").unwrap();
+        let binding = bind(&store).0;
+        let place = Self {
+            dir,
+            store,
+            binding,
+            tasks: BackgroundTasks::default(),
+        };
+        for name in workers {
+            place.start(name, "worker", &format!("{name}.rs"));
+        }
+        place
+    }
+
+    fn start(&self, name: &str, role: &str, file: &str) {
+        let member = NewMember {
+            name: name.into(),
+            role: role.into(),
+            brief: "Do it".into(),
+            files: vec![file.into()],
+            depends_on: Vec::new(),
+            required: true,
+        };
+        self.binding.enqueue(&member).unwrap();
+        self.binding.activate_queued(name, name).unwrap();
+    }
+
+    fn done(&self, pid: &str) {
+        let done = self.binding.member_done(pid, Some(pid.into()), None);
+        done.unwrap();
+    }
+
+    fn context(&self, id: &str) -> ToolDispatchContext {
+        ToolDispatchContext {
+            tool_use_id: Some(id.into()),
+            background_tasks: Some(self.tasks.clone()),
+            ..ToolDispatchContext::default()
+        }
+    }
+
+    /// Post `text` as an agent, or as the coordinator without a name. The text
+    /// also tells this call from others.
+    fn post(&self, pid: &str, text: &str) -> Value {
+        let pid = (!pid.is_empty()).then_some(pid);
+        let input = json!({ "text": text });
+        let context = self.context(text);
+        let receipt = self
+            .binding
+            .board(pid, "swarm_post_message", &input, &context);
+        serde_json::from_str(&receipt.unwrap()).unwrap()
+    }
+
+    /// Use a request, and call the coordinator like the tool does it.
+    fn handoff(&self, pid: &str, input: &Value) -> Option<&'static str> {
+        let pid = (!pid.is_empty()).then_some(pid);
+        let context = self.context(&input.to_string());
+        match self.binding.handoff(pid, input, &context).unwrap() {
+            Handoff::Saved { event, .. } => {
+                let tasks = Some(&self.tasks);
+                pid.and_then(|_| self.binding.call_for_request(event, tasks))
+            }
+            Handoff::Page(page) => panic!("{page}"),
+        }
+    }
+
+    /// Whether the coordinator hears of the end of `pid`.
+    fn reports(&self, pid: &str) -> bool {
+        !self.tasks.merge_result(&self.binding, pid)
+    }
+
+    fn take(&self) -> Called {
+        assert!(self.tasks.has_call());
+        self.tasks.take_call().unwrap()
+    }
+
+    fn status(&self) -> String {
+        self.store
+            .collaborate(Mode::Swarm, "status")
+            .unwrap()
+            .message
+    }
+
+    fn stalled(&self) -> Option<String> {
+        let stalled = self.store.collaboration_stalled(&self.tasks, &|_| false);
+        stalled.unwrap().map(|stalled| stalled.notice())
+    }
+}
+
+fn ask(to: &str) -> Value {
+    json!({"action": "request", "to": to, "text": "Which one?"})
+}
+
+fn answer(request: &str) -> Value {
+    json!({"action": "reply", "request_id": request, "revision": 1, "text": "The first"})
+}
+
+#[test]
+fn calls_before_a_turn_become_one_input_and_a_replay_none() {
+    let place = Place::new(&["one", "two"]);
+    let receipt = place.post("one", "@coordinator which one?");
+    assert_eq!(
+        receipt,
+        json!({"seq": 1, "wakes": [{"name": "coordinator", "status": "queued", "reason": NOW}]})
+    );
+    place.post("two", "No call");
+    place.post("two", "@all use tabs");
+    let called = place.take();
+    assert_eq!(called.posts, [1, 3]);
+    assert_eq!(called.requests, Vec::<String>::new());
+    assert!(called.starts_turn);
+    assert_eq!(
+        called.display,
+        "Call for the coordinator: #1 from @one, #3 from @two"
+    );
+    assert_eq!(
+        called.prompt,
+        "Board posts that call you: #1 from @one, #3 from @two. Read the board with swarm_read_board. Then decide. If you have already dealt with this, end your turn."
+    );
+
+    // Neither the same call again nor an own post is a call.
+    assert_eq!(
+        place.post("one", "@coordinator which one?"),
+        json!({"seq": 1})
+    );
+    place.post("", "@coordinator @all a note");
+    assert!(!place.tasks.has_call());
+    assert!(place
+        .status()
+        .contains("\ncoordinator read #0 · unread calls #1, #3"));
+}
+
+#[test]
+fn a_request_calls_the_coordinator_until_it_is_settled() {
+    let place = Place::new(&["one", "two"]);
+    assert_eq!(place.handoff("one", &ask("coordinator")), Some(NOW));
+    let called = place.take();
+    assert_eq!(called.requests, ["R1"]);
+    assert_eq!(
+        called.prompt,
+        "Requests that wait for you: R1. Read them with handoff(action=pending). Then decide. If you have already dealt with this, end your turn."
+    );
+    // This one goes from member to member.
+    assert_eq!(place.handoff("one", &ask("two")), None);
+
+    // The answer comes before the turn for the question.
+    assert_eq!(place.handoff("two", &ask("coordinator")), Some(NOW));
+    place.handoff("", &answer("R3"));
+    assert!(place.tasks.has_call());
+    assert_eq!(place.tasks.take_call(), None);
+
+    // An answer to the coordinator calls it too.
+    place.handoff("", &ask("two"));
+    assert_eq!(place.handoff("two", &answer("R4")), Some(NOW));
+    assert_eq!(place.take().requests, ["R4"]);
+}
+
+/// The result of a caller needs a turn of its own only if no other result
+/// follows.
+#[test]
+fn a_call_brings_the_result_of_its_sender_along() {
+    let place = Place::new(&["one", "two", "three"]);
+    place.post("one", "@coordinator [done] It works.");
+    place.done("one");
+    assert!(place.reports("two"), "it called nobody");
+    assert!(!place.reports("one"));
+    place.done("two");
+    place.post("three", "@coordinator [done] It works too.");
+    place.done("three");
+    assert!(place.reports("three"), "nobody is at work any more");
+
+    // A failure is news.
+    let place = Place::new(&["one", "two"]);
+    place.post("one", "@coordinator nearly done");
+    place.binding.member_done("one", None, None).unwrap();
+    assert!(place.reports("one"));
+
+    // So is a request that the end of the caller leaves to the coordinator.
+    let place = Place::new(&["one", "two", "three"]);
+    place.handoff("two", &ask("one"));
+    let kill = json!({"name": "two"});
+    let killed = place.binding.manage("kill", &kill, &StdFsBackend);
+    killed.unwrap();
+    place.binding.requests_for("one").unwrap();
+    place.post("one", "@coordinator [done] It works.");
+    place.done("one");
+    assert!(place.status().contains("responsible: coordinator"));
+    assert!(place.reports("one"));
+
+    // A host that starts no turn for the call has nothing to merge.
+    let place = Place::without_turns(&["one", "two"]);
+    place.post("one", "@coordinator [done] It works.");
+    place.done("one");
+    assert!(place.reports("one"));
+}
+
+/// A result belongs to a call only until the coordinator has dealt with that call.
+#[test]
+fn a_result_after_a_settled_call_is_another_matter() {
+    let place = Place::new(&["one", "two", "three"]);
+    place.handoff("one", &ask("coordinator"));
+    let called = place.take();
+    place.tasks.call_taken(&called.id);
+    place.handoff("two", &ask("coordinator"));
+    place.handoff("", &answer("R1"));
+    place.done("one");
+    place.done("two");
+    assert!(place.reports("one"), "its request has an answer");
+    assert!(!place.reports("two"), "its request still waits");
+
+    // A turn had this post, but the coordinator has not read it.
+    let place = Place::new(&["one", "two", "three"]);
+    place.post("one", "@all use tabs");
+    let called = place.take();
+    place.tasks.call_taken(&called.id);
+    place.done("one");
+    assert!(!place.reports("one"));
+    place.done("two");
+    assert!(place.reports("two"));
+    let (_, reminder) = bind(&place.store);
+    let unread =
+        "you have not read their results: one (pid one). Read each one with pid_output(pid).";
+    assert!(reminder.contains(unread), "{reminder}");
+}
+
+/// A mention starts a member again before the coordinator has read its result.
+#[test]
+fn every_unread_result_of_a_member_is_named() {
+    let place = Place::new(&["one", "two"]);
+    let again = |pid| {
+        place.post("two", &format!("@one now {pid}"));
+        let started = place
+            .binding
+            .reserve("one", "worker", pid, "Do it", &[], true);
+        started.unwrap();
+    };
+    place.post("one", "@coordinator [done] It works.");
+    place.done("one");
+    assert!(!place.reports("one"));
+    again("one-2");
+    place.post("one-2", "@coordinator [done] It works again.");
+    place.done("one-2");
+    assert!(!place.reports("one-2"));
+    // This one starts again before its result is kept.
+    again("one-3");
+    place.done("one-3");
+    again("one-4");
+    place.binding.keep_result("one-3").unwrap();
+    let named = |text: &str| {
+        let (_, reminder) = bind(&place.store);
+        assert!(reminder.contains(text), "{reminder}");
+    };
+    named("results: one (pid one), one (pid one-2), one (pid one-3). Read");
+    place.binding.result_read("one-2").unwrap();
+    named("results: one (pid one), one (pid one-3). Read");
+}
+
+/// The coordinator reads the last result by itself, so no turn follows for it.
+#[test]
+fn unread_results_call_once_after_the_last_result() {
+    let place = Place::new(&["one", "two"]);
+    place.post("one", "@coordinator [done] It works.");
+    place.done("one");
+    assert!(!place.reports("one"));
+    let called = place.take();
+    place.tasks.call_taken(&called.id);
+    let tasks = Some(&place.tasks);
+    place.binding.call_for_results(tasks);
+    assert!(!place.tasks.has_call(), "the result of two follows");
+    place.done("two");
+    assert!(place.reports("two"));
+    place.binding.call_for_results(tasks);
+    assert_eq!(place.stalled(), None);
+    let called = place.take();
+    assert_eq!(
+        called.display,
+        "Call for the coordinator: result of one (pid one)"
+    );
+    place.binding.call_for_results(tasks);
+    assert!(!place.tasks.has_call());
+
+    // It has read this one before a turn could tell of it.
+    let place = Place::new(&["one", "two"]);
+    place.post("one", "@coordinator [done] It works.");
+    place.done("one");
+    assert!(!place.reports("one"));
+    place.done("two");
+    let _ = place.take();
+    place.binding.call_for_results(Some(&place.tasks));
+    place.binding.result_read("one").unwrap();
+    assert_eq!(place.tasks.take_call(), None);
+}
+
+/// Reviewers and verifiers end like workers.
+#[test]
+fn a_check_can_call_with_its_final_post() {
+    let place = Place::new(&["one"]);
+    place.done("one");
+    place.start("check", "reviewer", "one.rs");
+    place.start("beside", "verifier", "one.rs");
+    place.post("check", "@coordinator [done] No findings.");
+    place.done("check");
+    assert!(!place.reports("check"));
+}
+
+#[test]
+fn a_stopped_or_limited_run_calls_nobody() {
+    let place = Place::new(&["one"]);
+    place.post("one", "@coordinator which one?");
+    place.store.collaborate(Mode::Swarm, "stop").unwrap();
+    assert_eq!(place.tasks.take_call(), None);
+    assert!(!place.tasks.has_call());
+
+    let place = Place::new(&["one"]);
+    place.done("one");
+    for round in 0..4 {
+        let check = format!("check-{round}");
+        place.start(&check, "reviewer", "one.rs");
+        place.done(&check);
+        let pid = format!("one-{round}");
+        let scope = ["one.rs".to_owned()];
+        let returned = place.binding.prepare_return("one", "again", &scope, &pid);
+        returned.unwrap();
+        place.done(&pid);
+    }
+    place.start("last", "reviewer", "one.rs");
+    place.start("beside", "verifier", "one.rs");
+    place.post("beside", "@coordinator which one?");
+    place.done("last");
+    assert!(place.status().contains("Rework limit reached"));
+    assert_eq!(place.tasks.take_call(), None);
+    let receipt = place.post("beside", "@coordinator and now?");
+    assert_eq!(
+        receipt["wakes"][0]["reason"],
+        "The rework limit stopped the run. The coordinator sees it in its next turn."
+    );
+    assert!(!place.tasks.has_call());
+}
+
+#[test]
+fn a_call_waits_while_the_user_has_control() {
+    let place = Place::new(&["one"]);
+    let epoch = place.tasks.begin_pause(|| ());
+    let receipt = place.post("one", "@coordinator which one?");
+    assert_eq!(
+        receipt["wakes"][0]["reason"],
+        "The user controls the tools. The coordinator gets it after they are returned."
+    );
+    assert!(!place.tasks.has_call());
+    place.tasks.resume_operations(epoch).unwrap();
+    assert_eq!(place.take().posts, [1]);
+}
+
+/// Either the coordinator gets a turn, or the user learns that nobody works.
+#[test]
+fn a_call_on_its_way_withholds_the_stall_notice() {
+    let place = Place::new(&["one"]);
+    place.post("one", "@coordinator which one?");
+    place.done("one");
+    assert_eq!(place.stalled(), None);
+    let called = place.take();
+    assert_eq!(place.stalled(), None);
+    place.tasks.call_taken("something else");
+    assert_eq!(place.stalled(), None);
+    place.tasks.call_taken(&called.id);
+    assert!(place.stalled().is_some());
+}
+
+/// Two inputs can look the same to a person.
+#[test]
+fn every_input_for_calls_is_on_its_way_by_itself() {
+    let place = Place::new(&["one"]);
+    place.handoff("one", &ask("coordinator"));
+    let first = place.take();
+    place.handoff("", &answer("R1"));
+    let again = json!({"action": "request", "request_id": "R1", "revision": 1, "text": "And now?"});
+    place.handoff("one", &again);
+    let second = place.take();
+    assert_eq!(first.display, second.display);
+    place.done("one");
+    place.tasks.call_taken(&first.id);
+    assert_eq!(place.stalled(), None);
+    place.tasks.call_taken(&second.id);
+    assert!(place.stalled().is_some());
+}
+
+#[test]
+fn a_call_stays_until_the_run_can_be_read() {
+    let place = Place::new(&["one"]);
+    place.post("one", "@coordinator which one?");
+    let path = place.dir.path().join("session.tasks.json");
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "damaged").unwrap();
+    assert_eq!(place.tasks.take_call(), None);
+    std::fs::write(&path, saved).unwrap();
+    assert_eq!(place.take().posts, [1]);
+}
+
+/// The call would keep the session open for writing.
+#[test]
+fn a_closing_session_drops_its_calls() {
+    let place = Place::new(&["one"]);
+    place.post("one", "@coordinator which one?");
+    place.tasks.begin_shutdown();
+    assert!(!place.tasks.has_call());
+    place.post("one", "@coordinator and now?");
+    assert!(!place.tasks.has_call());
+}
+
+#[test]
+fn a_host_that_starts_no_turn_says_so_and_keeps_the_results() {
+    let place = Place::without_turns(&["one", "two"]);
+    let receipt = place.post("one", "@coordinator which one?");
+    assert_eq!(
+        receipt["wakes"][0]["reason"],
+        "This client starts no coordinator turn for it. The coordinator sees it in its next turn."
+    );
+    assert!(!place.take().starts_turn);
+    // Nothing is on its way, so the user learns that nobody works.
+    place.done("one");
+    place.done("two");
+    assert!(place.stalled().is_some());
+
+    assert!(!place.tasks.delivers_results());
+    place.binding.keep_result("one").unwrap();
+    // Both hints are saved.
+    let path = place.dir.path().join("session.jsonl");
+    let session = Session::load_from_path(&path).unwrap();
+    let session = session.with_workspace_root(place.dir.path().to_path_buf());
+    let session = session.with_persistence_path(&path);
+    drop((place.store, place.binding));
+    let store = session.task_store().unwrap();
+    store.collaborate(Mode::Swarm, "resume").unwrap();
+    let unread =
+        "you have not read their results: one (pid one). Read each one with pid_output(pid).";
+    let (binding, reminder) = bind(&store);
+    assert!(reminder.contains(unread), "{reminder}");
+    assert!(
+        reminder.contains("coordinator read #0 · unread calls #1"),
+        "{reminder}"
+    );
+    binding.result_read("one").unwrap();
+    let (_, reminder) = bind(&store);
+    assert!(
+        !reminder.contains("you have not read their results"),
+        "{reminder}"
+    );
+}

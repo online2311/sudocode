@@ -593,7 +593,7 @@ fn the_coordinator_sees_and_answers_a_question_to_it() {
         assert_eq!(sent["recipient"], "coordinator", "{sent:#}");
         assert_eq!(sent["execution"], "queued", "{sent:#}");
         let reason = sent["reason"].as_str().unwrap();
-        assert!(reason.contains("in its next turn"), "{reason}");
+        assert!(reason.contains("or in the next one"), "{reason}");
         wait_generation(&team, "asker", 1, "waiting");
         asker.set(&json!([step("confirm", "resolve", "R1", "")]));
         team.turn(SETTLE);

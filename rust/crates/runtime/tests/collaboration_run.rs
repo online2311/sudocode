@@ -1578,7 +1578,7 @@ fn members_start_outside_a_turn_only_with_a_known_and_ordered_mode() {
     assert_eq!(child.permission_mode(), Some(ReadOnly));
 
     assert_eq!(child.outside_turn(), Ok(ReadOnly));
-    let epoch = tasks.begin_pause();
+    let epoch = tasks.begin_pause(|| ());
     assert_eq!(child.outside_turn(), Err("The user controls the tools now"));
     tasks.resume_operations(epoch).unwrap();
     assert_eq!(child.outside_turn(), Ok(ReadOnly));

@@ -161,7 +161,7 @@ fn only_what_the_user_interrupted_was_taken_over() {
     task(&tasks, "ended");
     tasks.stop("stopped").unwrap();
     end(&tasks, "ended");
-    let epoch = tasks.begin_pause();
+    let epoch = tasks.begin_pause(|| ());
     // A launch that was claimed before the pause.
     assert!(task(&tasks, "late").is_aborted());
     let parent = tasks.for_agent("stopped");
@@ -196,10 +196,10 @@ fn the_return_runs_everything_once_and_only_for_its_own_pause() {
     };
     // Without a pause the caller has to act itself.
     assert!(!tasks.on_return(count()));
-    let first = tasks.begin_pause();
+    let first = tasks.begin_pause(|| ());
     assert!(tasks.on_return(count()));
     assert!(tasks.on_return(count()));
-    assert_eq!(tasks.begin_pause(), first);
+    assert_eq!(tasks.begin_pause(|| ()), first);
     assert!(tasks.resume_operations(first + 1).is_err());
     task(&tasks, "busy");
     assert!(tasks.resume_operations(first).is_err());
@@ -211,13 +211,13 @@ fn the_return_runs_everything_once_and_only_for_its_own_pause() {
     tasks.resume_operations(first).unwrap();
     assert_eq!(ran.load(Ordering::SeqCst), 2);
 
-    let second = tasks.begin_pause();
+    let second = tasks.begin_pause(|| ());
     assert!(tasks.resume_operations(first).is_err());
     tasks.resume_operations(second).unwrap();
     assert_eq!(ran.load(Ordering::SeqCst), 2);
 
     // A closing session starts nothing.
-    let last = tasks.begin_pause();
+    let last = tasks.begin_pause(|| ());
     assert!(tasks.on_return(count()));
     tasks.begin_shutdown();
     assert!(tasks.on_return(count()));
@@ -238,7 +238,7 @@ fn the_stall_notice_waits_until_the_return_is_settled() {
         let deciding = Arc::clone(&deciding);
         move |returning| *deciding.lock().unwrap() = Some(returning)
     };
-    let epoch = tasks.begin_pause();
+    let epoch = tasks.begin_pause(|| ());
     place.take(&one);
     assert!(tasks.on_return(keep()));
     assert_eq!(place.stalled(&tasks), None);
@@ -246,7 +246,7 @@ fn the_stall_notice_waits_until_the_return_is_settled() {
     assert!(!tasks.take_returned());
     assert_eq!(place.stalled(&tasks), None);
     // The user takes control again before anybody could start.
-    let epoch = tasks.begin_pause();
+    let epoch = tasks.begin_pause(|| ());
     assert!(tasks.on_return(keep()));
     drop(deciding.lock().unwrap().take());
     assert!(!tasks.take_returned());
@@ -262,7 +262,7 @@ fn the_stall_notice_waits_until_the_return_is_settled() {
     assert_eq!(place.stalled(&tasks), None);
 
     // Nobody waited for this return, but a turn may have ended before it.
-    let epoch = tasks.begin_pause();
+    let epoch = tasks.begin_pause(|| ());
     tasks.resume_operations(epoch).unwrap();
     assert!(tasks.take_returned());
 }

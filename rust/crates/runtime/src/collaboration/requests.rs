@@ -1305,6 +1305,34 @@ impl Run {
         }
     }
 
+    /// The request that needs the coordinator because of the event `seq`, unless
+    /// it has seen that request or something newer happened.
+    pub(super) fn awaits_coordinator(&self, seq: u64) -> Option<String> {
+        let (request, _) = self.requests.entry(|entry| entry.seq == seq)?;
+        let latest = request.latest().is_some_and(|entry| entry.seq == seq);
+        let awaits = latest
+            && request.state.is_open()
+            && request.state != State::Pending
+            && self.responsible(request) == COORDINATOR;
+        awaits.then(|| request.id())
+    }
+
+    /// Whether what `name` did last in a request still waits for the coordinator.
+    pub(super) fn awaits_answer_to(&self, name: &str) -> bool {
+        let mut latest = self.requests.open().filter_map(Request::latest);
+        latest.any(|entry| entry.actor == name && self.awaits_coordinator(entry.seq).is_some())
+    }
+
+    /// Whether an open request went to the coordinator because `name` ended.
+    pub(super) fn leaves_request(&self, name: &str) -> bool {
+        self.requests.open().any(|request| {
+            let asked = request.to == COORDINATOR && request.state.is_unanswered();
+            (request.from == name || request.to == name)
+                && !asked
+                && self.responsible(request) == COORDINATOR
+        })
+    }
+
     /// Ordinary calls that nobody read. They do not block a finish.
     pub(super) fn unread_calls(&self) -> Option<String> {
         let members = self.members.iter().filter(|(_, m)| m.status != "killed");

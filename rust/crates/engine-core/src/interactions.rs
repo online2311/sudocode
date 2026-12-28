@@ -483,6 +483,7 @@ impl SessionInteractions {
                 display: format!("Answered request {}", interaction.id),
                 source: InputSource::Interaction(receipt),
                 pasted: Vec::new(),
+                call: None,
                 attachments: Vec::new(),
             };
             if delivery.owner == InteractionDeliveryOwner::Host {
@@ -494,7 +495,7 @@ impl SessionInteractions {
             let action = engine_events::InputAction::Submit {
                 client_id: format!("interaction:{}:{}", interaction.id, interaction.revision),
                 draft: None,
-                input,
+                input: Box::new(input),
                 delivery: engine_events::InputDelivery::Steer,
                 context: None,
             };
