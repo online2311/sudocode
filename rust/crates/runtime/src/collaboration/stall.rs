@@ -81,6 +81,17 @@ impl Run {
             let reason = m.reason.as_ref();
             reason.map_or_else(String::new, |reason| format!(": {reason}"))
         };
+        if let Some((name, m)) = find(&Member::taken_over) {
+            let why = match self.can_continue(m) {
+                Ok(()) => "waits for the next turn".into(),
+                Err(why) => format!("cannot continue: {why}"),
+            };
+            let line = format!(
+                "The {} {name} stopped when you took control and {why}",
+                m.role
+            );
+            return format!("{}.", line.trim_end_matches('.'));
+        }
         // The notice of the pause already gave the reason and the way out.
         if let Some((name, m)) = find(&Member::paused) {
             return format!("The {} {name} is paused.", m.role);
@@ -161,12 +172,16 @@ impl Run {
 }
 
 /// Whether the result of an agent is still on its way. `due` is told the agent
-/// if this process started it.
+/// if this process started it. While the user has control of the tools, their
+/// return is still to come for everybody.
 pub(crate) fn reporting<'a>(
     tasks: Option<&'a BackgroundTasks>,
     due: &'a dyn Fn(Option<&str>) -> bool,
 ) -> impl Fn(&str) -> bool + 'a {
     move |pid| {
+        if tasks.is_some_and(BackgroundTasks::is_unsettled) {
+            return true;
+        }
         let task = tasks.and_then(|tasks| tasks.get(pid));
         task.as_ref().is_some_and(|task| task.status.is_active())
             || due(task.is_some().then_some(pid))

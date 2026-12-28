@@ -6175,9 +6175,10 @@ const PAUSED_AGENT_STATUS: &str = "paused";
 /// Why an agent ended without a result.
 struct AgentFailure {
     message: String,
-    /// Set when the model it needs has no quota left. After
-    /// [`collaboration::complete`], set only if that paused the member.
+    /// Set when the model it needs has no quota left.
     quota: Option<runtime::ExhaustedQuota>,
+    /// Whether [`collaboration::complete`] paused the member.
+    paused: bool,
 }
 
 impl From<String> for AgentFailure {
@@ -6185,6 +6186,7 @@ impl From<String> for AgentFailure {
         Self {
             message,
             quota: None,
+            paused: false,
         }
     }
 }
@@ -6245,11 +6247,17 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, AgentFailure> {
         if job.collaboration.is_some() {
             // Without quota the member pauses, whatever became of this session.
             let message = format!("Failed to save the member's checkpoint: {error}");
-            return Err(AgentFailure { message, quota });
+            return Err(AgentFailure {
+                quota,
+                ..message.into()
+            });
         }
         eprintln!("sudocode: failed to persist agent session: {error}");
     }
-    let final_text = final_text.map_err(|message| AgentFailure { message, quota })?;
+    let final_text = final_text.map_err(|message| AgentFailure {
+        quota,
+        ..message.into()
+    })?;
 
     // Fold telemetry into the on-disk manifest BEFORE any downstream
     // step (summarizer, persist) reads it, so the terminal-state
@@ -6852,11 +6860,13 @@ fn persist_agent_outcome(
             None,
             fs,
         ),
-        Err(AgentFailure { message, quota }) => {
-            let status = match quota {
-                _ if cancelled => "cancelled",
-                Some(_) => PAUSED_AGENT_STATUS,
-                None => "failed",
+        Err(AgentFailure {
+            message, paused, ..
+        }) => {
+            let status = match (paused, cancelled) {
+                (true, _) => PAUSED_AGENT_STATUS,
+                (false, true) => "cancelled",
+                (false, false) => "failed",
             };
             persist_agent_terminal_state(manifest, status, None, Some(message.clone()), fs)?;
             Err(format!("sub-agent failed: {message}"))

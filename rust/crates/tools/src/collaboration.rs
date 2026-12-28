@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 mod launch;
+mod takeover;
 
 impl Check {
     fn proves(&self) -> bool {
@@ -864,7 +865,7 @@ pub(super) fn complete(
         let _ = a.binding.member_stopped(&a.pid);
     }
     // This job still counts as active, so the session is never idle between the
-    // two members.
+    // two members, and the user cannot return the tools before this ends.
     if saved {
         let starter = Starter::Member(a, Some(job.permission_mode));
         let members = start_ready(&a.binding, &starter, &job.fs).members;
@@ -875,6 +876,9 @@ pub(super) fn complete(
                 names.join(", ")
             ));
         }
+    }
+    if let Some(tasks) = tasks {
+        takeover::start_on_return(a, Some(job.permission_mode), &job.fs, tasks);
     }
     let blocked = a.binding.blocked_dependents(&a.pid).unwrap_or_default();
     if !blocked.is_empty() {
@@ -887,9 +891,9 @@ pub(super) fn complete(
     let combined = (!notes.is_empty()).then(|| notes.join("\n\n"));
     match outcome {
         Ok(text) => (Ok(text), combined),
-        Err(AgentFailure { message, quota }) => {
-            let message = append_note(message, combined.as_deref());
-            (Err(AgentFailure { message, quota }), None)
+        Err(failure) => {
+            let message = append_note(failure.message, combined.as_deref());
+            (Err(AgentFailure { message, ..failure }), None)
         }
     }
 }
@@ -900,25 +904,32 @@ fn settle(
     a: &Assignment,
     outcome: Result<String, AgentFailure>,
 ) -> (Result<String, AgentFailure>, Vec<String>) {
-    let outcome = match outcome {
+    // A stop that comes after this finds a member that ended by itself.
+    let aborted = job.abort_signal.is_aborted();
+    let pause = match &outcome {
         Err(AgentFailure {
-            message,
-            quota: Some(quota),
-        }) if !job.abort_signal.is_aborted() => {
-            // A run that stopped meanwhile has nothing to pause.
-            let Ok(note) = a.binding.pause(&a.pid, &Pause::Quota(quota.clone())) else {
-                return (Err(message.into()), Vec::new());
-            };
-            if let Some(sink) = job.subagent.as_ref().and_then(SubagentLink::sink) {
-                let reason = note.clone();
-                sink.emit_in_scope(SubagentUpdate::Paused { reason });
-            }
-            let quota = Some(quota);
-            return (Err(AgentFailure { message, quota }), vec![note]);
+            quota: Some(quota), ..
+        }) if !aborted => Some(Pause::Quota(quota.clone())),
+        outcome if (aborted || outcome.is_err()) && takeover::taken_over(job, a) => {
+            Some(a.binding.take_over(&a.pid, job.fs.as_ref()))
         }
-        outcome => outcome.map_err(|failure| failure.message),
+        _ => None,
     };
-    if outcome.is_err() || job.abort_signal.is_aborted() {
+    // A run that stopped meanwhile has nothing to pause.
+    if let Some(note) = pause.and_then(|pause| a.binding.pause(&a.pid, &pause).ok()) {
+        if let Some(sink) = job.subagent.as_ref().and_then(SubagentLink::sink) {
+            let reason = note.clone();
+            sink.emit_in_scope(SubagentUpdate::Paused { reason });
+        }
+        let message = outcome.map_or_else(|failure| failure.message, |_| "stopped".into());
+        let paused = AgentFailure {
+            paused: true,
+            ..message.into()
+        };
+        return (Err(paused), vec![note]);
+    }
+    let outcome = outcome.map_err(|failure| failure.message);
+    if outcome.is_err() || aborted {
         let _ = a.binding.member_done(&a.pid, None, None);
         return (outcome.map_err(Into::into), Vec::new());
     }

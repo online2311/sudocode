@@ -1,5 +1,5 @@
 //! Which members can start now, and what became of a call.
-use super::{admits, Binding, DepState, Member, Mode, Pause, Run, TaskStore, ROLES};
+use super::{admits, pause::PAUSED, Binding, DepState, Member, Mode, Pause, Run, TaskStore, ROLES};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use uuid::Uuid;
@@ -112,6 +112,9 @@ pub(crate) fn remember(store: &TaskStore, mut ended: Vec<Ended>) -> bool {
 /// Launches in a row that may fail before a member needs the coordinator.
 const LAUNCHES: u32 = 3;
 
+/// How often a member can start without the coordinator.
+pub(super) const GENERATIONS: u32 = 64;
+
 impl Member {
     /// Whether this member was called and no saved result covers that yet.
     pub(super) fn has_work(&self) -> bool {
@@ -132,7 +135,7 @@ impl Member {
         self.role == "worker"
             && self.status == "waiting"
             && self.has_work()
-            && self.generation < 64
+            && self.generation < GENERATIONS
             && self.check_launches().is_ok()
     }
 }
@@ -151,7 +154,7 @@ impl Run {
             .flat_map(|role| self.members.iter().filter(move |(_, m)| m.role == *role));
         for (name, m) in in_order {
             let wakes = m.called() && self.check_holds(&m.role, &m.paths()).is_ok();
-            if (wakes || self.can_start(m).is_ok())
+            if (wakes || self.can_start(m).is_ok() || self.can_continue(m).is_ok())
                 && admits(active.iter().copied(), &m.role, &m.paths()).is_ok()
             {
                 active.push(m);
@@ -216,6 +219,8 @@ impl Run {
         }
         let launches = member.check_launches();
         member.status = match &launches {
+            Ok(()) if member.continues() => PAUSED,
+            Err(_) if member.continues() => "failed",
             _ if member.checkpoint.is_some() => "waiting",
             Ok(()) => "queued",
             Err(_) => "failed",
@@ -256,6 +261,7 @@ impl Run {
             .or_else(|| self.limit().filter(|_| waits))
             .or_else(|| self.held_up(member))
             .or_else(|| self.awaits_pause(member))
+            .or_else(|| self.held_back(member))
             .or_else(|| member.reason.clone())
     }
 
@@ -295,7 +301,14 @@ impl Run {
                 let why = member.notes().next().filter(|_| member.paused());
                 let why = why.or_else(|| member.reason.clone());
                 let why = why.map_or_else(String::new, |why| format!(" ({why})"));
-                Some(format!("It is {status}{why}. Return it to continue."))
+                let way_on = if member.comes_back() {
+                    ""
+                } else {
+                    " Return it to continue."
+                };
+                let held = self.held_back(member);
+                let held = held.map_or_else(String::new, |held| format!(" {held}"));
+                Some(format!("It is {status}{why}.{way_on}{held}"))
             }
         };
         Waiting {

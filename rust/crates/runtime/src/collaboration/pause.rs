@@ -1,7 +1,7 @@
 //! A pause ends an attempt without a result and without a failure. The member
 //! keeps its files, and the run cannot finish before the coordinator returns or
 //! retires it.
-use super::{Binding, Member, Run};
+use super::{takeover::TakeOver, Binding, Member, Run};
 use crate::{ExhaustedQuota, ModelSwitch};
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -13,12 +13,15 @@ pub(super) const PAUSED: &str = "paused";
 #[serde(tag = "cause", rename_all = "snake_case")]
 pub enum Pause {
     Quota(ExhaustedQuota),
+    /// The user took control of the tools.
+    User(TakeOver),
 }
 
 impl Display for Pause {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Quota(quota) => write!(f, "{quota}"),
+            Self::User(taken) => write!(f, "{taken}"),
         }
     }
 }
@@ -33,7 +36,7 @@ impl Member {
         let pause = self.pause.as_ref().filter(|_| self.paused());
         let switch = self.model_switch.as_ref();
         pause
-            .map(ToString::to_string)
+            .map(|pause| format!("{pause}{}", self.after_return()))
             .into_iter()
             .chain(switch.map(ToString::to_string))
     }
@@ -64,8 +67,13 @@ impl Run {
         } else {
             format!("Its earlier attempt gave no result for this work, so it cannot be retired before the work is returned to its worker. To go on without it, do that, then kill {name} and add a {role} with a new name.")
         };
+        let way_on = match (member.taken_over(), member.comes_back()) {
+            (true, true) => "Leave it as it is until then.".to_owned(),
+            (true, false) => format!("It has no attempts left to do so, therefore {again}."),
+            (false, _) => format!("Once that is resolved, {again}."),
+        };
         Some(format!(
-            "The {role} {name} is paused{keeps}: {why}. Once that is resolved, {again}. {otherwise}"
+            "The {role} {name} is paused{keeps}: {why}. {way_on} {otherwise}"
         ))
     }
 

@@ -1308,8 +1308,28 @@ paused, whether or not the member is required. When quota is available again, or
 after you switch the session to another model, send `/teamwork resume` or
 `/swarm resume`. That confirms it to the coordinator, which then returns the
 worker or adds the same check again. It can also retire the member. Nothing else
-starts a paused member. Members that depend on it, directly or through other queued
-members, say in the status that they wait for it. Ordinary rate limiting only delays a member.
+starts a member that is paused for its quota. Members that depend on a paused one,
+directly or through other queued members, say in the status that they wait for it.
+Ordinary rate limiting only delays a member.
+
+In an editor or another ACP client you can take control of the tools, for example
+to change files yourself. This stops every running member and pauses it. The status
+says that you took control. Nobody starts until you return the tools. Then the
+members continue by themselves, so do not return or add them again. A worker
+continues from its last saved session, learns which of its files you changed, and
+is told to keep your changes unless its task requires otherwise. A reviewer or
+verifier starts its check over. If the client records sub-agent completions, the
+members start in the next coordinator turn. A member that cannot start says in the
+status what it waits for. For example, a failed worker may have been returned with
+the same file, and only one of them works on it at a time. A worker or check
+can start by itself until it has started 64 times, and starts by the coordinator
+count too. If you take control after that, it stays paused until the coordinator
+returns or adds it again. An ordinary sub-agent is not part of a run. It
+is stopped and does not continue.
+
+If scode ends while you have control, a loaded session starts nobody. Send
+`/teamwork resume` or `/swarm resume`, and the coordinator decides how the
+interrupted members go on.
 
 A pause does not answer what a Teamwork check found before it. A reviewer or
 verifier that ended without an approval cannot be retired until its findings end, and

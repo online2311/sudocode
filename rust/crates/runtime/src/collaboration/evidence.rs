@@ -203,6 +203,73 @@ impl Reworked {
     }
 }
 
+/// How much content one snapshot may read.
+pub(super) const DIGEST_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// The digest of a workspace file, or `None` if it may be absent and is.
+pub(super) fn digest(
+    fs: &dyn FsBackend,
+    root: &str,
+    host_root: Option<&Path>,
+    path: &str,
+    may_be_absent: bool,
+    budget: &mut u64,
+) -> Result<Option<String>, String> {
+    let mut full = root.to_owned();
+    let mut host_full = host_root.map(Path::to_path_buf);
+    for component in Path::new(path).components() {
+        let Component::Normal(part) = component else {
+            return Err(format!(
+                "Expected a workspace-relative artifact: {}",
+                json!(path)
+            ));
+        };
+        if let Some(host_dir) = &mut host_full {
+            host_dir.push(part);
+            if std::fs::symlink_metadata(&*host_dir).is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(format!("Artifact crosses a symbolic link: {}", json!(path)));
+            }
+        }
+        full = fs.join_path(&full, part.to_str().ok_or("Invalid artifact name")?);
+        let metadata = match fs.symlink_metadata(&full) {
+            Ok(metadata) => metadata,
+            Err(e)
+                if may_be_absent
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("Cannot check {}: {e}", json!(path))),
+        };
+        if metadata.is_symlink {
+            return Err(format!("Artifact crosses a symbolic link: {}", json!(path)));
+        }
+    }
+    let metadata = fs.stat(&full).map_err(|e| e.to_string())?;
+    if may_be_absent && metadata.is_dir {
+        return Ok(None);
+    }
+    if !metadata.is_file || metadata.len > *budget {
+        return Err(format!(
+            "Expected a regular file within the 64 MiB verification budget: {}",
+            json!(path)
+        ));
+    }
+    let data = fs.read(&full).map_err(|e| e.to_string())?;
+    if data.len() as u64 != metadata.len {
+        return Err(format!(
+            "Artifact changed during verification: {}",
+            json!(path)
+        ));
+    }
+    *budget -= metadata.len;
+    Ok(Some(format!("{:x}", Sha256::digest(data))))
+}
+
 impl Artifacts {
     pub(crate) fn capture(
         fs: &dyn FsBackend,
@@ -215,72 +282,26 @@ impl Artifacts {
         }
         let root = fs.working_root().map_err(|e| e.to_string())?;
         let host_root = fs.host_workspace_root();
-        let mut budget = 64 * 1024 * 1024_u64;
+        let mut budget = DIGEST_BUDGET;
         let mut files = BTreeMap::new();
-        'paths: for (path, may_be_absent) in paths {
-            let mut full = root.clone();
-            let mut host_full = host_root.clone();
-            for component in Path::new(&path).components() {
-                let Component::Normal(part) = component else {
-                    return Err(format!(
-                        "Expected a workspace-relative artifact: {}",
-                        json!(path)
-                    ));
-                };
-                if let Some(host_dir) = &mut host_full {
-                    host_dir.push(part);
-                    if std::fs::symlink_metadata(&*host_dir)
-                        .is_ok_and(|meta| meta.file_type().is_symlink())
-                    {
-                        return Err(format!("Artifact crosses a symbolic link: {}", json!(path)));
-                    }
-                }
-                full = fs.join_path(&full, part.to_str().ok_or("Invalid artifact name")?);
-                let metadata = match fs.symlink_metadata(&full) {
-                    Ok(metadata) => metadata,
-                    Err(e)
-                        if may_be_absent
-                            && matches!(
-                                e.kind(),
-                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                            ) =>
-                    {
-                        files.insert(path, None);
-                        continue 'paths;
-                    }
-                    Err(e) => return Err(format!("Cannot check {}: {e}", json!(path))),
-                };
-                if metadata.is_symlink {
-                    return Err(format!("Artifact crosses a symbolic link: {}", json!(path)));
+        for (path, may_be_absent) in paths {
+            let digest = digest(
+                fs,
+                &root,
+                host_root.as_deref(),
+                &path,
+                may_be_absent,
+                &mut budget,
+            )?;
+            if let Some(digest) = &digest {
+                if delivery
+                    .and_then(|expected| expected.get(&path))
+                    .is_some_and(|value| value != digest)
+                {
+                    return Err(format!("Peer artifact mismatch: {}", json!(path)));
                 }
             }
-            let metadata = fs.stat(&full).map_err(|e| e.to_string())?;
-            if may_be_absent && metadata.is_dir {
-                files.insert(path, None);
-                continue;
-            }
-            if !metadata.is_file || metadata.len > budget {
-                return Err(format!(
-                    "Expected a regular file within the 64 MiB verification budget: {}",
-                    json!(path)
-                ));
-            }
-            let data = fs.read(&full).map_err(|e| e.to_string())?;
-            if data.len() as u64 != metadata.len {
-                return Err(format!(
-                    "Artifact changed during verification: {}",
-                    json!(path)
-                ));
-            }
-            budget -= metadata.len;
-            let digest = format!("{:x}", Sha256::digest(data));
-            if delivery
-                .and_then(|expected| expected.get(&path))
-                .is_some_and(|value| value != &digest)
-            {
-                return Err(format!("Peer artifact mismatch: {}", json!(path)));
-            }
-            files.insert(path, Some(digest));
+            files.insert(path, digest);
         }
         let head = fs
             .host_workspace_root()

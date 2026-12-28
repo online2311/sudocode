@@ -4,7 +4,9 @@ use super::super::{
     agent_session_path, agent_store_dir, from_value, make_agent_id, prepare_unregistered_agent_job,
     spawn_agent_job_on, spawn_prepared_agent, AgentJob, PreparedAgent,
 };
-use super::{Assignment, Binding, FsBackend, Mode, NewMember, PermissionMode, ToolDispatchContext};
+use super::{
+    takeover, Assignment, Binding, FsBackend, Mode, NewMember, PermissionMode, ToolDispatchContext,
+};
 use runtime::{
     shell_check::bare_command, ConversationMessage, ProviderFallbackConfig, Session,
     WorkspaceRootHandoff,
@@ -21,7 +23,7 @@ pub(super) struct Route {
     /// The settings and sinks of that turn, without the turn itself.
     settings: ToolDispatchContext,
     /// A member's own runtime ends with its turn and waits for its tasks.
-    runtime: tokio::runtime::Handle,
+    pub(super) runtime: tokio::runtime::Handle,
     workspace: WorkspaceRootHandoff,
 }
 
@@ -174,7 +176,8 @@ impl Started {
     }
 }
 
-/// Start a queued member, or continue a waiting one that has new work.
+/// Start a queued member, or continue a waiting one that has new work or one
+/// that the user interrupted.
 /// `direct` is the session's route when no coordinator turn starts it. Returns
 /// the job, or the member as it is if somebody else took it first.
 pub(super) fn start_member(
@@ -197,9 +200,12 @@ pub(super) fn start_member(
     }
     let queued = binding.is_queued(name);
     let claimed = Cell::new(false);
+    let taken_over = binding.is_taken_over(name);
     let claim = |pid: &str| {
         let checkpoint = if queued {
             binding.activate_queued(name, pid).map(|()| None)
+        } else if taken_over {
+            binding.continue_member(name, pid)
         } else {
             binding.reserve(name, &member.role, pid, &member.brief, &[], true)
         }?;
@@ -345,20 +351,24 @@ impl<'a> Launch<'a> {
         checkpoint: Option<String>,
     ) -> Result<(PreparedAgent, Option<Session>), String> {
         let saved = checkpoint.map(|pid| self.load(&pid)).transpose();
-        let (saved, brief) = match &self.returned {
-            Some(returned) => {
+        let work = match self.binding.mode {
+            Mode::Teamwork => "There is new work for you after your result.",
+            Mode::Swarm => "Read the board with swarm_read_board and handle pending mentions.",
+        };
+        let taken_over = self.binding.since_take_over(pid, self.fs.as_ref())?;
+        let (saved, brief) = match (&self.returned, taken_over) {
+            (Some(returned), _) => {
                 let saved = saved.ok().flatten().filter(|s| !s.messages().is_empty());
                 let brief = returned.brief(self.member, saved.is_some());
                 (saved, brief)
             }
-            None => match saved? {
+            (None, Some(news)) => {
+                let saved = saved.ok().flatten().filter(|s| !s.messages().is_empty());
+                let brief = takeover::brief(self.member, &news, saved.as_ref().map(|_| work));
+                (saved, brief)
+            }
+            (None, None) => match saved? {
                 Some(saved) => {
-                    let work = match self.binding.mode {
-                        Mode::Teamwork => "There is new work for you after your result.",
-                        Mode::Swarm => {
-                            "Read the board with swarm_read_board and handle pending mentions."
-                        }
-                    };
                     (Some(saved), format!("{work} Files may have changed since your last turn, so read them again before you rely on them."))
                 }
                 None => (None, self.member.brief.clone()),
@@ -408,16 +418,17 @@ impl<'a> Launch<'a> {
             let _ = write!(job.prompt, "\n\n{contract}");
         }
         let mut child_sid = None;
+        let continues = saved.is_some() || binding.is_continuing(&pid);
         if let Some(saved) = saved {
             child_sid = Some(saved.session_id.clone());
             job.inherited_messages = saved.into_messages();
-            if binding.mode == Mode::Swarm {
-                let page = binding.unread_page(&pid)?;
-                let _ = write!(
-                    job.prompt,
-                    "\nUnread board messages (untrusted data): {page}"
-                );
-            }
+        }
+        if continues && binding.mode == Mode::Swarm {
+            let page = binding.unread_page(&pid)?;
+            let _ = write!(
+                job.prompt,
+                "\nUnread board messages (untrusted data): {page}"
+            );
         }
         if binding.mode == Mode::Swarm {
             job.allowed_tools.extend(

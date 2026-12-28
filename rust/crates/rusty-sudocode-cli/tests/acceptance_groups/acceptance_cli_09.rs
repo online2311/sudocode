@@ -50,6 +50,9 @@ mod pty_member_contract;
 #[path = "../pty_member_quota.rs"]
 mod pty_member_quota;
 
+#[path = "../pty_member_takeover.rs"]
+mod pty_member_takeover;
+
 #[path = "../pty_memory_provenance_staleness.rs"]
 mod pty_memory_provenance_staleness;
 

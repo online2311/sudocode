@@ -539,9 +539,10 @@ async fn next_session_command(
                 }
             }
         }
+        // Both are asked, because one look answers both.
         if !controls.is_active()
             && tcmd_rx.waiting.is_none()
-            && evt_tx.completions.take_stall_check()
+            && (evt_tx.completions.take_stall_check() | tasks.take_returned())
         {
             let due = |started: Option<&str>| evt_tx.completions.due(started);
             if let Some(stalled) = delegate.collaboration_stalled(&due) {

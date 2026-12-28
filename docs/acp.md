@@ -224,7 +224,9 @@ offering takeover. Both transports expose the same session extension:
    also refused after control changes. A repeated pause retains the same epoch.
 3. Send `_sudocode/session/resume_tools` with the same `sessionId` and
    `pauseEpoch`. A stale epoch or unfinished work is refused. The response is
-   `{}`. Returning control permits a new turn; it does not restart cancelled work.
+   `{}`. Returning control permits a new turn. It does not restart the cancelled
+   turn, shells or ordinary sub-agents. Only `/teamwork` and `/swarm` members
+   [continue](#members-during-a-takeover).
 4. The host starts a new turn that observes the user's changes before taking
    further action. For browser takeover, retain the same browser/profile/tab and
    use the browser service's own lease to fence browser-side operations.
@@ -235,6 +237,36 @@ can repeat the pause request once slow operations have ended. Closing a session
 remains available. This contract covers work owned by this agent session;
 external processes and independently connected clients need their own control
 lease.
+
+#### Members during a takeover
+
+The pause stops the running members of a `/teamwork` or `/swarm` run like
+everything else, but they are paused, not failed. This costs no rework round, and
+a worker keeps its files and unread board posts. The client receives:
+
+- `_meta.sudocode.agentPaused`. Its `reason` says that the user took control of
+  the tools and what comes next.
+- With `subagentEvents`, the `finished` lifecycle update with status `paused`.
+- With `subagentCompletions`, a completion with status `failed`, because that
+  request has no other status for it. Its message says that the member is paused.
+
+The engine starts nobody while the user has control. It also refuses prompts then,
+including `/teamwork stop` and `/swarm stop`, so return the control before you stop
+the run, or close the session. After `resume_tools`:
+
+- The members start again by themselves, each with a new agent ID. A worker
+  continues from its last saved session and learns which of its files changed
+  meanwhile. A reviewer or verifier starts its check over.
+- Members of a client with `subagentCompletions` start in the next coordinator
+  turn, because such a client accepts children only in a turn that it admitted.
+- If nobody works, no turn is due and the run is not finished,
+  `_meta.sudocode.collaboration` reports `stalled` once, with the reason. This
+  update never comes while the user has control.
+
+If the process ends before the return, the members do not continue by themselves.
+After `/teamwork resume` or `/swarm resume` the coordinator decides about them.
+
+An ordinary sub-agent is cancelled, and its status is `cancelled`.
 
 The native terminal regression runs in CI on all three platforms:
 
@@ -933,7 +965,8 @@ receives it and sends the next prompt. A result sent as `_sudocode/subagent/comp
 or `_sudocode/task/completed` counts as waiting until the client acknowledges it,
 so a client that never does gets no notice. If scode had sent the last result before
 that turn began and the client acknowledges it only after the turn, scode checks again
-at once. The notice then comes between two turns and starts none. If the client
+at once. The notice then comes between two turns and starts none. scode also checks
+after the user [returned the tools](#members-during-a-takeover). If the client
 acknowledges a result before it sends the next prompt, scode checks at the end of the
 turn for that prompt.
 scode does not know what the client does with a result that it has acknowledged, or
@@ -959,7 +992,9 @@ the same model, `from` and `to` also name the account, as in
 `claude-sonnet (proxy/second)`. If the
 quota of a `/teamwork` or `/swarm` member is used up and no other model can take
 over, the member is paused and the key is `agentPaused`, with
-`{"reason": "…"}`. Both are sent to every client, also without the
+`{"reason": "…"}`. A member that stops because the user
+[takes control of the tools](#members-during-a-takeover) is reported in the same
+way. Both keys are sent to every client, also without the
 [`subagentEvents`](#sub-agent-events-clientcapabilities_metasudocodesubagentevents)
 opt-in. If a call spawned the agent, `_meta.sudocode.subagent` names its stream
 and the update takes a `seq` there.
