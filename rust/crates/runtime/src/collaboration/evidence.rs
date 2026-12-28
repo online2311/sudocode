@@ -96,6 +96,14 @@ impl Observed {
         Ok(Self { artifacts, moves })
     }
 
+    /// Work that began since then can have ended, so this does not show it.
+    pub(super) fn check_revision(&self, revision: u64) -> Result<(), String> {
+        if self.artifacts.revision == revision {
+            return Ok(());
+        }
+        Err("Unverified work. A worker started while finish read the files. Recheck, then finish again.".into())
+    }
+
     pub(super) fn head_move(&self, earlier: &Artifacts) -> Option<String> {
         // A check that ended since then has not been compared.
         let unknown = || Some("the Git HEAD of the check was not compared".into());

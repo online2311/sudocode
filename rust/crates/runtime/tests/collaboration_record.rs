@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use runtime::collaboration::{Binding, Mode};
+use runtime::collaboration::{Binding, Handoff, Mode, NewMember};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::{
     FsBackend, FsDirEntry, FsLock, FsMetadata, RecordLog, RecordLogMode, StdFsBackend,
@@ -62,6 +62,8 @@ struct RecordReads {
     count: AtomicUsize,
     /// Whether the session lock was free during each read, if a test asks.
     unlocked: Mutex<Option<Vec<bool>>>,
+    /// Happens once, during the next read.
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn wait_for(flag: &AtomicBool) {
@@ -132,6 +134,10 @@ impl RecordLog for InterruptedLog {
     fn read(&self, cursor: u64) -> io::Result<(Vec<u8>, u64)> {
         if let Some(lock) = &self.record {
             let reads = &self.fs.1;
+            let during = reads.during.lock().unwrap().take();
+            if let Some(during) = during {
+                during();
+            }
             if let Some(unlocked) = reads.unlocked.lock().unwrap().as_mut() {
                 // A new child process can hold a released lock for a moment.
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -359,6 +365,61 @@ fn an_interrupted_post_takes_effect_once() {
         expected.push("later");
         assert_eq!(board(&binding).unwrap(), expected, "{stop:?}");
     }
+}
+
+fn request(binding: &Binding, input: &Value) {
+    let mut call = call(&response());
+    call.tool_use_id = Some(input.to_string());
+    let sent = binding.handoff(None, input, &call).unwrap();
+    assert!(matches!(sent, Handoff::Saved { .. }));
+}
+
+/// The texts of a page are read without the session lock. A round that comes in
+/// then is not on the page, so it still has to start the member.
+#[test]
+fn a_page_does_not_take_a_round_that_comes_while_it_is_read() {
+    let (_dir, path) = workspace();
+    let fs = Interrupted::default();
+    let session = load(&path, &fs);
+    let binding = bind(&session, "split the work");
+    let member = NewMember {
+        name: "helper".into(),
+        role: "worker".into(),
+        brief: "Do it".into(),
+        files: vec!["helper.rs".into()],
+        depends_on: Vec::new(),
+        required: true,
+    };
+    binding.enqueue(&member).unwrap();
+    let ask = |text: &str| {
+        let input = json!({"action": "request", "to": "helper", "text": text});
+        request(&binding, &input);
+    };
+    ask("Which port?");
+    ask("Which name?");
+    binding.activate_queued("helper", "helper").unwrap();
+    let other = binding.clone();
+    *fs.1.during.lock().unwrap() = Some(Box::new(move || {
+        let again = json!({
+            "action": "request", "request_id": "R1", "revision": 1, "text": "Which path?"
+        });
+        request(&other, &again);
+    }));
+    let page = |pid: &str| -> Value {
+        let page = binding.requests_for(pid).unwrap().expect("requests");
+        serde_json::from_str(&page).unwrap()
+    };
+    let first = page("helper");
+    assert!(fs.1.during.lock().unwrap().is_none());
+    assert_eq!(first["requests"][0]["text"], "Which port?");
+    assert_eq!(first["requests"][1]["text"], "Which name?");
+    assert_eq!(first["remaining"], 1);
+    let done = binding.member_done("helper", Some("helper".into()), None);
+    done.unwrap();
+    assert_eq!(binding.ready_members().unwrap(), ["helper"]);
+    let wake = binding.reserve("helper", "worker", "helper-2", "Do it", &[], true);
+    wake.unwrap();
+    assert_eq!(page("helper-2")["requests"][0]["text"], "Which path?");
 }
 
 #[test]

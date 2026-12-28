@@ -1049,7 +1049,13 @@ Three experimental commands join this table when enabled in `settings.json` or
   close.
   Spec previews and management subcommands (`status`, `stop`, `abandon`,
   `/swarm board [since [limit]]`, `/teamwork spec <JSON>`) return 0-usage status
-  replies. Peer delegation (`--peer`) is rejected in ACP with
+  replies. The status text also counts the
+  [requests between members](usage.md#questions-between-members) and lists the open
+  ones. The coordinator's `handoff` calls are ordinary tool calls. Their JSON result
+  says whether the event was saved (`delivery`) and what the recipient does
+  (`execution`). A worker's request to an idle one stays `queued`, with a `reason`,
+  if the client starts members only in a coordinator turn. Peer delegation
+  (`--peer`) is rejected in ACP with
   `Peer offers require an interactive mailbox receiver`.
 
 **Discovery.** Right after a successful `session/new` or `session/load`

@@ -602,11 +602,11 @@ impl Run {
 
     /// A result goes to the peer only when no worker has anything left to do.
     fn check_workers_done(&self) -> Result<(), String> {
-        let done = |m: &Member| m.status == "killed" || (m.delivered() && !m.has_work());
+        let done = |name: &str, m: &Member| m.status == "killed" || self.is_done(name, m, None);
         if self
             .members
-            .values()
-            .any(|m| m.role == "worker" && !done(m))
+            .iter()
+            .any(|(name, m)| m.role == "worker" && !done(name, m))
         {
             return Err("Resolve unfinished workers before delivering".into());
         }

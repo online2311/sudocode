@@ -9,10 +9,10 @@ use runtime::agent_mailbox::MailboxEnvelope;
 use runtime::collaboration::{Mode, NewMember, PEER_KIND};
 use runtime::experiments::init_workspace_flags;
 use runtime::mailbox::Mailbox;
-use runtime::session_tasks::TaskTurn;
+use runtime::session_tasks::{TaskStore, TaskTurn};
 use runtime::turn_input::InputDelivery;
-use runtime::Session;
-use serde_json::json;
+use runtime::{Session, ToolDispatchContext};
+use serde_json::{json, Value};
 
 const RUN: &str = "5ef7c432-e225-43c0-9384-8d73fb3f1ffb";
 
@@ -77,27 +77,9 @@ fn pause_git(dir: &Path) {
     std::env::set_var("PATH", format!("{}:{path}", dir.display()));
 }
 
-#[test]
-fn a_delivery_does_not_hold_the_session_while_git_answers() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("work");
-    let shim = dir.path().join("bin");
-    std::fs::create_dir_all(&shim).unwrap();
-    std::fs::create_dir_all(&root).unwrap();
-    let commit = "git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m 1";
-    let made = std::process::Command::new("sh")
-        .args(["-c", commit])
-        .current_dir(&root)
-        .status();
-    assert!(made.unwrap().success());
-    std::fs::write(root.join("a.txt"), "done").unwrap();
-    init_workspace_flags(&root, BTreeMap::from([("teamwork".to_owned(), true)]));
-    let session = Session::new()
-        .with_persistence_path(dir.path().join("session.jsonl"))
-        .with_workspace_root(root.clone());
-    let store = session.task_store().unwrap();
-
-    let mailbox = Mailbox::workspace_local(dir.path(), "author".into());
+/// Another agent assigns work to this session, which accepts it.
+fn accept_offer(store: &TaskStore, dir: &Path) {
+    let mailbox = Mailbox::workspace_local(dir, "author".into());
     let id = "0b1f7a52-3c1e-4d0a-9f55-000000000001";
     let offer = json!({
         "run":RUN, "event":"assign", "event_id":id, "assignment_id":RUN,
@@ -121,6 +103,29 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
     assert!(reply.unwrap().contains("/teamwork accept"));
     store.collaborate(Mode::Teamwork, "accept").unwrap();
     assert!(store.send_assignment(&mailbox).unwrap());
+}
+
+#[test]
+fn a_delivery_does_not_hold_the_session_while_git_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("work");
+    let shim = dir.path().join("bin");
+    std::fs::create_dir_all(&shim).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let commit = "git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m 1";
+    let made = std::process::Command::new("sh")
+        .args(["-c", commit])
+        .current_dir(&root)
+        .status();
+    assert!(made.unwrap().success());
+    std::fs::write(root.join("a.txt"), "done").unwrap();
+    init_workspace_flags(&root, BTreeMap::from([("teamwork".to_owned(), true)]));
+    let session = Session::new()
+        .with_persistence_path(dir.path().join("session.jsonl"))
+        .with_workspace_root(root.clone());
+    let store = session.task_store().unwrap();
+
+    accept_offer(&store, dir.path());
     let turn = TaskTurn::begin(store.clone(), None).unwrap().0;
     let binding = turn.collaboration.unwrap();
     let enqueue = |name: &str, required| {
@@ -178,9 +183,28 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
     binding
         .reserve("a", "worker", "pid-a2", &brief, &[], true)
         .unwrap();
+    let handoff = |pid: Option<&str>, input: Value| {
+        let call = ToolDispatchContext {
+            tool_use_id: Some(input.to_string()),
+            ..ToolDispatchContext::default()
+        };
+        binding.handoff(pid, &input, &call).unwrap();
+    };
+    let answer =
+        |action: &str| json!({"action": action, "request_id": "R1", "revision": 1, "text": "8080"});
+    // It ends with a question, so its work is not complete.
+    let question = json!({"action": "request", "to": "coordinator", "text": "Which port?"});
+    handoff(Some("pid-a2"), question);
+    let done = |pid: &str| binding.member_done(pid, Some(pid.into()), None).unwrap();
+    done("pid-a2");
+    let error = deliver().join().unwrap().map(|r| r.message).unwrap_err();
+    assert!(error.contains("Resolve unfinished workers"), "{error}");
+    handoff(None, answer("reply"));
     binding
-        .member_done("pid-a2", Some("pid-a2".into()), None)
+        .reserve("a", "worker", "pid-a3", &brief, &[], true)
         .unwrap();
+    handoff(Some("pid-a3"), answer("resolve"));
+    done("pid-a3");
     let delivered = deliver().join().unwrap().map(|r| r.message).unwrap();
     assert!(delivered.contains("Delivered"), "{delivered}");
 }

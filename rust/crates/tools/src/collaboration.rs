@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+mod handoff;
 mod launch;
 mod takeover;
 
@@ -218,6 +219,17 @@ impl Assignment {
             receipt["wakes"] = json!(wakes);
         }
         Ok(receipt.to_string())
+    }
+
+    /// A member's use of the requests.
+    pub(super) fn handoff(
+        &self,
+        input: &Value,
+        ctx: &ToolDispatchContext,
+        fs: &Arc<dyn FsBackend>,
+    ) -> Result<String, ToolError> {
+        let starter = Starter::Member(self, ctx.parent_permission_mode);
+        handoff::run(&self.binding, Some(&self.pid), &starter, input, ctx, fs).map_err(refused)
     }
 
     fn checks(&self) -> std::sync::MutexGuard<'_, Vec<Check>> {
@@ -475,7 +487,7 @@ fn effective_write_path(
 pub fn is_collaboration_tool(name: &str) -> bool {
     matches!(
         name,
-        "teamwork" | "swarm" | "swarm_read_board" | "swarm_post_message" | "swarm_wait"
+        "teamwork" | "swarm" | "swarm_read_board" | "swarm_post_message" | "swarm_wait" | "handoff"
     )
 }
 
@@ -511,11 +523,14 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
             required_permission: PermissionMode::ReadOnly,
         });
     }
+    if Mode::Teamwork.enabled() || Mode::Swarm.enabled() {
+        specs.push(handoff::spec());
+    }
     if Mode::Swarm.enabled() {
         for (name, description, schema) in [
             (
                 "swarm_post_message",
-                "Post a message. Mention @name to request action. In the result, `wakes` lists each member that this post started or calls: `running`, `queued` with what it waits for, or `refused` with the reason. `unmatched` lists the mentions that reach no worker.",
+                "Post a message. Mention @name only for a worker that has to act, and say what it has to do. Use @all only for what concerns everyone. Refer to a post with #seq and do not repeat it. If you need an answer, use handoff instead. In the result, `wakes` lists each member that this post started or calls: `running`, `queued` with what it waits for, or `refused` with the reason. `unmatched` lists the mentions that reach no worker.",
                 json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
             ),
             (
@@ -555,6 +570,8 @@ pub(super) fn dispatch(
     binding.authorize(tool).map_err(ToolError::policy_denied)?;
     if tool.starts_with("swarm_") {
         board(binding, tool, input, ctx, fs)
+    } else if tool == "handoff" {
+        handoff::run(binding, None, &Starter::Coordinator(ctx), input, ctx, fs)
     } else {
         coordinate(binding, input, ctx, fs)
     }

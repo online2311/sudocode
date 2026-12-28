@@ -1504,8 +1504,9 @@ next command. Reading history leaves member cursors unchanged.
 
 Members can also call each other with `@name` or `@all`. When a member starts or
 continues, it gets a short list of the other members with their roles and files.
-It is told to call the member that has to act next, and `@coordinator` for the final
-result and for blockers. Such a post starts a
+It is told to mention only the member that has to act next, and `@coordinator` only
+for the final delivery, a blocker, a decision, or if no other member has to act. Such
+a post starts a
 waiting worker at once, even while the caller goes on working. The started worker
 belongs to the session. It keeps running if its caller is stopped, and
 `/swarm stop` ends it. It gets the lower of two permission modes: the caller's
@@ -1528,6 +1529,56 @@ corrected work is approved or the coordinator retires that reviewer. Every
 deliverable then needs a valid review, also if the reviewer checked only some
 files. Unlike in Teamwork, several reviewers can share the files. `finish` names the
 files without a review.
+
+### Questions between members
+
+In both modes, the workers and the coordinator can ask each other something that
+has to be answered. They use the tool `handoff` for this. A post on the Swarm board
+only informs or calls somebody, but a request holds the run open: `finish` refuses
+while one is not settled, and names its number, who waits and who has to act.
+
+A request goes to one worker or to the coordinator. A worker that has delivered
+continues its own session with the question, as described for `@name` above. A busy
+worker gets what came in after its current work. A run starts with at most one page
+of requests, and the worker runs again for the rest. The answer continues the worker
+that asked in the same way. That worker then confirms the answer, or asks again in the
+same request. If it was retired, is paused for its quota or does nothing more by
+itself, the coordinator takes its place. A confirmation starts nobody.
+
+The worker that asked can also give its request to another worker or to the
+coordinator. This begins a new round, and only the new recipient can answer it. What
+the earlier one still sends is kept in the history as late. The coordinator can do
+this with every open request at any time, also after it was answered. That answer
+then no longer counts, and the result of the tool names it. The coordinator can take
+the request itself, answer it and, if the worker that asked cannot go on, confirm
+that. So a request never keeps a run from going on for good.
+
+A worker with an open request of its own is not done. Members that depend on it and
+checks of its files wait until the request is settled, and the status names it. Only
+the worker that it asked can start before that, because it has to answer. A request
+is refused if the worker that it asks could start only after the one that asks is done,
+because then nobody could go on. The error names who waits for whom. This can also
+happen later, for example when a worker changes other files. The status, `finish` and
+the notice of a run that stands still then name who waits for whom and what the
+coordinator can do.
+
+Members find each other by name, role or file. A request to an unknown or retired
+name, or to a reviewer or verifier, is refused with its own reason. Checks also send
+no requests. If a worker fails or is retired with an open question, the question
+goes back to the one that asked, or to the coordinator. The same happens to open
+questions and answers if you change the task.
+
+A request has at most 8 rounds, and a run has at most 64 unsettled requests. Beyond
+that, new questions are refused with the reason. The existing ones can still be
+answered and confirmed. After the last round, only the coordinator can go on with a
+request. It gives it to somebody else as a new request, and the old one counts as
+replaced. In a run that has almost no space left, the coordinator can still take each
+request and settle it.
+
+`/teamwork status` and `/swarm status` count the requests and list the open ones. A
+question to the coordinator waits for its next turn and does not start one.
+
+### Status and recovery
 
 Use `/teamwork status` or `/swarm status` to inspect the phase and members.
 If a coordinator turn ends, nobody is at work and the run is not finished, one line

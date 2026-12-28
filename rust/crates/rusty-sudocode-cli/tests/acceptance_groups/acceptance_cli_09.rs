@@ -44,6 +44,9 @@ mod pty_goal_verification;
 #[path = "../pty_grill_me.rs"]
 mod pty_grill_me;
 
+#[path = "../pty_handoff.rs"]
+mod pty_handoff;
+
 #[path = "../pty_member_contract.rs"]
 mod pty_member_contract;
 

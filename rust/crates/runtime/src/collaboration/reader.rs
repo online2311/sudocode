@@ -9,10 +9,10 @@ use serde_json::{json, Value};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-const COORDINATOR: &str = "coordinator";
+pub(super) const COORDINATOR: &str = "coordinator";
 /// The largest page. A longer tool result reaches the model only as a preview,
 /// and hooks can still add text to this one.
-const PAGE_BYTES: usize = OFFLOAD_THRESHOLD_DEFAULT / 5 * 4;
+pub(super) const PAGE_BYTES: usize = OFFLOAD_THRESHOLD_DEFAULT / 5 * 4;
 
 /// Tells the reader of a cut page how to go on.
 pub(crate) const CUT_PAGE: &str = "[This result does not hold the complete board page, so its posts stay unread. Read again, with a smaller `limit` if text from hooks made the result too long.]";
@@ -138,7 +138,7 @@ impl Run {
         self.post_index.len() as u64
     }
 
-    fn participant(&self, pid: Option<&str>) -> Result<String, String> {
+    pub(super) fn participant(&self, pid: Option<&str>) -> Result<String, String> {
         let Some(pid) = pid else {
             return Ok(COORDINATOR.into());
         };
@@ -149,7 +149,7 @@ impl Run {
             .ok_or_else(|| "Inactive member".into())
     }
 
-    fn read_position(&self, actor: &str) -> u64 {
+    pub(super) fn read_position(&self, actor: &str) -> u64 {
         self.members
             .get(actor)
             .map_or(self.coordinator.read, |m| m.staged_read.unwrap_or(m.read))
@@ -342,13 +342,19 @@ impl Binding {
         Ok(page.text)
     }
 
-    fn post(&self, pid: Option<&str>, text: &str, call: &Call<'_>) -> Result<String, String> {
-        // Nobody can read past a damaged event, so do not post behind one.
+    /// Nobody can read past a damaged event, so nobody may write behind one.
+    pub(super) fn check_record(&self) -> Result<(), String> {
         let run = self.store.collaboration()?;
-        if let Some(run) = run.filter(|run| run.id == self.id) {
-            let events: Vec<_> = run.post_index.iter().map(|post| &post.event).collect();
-            self.store.check_events(&run.record, &events)?;
-        }
+        let Some(run) = run.filter(|run| run.id == self.id) else {
+            return Ok(());
+        };
+        let posts = run.post_index.iter().map(|post| &post.event);
+        let events = posts.chain(run.requests.events()).collect();
+        self.store.check_events(&run.record, events)
+    }
+
+    fn post(&self, pid: Option<&str>, text: &str, call: &Call<'_>) -> Result<String, String> {
+        self.check_record()?;
         self.update(|run| {
             let actor = run.participant(pid)?;
             let event = run.event(&actor, call, "post", json!({ "text": text }));

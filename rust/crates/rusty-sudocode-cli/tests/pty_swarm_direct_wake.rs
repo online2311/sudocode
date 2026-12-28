@@ -637,7 +637,7 @@ fn others(team: &Team, name: &str) -> Vec<Value> {
     let own = format!("You are @{name}.");
     let bodies = team.env.captured_message_bodies();
     let body = bodies.iter().rfind(|body| body.contains(&own)).unwrap();
-    for part in ["Mention @coordinator", "Never use @all"] {
+    for part in ["Mention @coordinator only for", "Use @all only for"] {
         assert!(body.contains(part), "{part}: {body}");
     }
     let prompt = &body[body.rfind(&own).unwrap()..];

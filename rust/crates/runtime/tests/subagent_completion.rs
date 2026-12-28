@@ -1,5 +1,5 @@
 //! Completion delivery and filesystem persistence contract.
-use runtime::subagent_completion::CompletionJournal;
+use runtime::subagent_completion::{CompletionJournal, Completions};
 use runtime::{Session, SubagentIdentity, SubagentLifecycle, SubagentPhase};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +28,37 @@ fn lifecycle(phase: SubagentPhase) -> SubagentLifecycle {
             .then(|| "<task-notification>done</task-notification>".into()),
         outside_turn: false,
     }
+}
+
+/// A headless session goes on for as long as a result is due.
+#[test]
+fn a_request_that_starts_two_members_waits_for_both() {
+    let of = |phase, call: &str, pid: &str| {
+        let mut event = lifecycle(phase);
+        event.tool_call_id = call.into();
+        event.agent.agent_id = pid.into();
+        event
+    };
+    let mut completions = Completions::default();
+    completions.begin();
+    let members = [("ask", "agent-1"), ("ask:second", "agent-2")];
+    for (call, pid) in members {
+        completions.lifecycle(&of(SubagentPhase::Started, call, pid));
+    }
+    let receipt = r#"{"request_id":"R1","status":"running","wakes":[
+        {"name":"first","pid":"agent-1","status":"running"},
+        {"name":"second","pid":"agent-2","status":"running"}]}"#;
+    completions.tool_result(None, "ask", "handoff", receipt);
+    completions.close();
+    for (call, pid) in members {
+        assert!(completions.due(Some(pid)), "{pid}");
+        assert!(completions.drain().is_empty(), "{pid}");
+        completions.lifecycle(&of(SubagentPhase::Finished, call, pid));
+        let ready = completions.drain();
+        assert_eq!(ready.len(), 1, "{pid}");
+        assert_eq!(ready[0].agent.agent_id, pid);
+    }
+    assert!(!completions.due(Some("agent-2")));
 }
 
 #[test]

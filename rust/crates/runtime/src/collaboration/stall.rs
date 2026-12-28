@@ -30,8 +30,14 @@ impl Stalled {
 
 /// Reasons can quote commands and errors, so keep them short and on one line.
 pub(super) fn one_line(text: &str) -> String {
+    shorten(text, 240)
+}
+
+/// At most `bytes` of `text`, and a mark if something is missing.
+fn shorten(text: &str, bytes: usize) -> String {
     let line = exact::line(text);
-    let mut short: String = line.chars().filter(|c| !c.is_control()).take(240).collect();
+    let mut short: String = line.chars().filter(|c| !c.is_control()).collect();
+    short.truncate(short.floor_char_boundary(bytes));
     if short.len() < line.len() {
         short.push('…');
     }
@@ -71,7 +77,12 @@ impl Run {
                 ])
             })
             .collect();
-        let state = json!([self.revision, self.specs.len(), members]);
+        let state = json!([
+            self.revision,
+            self.specs.len(),
+            members,
+            self.requests.count()
+        ]);
         format!("{:x}", Sha256::digest(state.to_string()))
     }
 
@@ -107,7 +118,7 @@ impl Run {
         let blocked = self
             .members
             .iter()
-            .find_map(|(name, m)| Some((name, self.blocked_by(m)?)));
+            .find_map(|(name, m)| Some((name, self.blocked_by(name, m)?)));
         if let Some((name, cause)) = blocked {
             return format!("Member {name} is {cause}.");
         }
@@ -134,8 +145,14 @@ impl Run {
                 Some(seq) => {
                     format!("Worker {name} cannot answer the call in #{seq}{}.", why(m))
                 }
-                None => format!("Worker {name} cannot start its new work{}.", why(m)),
+                None => self.first_request(Some(name)).map_or_else(
+                    || format!("Worker {name} cannot start its new work{}.", why(m)),
+                    |request| format!("Open request {request}"),
+                ),
             };
+        }
+        if let Some(request) = self.first_request(None) {
+            return format!("Open request {request}");
         }
         if let Some((name, _)) = find(&|m| m.status == "queued") {
             return format!("Member {name} is queued and cannot start.");
@@ -240,7 +257,8 @@ impl Binding {
             run.stall_notice = Some(run.stall_state());
             Ok(Some(Stalled {
                 mode: run.mode,
-                reason: one_line(&run.stall_reason()),
+                // Room for a request with the way out and who waits for whom.
+                reason: shorten(&run.stall_reason(), 480),
                 can_resume: true,
             }))
         })

@@ -69,9 +69,9 @@ impl Completions {
     pub fn tool_result(&mut self, assistant: Option<&str>, id: &str, name: &str, output: &str) {
         let key = crate::session_history::tool_source_key(assistant, id);
         let value = serde_json::from_str::<serde_json::Value>(output).ok();
-        // One board post can start several independent jobs. Match each
+        // One board post or request can start several independent jobs. Match each
         // additional source to its own registered PID before admitting it.
-        if name == "swarm_post_message" {
+        if matches!(name, "swarm_post_message" | "handoff") {
             if let Some(wakes) = value.as_ref().and_then(|v| v["wakes"].as_array()) {
                 for wake in wakes {
                     if let (Some(name), Some(pid)) = (wake["name"].as_str(), wake["pid"].as_str()) {

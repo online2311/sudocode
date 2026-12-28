@@ -32,6 +32,9 @@ pub(super) struct Work {
     pub(super) new: bool,
     /// The current generation took it. A checkpoint settles it.
     pub(super) taken: bool,
+    /// The latest generation with a saved result.
+    #[serde(default)]
+    settled: u32,
 }
 
 impl Work {
@@ -121,6 +124,18 @@ impl Member {
         self.pending.is_some() || self.work.new
     }
 
+    /// Its result is saved, so it knows all that the present generation saw.
+    pub(super) fn settle_work(&mut self) {
+        self.work.taken = false;
+        self.work.settled = self.generation;
+    }
+
+    /// Whether this member still knows what that generation saw.
+    pub(super) fn remembers(&self, generation: u32) -> bool {
+        generation <= self.work.settled
+            || (self.status == "working" && generation == self.generation)
+    }
+
     pub(super) fn check_launches(&self) -> Result<(), String> {
         if self.lost_launches < LAUNCHES {
             return Ok(());
@@ -131,7 +146,7 @@ impl Member {
     }
 
     /// Whether this waiting worker has new work and may run again.
-    fn called(&self) -> bool {
+    pub(super) fn called(&self) -> bool {
         self.role == "worker"
             && self.status == "waiting"
             && self.has_work()
@@ -154,7 +169,7 @@ impl Run {
             .flat_map(|role| self.members.iter().filter(move |(_, m)| m.role == *role));
         for (name, m) in in_order {
             let wakes = m.called() && self.check_holds(&m.role, &m.paths()).is_ok();
-            if (wakes || self.can_start(m).is_ok() || self.can_continue(m).is_ok())
+            if (wakes || self.can_start(name, m).is_ok() || self.can_continue(m).is_ok())
                 && admits(active.iter().copied(), &m.role, &m.paths()).is_ok()
             {
                 active.push(m);
@@ -245,21 +260,24 @@ impl Run {
         Ok(())
     }
 
-    /// What the user and the coordinator see. A finished Teamwork worker has
+    /// What the user and the coordinator see. A Teamwork worker that is done has
     /// delivered, although it can continue.
-    pub(super) fn shown_status<'a>(&self, member: &'a Member) -> &'a str {
+    pub(super) fn shown_status<'a>(&self, name: &str, member: &'a Member) -> &'a str {
         match member.status.as_str() {
-            "waiting" if self.mode == Mode::Teamwork => "delivered",
+            "waiting" if self.mode == Mode::Teamwork && self.is_done(name, member, None) => {
+                "delivered"
+            }
             status => status,
         }
     }
 
     /// Why a member does not work, as far as the run knows.
-    pub(super) fn waits_for(&self, member: &Member) -> Option<String> {
+    pub(super) fn waits_for(&self, name: &str, member: &Member) -> Option<String> {
         let waits = matches!(member.status.as_str(), "queued" | "waiting");
-        self.blocked_by(member)
+        self.blocked_by(name, member)
             .or_else(|| self.limit().filter(|_| waits))
             .or_else(|| self.held_up(member))
+            .or_else(|| self.awaits_request(name, member))
             .or_else(|| self.awaits_pause(member))
             .or_else(|| self.held_back(member))
             .or_else(|| member.reason.clone())
@@ -287,15 +305,15 @@ impl Run {
         None
     }
 
-    fn waiting(&self, name: &str, member: &Member) -> Waiting {
+    pub(super) fn waiting(&self, name: &str, member: &Member) -> Waiting {
         let status = member.status.as_str();
-        let refused = status == "waiting" && member.generation >= 64;
+        let refused = status == "waiting" && member.generation >= GENERATIONS;
         let reason = match status {
             _ if refused => Some("Its wake budget is exhausted.".into()),
             "working" => Some("It is at work and continues with this afterwards.".into()),
             "queued" | "blocked" | "waiting" => self
-                .waits_for(member)
-                .or_else(|| self.upstream(member))
+                .waits_for(name, member)
+                .or_else(|| self.upstream(name, member))
                 .or_else(|| self.admits(&member.role, &member.paths()).err()),
             _ => {
                 let why = member.notes().next().filter(|_| member.paused());
@@ -319,8 +337,8 @@ impl Run {
     }
 
     /// The unfinished members that a queued one waits for.
-    fn upstream(&self, member: &Member) -> Option<String> {
-        if member.status != "queued" || self.dep_state(member) != DepState::Pending {
+    fn upstream(&self, name: &str, member: &Member) -> Option<String> {
+        if member.status != "queued" || self.dep_state(name, member) != DepState::Pending {
             return None;
         }
         let open = |name: &&String| {

@@ -8457,6 +8457,10 @@ impl ToolExecutor for SubagentToolExecutor {
             ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
         })?;
         if let Some(member) = &self.collaboration {
+            // The run keeps a late answer of an agent that it replaced.
+            if tool_name == "handoff" {
+                return member.handoff(&value, ctx, &self.fs);
+            }
             member
                 .binding
                 .actor(&member.pid)

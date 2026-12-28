@@ -59,6 +59,19 @@ impl<'a> Call<'a> {
     }
 }
 
+impl Call<'_> {
+    /// Tells this call of `actor` from all others, whatever it says.
+    pub(super) fn key(&self, run: Uuid, actor: &str) -> String {
+        short_digest(&json!([run, actor, self.message, self.id]))
+    }
+}
+
+pub(super) fn short_digest(content: &Value) -> String {
+    let mut digest = format!("{:x}", Sha256::digest(content.to_string().as_bytes()));
+    digest.truncate(32);
+    digest
+}
+
 /// Something that happened in a run. `kind` says how to read `body`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Event {
@@ -106,9 +119,8 @@ impl Run {
     /// [`Record::append`], because a call can be repeated.
     pub(super) fn event(&self, actor: &str, call: &Call<'_>, kind: &str, body: Value) -> Event {
         let identity = json!([self.id, actor, call.message, call.id, kind, body]);
-        let digest = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
         Event {
-            id: digest[..32].to_owned(),
+            id: short_digest(&identity),
             run_id: self.id,
             spec_revision: self.specs.len(),
             actor: actor.to_owned(),
@@ -251,18 +263,18 @@ impl TaskStore {
         events
     }
 
-    /// Check that all events that `references` name, in the order of the record,
-    /// can be read. A native log comes in one read, so this checks all of it. A
+    /// Check that all events that `references` name can be read. A native log comes in one read, so this checks all of it. A
     /// stream needs a read for each event. Of what this process has checked, only
     /// the last event is read again, because the stream can have been replaced.
     pub(super) fn check_events(
         &self,
         record: &Record,
-        references: &[&EventRef],
+        mut references: Vec<&EventRef>,
     ) -> Result<(), String> {
         let Some(file) = &record.file else {
             return Ok(());
         };
+        references.sort_by_key(|reference| reference.from);
         let known = checked().get(file).copied().unwrap_or(0);
         let new = references.partition_point(|reference| reference.from < known);
         let (_, reads) = self.read_events(record, &references[new.saturating_sub(1)..])?;
