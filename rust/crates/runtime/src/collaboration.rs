@@ -465,6 +465,22 @@ fn check_assignment(name: &str, role: &str, brief: &str) -> Result<(), String> {
 
 impl TaskStore {
     pub fn collaborate(&self, mode: Mode, args: &str) -> Result<Reply, String> {
+        self.collaborate_inner(mode, args, false)
+    }
+
+    /// Like [`Self::collaborate`], but when stopping a run owned by this writer,
+    /// marks members with agent IDs as `stopping` atomically with `Phase::Stopped`
+    /// so concurrent starts cannot slip in before the host stops those agents.
+    pub fn collaborate_stopping(&self, mode: Mode, args: &str) -> Result<Reply, String> {
+        self.collaborate_inner(mode, args, true)
+    }
+
+    fn collaborate_inner(
+        &self,
+        mode: Mode,
+        args: &str,
+        stop_barrier: bool,
+    ) -> Result<Reply, String> {
         let args = args.trim();
         if mode == Mode::Swarm && args == "abandon" {
             return Err("Use /teamwork abandon".into());
@@ -504,11 +520,13 @@ impl TaskStore {
                 .filter(|r| r.mode == mode)
                 .ok_or_else(|| format!("No {} run", mode.slash()))?;
             let terminal_cleanup = matches!(args, "stop" | "abandon");
+            let mut reclaimed = false;
             if !is_control(args) || terminal_cleanup {
                 let owner = self.collaboration_owner()?;
                 if let Some(previous) = &run.owner {
                     self.check_collaboration_owner(previous, terminal_cleanup)?;
                     if previous != &owner && terminal_cleanup {
+                        reclaimed = true;
                         for member in run.members.values_mut() {
                             member.stopping = false;
                         }
@@ -522,7 +540,12 @@ impl TaskStore {
                 run.owner = Some(owner);
             }
             run.accept_delivery(args, delivery)?;
-            let mut reply = run.command(args, start && run.phase == Phase::Running, peer_action)?;
+            let mut reply = run.command(
+                args,
+                start && run.phase == Phase::Running,
+                peer_action,
+                stop_barrier && !reclaimed,
+            )?;
             if args == "status" && run.phase == Phase::Running {
                 let unclaimed = run.owner.as_ref() != Some(&self.collaboration_owner()?);
                 let can_resume = match &run.owner {
@@ -676,8 +699,15 @@ impl Run {
         self.members.values().any(Member::at_work)
     }
 
-    fn command(&mut self, args: &str, mut start: bool, peer_action: bool) -> Result<Reply, String> {
+    fn command(
+        &mut self,
+        args: &str,
+        mut start: bool,
+        peer_action: bool,
+        preserve_stopping: bool,
+    ) -> Result<Reply, String> {
         let mut cancel = Vec::new();
+        let mut mark_stopping = false;
         let args = if self.mode == Mode::Teamwork {
             if let Some(patch) = args.strip_prefix("spec ") {
                 self.revise(patch)?;
@@ -709,6 +739,7 @@ impl Run {
                         .is_some_and(|r| r.pending() || r.awaiting_reply()) =>
             {
                 self.phase = Phase::Stopped;
+                mark_stopping = preserve_stopping;
                 for member in self.members.values_mut() {
                     cancel.extend(member.all_agent_ids());
                     member.stopping = false;
@@ -750,6 +781,11 @@ impl Run {
         self.append_review_prompt(&mut message);
         if args == "board" || args.starts_with("board ") {
             message.push_str(&self.board_page(args)?);
+        }
+        if mark_stopping {
+            for member in self.members.values_mut() {
+                member.stopping = member.all_agent_ids().iter().any(|id| !id.is_empty());
+            }
         }
         Ok(Reply {
             run_id: self.id,
