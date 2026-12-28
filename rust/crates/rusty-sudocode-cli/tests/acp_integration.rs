@@ -6455,10 +6455,16 @@ async fn acp_ask_user_question_rejects_invalid_outcomes_verbatim() {
     workspace.write_sudocode_json(&server.base_url());
     let mut client = spawn_stdio_client_danger(&workspace);
     scenario_initialize(&mut client).await;
-    let sid = scenario_session_new(&mut client, &workspace.root).await;
+    let mut seen_sids = std::collections::BTreeSet::new();
     for outcome in ["skip", "cancel", "skipped"] {
+        let sid = scenario_session_new(&mut client, &workspace.root).await;
+        assert!(
+            seen_sids.insert(sid.clone()),
+            "expected a fresh sessionId per outcome, got duplicate {sid} for outcome={outcome}"
+        );
+        let tool_use_id = format!("question-outcome-{outcome}");
         let calls = json!([{
-            "id": format!("question-outcome-{outcome}"),
+            "id": tool_use_id,
             "name": "AskUserQuestion",
             "input": {"questions": [{"id": "q1", "prompt": "Choose an outcome"}]}
         }]);
@@ -6500,18 +6506,62 @@ async fn acp_ask_user_question_rejects_invalid_outcomes_verbatim() {
             .filter(|r| r.path == "/v1/messages")
             .collect();
         assert_eq!(msg_requests.len(), 2, "outcome={outcome}");
-        let body = &msg_requests[1].raw_body;
-        assert!(
-            body.contains("Invalid question outcome"),
-            "outcome={outcome} must surface literal Invalid question outcome: {body}"
-        );
-        assert!(
-            !body.contains("Invalid interview outcome"),
-            "outcome={outcome} must not use interview error string: {body}"
+        assert_invalid_question_outcome_tool_result(
+            &msg_requests[1].raw_body,
+            &tool_use_id,
+            outcome,
         );
     }
     client.shutdown().await;
     workspace.cleanup();
+}
+
+fn assert_invalid_question_outcome_tool_result(raw_body: &str, tool_use_id: &str, outcome: &str) {
+    let parsed: Value = serde_json::from_str(raw_body)
+        .unwrap_or_else(|err| panic!("outcome={outcome} invalid JSON body: {err}: {raw_body}"));
+    let messages = parsed["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("outcome={outcome} missing messages array: {raw_body}"));
+    let tool_results: Vec<&Value> = messages
+        .iter()
+        .filter_map(|msg| msg["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"].as_str() == Some("tool_result"))
+        .collect();
+    assert_eq!(
+        tool_results.len(),
+        1,
+        "outcome={outcome} must have exactly one tool_result in isolated session: {raw_body}"
+    );
+    let tool_result = tool_results[0];
+    assert_eq!(
+        tool_result["tool_use_id"].as_str(),
+        Some(tool_use_id),
+        "outcome={outcome} unexpected tool_use_id: {tool_result}"
+    );
+    assert_eq!(
+        tool_result["is_error"].as_bool(),
+        Some(true),
+        "outcome={outcome} tool_result must be marked is_error=true: {tool_result}"
+    );
+    let content_text: String = tool_result["content"]
+        .as_array()
+        .unwrap_or_else(|| {
+            panic!("outcome={outcome} tool_result content must be an array: {tool_result}")
+        })
+        .iter()
+        .filter(|block| block["type"].as_str() == Some("text"))
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        content_text.contains("Invalid question outcome"),
+        "outcome={outcome} tool_result must surface literal Invalid question outcome: {tool_result}"
+    );
+    assert!(
+        !content_text.contains("Invalid interview outcome"),
+        "outcome={outcome} tool_result must not use interview error string: {tool_result}"
+    );
 }
 
 #[cfg(unix)]
