@@ -183,3 +183,144 @@ fn structured_log_contract_preserves_event_fields() {
         assert_eq!(entry, case["expected"]);
     }
 }
+
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(name: &str) -> RemoveDirOnDrop {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "sudoclaw-jsonl-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    RemoveDirOnDrop(dir)
+}
+
+#[test]
+fn jsonl_file_zero_retention_removes_active_file_without_creating_dot_one() {
+    let dir = temp_dir("zero-retention");
+    let path = dir.0.join("events.log");
+    let file = telemetry::JsonlFile::new(
+        &path,
+        Some(telemetry::Rotation {
+            max_bytes: 16,
+            retained_files: 0,
+        }),
+    )
+    .unwrap();
+    file.append_json(&serde_json::json!({"seq": 1, "msg": "first-record"}))
+        .unwrap();
+    file.append_json(&serde_json::json!({"seq": 2, "msg": "second-record"}))
+        .unwrap();
+
+    assert!(!dir.0.join("events.log.1").exists());
+    assert!(!dir.0.join("events.log.0").exists());
+    let contents = std::fs::read_to_string(&path).unwrap();
+    assert!(!contents.contains("\"seq\":1"), "{contents}");
+    assert!(contents.contains("\"seq\":2"), "{contents}");
+}
+
+#[test]
+fn jsonl_file_read_files_waits_for_active_rotation_lock() {
+    use std::fs::OpenOptions;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct UnlockOnDrop(std::fs::File);
+    impl Drop for UnlockOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
+
+    let dir = temp_dir("rotation-lock");
+
+    // 1. Missing parent returns empty without creating directories or lock files.
+    let missing_parent = dir.0.join("does-not-exist");
+    assert_eq!(
+        telemetry::JsonlFile::read_files(&missing_parent.join("events.log"), 1),
+        Vec::<Vec<u8>>::new()
+    );
+    assert!(!missing_parent.exists());
+
+    // 2. Reader blocks on shared lock until exclusive rotation lock is released.
+    let path = dir.0.join("events.log");
+    std::fs::write(&path, "{\"seq\":1}\n").unwrap();
+    let lock_path = dir.0.join("events.log.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+    let lock_guard = UnlockOnDrop(lock_file);
+
+    let reader_path = path.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let chunks = telemetry::JsonlFile::read_files(&reader_path, 1);
+        done_tx.send(()).unwrap();
+        chunks
+    });
+
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        done_rx.try_recv().is_err(),
+        "read_files must wait while exclusive rotation lock is held"
+    );
+    std::fs::rename(&path, telemetry::JsonlFile::rotated_path(&path, 1)).unwrap();
+    std::fs::write(&path, "{\"seq\":2}\n").unwrap();
+    drop(lock_guard);
+
+    let chunks = reader.join().unwrap();
+    assert_eq!(
+        chunks,
+        vec![b"{\"seq\":1}\n".to_vec(), b"{\"seq\":2}\n".to_vec()]
+    );
+
+    // 3. Read-only directory falls back to unlocked reads without creating `.lock`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreDirMode<'a>(&'a std::path::Path);
+        impl Drop for RestoreDirMode<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let ro_dir = dir.0.join("readonly");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let ro_file = ro_dir.join("events.jsonl");
+        std::fs::write(&ro_file, "{\"seq\":9}\n").unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let restore = RestoreDirMode(&ro_dir);
+        let enforced = {
+            let probe = ro_dir.join(".perm-probe");
+            let wrote = std::fs::write(&probe, b"x").is_ok();
+            if wrote {
+                let _ = std::fs::remove_file(&probe);
+            }
+            !wrote
+        };
+        let ro_chunks = telemetry::JsonlFile::read_files(&ro_file, 1);
+        drop(restore);
+        assert_eq!(ro_chunks, vec![b"{\"seq\":9}\n".to_vec()]);
+        if enforced {
+            assert!(!ro_dir.join("events.jsonl.lock").exists());
+        }
+    }
+}

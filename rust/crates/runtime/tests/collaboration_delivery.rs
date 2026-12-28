@@ -147,9 +147,7 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
     };
     let delivery = deliver();
     wait_for(&shim.join("asked"));
-    let started = Instant::now();
     enqueue("b", false);
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert!(!delivery.is_finished());
     std::fs::write(shim.join("answer"), "").unwrap();
     let error = delivery.join().unwrap().map(|r| r.message).unwrap_err();

@@ -246,12 +246,41 @@ fn memory_staleness_follows_target_cwd_and_strips_yaml_path_comments() {
     )
     .unwrap();
 
-    // 1. Spawn `scode system-prompt --cwd <target_ws>` while process cwd is `ambient`.
-    let mut prompt_cmd = env.spawn(&["system-prompt", "--cwd", target_ws.to_str().unwrap()]);
-    prompt_cmd.resize(120, 300).unwrap();
-    prompt_cmd.expect("INLINE_COMMENT_BODY").unwrap();
-    prompt_cmd.expect("TARGET_FACT_BODY").unwrap();
-    assert_eq!(prompt_cmd.expect_eof().unwrap(), 0);
+    // 1. Run `scode system-prompt --cwd <target_ws>` while process cwd is `ambient`,
+    //    capturing full stdout without PTY scrollback truncation.
+    let prompt_out = std::process::Command::new(common::scode_bin())
+        .current_dir(ambient)
+        .env("HOME", env.config_home())
+        .env("USERPROFILE", env.config_home())
+        .env("SUDO_CODE_CONFIG_HOME", env.config_home())
+        .env_remove("SCODE_GLOBAL_CONFIG_DIR")
+        .env_remove("SCODE_PROJECT_CONFIG_DIR")
+        .env_remove("SUDOCODE_PLAN_FILE")
+        .env_remove("CODEX_HOME")
+        .args(env.backend_args())
+        .args(["system-prompt", "--cwd", target_ws.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        prompt_out.status.success(),
+        "system-prompt failed: {}",
+        String::from_utf8_lossy(&prompt_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&prompt_out.stdout);
+    assert!(stdout.contains("TARGET_FACT_BODY"), "{stdout}");
+    assert!(stdout.contains("INLINE_COMMENT_BODY"), "{stdout}");
+    assert!(
+        stdout.contains("[stale: missing path src/only_in_ambient.rs — verify or remove]"),
+        "file missing from target cwd must be flagged stale without trailing YAML comment: {stdout}"
+    );
+    assert!(
+        !stdout.contains("only_in_target.rs"),
+        "src/only_in_target.rs exists in target cwd and must not have YAML comment appended: {stdout}"
+    );
+    assert!(
+        !stdout.contains("hash#ok.rs"),
+        "quoted path containing '#' must stay intact and not be flagged stale: {stdout}"
+    );
 
     // 2. Spawn interactive session in `target_ws` and verify exact wire system prompt.
     let capture = CaptureServer::new(Box::new(

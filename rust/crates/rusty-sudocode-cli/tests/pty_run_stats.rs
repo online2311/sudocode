@@ -217,6 +217,12 @@ fn run_stats_limit_scopes_malformed_rows_and_reads_canonical_rotated_path() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        struct RestoreDirMode<'a>(&'a std::path::Path);
+        impl Drop for RestoreDirMode<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
         let ro_env = TestEnv::new_mock("run-stats-readonly");
         let ro_dir = ro_env.config_home().join("cache/run-stats");
         std::fs::create_dir_all(&ro_dir).unwrap();
@@ -226,9 +232,115 @@ fn run_stats_limit_scopes_malformed_rows_and_reads_canonical_rotated_path() {
         )
         .unwrap();
         std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let restore = RestoreDirMode(&ro_dir);
+        let enforced = {
+            let probe = ro_dir.join(".perm-probe");
+            let wrote = std::fs::write(&probe, b"x").is_ok();
+            if wrote {
+                let _ = std::fs::remove_file(&probe);
+            }
+            !wrote
+        };
         let ro_report = run_stats_json(&ro_env, &[]);
-        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(restore);
         assert_eq!(ro_report["total_events"], 1, "{ro_report}");
-        assert!(!ro_dir.join("events.jsonl.lock").exists());
+        if enforced {
+            assert!(!ro_dir.join("events.jsonl.lock").exists());
+        }
     }
+}
+
+#[test]
+fn run_stats_waits_for_active_ledger_rotation_lock() {
+    use std::fs::OpenOptions;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct UnlockOnDrop(std::fs::File);
+    impl Drop for UnlockOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
+
+    let env = TestEnv::new_mock("run-stats-rotation-lock");
+    let ledger_dir = env.config_home().join("cache/run-stats");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    let active = ledger_dir.join("events.jsonl");
+    let rotated = ledger_dir.join("events.jsonl.1");
+    let lock_path = ledger_dir.join("events.jsonl.lock");
+    let row = |tool: &str, kind: &str| {
+        json!({
+            "at_unix_secs": 1,
+            "sid": "s",
+            "type": "tool_failure",
+            "tool": tool,
+            "failure_kind": kind,
+        })
+        .to_string()
+    };
+    std::fs::write(&active, format!("{}\n", row("bash", "environment"))).unwrap();
+
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+    let lock_guard = UnlockOnDrop(lock_file);
+
+    let bin = common::scode_bin();
+    let cwd = env.workspace_root().to_path_buf();
+    let config_home = env.config_home().to_path_buf();
+    let backend_args = env.backend_args();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let output = Command::new(&bin)
+            .current_dir(&cwd)
+            .env("HOME", &config_home)
+            .env("USERPROFILE", &config_home)
+            .env("SUDO_CODE_CONFIG_HOME", &config_home)
+            .env_remove("SCODE_GLOBAL_CONFIG_DIR")
+            .env_remove("SCODE_PROJECT_CONFIG_DIR")
+            .env_remove("SUDOCODE_PLAN_FILE")
+            .env_remove("CODEX_HOME")
+            .args(&backend_args)
+            .args(["run", "stats", "--json"])
+            .output()
+            .unwrap();
+        done_tx.send(()).unwrap();
+        output
+    });
+
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        done_rx.try_recv().is_err(),
+        "run stats must wait while exclusive rotation lock is held"
+    );
+    std::fs::rename(&active, &rotated).unwrap();
+    std::fs::write(&active, format!("{}\n", row("read_file", "invalid_input"))).unwrap();
+    drop(lock_guard);
+
+    let output = reader.join().unwrap();
+    assert!(
+        output.status.success(),
+        "run stats failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["total_events"], 2, "{report}");
+    assert_eq!(
+        report["tool_failures"]["by_kind"]["environment"], 1,
+        "{report}"
+    );
+    assert_eq!(
+        report["tool_failures"]["by_kind"]["invalid_input"], 1,
+        "{report}"
+    );
 }
