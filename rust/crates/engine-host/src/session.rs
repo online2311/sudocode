@@ -179,8 +179,15 @@ pub fn completion_engine(
     cwd: &Path,
     create: bool,
 ) -> Result<(engine_core::EngineHandle, engine_core::EngineAttachment), String> {
-    Ok(engine_core::EngineSession::deferred(
-        engine_core::subagent_completion::CompletionState::open(session, cwd, create)?,
+    let state = engine_core::subagent_completion::CompletionState::open(session, cwd, create)?;
+    if cwd.is_dir() {
+        if let Ok(settings) = runtime::ConfigLoader::default_for(cwd).load() {
+            crate::install_workspace_settings(cwd, &settings);
+        }
+    }
+    Ok(engine_core::EngineSession::deferred_in(
+        state,
+        Some(cwd.to_path_buf()),
     ))
 }
 
@@ -189,8 +196,15 @@ pub fn stored_completion_engine(
     session_id: &str,
     cwd: &Path,
 ) -> Result<(engine_core::EngineHandle, engine_core::EngineAttachment), String> {
-    Ok(engine_core::EngineSession::deferred(
-        engine_core::subagent_completion::CompletionState::stored(session_id, cwd)?,
+    let state = engine_core::subagent_completion::CompletionState::stored(session_id, cwd)?;
+    if cwd.is_dir() {
+        if let Ok(settings) = runtime::ConfigLoader::default_for(cwd).load() {
+            crate::install_workspace_settings(cwd, &settings);
+        }
+    }
+    Ok(engine_core::EngineSession::deferred_in(
+        state,
+        Some(cwd.to_path_buf()),
     ))
 }
 

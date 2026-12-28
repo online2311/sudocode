@@ -237,14 +237,13 @@ impl SessionEngine {
             session_id: Some(session.handle.id.clone()),
             os_pid: Some(std::process::id()),
         };
-        let collaboration_store = session.runtime.session().task_store().ok();
         let collaboration_mailbox =
             session.host.mailbox.clone().unwrap_or_else(|| {
                 crate::peer::attach(&session.host.resolved_agent_name()).mailbox()
             });
         Ok(Self {
             interaction_journal: std::sync::Mutex::default(),
-            collaboration_store: std::sync::Mutex::new(collaboration_store),
+            collaboration_store: std::sync::Mutex::default(),
             collaboration_mailbox,
             agent_directory: std::sync::RwLock::new(session.runtime.agent_directory.clone()),
             runtime_observation: session.host.runtime_observation.clone(),
@@ -622,8 +621,7 @@ impl SessionEngine {
         *self
             .collaboration_store
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            session.runtime.session().task_store().ok();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.runtime_identity
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1954,6 +1952,7 @@ impl SessionLifecycle for SessionEngine {
         mode: runtime::collaboration::Mode,
         args: &str,
     ) -> Result<runtime::collaboration::Reply, String> {
+        let _scope = runtime::WorkspaceRootScope::enter(&self.cwd);
         let store = self.collaboration_tasks()?;
         if let Some(peer) = mode.requested_peer(args) {
             runtime::collaboration::check_peer(&peer, self.collaboration_mailbox().self_id())?;
@@ -1976,8 +1975,45 @@ impl SessionLifecycle for SessionEngine {
                 }
             }
         }
-        for pid in &result.cancel {
-            let _ = self.background_tasks.stop(pid);
+        if !result.cancel.is_empty() {
+            let outcome = tools::stop_collaboration_agents(
+                Some(&self.background_tasks),
+                &result.cancel,
+                tools::COLLABORATION_KILL_WAIT,
+            );
+            if !outcome.all_stopped {
+                if let Err(error) =
+                    store.set_stopped_members_stopping(result.run_id, &result.cancel, true)
+                {
+                    tracing::warn!(
+                        %error,
+                        run_id = %result.run_id,
+                        "failed to mark stopped collaboration members as stopping"
+                    );
+                }
+                let store_bg = store.clone();
+                let run_id = result.run_id;
+                let pids_bg = result.cancel.clone();
+                tools::spawn_stop_watcher(
+                    Some(self.background_tasks.clone()),
+                    outcome.running_pids,
+                    result.cancel.clone(),
+                    move || {
+                        if let Err(error) =
+                            store_bg.set_stopped_members_stopping(run_id, &pids_bg, false)
+                        {
+                            tracing::warn!(
+                                %error,
+                                run_id = %run_id,
+                                "failed to clear stopping state for stopped collaboration members"
+                            );
+                        }
+                    },
+                );
+                result.message.push_str(
+                    "\nSome stopped members are still finishing; wait before starting a new run.",
+                );
+            }
         }
         if mode == runtime::collaboration::Mode::Teamwork
             && args != "status"
@@ -2079,11 +2115,14 @@ impl SessionLifecycle for SessionEngine {
 
     fn context_usage(&self) -> ContextUsage {
         let session = self.lock_session();
+        let _scope = runtime::WorkspaceRootScope::enter(&session.cwd);
         collect_context_usage(&session.cwd, &session.runtime)
     }
 
     fn context_occupancy(&self) -> ContextOccupancy {
-        collect_context_occupancy(&self.lock_session().runtime)
+        let session = self.lock_session();
+        let _scope = runtime::WorkspaceRootScope::enter(&session.cwd);
+        collect_context_occupancy(&session.runtime)
     }
 
     fn session_tracer(&self) -> Option<telemetry::SessionTracer> {

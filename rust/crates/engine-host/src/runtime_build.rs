@@ -872,6 +872,7 @@ fn session_api_client(
             })
         },
     )
+    .map(|client| client.with_workspace_root(host.shell_root.clone()))
 }
 
 pub(crate) fn build_runtime_with_plugin_state(
