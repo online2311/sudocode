@@ -546,7 +546,7 @@ fn failed_check_launch_rolls_back_for_same_brief_retry() {
 }
 
 #[test]
-fn findings_void_an_earlier_approval_of_the_same_files() {
+fn findings_outweigh_an_earlier_approval_of_the_same_files() {
     let env = TestEnv::new_mock("teamwork-review-veto");
     let mut cli = start(&env);
     let reject = "PARITY_SCENARIO:single_turn_text Finding in a.txt";
@@ -573,14 +573,15 @@ fn findings_void_an_earlier_approval_of_the_same_files() {
         request(&env, &mut cli, name, &input);
         wait_status(&env, &cli, name, "delivered");
     }
-    assert!(members(&env)["ok"]["evidence"].is_null());
-    assert!(members(&env)["ok-d"]["evidence"].is_string());
+    for approval in ["ok", "ok-d"] {
+        assert!(members(&env)[approval]["evidence"].is_string());
+    }
     call(
         &env,
         &mut cli,
         "finish",
         &json!({"action":"finish"}),
-        "Missing or failed reviewer evidence",
+        "Reviewer veto has open findings on",
     );
     exit(cli);
 }
@@ -809,7 +810,7 @@ fn a_revised_spec_voids_scoped_reviews_and_drops_members_that_never_started() {
         &mut cli,
         "finish",
         &json!({"action": "finish"}),
-        "Missing or failed reviewer evidence",
+        "No valid review covers",
     );
     exit(cli);
 }

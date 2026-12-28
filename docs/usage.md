@@ -1182,15 +1182,48 @@ assignment awaiting approval.
 
 ### Teamwork
 
-Enter `/teamwork Fix the inventory count after an order is cancelled`. Review
-the displayed assignment and enter `/teamwork approve` to dispatch it. To edit
-an idle local assignment, enter a patch such as
+Enter `/teamwork Fix the inventory count after an order is cancelled`. The agent
+first clarifies the task with you. It reads the repository and asks only questions
+whose answers change the scope or the acceptance, one at a time. If the task is
+already clear, it asks nothing. Press **Left** to skip a question, or type
+`skip the rest` as your answer to skip this question and all later ones. The phrase
+is the same in every language. The agent then submits the draft and can ask nothing
+more. Skipped questions are listed in the draft as left to the team.
+
+The interview ends with a draft of the task and its `Required checks`. It is saved
+as the next version of the assignment and also holds your original request. The
+draft starts nothing. Review it and enter the displayed command, for example
+`/teamwork approve 2`, to dispatch it. The last `Required checks` line, directly
+above the choices, is the one that the run enforces. During the interview the agent
+can only read and search files, ask you and submit the draft.
+
+To correct the draft in words, enter `/teamwork revise Use CSV instead`. This runs
+an interview turn with the same limits, which applies your correction and saves a
+new draft as the next version. The draft keeps your original request and all your
+corrections. If the correction is cancelled or fails, the earlier draft still waits
+for approval. The command works only for a local assignment that awaits approval.
+To start a task that begins with this word, use `/teamwork -- revise …`.
+
+Press **Esc** to end the interview. If it is cancelled, times out, fails, cannot
+begin or ends without a draft, your original request still waits for approval, also
+after a restart. A draft that arrives after you stopped or changed the assignment is
+refused. The interview needs only `experimental.teamwork`. Its questions follow the
+time limit and the limit on rejected requests of the
+[interview mode](#interview-mode-experimental). A task for a peer (`--peer`) is not
+interviewed. If the client cannot ask questions, or `--allowedTools` leaves out
+`AskUserQuestion`, you review your request as you typed it. `/teamwork revise` then
+changes nothing and names the alternatives.
+
+To edit an idle local assignment, enter a patch such as
 ``/teamwork spec {"how_to_verify":"`cargo test --locked`"}``. Review the revised
 spec and approve the displayed version, for example `/teamwork approve 2`.
 Earlier approvals and verification results no longer apply, and members that
 have not started are removed. Until you approve an assignment or accept an
-offer, other prompts run as ordinary turns. A leading `[skip-interview]` skips
-this initial review. Tool permissions still apply. The coordinator delegates
+offer, other prompts run as ordinary turns. While a local assignment awaits your
+approval, these turns remind the agent not to start on it. A leading `[skip-interview]` skips
+the interview and the review, and starts at once. If the brackets also contain names that Teamwork does not
+know, it ignores them and tells you which. Brackets without a known name, such as
+`[WIP]`, stay part of the task. Tool permissions still apply. The coordinator delegates
 implementation and requests independent review and verification before
 finishing.
 
@@ -1216,20 +1249,58 @@ request the same way.
 The coordinator can add members before their turn comes. A member stays `queued`
 until the members in its `depends_on` list finish and no active member owns the
 same files. A check that reports problems has also finished. Reviews and checks
-also wait for active work to end. The next coordinator turn then starts the
+also wait for active work to end. Then several reviewers and one verifier can run
+at the same time. A second verifier waits, and no worker starts while a check
+runs. The next coordinator turn starts a ready
 member with the session's current permissions and model. A finished member
-starts such a turn in the REPL. If a required member fails or is retired, its
+starts such a turn in the REPL. Swarm members can also
+[wake each other](#swarm) without a coordinator turn. If a required member fails or is retired, its
 dependents become `blocked`, and `/teamwork status` names the cause. They wait
 again when that member is returned or its check is retried. A worker added with
-`required: false` can fail without holding up its dependents or the finish.
+`required: false` can fail without blocking its dependents.
+
+A worker that fails after it started keeps its files, because they may be
+incomplete. This includes workers with `required: false`. Workers with the same
+files and all checks wait until the coordinator returns or retires the failed
+worker. Workers with other files start as usual. `/teamwork status` shows which
+worker holds its files.
 
 To correct one result, the coordinator returns it to its worker with a reason
-and a list of files. The worker cannot use file tools outside that list. Reviews
+and a list of files. The worker continues its last saved session, so it still
+knows its earlier work. It also gets the current task, and it must read a file
+again before it replaces it. If its latest attempt failed, the worker is told
+that its saved session does not show that attempt. Without a saved session it
+starts a new one. Reviewers and verifiers always start a new session. The
+returned worker cannot use file tools outside the list. Reviews
 of other files remain valid. When a required check cannot run, for example
 because a command is missing, it becomes `environment_blocked`. The coordinator
 cannot return work to a worker until you repair the environment and the check
-runs again. If the work itself is at fault, such as a test that never ends, ask
+runs again. The coordinator adds it again under the same name. It can leave out
+the file list, which then stays the same, but it cannot change it. If the work
+itself is at fault, such as a test that never ends, ask
 the coordinator to retire the check first. Swarm members follow the same rules.
+
+Findings of a reviewer stay open for the content that it judged. An approval of the
+same content by another reviewer does not outweigh them, whichever came first.
+After the work changed, they end when one new reviewer approves all files that the
+findings cover. A reviewer without a file list covers all deliverables, so its
+findings need a later approval of all deliverables. A new commit alone ends no
+findings, and content that was corrected must not come back. Findings also end when
+the same check is retried and passes. In Swarm the coordinator can instead retire
+the reviewer. In Teamwork it cannot retire a check with open findings. `finish`
+names the reviewer and its files.
+
+Rework has a limit. A round is a check that failed, changed work, and a check that
+failed again. Here a check is a review or a verification, and several failed
+checks of the same work are one round. The run stops when the same check failed in
+4 rounds in a row, or after 32 rounds in total. Checks with the same role and file
+list are the same check. When it passes, its count starts again, unless another
+check with that role and file list failed on the same work. A check that could
+not run or was interrupted does not count. After the stop, running members finish,
+but nothing new starts and the run cannot become `Verified`. File changes stay. The
+coordinator reports the open findings as unverified, and `/teamwork status` names
+the reason and the open checks. Only you can continue, with `/teamwork resume` or
+`/swarm resume`. This starts the count again.
 
 A verdict covers the files and the Git commit that the check started with. If a
 file or the commit changes during the check, the check fails. If one changes
@@ -1249,6 +1320,9 @@ automatically. After accepting, use `/teamwork progress <update>` or
 `/teamwork blocked <reason>`. After the work finishes, the recipient can send
 a result with `/teamwork deliver <summary>`.
 Inspect the result and use `/teamwork confirm` to begin local verification.
+If a local check finds a problem, the coordinator can let local workers fix it.
+The digests described below then no longer apply to the files that these workers
+edited, were assigned or were returned for. All other delivered files must still match.
 For file deliveries, both peers need access to the same contents at the same
 workspace-relative paths. The sender includes SHA-256 digests for recorded
 worker files. The receiving session checks them at confirmation, during
@@ -1284,11 +1358,33 @@ coordinator can post follow-ups for named members with `@name` on a shared
 board. Use `/swarm board` to see up to 50 recent posts in sequence order.
 Use `/swarm board 0 10` for the first ten posts, then follow the displayed
 next command. Reading history leaves member cursors unchanged.
+
+Members can also call each other with `@name` or `@all`. When a member starts or
+continues, it gets a short list of the other members with their roles and files.
+It is told to call the member that has to act next, and `@coordinator` for the final
+result and for blockers. Such a post starts a
+waiting worker at once, even while the caller goes on working. The started worker
+belongs to the session. It keeps running if its caller is stopped, and
+`/swarm stop` ends it. It gets the lower of two permission modes: the caller's
+mode and the session's current mode. If you switch the session to read-only, a
+worker that is called afterwards cannot change files. A worker that cannot start
+yet keeps its call, for example while a check runs or a failed worker holds its
+files. The next coordinator turn then starts it. This also applies if one of the
+two modes is `prompt` and the other is not, and to ACP clients that record
+sub-agent completions.
+
 The coordinator requests a verifier to run a shell check before finishing.
+A reviewer is optional. If there is one, its findings block the finish until the
+corrected work is approved or the coordinator retires that reviewer. Every
+deliverable then needs a valid review, also if the reviewer checked only some
+files. As in Teamwork, `finish` names the files without one.
 
 Use `/teamwork status` or `/swarm status` to inspect the phase and members.
-If a coordinator turn ends with work outstanding, use `/teamwork resume` or
-`/swarm resume` to continue a running assignment. `/teamwork stop` and
+If a coordinator turn ends, nobody is at work and the run is not finished, one line
+names the reason, for example a failed worker that holds its files or a missing
+check. It appears again only after the state of the run changed. It does not appear
+while the run has no members. Use
+`/teamwork resume` or `/swarm resume` to continue. `/teamwork stop` and
 `/swarm stop` end the run and request cancellation of working members.
 
 If `scode` was killed while members were working, reopen the session and use the

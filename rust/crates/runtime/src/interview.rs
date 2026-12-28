@@ -1,10 +1,13 @@
-//! Turn-local policy for /grill-me. Only foreground human input can start it.
-use crate::{experiments, ContentBlock, RuntimeObserver};
+//! Turn-local policy for /grill-me and for the questions before /teamwork. Only
+//! foreground human input can start it.
+use crate::collaboration::{is_draft_prompt, Binding};
+use crate::session_tasks::TaskStore;
+use crate::{experiments, ContentBlock, RuntimeObserver, Session};
 
 pub const NEEDS_UI: &str =
     "/grill-me requires an interactive terminal or an ACP client supporting questions";
 pub const FINISH: &str = "finish_interview";
-pub(crate) const INSTRUCTIONS: &str = "<system-reminder>
+const INSTRUCTIONS: &str = "<system-reminder>
 For this turn, interview the user until you share an understanding of their task.
 Explore the repository first for facts you can discover. Walk the design tree in dependency order.
 Ask only material unresolved decisions, one at a time, using AskUserQuestion alone in a response.
@@ -16,6 +19,28 @@ Summarize the objective, constraints, agreements, unresolved decisions and accep
 For alignment alone or unresolved blockers, end with that summary. Only if the original user explicitly requested
 planning or implementation, call finish_interview alone with a summary and next=plan or implement.
 The user chooses whether to proceed. Revisit skipped decisions with the same id and question text before handoff. For plan, use write_plan after confirmation.
+</system-reminder>";
+
+/// Ends the questions before /teamwork.
+pub const DRAFT: &str = "submit_task_draft";
+/// The answer that skips this question and all later ones before /teamwork. The
+/// engine offers it in these words, whatever language the interview uses.
+pub const SKIP_REST: &str = "skip the rest";
+pub const NO_MORE_QUESTIONS: &str = "The user skipped all remaining questions. Ask nothing more and call submit_task_draft now. The engine adds the skipped questions to the draft.";
+const DRAFT_INSTRUCTIONS: &str = "<system-reminder>
+For this turn, turn the user's /teamwork request into a task draft for a team. Do not work on the task. Nobody starts before the user approves the draft.
+Explore the repository first for facts you can discover. Then ask only questions whose answers change the scope or the acceptance. If the request is already clear, ask nothing.
+Ask one question at a time, using AskUserQuestion alone in a response. Let earlier answers shape later questions.
+Use one single_select or multi_select question, a unique id and at least two meaningful options. An option offers only a choice that the user's words leave open.
+Mark exactly one option recommended and explain why in its description. Allow custom input.
+The user can skip a question, or all remaining ones. After that, ask nothing more and submit the draft at once.
+If the user's message corrects a draft, apply the correction, keep everything else and submit the whole new draft. Ask only what the correction itself leaves open.
+End with submit_task_draft, alone in a response. Follow these rules in the draft.
+- Say what, not how. Name files, libraries or algorithms only if the user did.
+- Add no requirement, deliverable or quality bar that the user did not ask for. \"May\" never becomes \"must\".
+- Prefer acceptance that a command can prove. Put such commands in backticks in how_to_verify, because each command in backticks becomes a required check. Name only commands that exist in the repository, each by itself. Put other conditions in plain words for the reviewer.
+- List open points in context as left to the team. The engine adds the skipped questions and the user's original request.
+- Write in the user's language.
 </system-reminder>";
 
 #[must_use]
@@ -32,15 +57,25 @@ pub fn is_command(text: &str) -> bool {
 pub enum Phase {
     Interview,
     Plan,
+    /// The questions before /teamwork, which end with a draft.
+    Draft,
 }
 
 impl Phase {
+    pub(crate) fn instructions(self) -> &'static str {
+        match self {
+            Self::Interview | Self::Plan => INSTRUCTIONS,
+            Self::Draft => DRAFT_INSTRUCTIONS,
+        }
+    }
+
     #[must_use]
     pub fn allows(self, name: &str) -> bool {
         match crate::tool_names::canonicalize_tool_name(name).as_str() {
             // Feedback on a plan can need another question.
             "read_file" | "glob_search" | "grep_search" | "AskUserQuestion" => true,
             FINISH => self == Self::Interview,
+            DRAFT => self == Self::Draft,
             "write_plan" => self == Self::Plan,
             _ => false,
         }
@@ -56,36 +91,104 @@ pub(crate) enum Transition {
 pub(crate) struct Interview {
     pub phase: Phase,
     pub inbox: crate::turn_input::TurnInputInbox,
-    skipped: std::collections::HashSet<(String, String)>,
+    /// The assignment that waits for a draft.
+    pub assignment: Option<Binding>,
+    skipped: Vec<(String, String)>,
+    /// Whether the user skipped all remaining questions.
+    skips_rest: bool,
     failures: u8,
 }
 
+/// What a tool call needs to save the draft.
+#[derive(Debug, Clone)]
+pub struct TaskDraft {
+    pub assignment: Binding,
+    /// The questions that the user skipped.
+    pub open: Vec<String>,
+}
+
+/// Whether this turn has to end with a task draft.
+pub(crate) fn asks_for_draft(blocks: &[ContentBlock]) -> bool {
+    blocks.iter().any(|block| match block {
+        ContentBlock::Text { text } => is_draft_prompt(text),
+        _ => false,
+    })
+}
+
+fn prompt_text(blocks: &[ContentBlock]) -> Option<&str> {
+    blocks.iter().find_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+/// Whether `answer` is [`SKIP_REST`], however the user typed it.
+#[must_use]
+pub fn skips_rest(answer: &str) -> bool {
+    let words = answer.trim_matches(|ch: char| !ch.is_alphanumeric());
+    words.eq_ignore_ascii_case(SKIP_REST)
+}
+
+/// What the user can still do when a turn for a task draft ended before its
+/// interview began. `None` for every other turn.
+#[must_use]
+pub fn undrafted(blocks: &[ContentBlock], tasks: &TaskStore) -> Option<String> {
+    let text = prompt_text(blocks).filter(|text| is_draft_prompt(text))?;
+    Some(tasks.interview(text)?.undrafted())
+}
+
 impl Interview {
-    pub fn begin(blocks: &[ContentBlock], observer: Option<&dyn RuntimeObserver>) -> Option<Self> {
-        let text = blocks.iter().find_map(|block| match block {
-            ContentBlock::Text { text } => Some(text),
-            _ => None,
-        })?;
-        if !is_command(text)
-            || !enabled()
-            || observer.is_some_and(|o| {
-                o.prompt_echoes()
-                    .iter()
-                    .any(|e| e.source != crate::turn_input::InputSource::Human)
-            })
-        {
-            return None;
+    /// An error means that the assignment no longer waits. Its prompt must not
+    /// run as an ordinary turn, which could use every tool.
+    pub fn begin(
+        blocks: &[ContentBlock],
+        observer: Option<&dyn RuntimeObserver>,
+        session: &Session,
+    ) -> Result<Option<Self>, String> {
+        let Some(text) = prompt_text(blocks) else {
+            return Ok(None);
+        };
+        if observer.is_some_and(|o| {
+            o.prompt_echoes()
+                .iter()
+                .any(|e| e.source != crate::turn_input::InputSource::Human)
+        }) {
+            return Ok(None);
         }
-        Some(Self {
-            phase: Phase::Interview,
+        let (phase, assignment) = if is_command(text) && enabled() {
+            (Phase::Interview, None)
+        } else if is_draft_prompt(text) {
+            let assignment = session
+                .task_store_if_present()?
+                .and_then(|tasks| tasks.interview(text))
+                .ok_or("No /teamwork assignment waits for this interview. See /teamwork status.")?;
+            (Phase::Draft, Some(assignment))
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            phase,
             inbox: crate::turn_input::TurnInputInbox::default(),
-            skipped: std::collections::HashSet::new(),
+            assignment,
+            skipped: Vec::new(),
+            skips_rest: false,
             failures: 0,
-        })
+        }))
     }
 
     pub fn can_finish(&self) -> bool {
         self.skipped.is_empty()
+    }
+
+    pub fn can_ask(&self) -> bool {
+        !self.skips_rest
+    }
+
+    pub fn task_draft(&self) -> Option<TaskDraft> {
+        Some(TaskDraft {
+            assignment: self.assignment.clone()?,
+            open: self.skipped.iter().map(|(_, text)| text.clone()).collect(),
+        })
     }
 
     pub fn advance(&mut self, event: Option<&Outcome>) -> Transition {
@@ -98,11 +201,18 @@ impl Interview {
             }
             Some(Outcome::Answered(id)) => {
                 self.failures = 0;
-                self.skipped.remove(id);
+                self.skipped.retain(|skipped| skipped != id);
             }
-            Some(Outcome::Skipped(id)) => {
+            Some(event @ (Outcome::Skipped(id) | Outcome::SkippedRest(id))) => {
                 self.failures = 0;
-                self.skipped.insert(id.clone());
+                self.skips_rest |= matches!(event, Outcome::SkippedRest(_));
+                if !self.skipped.contains(id) {
+                    self.skipped.push(id.clone());
+                }
+            }
+            Some(Outcome::Drafted(view)) => {
+                self.assignment = None;
+                return Transition::Stop(view.clone());
             }
             Some(Outcome::Plan) => {
                 self.failures = 0;
@@ -122,8 +232,12 @@ pub enum Outcome {
     Rejected,
     Answered((String, String)),
     Skipped((String, String)),
+    /// This question and all later ones.
+    SkippedRest((String, String)),
     Plan,
     Implement,
+    /// The saved task draft, as the user has to see it.
+    Drafted(String),
     Stop(String),
 }
 

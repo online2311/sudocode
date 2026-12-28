@@ -26,6 +26,7 @@ fn lifecycle(phase: SubagentPhase) -> SubagentLifecycle {
         raw_output: None,
         completion_notification: (phase == SubagentPhase::Finished)
             .then(|| "<task-notification>done</task-notification>".into()),
+        outside_turn: false,
     }
 }
 

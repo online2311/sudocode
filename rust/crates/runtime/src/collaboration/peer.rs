@@ -161,8 +161,8 @@ impl Remote {
         }
         Ok(&self.files)
     }
-    pub(super) fn permits(&self, role: &str) -> bool {
-        self.state == State::Executing || (self.confirmed() && role != "worker")
+    pub(super) fn permits(&self) -> bool {
+        self.state == State::Executing || self.confirmed()
     }
     pub(super) fn status(&self) -> String {
         let mut label = format!("{:?}", self.state);

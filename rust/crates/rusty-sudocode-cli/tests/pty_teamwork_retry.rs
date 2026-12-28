@@ -290,14 +290,19 @@ fn retry_cannot_change_role_files_or_revision() {
         &json!({"action":"add","name":"audit","role":"reviewer","brief":APPROVE,"files":["other.txt"]}),
         "retry only the same failed",
     );
+    let failing =
+        env.tool_batch_prompt(&json!([{"id":"fails","name":"bash","input":{"command":"false"}}]));
+    add(&env, &mut cli, "smoke", "verifier", &failing, "smoke");
     add(&env, &mut cli, "repair", "worker", TEXT, "repair");
     call(
         &env,
         &mut cli,
         "change-revision",
-        &json!({"action":"add","name":"audit","role":"reviewer","brief":APPROVE}),
+        &json!({"action":"add","name":"smoke","role":"verifier","brief":check(&env)}),
         "Member name already reserved",
     );
+    // Findings stay open after other work, so their reviewer may look again.
+    add(&env, &mut cli, "audit", "reviewer", APPROVE, "audit-again");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }

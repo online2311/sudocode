@@ -286,6 +286,16 @@ Questions from an [interview](usage.md#interview-mode-experimental) carry
 `"presentation":"interview"`. They also accept `{"outcome":"skipped"}`, which
 leaves that decision unresolved.
 
+[`/teamwork <task>`](usage.md#teamwork) asks such questions only if the client
+declares that it answers them. Set
+`clientCapabilities._meta.sudocode.interview` to `{"version": 1}` in `initialize`.
+A non-hosted server repeats the key in its `initialize` response. Without it,
+`/teamwork <task>` shows the request for approval and runs no model turn, and
+`/teamwork revise <text>` leaves the draft unchanged and names the alternatives.
+The `customInputHint` of these questions offers the answer `skip the rest`. An
+answer with this `value` skips the question and all later ones.
+`/grill-me` does not need this capability.
+
 ### Cancelling a foreground shell tool
 
 Cancelling a turn terminates the running Bash command's process group, including
@@ -902,6 +912,17 @@ When a turn ends the session's goal, scode sends a `session_info_update` with
 `reason` and `budget` are absent when there is nothing to report. No automatic turn
 follows until the goal is resumed.
 
+When a turn ends and nobody works on an unfinished `/teamwork` or `/swarm` run,
+scode sends a `session_info_update` with `_meta.sudocode.collaboration`:
+
+```json
+{"mode": "swarm", "status": "stalled", "reason": "No verifier has approved the work yet.",
+ "resume": "/swarm resume"}
+```
+
+It is sent once for each state of the run, but not while the run has no members. A
+prompt with the `resume` command continues the run.
+
 ### Slash commands
 
 A `session/prompt` whose text starts with `/` is a slash command, not a model
@@ -941,8 +962,11 @@ Three experimental commands join this table when enabled in `settings.json` or
   `initialize` reflects the startup workspace and environment settings; per-session
   workspace enablement is authoritative via `available_commands_update`.
   Dispatching (`/teamwork [skip-interview] <task>`, `/teamwork approve [N]`,
-  `/swarm <task>`) and `resume` run coordinator model turns and report `usage`;
-  spec previews and management subcommands (`status`, `stop`, `abandon`,
+  `/swarm <task>`) and `resume` run coordinator model turns and report `usage`.
+  `/teamwork <task>` and `/teamwork revise <text>` run an interview turn that ends
+  with a task draft, if the client
+  [answers interview questions](#question-descriptions-and-plan-approval).
+  Spec previews and management subcommands (`status`, `stop`, `abandon`,
   `/swarm board [since [limit]]`, `/teamwork spec <JSON>`) return 0-usage status
   replies. Peer delegation (`--peer`) is rejected in ACP with
   `Peer offers require an interactive mailbox receiver`.

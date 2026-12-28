@@ -26,7 +26,7 @@ struct TurnCompactions {
     count: usize,
     recorded_exhausted: bool,
     /// Restore the interview's instructions, which compaction can drop.
-    in_interview: bool,
+    interview: Option<crate::interview::Phase>,
     overflow: Option<AutoCompactionEvent>,
 }
 #[derive(Default)]
@@ -105,9 +105,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 self.dispatch_ready_members(&mut observer, &mut prompter)
                     .await?;
             }
-            self.api_client
-                .set_interview(interview.as_ref().map(|policy| policy.phase));
-            state.compaction.in_interview = interview.is_some();
+            state.compaction.interview = interview.as_ref().map(|policy| policy.phase);
+            self.api_client.set_interview(state.compaction.interview);
             let final_answer = self.prepare_turn_iteration(&mut state)?;
             if !self
                 .enforce_turn_request_budget(&mut state, &mut observer)
@@ -249,10 +248,14 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         });
         let reminder = if self.session.persistence_path().is_some() {
             let store = self.session.task_store().map_err(RuntimeError::new)?;
+            let unapproved = store
+                .unapproved_reminder()
+                .filter(|_| !crate::interview::asks_for_draft(&blocks));
             let (turn, reminder) =
                 crate::session_tasks::TaskTurn::begin(store, ticket).map_err(RuntimeError::new)?;
             self.task_turn = Some(turn);
-            reminder
+            let reminders: Vec<_> = reminder.into_iter().chain(unapproved).collect();
+            (!reminders.is_empty()).then(|| reminders.join("\n"))
         } else {
             None
         };
@@ -446,9 +449,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         state.compaction.count += 1;
         state.compaction.overflow =
             merge_auto_compaction(state.compaction.overflow.take(), Some(event));
-        if state.compaction.in_interview {
+        if let Some(phase) = state.compaction.interview {
             self.session
-                .push_user_text(crate::interview::INSTRUCTIONS)
+                .push_user_text(phase.instructions())
                 .map_err(|error| RuntimeError::new(error.to_string()))?;
         }
         Ok(())

@@ -466,6 +466,9 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                     EngineEvent::GoalStopped(goal) if options.verbose => {
                         eprintln!("{}", goal.notice());
                     }
+                    EngineEvent::CollaborationStalled(stalled) if options.verbose => {
+                        eprintln!("{}", stalled.notice());
+                    }
                     _ => {}
                 }
             }

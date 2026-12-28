@@ -77,6 +77,17 @@ impl Team {
         team
     }
 
+    /// Drive a run in a terminal that is already open.
+    pub fn attach(env: TestEnv, mut cli: PtySession, tool: &'static str) -> Self {
+        cli.set_default_timeout(TIMEOUT);
+        Self {
+            env,
+            cli,
+            tool,
+            calls: 0,
+        }
+    }
+
     /// Kill the process, as a crash would, and open the session again.
     pub fn killed_and_resumed(self) -> Self {
         let Self { env, cli, .. } = self;
@@ -161,6 +172,14 @@ impl Team {
                 "{name} is not {status}: {:#}",
                 self.run()
             );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn wait_for_phase(&self, phase: &str) {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while self.run()["phase"] != phase {
+            assert!(std::time::Instant::now() < deadline, "{:#}", self.run());
             std::thread::sleep(Duration::from_millis(20));
         }
     }

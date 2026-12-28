@@ -295,6 +295,9 @@ impl EngineDelegate for DeferredDelegate {
             .map_err(RuntimeError::new)?
             .collaboration_input(line)
     }
+    fn undrafted(&self, blocks: &[ContentBlock]) -> Option<String> {
+        self.get().ok()?.undrafted(blocks)
+    }
     fn run_management(
         &self,
         line: &str,

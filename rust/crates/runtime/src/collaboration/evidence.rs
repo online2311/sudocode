@@ -1,5 +1,5 @@
 //! Recheck bounded, workspace-relative deliverables before admitting a verdict.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use crate::agent_mailbox::neutralize_untrusted_markup;
@@ -25,16 +25,29 @@ impl Binding {
     /// Only read the declared deliverables. Resolve through the actual tool
     /// backend so a managed host observes the same mounted files as its tools.
     pub fn artifacts(&self, fs: &dyn FsBackend) -> Result<Artifacts, String> {
-        let (revision, paths, remote) = self.update(|run| {
+        let (revision, mut paths, remote, reworked) = self.update(|run| {
             let remote = run.remote.clone().filter(Remote::confirmed);
-            Ok((run.revision, run.deliverables(), remote))
+            Ok((run.revision, run.deliverables(), remote, run.reworked()))
         })?;
-        let delivery = remote
+        let mut delivery = remote
             .as_ref()
-            .map(|remote| remote.delivery_files(fs))
+            .map(|remote| remote.delivery_files(fs).cloned())
             .transpose()?;
+        if let Some(expected) = &mut delivery {
+            // Local work replaced these files, so their current content counts.
+            expected.retain(|path, _| {
+                if !reworked.includes(path) {
+                    return true;
+                }
+                let key = super::path_key(path);
+                if !paths.keys().any(|known| super::path_key(known) == key) {
+                    paths.insert(path.clone(), false);
+                }
+                false
+            });
+        }
         // A peer chooses some of the names an error can quote to the model.
-        Artifacts::capture(fs, revision, paths, delivery)
+        Artifacts::capture(fs, revision, paths, delivery.as_ref())
             .map_err(|error| neutralize_untrusted_markup(&error))
     }
 }
@@ -85,17 +98,9 @@ impl Observed {
         files: &[String],
         covered: impl Fn(&str, Option<&Option<String>>) -> bool,
     ) -> Option<String> {
-        fn digest<'a>(artifacts: &'a Artifacts, key: &str) -> Option<&'a Option<String>> {
-            artifacts
-                .digests()
-                .iter()
-                .find(|(path, _)| super::path_key(path) == key)
-                .map(|(_, digest)| digest)
-        }
         if let Some(path) = files.iter().find(|file| {
-            let key = super::path_key(file);
-            let now = digest(&self.artifacts, &key);
-            digest(checked, &key) != now && !covered(file, now)
+            let now = self.artifacts.digest_of(file);
+            checked.digest_of(file) != now && !covered(file, now)
         }) {
             let path = neutralize_untrusted_markup(&json!(path).to_string());
             return Some(format!("{path} changed"));
@@ -112,7 +117,7 @@ impl Run {
     /// been renamed or deleted since, or never created by a failed edit. A killed
     /// member's edits remain in the workspace, so they stay under review. A member
     /// that has not started, or that the run can finish without, may own a file
-    /// that was never created.
+    /// that was never created. The correction of a finding can remove its file.
     pub(super) fn deliverables(&self) -> Deliverables {
         let mut paths = Deliverables::new();
         for member in self.members.values() {
@@ -120,7 +125,8 @@ impl Run {
                 paths.entry(path.clone()).or_insert(true);
             }
             if member.status != "killed" {
-                let may_be_absent = member.generation == 0 || !member.required;
+                let may_be_absent =
+                    member.generation == 0 || !member.required || member.findings.is_some();
                 for path in &member.files {
                     paths
                         .entry(path.clone())
@@ -130,6 +136,41 @@ impl Run {
             }
         }
         paths
+    }
+
+    /// What workers of this run really worked on.
+    fn reworked(&self) -> Reworked {
+        let mut reworked = Reworked::default();
+        let ran = |m: &&super::Member| m.role == "worker" && m.ran();
+        for member in self.members.values().filter(ran) {
+            let files = member.files.iter().chain(&member.written);
+            reworked
+                .files
+                .extend(files.map(|path| super::path_key(path).into_owned()));
+            // The scope of a killed generation is still in place.
+            let scopes = member.returned_for.iter();
+            let latest = member.return_scope.iter().flatten();
+            reworked.scopes.extend(scopes.chain(latest).cloned());
+        }
+        reworked
+    }
+}
+
+/// What local work may have replaced in a peer's delivery.
+#[derive(Default)]
+struct Reworked {
+    files: BTreeSet<String>,
+    /// Files or directories that a worker was returned for.
+    scopes: Vec<String>,
+}
+
+impl Reworked {
+    fn includes(&self, path: &str) -> bool {
+        self.files.contains(super::path_key(path).as_ref())
+            || self
+                .scopes
+                .iter()
+                .any(|scope| super::path_within(scope, path))
     }
 }
 
@@ -295,6 +336,15 @@ impl Artifacts {
         &self.files
     }
 
+    /// The digest of `file`, or `None` if this snapshot does not include it.
+    pub(super) fn digest_of(&self, file: &str) -> Option<&Option<String>> {
+        let key = super::path_key(file);
+        self.files
+            .iter()
+            .find(|(path, _)| super::path_key(path) == key)
+            .map(|(_, digest)| digest)
+    }
+
     /// Digests of the files that exist. A removed file cannot be delivered.
     pub(super) fn into_files(self) -> BTreeMap<String, String> {
         self.files
@@ -360,6 +410,20 @@ impl Binding {
                 m.agent_id != pid && m.at_work() && m.paths().any(|p| super::paths_overlap(p, path))
             }) {
                 return Err("Another active worker owns this artifact".into());
+            }
+            // The coordinator chose the scope of a returned worker, so another
+            // failed worker cannot keep it from that work.
+            let returned = run
+                .members
+                .values()
+                .any(|m| m.agent_id == pid && m.return_scope.is_some());
+            let holder = run.members.iter().find(|(_, m)| {
+                m.holding() && m.paths().any(|held| super::paths_overlap(held, path))
+            });
+            if let Some((name, _)) = holder.filter(|_| !returned) {
+                return Err(format!(
+                    "Worker {name} failed and holds this artifact until the coordinator returns or kills {name}"
+                ));
             }
             let member = run
                 .members

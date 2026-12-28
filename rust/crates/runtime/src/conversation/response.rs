@@ -16,6 +16,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     ) -> ToolDispatchContext {
         ToolDispatchContext {
             interview: false,
+            task_draft: None,
             task_turn: self.task_turn.clone(),
             goal_turn: None,
             runtime_observation: None,
@@ -317,6 +318,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                             if assistant_index.is_none() {
                                 let mut context = self.dispatch_context(observer, prompter);
                                 context.interview = interview.is_some();
+                                context.task_draft = interview.and_then(crate::interview::Interview::task_draft);
                                 scheduler.initialize_context(context);
                             }
                             let dispatched = self.checkpoint_tool_parent(&events, event.clone(), &mut assistant_index, observer)

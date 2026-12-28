@@ -5103,6 +5103,7 @@ impl LiveCli {
             })
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
         );
+        engine.allow_interview(true);
         let engine_handle = EngineSession::spawn(engine.clone() as Arc<dyn EngineDelegate>);
         let lifecycle = engine as Arc<dyn SessionLifecycle>;
 

@@ -189,6 +189,21 @@ impl EngineApiClient {
                     defer_loading: false,
                 });
             }
+            if phase == runtime::interview::Phase::Draft {
+                tools.push(ToolDefinition {
+                    name: runtime::interview::DRAFT.into(),
+                    description: Some("Show the user the task draft that the team would work on. This starts nothing, because only the user can approve it. Call alone.".into()),
+                    input_schema: serde_json::json!({
+                        "type":"object", "properties":{
+                            "objective":{"type":"string", "description":"The result that the user asked for"},
+                            "context":{"type":"string", "description":"Facts and answers that the team needs, and points left to the team"},
+                            "constraints":{"type":"string", "description":"Limits that the user set, or an empty string"},
+                            "how_to_verify":{"type":"string", "description":"Acceptance. Commands in backticks become required checks"}
+                        }, "required":["objective","context","constraints","how_to_verify"], "additionalProperties":false
+                    }),
+                    defer_loading: false,
+                });
+            }
             return Some(tools);
         }
         if self.collaboration.is_some() {

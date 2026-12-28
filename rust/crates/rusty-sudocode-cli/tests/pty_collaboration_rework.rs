@@ -1,0 +1,379 @@
+//! Findings, failed work and repeated rework hold a run until somebody acts.
+mod common;
+#[path = "support/node_home.rs"]
+mod node_home;
+#[path = "support/team.rs"]
+mod team;
+
+use common::TestEnv;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use team::{exit, sh, spawn, wait_for, Team, APPROVE};
+
+const TEXT: &str = "PARITY_SCENARIO:single_turn_text report";
+const START: &str = "PARITY_SCENARIO:single_turn_text start";
+const LIMIT: &str = "Rework limit reached";
+
+/// Ends blocked commands even if an assertion fails first.
+struct ReleaseOnDrop(PathBuf);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "");
+    }
+}
+
+fn block(marker: &str, release: &str) -> String {
+    format!("touch {marker}; until [ -e {release} ]; do sleep 0.05; done")
+}
+
+fn write(team: &Team, path: &str, content: &str) -> String {
+    team.env.tool_batch_prompt(&json!([
+        {"id": "look", "name": "read_file", "input": {"path": path}},
+        {"id": "write", "name": "write_file", "input": {"path": path, "content": content}}
+    ]))
+}
+
+fn add(team: &mut Team, name: &str, input: &Value) {
+    let mut input = input.clone();
+    input["action"] = json!("add");
+    input["name"] = json!(name);
+    team.submit(&input);
+}
+
+fn give_back(team: &mut Team, reason: &str) {
+    team.call(
+        &json!({"action": "return", "name": "builder", "reason": reason, "scope": ["a.txt"]}),
+        "Sub-agent return worker builder: completed",
+    );
+}
+
+fn requests(team: &Team) -> String {
+    team.env.captured_message_bodies().join("")
+}
+
+#[test]
+fn swarm_findings_block_finish_until_approval_or_kill() {
+    for killed in [true, false] {
+        let env = TestEnv::new_mock("rework-swarm-findings");
+        let mut team = Team::start(env, "swarm", START);
+        team.add("builder", "worker", TEXT, "completed");
+        team.add("review", "reviewer", TEXT, "completed");
+        team.check("", "true");
+        team.finish("has open findings on");
+        assert_eq!(team.run()["phase"], "Running");
+        if killed {
+            team.call(
+                &json!({"action": "kill", "name": "review"}),
+                "Retired member",
+            );
+        } else {
+            give_back(&mut team, TEXT);
+            team.check("-new", "true");
+            // The corrected work has no approval yet.
+            team.finish("has open findings on");
+            team.add("review-new", "reviewer", APPROVE, "completed");
+        }
+        team.finish("/swarm Verified");
+        exit(team.cli);
+    }
+}
+
+#[test]
+fn a_failed_worker_keeps_its_file_from_the_next_one() {
+    let env = TestEnv::new_mock("rework-failed-owner");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "teamwork", START);
+    let _release = ReleaseOnDrop(root.join("release"));
+    let half = team.env.tool_batch_prompt(&json!([
+        {"id": "half", "name": "write_file", "input": {"path": "a.txt", "content": "half"}},
+        {"id": "wait", "name": "bash", "input": {"command": block("working", "release")}}
+    ]));
+    let brief = format!("FAIL_AFTER_TOOLS {half}");
+    add(
+        &mut team,
+        "owner",
+        &json!({"files": ["a.txt"], "required": false, "brief": brief}),
+    );
+    wait_for(&root.join("working"));
+    let whole = write(&team, "a.txt", "whole");
+    add(
+        &mut team,
+        "heir",
+        &json!({"files": ["a.txt"], "brief": whole}),
+    );
+    team.wait_for_status("heir", "queued");
+    std::fs::write(root.join("release"), "").unwrap();
+    team.expect("Sub-agent worker owner: failed", "owner fails");
+
+    let other = write(&team, "b.txt", "other");
+    add(
+        &mut team,
+        "other",
+        &json!({"files": ["b.txt"], "brief": other}),
+    );
+    team.wait_for_status("other", "delivered");
+    let check = team.runs("grep -q whole a.txt");
+    add(
+        &mut team,
+        "verify",
+        &json!({"role": "verifier", "brief": check}),
+    );
+    team.wait_for_status("verify", "queued");
+    team.turn("PARITY_SCENARIO:single_turn_text settle");
+    for name in ["heir", "verify"] {
+        assert_eq!(team.member(name)["status"], "queued", "{name}");
+    }
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "half");
+    let told = requests(&team);
+    assert!(told.contains("then return owner or kill it"), "{told}");
+
+    team.call(
+        &json!({"action": "kill", "name": "owner"}),
+        "Retired member",
+    );
+    team.wait_for_status("heir", "delivered");
+    team.wait_for_status("verify", "delivered");
+    assert!(team.member("verify")["evidence"].is_string());
+    exit(team.cli);
+}
+
+fn commit_base(root: &Path) {
+    sh(
+        root,
+        "printf 'baseline\\n' > draft.txt; git init -q; git add draft.txt
+         git -c user.name=t -c user.email=t@example.org -c commit.gpgsign=false commit -qm base
+         git remote add origin https://github.com/Org/Repo.git",
+    );
+}
+
+#[test]
+fn peer_findings_are_fixed_by_a_local_worker() {
+    let env = TestEnv::new_mock("rework-peer");
+    let root = env.workspace_root().to_path_buf();
+    commit_base(&root);
+    node_home::pin_agent_name(&root, "author");
+    let mut author = spawn(&env, &[]);
+    node_home::pin_agent_name(&root, "lead");
+    let mut lead = spawn(&env, &[]);
+    let task = env.prompt("Update draft.txt", "single_turn_text");
+    lead.send(&format!(
+        "/teamwork [skip-interview] --peer author {task}\r"
+    ))
+    .unwrap();
+    author
+        .expect("/teamwork accept or /teamwork decline")
+        .unwrap();
+    let before = common::turn_status_marker(&author);
+    author.send("/teamwork accept\r").unwrap();
+    common::expect_turn_complete_after(&author, &before, Duration::from_secs(20), "accept");
+    lead.expect("Accepted").unwrap();
+    std::fs::write(root.join("draft.txt"), "delivered\n").unwrap();
+    let writer = env.tool_batch_prompt(&json!([{"id": "w", "name": "teamwork", "input": {
+        "action": "add", "name": "writer", "files": ["draft.txt"], "brief": TEXT
+    }}]));
+    author.send(&format!("{writer}\r")).unwrap();
+    author.expect("Sub-agent worker writer: completed").unwrap();
+    author.send("/teamwork deliver draft updated\r").unwrap();
+    lead.expect("/teamwork confirm").unwrap();
+
+    let mut team = Team::attach(env, lead, "teamwork");
+    team.turn("/teamwork confirm");
+    team.add("review", "reviewer", TEXT, "completed");
+    let fix = write(&team, "draft.txt", "fixed\n");
+    team.add("fixer", "worker", &fix, "completed");
+    team.check("-fixed", "grep -q fixed draft.txt");
+    // The checks judged the corrected file, so a later change voids them.
+    std::fs::write(root.join("draft.txt"), "edited by hand\n").unwrap();
+    team.finish("no longer holds");
+    std::fs::write(root.join("draft.txt"), "fixed\n").unwrap();
+    team.finish("/teamwork Verified");
+    exit(team.cli);
+    exit(author);
+}
+
+#[test]
+fn reviewers_and_one_verifier_run_together() {
+    let env = TestEnv::new_mock("rework-parallel-checks");
+    let root = env.workspace_root().to_path_buf();
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    let mut team = Team::start(env, "teamwork", START);
+    let _release = ["built", "reviewed", "verified"].map(|name| ReleaseOnDrop(root.join(name)));
+    let work = team.runs(&block("building", "built"));
+    add(
+        &mut team,
+        "builder",
+        &json!({"files": ["a.txt"], "brief": work}),
+    );
+    wait_for(&root.join("building"));
+    for name in ["review-1", "review-2"] {
+        let gated = team.env.tool_batch_prompt(&json!([{
+            "id": "look", "name": "read_file", "input": {"path": "a.txt"},
+            "stream_wait_for": root.join("reviewed"), "stream_pause_at": "arguments"
+        }]));
+        add(
+            &mut team,
+            name,
+            &json!({"role": "reviewer", "brief": gated}),
+        );
+        team.wait_for_status(name, "queued");
+    }
+    for name in ["verify-1", "verify-2"] {
+        let check = team.runs(&block(name, "verified"));
+        add(
+            &mut team,
+            name,
+            &json!({"role": "verifier", "brief": check}),
+        );
+        team.wait_for_status(name, "queued");
+    }
+    std::fs::write(root.join("built"), "").unwrap();
+    wait_for(&root.join("verify-1"));
+    for name in ["review-1", "review-2", "verify-1"] {
+        team.wait_for_status(name, "working");
+    }
+    add(&mut team, "later", &json!({"brief": TEXT}));
+    team.wait_for_status("later", "queued");
+    assert_eq!(team.member("verify-2")["status"], "queued");
+    assert!(!root.join("verify-2").exists());
+
+    std::fs::write(root.join("verified"), "").unwrap();
+    team.wait_for_status("verify-2", "delivered");
+    for name in ["review-1", "review-2"] {
+        assert_eq!(team.member(name)["status"], "working", "{name}");
+    }
+    assert_eq!(team.member("later")["status"], "queued");
+    std::fs::write(root.join("reviewed"), "").unwrap();
+    team.wait_for_status("later", "delivered");
+    exit(team.cli);
+}
+
+#[test]
+fn four_rounds_without_progress_stop_until_the_user_resumes() {
+    let env = TestEnv::new_mock("rework-limit");
+    let mut team = Team::start(env, "teamwork", START);
+    team.add("builder", "worker", TEXT, "completed");
+    let failing = team.runs("false");
+    team.add("verify-0", "verifier", &failing, "completed");
+    for number in 1..=4 {
+        assert!(!requests(&team).contains(LIMIT), "round {number}");
+        give_back(&mut team, TEXT);
+        let name = format!("verify-{number}");
+        team.add(&name, "verifier", &failing, "completed");
+    }
+    team.finish(LIMIT);
+    let retry = json!({"action": "add", "name": "verify-4", "role": "verifier", "brief": "again"});
+    team.call(&retry, LIMIT);
+    team.call(
+        &json!({"action": "return", "name": "builder", "reason": "x", "scope": ["a.txt"]}),
+        LIMIT,
+    );
+    team.turn("PARITY_SCENARIO:single_turn_text settle");
+    let reminder = requests(&team);
+    assert!(reminder.contains("Tell the user that the work is unverified"));
+    assert!(reminder.contains("Unresolved checks: verify-4."));
+
+    team = team.killed_and_resumed();
+    team.cli.send("/teamwork status\r").unwrap();
+    team.expect(LIMIT, "the limit survives a restart");
+    assert_eq!(team.run()["phase"], "Running");
+    team.turn("/teamwork resume");
+    give_back(&mut team, TEXT);
+    team.check("-fixed", "true");
+    team.finish("/teamwork Verified");
+    exit(team.cli);
+}
+
+/// Supply the command that a check could not run.
+fn supply(probe: &Path) {
+    std::fs::write(probe, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn a_repaired_check_keeps_its_files() {
+    let env = TestEnv::new_mock("rework-environment-files");
+    let root = env.workspace_root().to_path_buf();
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    let mut team = Team::start(env, "teamwork", START);
+    let brief = team.runs("./probe");
+    for name in ["omitted", "repeated"] {
+        add(
+            &mut team,
+            name,
+            &json!({"role": "verifier", "files": ["a.txt"], "brief": brief}),
+        );
+        team.wait_for_status(name, "environment_blocked");
+    }
+    supply(&root.join("probe"));
+    for files in [json!(["b.txt"]), json!([])] {
+        let input = json!({
+            "action": "add", "name": "omitted", "role": "verifier", "files": files, "brief": brief
+        });
+        team.call(&input, "retry only the same failed");
+        assert_eq!(team.member("omitted")["status"], "environment_blocked");
+    }
+    for (name, mut input) in [
+        ("omitted", json!({})),
+        ("repeated", json!({"files": ["./a.txt"]})),
+    ] {
+        input["role"] = json!("verifier");
+        input["brief"] = json!(brief);
+        add(&mut team, name, &input);
+        team.wait_for_status(name, "delivered");
+        assert_eq!(team.member(name)["files"], json!(["a.txt"]));
+    }
+    exit(team.cli);
+}
+
+/// The request for a summary of a long result belongs to the agent's job.
+#[test]
+fn a_kill_during_the_summary_releases_the_files() {
+    let env = TestEnv::new_mock("rework-kill-summary");
+    let root = env.workspace_root().to_path_buf();
+    let gate = root.join("gate");
+    let _release = ReleaseOnDrop(gate.clone());
+    // The result repeats this text, so the summary request waits at the gate.
+    let stuck = json!([{"id": "x", "name": "none", "input": {"a": 1},
+        "stream_wait_for": gate, "stream_pause_at": "arguments"}]);
+    std::fs::write(
+        root.join("fixture.txt"),
+        format!("TOOL_BATCH:{stuck} PARITY_SCENARIO:tool_concurrency"),
+    )
+    .unwrap();
+    let cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[
+            ("SUDOCODE_EXPERIMENT_SWARM", "1"),
+            ("SUDOCODE_AGENT_SUMMARY_THRESHOLD_CHARS", "60"),
+        ],
+    );
+    let mut team = Team::attach(env, cli, "swarm");
+    common::expect_input_line_cleared(&team.cli, Duration::from_secs(20), "ready");
+    team.turn(&format!("/swarm {START}"));
+    add(
+        &mut team,
+        "former",
+        &json!({"files": ["a.txt"], "brief": "PARITY_SCENARIO:read_file_roundtrip"}),
+    );
+    wait_for(&root.join("gate.ready"));
+    team.submit(&json!({"action": "kill", "name": "former"}));
+    team.wait_for_status("former", "killed");
+    team.turn("PARITY_SCENARIO:single_turn_text settle");
+    let told = requests(&team);
+    assert!(told.contains("Retired member former"), "{told}");
+    assert!(!told.contains("has not ended yet"), "{told}");
+    assert!(team.member("former")["stopping"].is_null());
+    add(
+        &mut team,
+        "next",
+        &json!({"files": ["a.txt"], "brief": TEXT}),
+    );
+    team.wait_for_status("next", "waiting");
+    exit(team.cli);
+}

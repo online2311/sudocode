@@ -423,6 +423,33 @@ impl AgentCompletionRegistry {
         self.condvar.notify_all();
     }
 
+    /// Wait until the agent's job ended and return whether it did. Unlike
+    /// `await_agent`, a pending permission prompt does not release the caller.
+    /// An agent of an earlier process has ended.
+    fn await_end(&self, agent_id: &str, timeout: Option<Duration>) -> bool {
+        let map = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let running = |map: &mut BTreeMap<String, AgentCompletionEntry>| {
+            map.get(agent_id)
+                .is_some_and(|entry| entry.terminal_manifest.is_none())
+        };
+        let Some(timeout) = timeout else {
+            drop(
+                self.condvar
+                    .wait_while(map, running)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            return true;
+        };
+        let (_map, result) = self
+            .condvar
+            .wait_timeout_while(map, timeout, running)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !result.timed_out()
+    }
+
     /// A human wait releases the caller immediately. It never treats a live
     /// worker as completed or replays its tool in the parent.
     fn await_agent(&self, agent_id: &str, timeout: Option<Duration>) -> Result<AgentWait, String> {
@@ -4578,8 +4605,8 @@ struct AgentJob {
 impl AgentJob {
     fn register_started(&self) -> Result<(), String> {
         if let Some(link) = &self.subagent {
-            link.register_completion(&self.manifest)?;
-            link.emit_started(&self.manifest, self.abort_signal.clone());
+            link.register(&self.manifest, self.abort_signal.clone())?;
+            link.emit_started(&self.manifest);
         }
         Ok(())
     }
@@ -4595,6 +4622,8 @@ struct SubagentLink {
     scope: Arc<SubagentScope>,
     identity: SubagentIdentity,
     tasks: Option<runtime::background_tasks::BackgroundTasks>,
+    /// See [`SubagentLifecycle::outside_turn`].
+    outside_turn: bool,
 }
 
 impl SubagentLink {
@@ -4622,6 +4651,7 @@ impl SubagentLink {
             )),
             spawner,
             identity: manifest.identity(background),
+            outside_turn: false,
         })
     }
 
@@ -4640,28 +4670,30 @@ impl SubagentLink {
         }
     }
 
-    fn register_completion(&self, manifest: &AgentOutput) -> Result<(), String> {
+    fn lifecycle(&self, manifest: &AgentOutput, phase: SubagentPhase) -> SubagentLifecycle {
+        SubagentLifecycle {
+            tool_call_id: self.scope.parent_tool_call_id().to_string(),
+            assistant_message_id: self.scope.assistant_message_id().map(str::to_owned),
+            phase,
+            seq: 0,
+            agent: self.identity.clone(),
+            status: None,
+            started_at: manifest.started_at.clone(),
+            completed_at: None,
+            raw_output: None,
+            completion_notification: None,
+            outside_turn: self.outside_turn,
+        }
+    }
+
+    /// Make the agent known to the session, so that a stop reaches it.
+    fn register(&self, manifest: &AgentOutput, abort: HookAbortSignal) -> Result<(), String> {
         if let Some(spawner) = &self.spawner {
             spawner.register_completion(
-                SubagentLifecycle {
-                    tool_call_id: self.scope.parent_tool_call_id().to_string(),
-                    assistant_message_id: self.scope.assistant_message_id().map(str::to_owned),
-                    phase: SubagentPhase::Started,
-                    seq: 0,
-                    agent: self.identity.clone(),
-                    status: None,
-                    started_at: manifest.started_at.clone(),
-                    completed_at: None,
-                    raw_output: None,
-                    completion_notification: None,
-                },
+                self.lifecycle(manifest, SubagentPhase::Started),
                 manifest.manifest_file.clone(),
             )?;
         }
-        Ok(())
-    }
-
-    fn emit_started(&self, manifest: &AgentOutput, abort: HookAbortSignal) {
         if let Some(tasks) = &self.tasks {
             let mut task = runtime::background_tasks::BackgroundTask::new(
                 self.identity.agent_id.clone(),
@@ -4676,24 +4708,16 @@ impl SubagentLink {
                 .unwrap_or_else(|| "working".into());
             tasks.register(task, abort);
         }
-        let Some(spawner) = &self.spawner else {
-            return;
-        };
-        spawner.emit_lifecycle(
-            &self.scope,
-            SubagentLifecycle {
-                tool_call_id: self.scope.parent_tool_call_id().to_string(),
-                assistant_message_id: self.scope.assistant_message_id().map(str::to_owned),
-                phase: SubagentPhase::Started,
-                seq: 0,
-                agent: self.identity.clone(),
-                status: None,
-                started_at: manifest.started_at.clone(),
-                completed_at: None,
-                raw_output: None,
-                completion_notification: None,
-            },
-        );
+        Ok(())
+    }
+
+    fn emit_started(&self, manifest: &AgentOutput) {
+        if let Some(spawner) = &self.spawner {
+            spawner.emit_lifecycle(
+                &self.scope,
+                self.lifecycle(manifest, SubagentPhase::Started),
+            );
+        }
     }
 
     /// Report the end of the run from the manifest it persisted. `aborted`
@@ -4742,7 +4766,8 @@ impl SubagentLink {
                 );
             });
         }
-        let Some(spawner) = &self.spawner else {
+        // Nobody waits for the end of an agent whose start was never reported.
+        let Some(spawner) = self.spawner.as_ref().filter(|_| self.scope.started()) else {
             return;
         };
         let completion_notification =
@@ -4750,16 +4775,11 @@ impl SubagentLink {
         spawner.emit_lifecycle(
             &self.scope,
             SubagentLifecycle {
-                tool_call_id: self.scope.parent_tool_call_id().to_string(),
-                assistant_message_id: self.scope.assistant_message_id().map(str::to_owned),
-                phase: SubagentPhase::Finished,
-                seq: 0,
-                agent: self.identity.clone(),
                 status: Some(status),
-                started_at: manifest.started_at.clone(),
                 completed_at: manifest.completed_at.clone(),
                 raw_output: serde_json::to_value(&manifest).ok(),
                 completion_notification,
+                ..self.lifecycle(&manifest, SubagentPhase::Finished)
             },
         );
     }
@@ -5648,14 +5668,25 @@ fn subagent_permission_sink(
 }
 
 fn prepare_agent_job(
+    input: AgentInput,
+    ctx: Option<&ToolDispatchContext>,
+    fs: &Arc<dyn FsBackend>,
+) -> Result<PreparedAgent, String> {
+    let prepared = prepare_unregistered_agent_job(input, make_agent_id(), ctx, fs)?;
+    prepared.job.register_started()?;
+    Ok(prepared)
+}
+
+/// Prepare a job that the session does not know yet.
+fn prepare_unregistered_agent_job(
     mut input: AgentInput,
+    agent_id: String,
     ctx: Option<&ToolDispatchContext>,
     fs: &Arc<dyn FsBackend>,
 ) -> Result<PreparedAgent, String> {
     let normalized_subagent_type = prepare_agent_prompt(&mut input, ctx)?;
     let is_fork = normalized_subagent_type == "fork";
     let background = input.run_in_background.unwrap_or(true);
-    let agent_id = make_agent_id();
     let output_dir = agent_store_dir(fs.as_ref())?;
     fs.create_dir_all(&output_dir.to_string_lossy())
         .map_err(|error| error.to_string())?;
@@ -5790,7 +5821,6 @@ fn prepare_agent_job(
         permission_mode,
         permission_sink: subagent_permission_sink(ctx, manifest.identity(background)),
     };
-    job.register_started()?;
     Ok(PreparedAgent { manifest, job })
 }
 
@@ -5822,14 +5852,29 @@ fn execute_agent_with_spawn_and_context<F>(
 where
     F: FnOnce(AgentJob) -> Result<(), String>,
 {
-    let PreparedAgent { manifest, job } = prepare_agent_job(input, ctx, fs)?;
+    spawn_prepared_agent(prepare_agent_job(input, ctx, fs)?, fs, spawn_fn)
+}
+
+fn spawn_prepared_agent<F>(
+    PreparedAgent { manifest, job }: PreparedAgent,
+    fs: &Arc<dyn FsBackend>,
+    spawn_fn: F,
+) -> Result<AgentOutput, String>
+where
+    F: FnOnce(AgentJob) -> Result<(), String>,
+{
     global_agent_registry().register(&manifest.agent_id);
     let subagent = job.subagent.clone();
+    let abort_signal = job.abort_signal.clone();
     if let Err(error) = spawn_fn(job) {
         let error = format!("failed to spawn sub-agent: {error}");
         let persisted = persist_agent_terminal_state(
             &manifest,
-            "failed",
+            if abort_signal.is_aborted() {
+                "cancelled"
+            } else {
+                "failed"
+            },
             None,
             Some(error.clone()),
             fs.as_ref(),
@@ -5837,6 +5882,7 @@ where
         if let Some(link) = &subagent {
             link.emit_finished(&manifest, false, fs.as_ref());
         }
+        notify_agent_completion(&manifest, fs.as_ref());
         persisted?;
         return Err(error);
     }
@@ -6018,6 +6064,10 @@ fn spawn_agent_job(job: AgentJob) -> Result<(), String> {
     // TOKIO_BLOCKING_THREADS). Scales to 100+ concurrent agents.
     let handle = tokio::runtime::Handle::try_current()
         .map_err(|_| String::from("no tokio runtime available for spawning agent"))?;
+    spawn_agent_job_on(job, &handle)
+}
+
+fn spawn_agent_job_on(job: AgentJob, handle: &tokio::runtime::Handle) -> Result<(), String> {
     // Register the subagent's abort signal BEFORE the thread starts so a
     // `SendMessage(shutdown_request)` racing the spawn still finds an entry.
     let registration = register_agent_job(&job)?;
@@ -6384,11 +6434,15 @@ fn run_agent_summarizer(job: &AgentJob, final_text: &str) -> Result<String, Stri
         system_prompt,
     )
     .with_session_known_date(runtime::today_local())
-    .with_max_iterations(2);
+    .with_max_iterations(2)
+    .with_hook_abort_signal(job.abort_signal.clone());
     let prompt = format!(
         "Summarize this agent's output for the parent coordinator in \u{2264}500 words:\n\n{final_text}"
     );
     let summary = run_single_turn(&mut summarizer, prompt, None, None)?;
+    if summary.cancelled {
+        return Err("the agent was stopped".into());
+    }
     Ok(final_assistant_text(&summary))
 }
 
@@ -8176,7 +8230,7 @@ impl ToolExecutor for SubagentToolExecutor {
                 .actor(&member.pid)
                 .map_err(ToolError::policy_denied)?;
             if is_collaboration_tool(tool_name) {
-                return member.board(tool_name, &value, ctx);
+                return member.board(tool_name, &value, ctx, &self.fs);
             }
         }
         if canonicalize_tool_name(tool_name) == "AskUserQuestion" {

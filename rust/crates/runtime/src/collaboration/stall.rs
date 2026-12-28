@@ -1,0 +1,166 @@
+//! Tell the user once why nobody works on a run that is not finished.
+use super::{peer, Binding, Member, Mode, Phase, Run};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+/// A run that continues only when the user acts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stalled {
+    pub mode: Mode,
+    pub reason: String,
+}
+
+impl Stalled {
+    /// One line for a person.
+    #[must_use]
+    pub fn notice(&self) -> String {
+        let slash = self.mode.slash();
+        format!(
+            "{slash} · nobody is at work · {} Use {slash} resume to continue.",
+            self.reason
+        )
+    }
+}
+
+/// Reasons can quote commands and errors, so keep them short and on one line.
+fn one_line(text: &str) -> String {
+    let words: Vec<_> = text.split_whitespace().collect();
+    let line = words.join(" ");
+    let mut short: String = line.chars().filter(|c| !c.is_control()).take(240).collect();
+    if short.len() < line.len() {
+        short.push('…');
+    }
+    short
+}
+
+impl Run {
+    /// Whether nothing moves this run. `reporting` tells whether the result of
+    /// an agent is still on its way, which starts the next turn by itself.
+    fn stalls(&self, reporting: &dyn Fn(&str) -> bool) -> bool {
+        self.phase == Phase::Running
+            && !self.members.is_empty()
+            && !self.working()
+            && self.limit().is_none()
+            && self.remote.as_ref().is_none_or(peer::Remote::permits)
+            && !self.members.values().any(|m| reporting(&m.agent_id))
+    }
+
+    /// Changes whenever the members, their calls or the work change.
+    fn stall_state(&self) -> String {
+        let members: Vec<_> = self
+            .members
+            .iter()
+            .map(|(name, m)| {
+                json!([
+                    name,
+                    m.status,
+                    m.generation,
+                    m.pending,
+                    m.evidence.is_some()
+                ])
+            })
+            .collect();
+        let state = json!([self.revision, self.specs.len(), members]);
+        format!("{:x}", Sha256::digest(state.to_string()))
+    }
+
+    fn stall_reason(&self) -> String {
+        let find = |test: &dyn Fn(&Member) -> bool| self.members.iter().find(|(_, m)| test(m));
+        let why = |m: &Member| {
+            let reason = m.reason.as_ref();
+            reason.map_or_else(String::new, |reason| format!(": {reason}"))
+        };
+        if let Some((name, _)) = find(&Member::holding) {
+            return format!(
+                "Worker {name} failed and holds its files until it is returned or retired."
+            );
+        }
+        if let Some((name, m)) = find(&|m| m.status == "environment_blocked") {
+            return format!("Check {name} could not run{}.", why(m));
+        }
+        let blocked = self
+            .members
+            .iter()
+            .find_map(|(name, m)| Some((name, self.blocked_by(m)?)));
+        if let Some((name, cause)) = blocked {
+            return format!("Member {name} is {cause}.");
+        }
+        if let Some((name, m)) = find(&|m| m.status == "failed") {
+            return format!("Member {name} failed{}.", why(m));
+        }
+        let ready: Vec<_> = self
+            .ready(|_| true)
+            .into_iter()
+            .map(|name| match self.members[&name].pending {
+                Some(seq) => format!("{name} (called by #{seq})"),
+                None => name,
+            })
+            .collect();
+        if !ready.is_empty() {
+            return format!("Ready but not started: {}.", ready.join(", "));
+        }
+        let called = self
+            .members
+            .iter()
+            .find_map(|(name, m)| Some((name, m.pending.filter(|_| m.status == "waiting")?)));
+        if let Some((name, seq)) = called {
+            return format!("Worker {name} cannot answer the call in #{seq}.");
+        }
+        if let Some((name, _)) = find(&|m| m.status == "queued") {
+            return format!("Member {name} is queued and cannot start.");
+        }
+        let check = |m: &Member| m.role != "worker" && m.delivered();
+        if let Some((name, _)) =
+            find(&|m| check(m) && m.revision == self.revision && m.evidence.is_none())
+        {
+            return format!("Check {name} found problems or gave no evidence.");
+        }
+        if !self
+            .members
+            .values()
+            .any(|m| m.role == "worker" && m.delivered())
+            && !self.remote.as_ref().is_some_and(peer::Remote::confirmed)
+        {
+            return "No worker has delivered a result.".into();
+        }
+        let needed: &[&str] = match self.mode {
+            Mode::Teamwork => &["reviewer", "verifier"],
+            Mode::Swarm => &["verifier"],
+        };
+        let missing = needed.iter().find(|role| {
+            !self
+                .members
+                .values()
+                .any(|m| m.role == **role && check(m) && m.evidence.is_some())
+        });
+        match missing {
+            Some(role) => format!("No {role} has approved the work yet."),
+            None => "The work is delivered but not finished.".into(),
+        }
+    }
+}
+
+impl Binding {
+    /// Why this run stands still, unless the user already knows. The run keeps
+    /// what was shown, so a restart does not repeat it.
+    pub fn stalled(&self, reporting: &dyn Fn(&str) -> bool) -> Result<Option<Stalled>, String> {
+        let due = |run: &Run| {
+            run.id == self.id
+                && run.stalls(reporting)
+                && run.stall_notice.as_ref() != Some(&run.stall_state())
+        };
+        if !self.store.collaboration()?.as_ref().is_some_and(due) {
+            return Ok(None);
+        }
+        self.store.update_run(|slot| {
+            let Some(run) = slot.as_mut().filter(|run| due(run)) else {
+                return Ok(None);
+            };
+            run.stall_notice = Some(run.stall_state());
+            Ok(Some(Stalled {
+                mode: run.mode,
+                reason: one_line(&run.stall_reason()),
+            }))
+        })
+    }
+}

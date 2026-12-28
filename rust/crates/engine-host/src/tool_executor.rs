@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use runtime::image_input::{ToolContextAction, ToolOutput};
-use runtime::interview::{Outcome, FINISH};
+use runtime::interview::{
+    skips_rest, Outcome, TaskDraft, DRAFT, FINISH, NO_MORE_QUESTIONS, SKIP_REST,
+};
 use runtime::{
     PermissionMode, PermissionPolicy, QuestionField, QuestionKind, QuestionOption,
     QuestionPromptRequest, QuestionPrompter, ToolError, ToolExecutor, WorkspaceRootHandoff,
@@ -381,6 +383,9 @@ impl ToolExecutor for CliToolExecutor {
             self.check_allowed_tool("AskUserQuestion")?;
             return self.confirm_interview(input, ctx).await;
         }
+        if let Some(draft) = ctx.task_draft.as_ref().filter(|_| tool_name == DRAFT) {
+            return save_task_draft(draft, input);
+        }
         if let Some(turn) = self.managed_mcp(tool_name, input) {
             let blocked = || ToolError::policy_denied("policy_denied");
             if ctx.external_a2a.is_some() || ctx.parent_assistant_message.is_none() {
@@ -437,10 +442,7 @@ impl CliToolExecutor {
         self.check_external_tool_dispatch(&tool_name, &value, ctx)?;
 
         if ctx.interview && tool_name == "AskUserQuestion" {
-            let mut request =
-                tools::parse_question_request(value).map_err(ToolError::invalid_input)?;
-            runtime::interview::prepare_question(&mut request).map_err(ToolError::invalid_input)?;
-            return self.interview_question(&request, None).await;
+            return self.ask_in_interview(value, ctx).await;
         }
         if tool_name == "AskUserQuestion"
             && self
@@ -666,14 +668,34 @@ impl CliToolExecutor {
                 ],
             }],
         };
-        self.interview_question(&request, Some((action, decision, summary)))
+        self.interview_question(&request, Some((action, decision, summary)), false)
             .await
+    }
+
+    async fn ask_in_interview(
+        &self,
+        value: serde_json::Value,
+        ctx: &runtime::ToolDispatchContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let mut request = tools::parse_question_request(value).map_err(ToolError::invalid_input)?;
+        runtime::interview::prepare_question(&mut request).map_err(ToolError::invalid_input)?;
+        if let Some(draft) = &ctx.task_draft {
+            if !draft.assignment.draftable() {
+                return Ok(superseded_draft());
+            }
+            request.fields[0].custom_input_hint = Some(format!(
+                "type your own answer, or \"{SKIP_REST}\" to see the draft now"
+            ));
+        }
+        let can_skip_rest = ctx.task_draft.is_some();
+        self.interview_question(&request, None, can_skip_rest).await
     }
 
     async fn interview_question(
         &self,
         request: &QuestionPromptRequest,
         handoff: Option<(&str, Outcome, &str)>,
+        can_skip_rest: bool,
     ) -> Result<ToolOutput, ToolError> {
         let (shown, on_shown) = tokio::sync::oneshot::channel();
         let wait = self.begin_question(request, Some(shown))?;
@@ -711,6 +733,14 @@ impl CliToolExecutor {
                 serde_json::json!({"status":"skipped","id":field.id,"answers":[]}).to_string(),
                 Outcome::Skipped(identity),
             ),
+            (Some(Ok(answers)), None)
+                if can_skip_rest && answers.iter().any(|answer| skips_rest(&answer.value)) =>
+            {
+                (
+                    serde_json::json!({"status":"skipped","id":field.id,"answers":[],"next":NO_MORE_QUESTIONS}).to_string(),
+                    Outcome::SkippedRest(identity),
+                )
+            }
             (Some(Ok(answers)), None) => {
                 if (field.kind == QuestionKind::SingleSelect && answers.len() != 1)
                     || answers
@@ -924,6 +954,28 @@ impl CliToolExecutor {
     }
 }
 
+fn save_task_draft(draft: &TaskDraft, input: &str) -> Result<ToolOutput, ToolError> {
+    let input = parse_tool_call_input(input)?;
+    let saved = draft.assignment.draft(&input, &draft.open);
+    let Some(view) = saved.map_err(ToolError::invalid_input)? else {
+        return Ok(superseded_draft());
+    };
+    let mut output = ToolOutput::text(
+        "The draft is saved and shown to the user, who decides whether it starts.".into(),
+    );
+    output.interview = Some(Outcome::Drafted(view));
+    Ok(output)
+}
+
+/// End an interview whose assignment the user stopped or changed.
+fn superseded_draft() -> ToolOutput {
+    let mut output = ToolOutput::text(
+        "Refused. The user stopped or changed this assignment after the interview began.".into(),
+    );
+    output.interview = Some(Outcome::Stop("Interview ended.".into()));
+    output
+}
+
 /// Identifies the tool call that asked, for session-owned interactions.
 fn question_source(ctx: &runtime::ToolDispatchContext) -> Option<String> {
     let call_id = ctx.tool_use_id.as_deref()?;
@@ -1049,7 +1101,8 @@ pub fn permission_policy(
 ) -> Result<PermissionPolicy, String> {
     let base = PermissionPolicy::new(mode)
         .with_permission_rules(feature_config.permission_rules())
-        .with_tool_requirement(FINISH, PermissionMode::ReadOnly);
+        .with_tool_requirement(FINISH, PermissionMode::ReadOnly)
+        .with_tool_requirement(DRAFT, PermissionMode::ReadOnly);
     let base = if memory.is_enabled() {
         let context = runtime::memory::MemoryContext::resolve(
             None,

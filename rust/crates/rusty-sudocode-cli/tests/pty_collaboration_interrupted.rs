@@ -65,11 +65,10 @@ fn continues_after_a_crash(tool: &'static str) {
         "Sub-agent return worker builder: completed",
     );
     team.expect("Sub-agent worker later: completed", "later runs");
-    assert!(team
-        .env
-        .captured_message_bodies()
-        .iter()
-        .any(|body| body.contains("Your earlier attempt was interrupted.")));
+    let bodies = team.env.captured_message_bodies();
+    let earlier = "Your earlier attempt was interrupted.";
+    let request = bodies.iter().rfind(|body| body.contains(earlier)).unwrap();
+    assert!(request.contains("This is a new session."), "{request}");
 
     // An interrupted check must not run again before somebody looked.
     if tool == "teamwork" {

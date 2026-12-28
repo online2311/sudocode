@@ -143,11 +143,16 @@ pub(crate) fn engine_event_to_session_update(
             None,
         ),
         EngineEvent::Subagent(event) if subagent_events => subagent_update(event),
-        EngineEvent::GoalStopped(goal) => {
-            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(sudocode_meta(
-                Map::from_iter([("goal".into(), json!(goal))]),
-            )))
-        }
+        EngineEvent::GoalStopped(goal) => session_info("goal", json!(goal)),
+        EngineEvent::CollaborationStalled(stalled) => session_info(
+            "collaboration",
+            json!({
+                "mode": stalled.mode.tool(),
+                "status": "stalled",
+                "reason": stalled.reason,
+                "resume": format!("{} resume", stalled.mode.slash()),
+            }),
+        ),
         // Usage/ModelResolved/PromptCache/AutoCompaction/ToolProgress/HookProgress/
         // State/TurnStarted/Notice/etc. have no ACP session/update equivalent:
         // usage rides the prompt response `_meta`, the rest are REPL-only.
@@ -169,6 +174,13 @@ fn sudocode_meta(entries: Map<String, Value>) -> Option<Map<String, Value>> {
     let mut meta = Map::new();
     meta.insert("sudocode".to_string(), Value::Object(entries));
     Some(meta)
+}
+
+/// An outcome of the session as `_meta.sudocode.<key>`.
+fn session_info(key: &str, value: Value) -> SessionUpdate {
+    SessionUpdate::SessionInfoUpdate(
+        SessionInfoUpdate::new().meta(sudocode_meta(Map::from_iter([(key.into(), value)]))),
+    )
 }
 
 /// The tools that spawn a sub-agent, under any spelling the model uses.

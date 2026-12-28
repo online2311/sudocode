@@ -48,6 +48,7 @@ impl Completions {
                     .entry(event.source_key())
                     .or_insert_with(|| Worker {
                         agent_id: event.agent.agent_id.clone(),
+                        background: event.outside_turn,
                         ..Worker::default()
                     });
             }
@@ -122,6 +123,14 @@ impl Completions {
                 .and_then(|event| event.completion_notification.as_ref())
                 .is_some_and(|text| self.collected.contains(text))
         });
+    }
+
+    /// Whether the result of a finished background agent waits for `close`.
+    #[must_use]
+    pub fn due(&self) -> bool {
+        self.workers
+            .values()
+            .any(|worker| worker.background && worker.finished.is_some())
     }
 
     pub fn close(&mut self) {
@@ -727,6 +736,16 @@ impl CompletionJournal {
             return Err("source_context_unconfirmed".into());
         }
         Ok(state.context.clone())
+    }
+
+    /// See [`Completions::due`].
+    #[must_use]
+    pub fn due(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reducer
+            .due()
     }
 
     pub fn pending(&self) -> Vec<Completion> {

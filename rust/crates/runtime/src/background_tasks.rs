@@ -3,7 +3,7 @@
 //! One registry, cancellation contract and bounded output view for shells and
 //! child agents. Producers publish changes; renderers never scan task stores.
 
-use crate::HookAbortSignal;
+use crate::{HookAbortSignal, PermissionMode};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Condvar, Mutex},
@@ -121,6 +121,9 @@ struct Registry {
     paused: bool,
     pause_epoch: u64,
     operations: usize,
+    /// The session's own setting, not a copy. The user can change it while
+    /// children run.
+    permission_mode: Option<Arc<Mutex<PermissionMode>>>,
 }
 
 impl Registry {
@@ -369,6 +372,49 @@ impl BackgroundTasks {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (registry.pause_epoch, registry.paused)
+    }
+
+    /// Share the session's permission setting with work that starts outside a
+    /// turn.
+    pub fn bind_permission_mode(&self, mode: Arc<Mutex<PermissionMode>>) {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permission_mode = Some(mode);
+    }
+
+    /// The session's permission mode now, or `None` if no session bound one.
+    #[must_use]
+    pub fn permission_mode(&self) -> Option<PermissionMode> {
+        let mode = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permission_mode
+            .clone()?;
+        let mode = *mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(mode)
+    }
+
+    /// Whether a child may start now although no turn runs. A client that
+    /// records completions only accepts children of an admitted turn.
+    #[must_use]
+    pub fn admits_outside_turn(&self) -> bool {
+        let stopped = {
+            let registry = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            registry.paused || registry.closing
+        };
+        !stopped
+            && self
+                .completion
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
     }
 
     #[must_use]

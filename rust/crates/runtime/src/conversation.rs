@@ -617,6 +617,18 @@ pub trait RuntimeObserver {
     /// This turn ended the session's goal.
     fn on_goal_stopped(&mut self, _goal: &crate::session_tasks::GoalStopped) {}
 
+    /// An interview begins. From here on the runtime tells the user how it ended.
+    fn on_interview(&mut self) {}
+
+    /// Nobody works on the session's collaboration run after this turn.
+    fn on_collaboration_stalled(&mut self, _stalled: &crate::collaboration::Stalled) {}
+
+    /// Whether a finished sub-agent's result still waits for the end of this
+    /// turn. It starts the next one.
+    fn completion_due(&self) -> bool {
+        false
+    }
+
     /// Context maintenance lifecycle, including failures before a model request.
     fn on_compaction(&mut self, _event: &CompactionProgress) {}
 
@@ -865,6 +877,25 @@ impl crate::hooks::HookProgressReporter for SinkHookReporter {
     }
 }
 
+/// Why the turn's collaboration run stands still, if the user has to know.
+fn collaboration_stalled(
+    turn: &crate::session_tasks::TaskTurn,
+    observer: &dyn RuntimeObserver,
+) -> Option<crate::collaboration::Stalled> {
+    let tasks = observer.background_tasks();
+    let reporting = |pid: &str| {
+        let task = tasks.as_ref().and_then(|tasks| tasks.get(pid));
+        task.is_some_and(|task| task.status.is_active()) || observer.completion_due()
+    };
+    turn.collaboration
+        .as_ref()?
+        .stalled(&reporting)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not check the collaboration run");
+            None
+        })
+}
+
 /// XML tag identifying a fork subagent's inherited directive message.
 /// Populated by `tools::build_fork_child_message` (writer) and consumed
 /// by [`ToolDispatchContext::is_inside_fork_child`] (reader). Living
@@ -889,6 +920,8 @@ pub const FORK_BOILERPLATE_TAG: &str = "fork-boilerplate";
 pub struct ToolDispatchContext {
     /// Only the foreground interview uses blocking, single-decision questions.
     pub interview: bool,
+    /// The assignment that this interview has to draft.
+    pub task_draft: Option<crate::interview::TaskDraft>,
     /// Same SID binding for Goal, `WritePlan` and `TodoWrite`.
     pub task_turn: Option<crate::session_tasks::TaskTurn>,
     /// In a sub-agent, the turn whose goal its work counts toward. It grants no
@@ -2397,7 +2430,11 @@ where
         let mut interview = self
             .api_client
             .supports_interview()
-            .then(|| crate::interview::Interview::begin(&blocks, observer.as_deref()))
+            .then(|| {
+                crate::interview::Interview::begin(&blocks, observer.as_deref(), &self.session)
+            })
+            .transpose()
+            .map_err(RuntimeError::new)?
             .flatten();
         let (mut blocks, pending_notifications) = Self::prepend_pending_task_notifications(blocks)?;
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
@@ -2407,9 +2444,12 @@ where
         // returns them through InputDeferred, including arrivals during streaming.
         if let Some(policy) = &mut interview {
             blocks.push(ContentBlock::Text {
-                text: crate::interview::INSTRUCTIONS.into(),
+                text: policy.phase.instructions().into(),
             });
             policy.inbox = std::mem::take(&mut self.turn_inputs);
+            if let Some(observer) = observer.as_deref_mut() {
+                observer.on_interview();
+            }
         }
         let turn = self.run_turn_with_blocks_inner(
             blocks,
@@ -2425,8 +2465,14 @@ where
         } else {
             turn.await
         };
+        let interviewed = interview.is_some();
         if let Some(policy) = interview {
             self.turn_inputs = policy.inbox;
+            // Cancelled, failed or ended without a draft.
+            if let (Some(assignment), Some(observer)) = (policy.assignment, observer.as_deref_mut())
+            {
+                observer.on_text_delta(&format!("\n\n{}", assignment.undrafted()));
+            }
         }
         self.api_client.set_interview(None);
         if summary.is_err() {
@@ -2468,8 +2514,16 @@ where
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 )
                 .map_err(RuntimeError::new)?;
-            if let (Some(goal), Some(observer)) = (stopped, observer) {
-                observer.on_goal_stopped(&goal);
+            if let Some(observer) = observer {
+                if let Some(goal) = stopped {
+                    observer.on_goal_stopped(&goal);
+                }
+                let completed = summary.as_ref().is_ok_and(|summary| !summary.cancelled);
+                if completed && !input_reconciled && !interviewed {
+                    if let Some(stalled) = collaboration_stalled(&turn, observer) {
+                        observer.on_collaboration_stalled(&stalled);
+                    }
+                }
             }
         }
         summary

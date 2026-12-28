@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 mod goal_work;
 use goal::{Command, Status, TaskSpec, Tasks};
+pub(crate) use goal_work::check_required;
 use goal_work::Work;
 pub use goal_work::{AddedEdit, StartedCheck};
 use serde::{Deserialize, Serialize};
@@ -1197,7 +1198,7 @@ impl TaskTurn {
         }
         // Nobody reviews this text, unlike a task that the user writes or accepts.
         if let Command::Create(spec, _) = &command {
-            goal_work::check_required(spec)?;
+            check_required(spec)?;
         }
         let command = self.store.with_default_budget(command);
         let proof = match &command {

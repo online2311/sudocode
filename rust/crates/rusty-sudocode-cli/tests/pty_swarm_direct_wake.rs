@@ -1,0 +1,646 @@
+//! Swarm members wake each other, returned workers keep their session, and a
+//! run that stands still says why.
+#[path = "support/acp_pty.rs"]
+mod acp_pty;
+mod common;
+#[path = "support/team.rs"]
+mod team;
+
+use common::TestEnv;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use team::{exit, wait_for, Team};
+
+const TEXT: &str = "PARITY_SCENARIO:single_turn_text report";
+const START: &str = "PARITY_SCENARIO:single_turn_text start";
+const SETTLE: &str = "PARITY_SCENARIO:single_turn_text settle";
+const STALLED: &str = "nobody is at work";
+
+/// Ends blocked commands even if an assertion fails first.
+struct ReleaseOnDrop(PathBuf);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        for name in ["go", "release", "release-woken"] {
+            let _ = std::fs::write(self.0.join(name), "");
+        }
+    }
+}
+
+fn block(marker: &str, release: &str) -> Value {
+    bash(&format!(
+        "touch {marker}; until [ -e {release} ]; do sleep 0.05; done"
+    ))
+}
+
+fn bash(command: &str) -> Value {
+    json!({"id": command, "name": "bash", "input": {"command": command}})
+}
+
+fn post(text: &str) -> Value {
+    json!({"id": "post", "name": "swarm_post_message", "input": {"text": text}})
+}
+
+/// What a member does in each of its turns. A later write changes the next one.
+struct Script(PathBuf);
+
+impl Script {
+    fn new(env: &TestEnv, name: &str, calls: &Value) -> Self {
+        let script = Self(env.workspace_root().join(format!("{name}-script.json")));
+        script.set(calls);
+        script
+    }
+
+    fn set(&self, calls: &Value) {
+        std::fs::write(&self.0, calls.to_string()).unwrap();
+    }
+
+    fn brief(&self, env: &TestEnv) -> String {
+        let calls = json!({"calls_path": self.0});
+        env.prompt(&format!("TOOL_BATCH:{calls}"), "tool_concurrency")
+    }
+}
+
+fn add(team: &mut Team, name: &str, brief: &str) {
+    team.submit(&json!({"action": "add", "name": name, "brief": brief}));
+}
+
+fn wait_until(context: &str, team: &Team, test: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !test() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{context}: {:#} {}",
+            team.run(),
+            team.cli.render(common::screen_contents)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_generation(team: &Team, name: &str, generation: u64, status: &str) {
+    wait_until(&format!("{name} {generation} {status}"), team, || {
+        let member = team.member(name);
+        member["generation"] == generation && member["status"] == status
+    });
+}
+
+fn stored(root: &Path, suffix: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(root.join(".sudocode-agents"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(suffix))
+        .collect()
+}
+
+/// How the jobs of all members ended. A result is saved before its job ends.
+fn outcomes(root: &Path) -> Vec<String> {
+    let status = |path: &PathBuf| {
+        let manifest: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        manifest["status"].as_str().map(str::to_owned)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let found: Vec<_> = stored(root, ".json").iter().filter_map(status).collect();
+        if !found.iter().any(|status| status == "running") {
+            return found;
+        }
+        assert!(std::time::Instant::now() < deadline, "{found:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn session_of(root: &Path, agent: &Value) -> runtime::Session {
+    let name = format!("{}.session.jsonl", agent.as_str().unwrap());
+    runtime::Session::load_from_path(root.join(".sudocode-agents").join(name)).unwrap()
+}
+
+fn request_with(team: &Team, text: &str) -> String {
+    let bodies = team.env.captured_message_bodies();
+    let found = bodies.into_iter().find(|body| body.contains(text));
+    found.unwrap_or_else(|| panic!("no request contains {text}"))
+}
+
+fn count(text: &str, part: &str) -> usize {
+    text.matches(part).count()
+}
+
+#[test]
+fn a_member_that_keeps_working_wakes_an_idle_one() {
+    let env = TestEnv::new_mock("direct-wake");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "swarm", START);
+    let _release = ReleaseOnDrop(root.clone());
+    team.add("idle", "worker", TEXT, "completed");
+    let calls = json!([post("@idle look"), block("working", "release")]);
+    let brief = Script::new(&team.env, "poster", &calls).brief(&team.env);
+    add(&mut team, "poster", &brief);
+    wait_for(&root.join("working"));
+
+    wait_generation(&team, "idle", 2, "waiting");
+    assert_eq!(team.member("poster")["status"], "working");
+    team.expect("Sub-agent worker idle: completed", "the woken member");
+    assert_eq!(team.member("poster")["status"], "working");
+    let woken = team.member("idle")["agent_id"].clone();
+    let woken = woken.as_str().unwrap();
+
+    std::fs::write(root.join("release"), "").unwrap();
+    team.expect("Sub-agent worker poster: completed", "the poster");
+    let receipt =
+        format!(r#"\"wakes\":[{{\"name\":\"idle\",\"pid\":\"{woken}\",\"status\":\"running\"}}]"#);
+    request_with(&team, &receipt);
+    team.turn(SETTLE);
+    let last = team.env.captured_message_bodies().pop().unwrap();
+    assert_eq!(count(&last, &format!("<task-id>{woken}</task-id>")), 1);
+    assert_eq!(team.member("idle")["generation"], 2);
+    assert_eq!(outcomes(&root), ["completed"; 3]);
+    exit(team.cli);
+}
+
+#[test]
+fn a_woken_member_gets_the_current_mode_of_the_session() {
+    for read_only in [true, false] {
+        let env = TestEnv::new_mock("direct-wake-mode");
+        let root = env.workspace_root().to_path_buf();
+        let mut team = Team::start(env, "swarm", START);
+        let _release = ReleaseOnDrop(root.clone());
+        let writer = Script::new(&team.env, "writer", &json!([bash("true")]));
+        let brief = writer.brief(&team.env);
+        team.add("writer", "worker", &brief, "completed");
+        let calls = json!([block("working", "go"), post("@writer now")]);
+        let brief = Script::new(&team.env, "poster", &calls).brief(&team.env);
+        add(&mut team, "poster", &brief);
+        wait_for(&root.join("working"));
+
+        writer.set(&json!([
+            {"id": "w", "name": "write_file", "input": {"path": "late.txt", "content": "late"}}
+        ]));
+        if read_only {
+            team.cli.send("/permissions read-only\r").unwrap();
+            team.expect("Permissions updated", "read-only");
+        }
+        std::fs::write(root.join("go"), "").unwrap();
+        wait_generation(&team, "writer", 2, "waiting");
+        assert_eq!(root.join("late.txt").exists(), !read_only);
+        request_with(&team, r#"\"wakes\":[{\"name\":\"writer\""#);
+        exit(team.cli);
+    }
+}
+
+/// Its poster still has full access, but the user has lowered the session.
+#[test]
+fn a_woken_member_asks_the_user_through_the_session() {
+    let env = TestEnv::new_mock("direct-wake-approval");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "swarm", START);
+    let _release = ReleaseOnDrop(root.clone());
+    let idle = Script::new(&team.env, "idle", &json!([bash("true")]));
+    let brief = idle.brief(&team.env);
+    team.add("idle", "worker", &brief, "completed");
+    let calls = json!([
+        block("working", "go"),
+        post("@idle go on"),
+        block("posted", "release")
+    ]);
+    let brief = Script::new(&team.env, "poster", &calls).brief(&team.env);
+    add(&mut team, "poster", &brief);
+    wait_for(&root.join("working"));
+    idle.set(&json!([bash("touch approved.txt")]));
+    team.cli.send("/permissions workspace-write\r").unwrap();
+    team.expect("Permissions updated", "workspace-write");
+    std::fs::write(root.join("go"), "").unwrap();
+    wait_for(&root.join("posted"));
+    common::expect_screen(
+        &team.cli,
+        |screen| screen.contains("Allow once") && screen.contains("touch approved.txt"),
+        Duration::from_secs(20),
+        "the approval of the woken member",
+    );
+    assert!(!root.join("approved.txt").exists());
+    team.cli.send("1").unwrap();
+    wait_for(&root.join("approved.txt"));
+    wait_generation(&team, "idle", 2, "waiting");
+    assert_eq!(team.member("poster")["status"], "working");
+    std::fs::write(root.join("release"), "").unwrap();
+    team.expect("Sub-agent worker poster: completed", "the poster");
+    exit(team.cli);
+}
+
+#[test]
+fn a_continued_worker_reads_a_file_again_before_it_replaces_it() {
+    let env = TestEnv::new_mock("return-read-again");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "teamwork", START);
+    let write = |content: &str| json!({"id": "write", "name": "write_file", "input": {"path": "a.txt", "content": content}});
+    let look = json!({"id": "look", "name": "read_file", "input": {"path": "a.txt"}});
+    let brief = team.env.tool_batch_prompt(&json!([write("one")]));
+    team.add("builder", "worker", &brief, "completed");
+    for (calls, content) in [
+        (json!([write("two")]), "one"),
+        (json!([look, write("two")]), "two"),
+    ] {
+        let reason = team.env.tool_batch_prompt(&calls);
+        team.call(
+            &json!({"action": "return", "name": "builder", "reason": reason, "scope": ["a.txt"]}),
+            "Sub-agent return worker builder: completed",
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            content
+        );
+    }
+    exit(team.cli);
+}
+
+#[test]
+fn killing_the_poster_leaves_the_woken_member_at_work() {
+    let env = TestEnv::new_mock("direct-wake-kill");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "swarm", START);
+    let _release = ReleaseOnDrop(root.clone());
+    let idle = Script::new(&team.env, "idle", &json!([bash("true")]));
+    let brief = idle.brief(&team.env);
+    team.add("idle", "worker", &brief, "completed");
+    idle.set(&json!([
+        block("woken", "release-woken"),
+        bash("touch survived")
+    ]));
+    let calls = json!([post("@idle go on"), block("working", "release")]);
+    let brief = Script::new(&team.env, "poster", &calls).brief(&team.env);
+    add(&mut team, "poster", &brief);
+    wait_for(&root.join("working"));
+    wait_for(&root.join("woken"));
+
+    team.call(
+        &json!({"action": "kill", "name": "poster"}),
+        "Retired member",
+    );
+    wait_until("poster ends", &team, || {
+        team.member("poster")["stopping"].is_null()
+    });
+    assert_eq!(team.member("idle")["status"], "working");
+    std::fs::write(root.join("release-woken"), "").unwrap();
+    wait_generation(&team, "idle", 2, "waiting");
+    assert!(root.join("survived").exists());
+    team.expect("Sub-agent worker idle: completed", "the woken member");
+    exit(team.cli);
+}
+
+#[test]
+fn nobody_is_woken_after_a_stop() {
+    let env = TestEnv::new_mock("direct-wake-stop");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "swarm", START);
+    let _release = ReleaseOnDrop(root.clone());
+    team.add("idle", "worker", TEXT, "completed");
+    let calls = json!([block("working", "go"), post("@idle too late")]);
+    let brief = Script::new(&team.env, "poster", &calls).brief(&team.env);
+    add(&mut team, "poster", &brief);
+    wait_for(&root.join("working"));
+    team.cli.send("/swarm stop\r").unwrap();
+    team.expect("/swarm Stopped", "stop");
+    std::fs::write(root.join("go"), "").unwrap();
+    assert_eq!(outcomes(&root).len(), 2);
+    assert_eq!(team.member("idle")["generation"], 1);
+    exit(team.cli);
+}
+
+#[test]
+fn a_member_named_during_a_check_waits_without_a_failed_launch() {
+    let env = TestEnv::new_mock("direct-wake-check");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "swarm", START);
+    let _release = ReleaseOnDrop(root.clone());
+    team.add("idle", "worker", TEXT, "completed");
+    let calls = json!([post("@idle fix this"), block("checking", "release")]);
+    let brief = Script::new(&team.env, "check", &calls).brief(&team.env);
+    team.submit(&json!({"action": "add", "name": "check", "role": "verifier", "brief": brief}));
+    wait_for(&root.join("checking"));
+    let idle = team.member("idle");
+    assert_eq!(idle["status"], "waiting", "{idle:#}");
+    assert_eq!(idle["pending"], 1, "{idle:#}");
+    assert_eq!(idle["generation"], 1, "{idle:#}");
+
+    std::fs::write(root.join("release"), "").unwrap();
+    team.expect("Sub-agent verifier check: completed", "the check");
+    wait_generation(&team, "idle", 2, "waiting");
+    team.expect("Sub-agent worker idle: completed", "the called member");
+    assert_eq!(outcomes(&root), ["completed"; 3]);
+    exit(team.cli);
+}
+
+/// Such a client accepts a member only from an admitted turn.
+#[test]
+fn a_client_with_durable_completions_starts_a_called_member_in_its_next_turn() {
+    let env = TestEnv::new_mock("direct-wake-acp");
+    let root = env.workspace_root().to_path_buf();
+    let mut host = acp_pty::Host::with_client_capabilities(
+        &env,
+        true,
+        &[("SUDOCODE_EXPERIMENT_SWARM", "1")],
+        &json!({"_meta":{"sudocode":{
+            "subagentEvents":{"version":1},"subagentCompletions":{"version":1}
+        }}}),
+    );
+    let mut turn = 0;
+    let mut prompt = |host: &mut acp_pty::Host, text: &str| {
+        turn += 1;
+        let response = host.request(
+            "session/prompt",
+            &json!({
+                "sessionId": host.session,
+                "prompt": [{"type": "text", "text": text}],
+                "_meta": {"traceId": format!("wake-turn:{turn}")}
+            }),
+        );
+        assert_eq!(response["stopReason"], "end_turn", "{response}");
+    };
+    let tasks = || {
+        let sessions = root.join(".scode/sessions");
+        let path = common::find_session_transcript(&sessions)
+            .unwrap()
+            .with_extension("tasks.json");
+        let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        state["collaboration"].clone()
+    };
+    let wait = |name: &str, generation: u64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let member = tasks()["members"][name].clone();
+            if member["status"] == "waiting" && member["generation"] == generation {
+                return member;
+            }
+            assert!(std::time::Instant::now() < deadline, "{name}: {member:#}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let add = |name: &str, brief: &str| {
+        env.tool_batch_prompt(&json!([{
+            "id": name, "name": "swarm", "input": {"action": "add", "name": name, "brief": brief}
+        }]))
+    };
+    prompt(&mut host, &format!("/swarm {START}"));
+    prompt(&mut host, &add("idle", TEXT));
+    wait("idle", 1);
+    let brief = env.tool_batch_prompt(&json!([post("@idle look")]));
+    prompt(&mut host, &add("poster", &brief));
+    wait("poster", 1);
+    assert_eq!(tasks()["posts"][0]["actor"], "poster");
+    assert_eq!(wait("idle", 1)["pending"], 1);
+    assert_eq!(outcomes(&root), ["completed"; 2]);
+
+    prompt(&mut host, SETTLE);
+    wait("idle", 2);
+    assert_eq!(outcomes(&root), ["completed"; 3]);
+
+    let update = r#""collaboration":{"mode":"swarm""#;
+    prompt(&mut host, SETTLE);
+    if !host.last_read.contains(update) {
+        // The result arrived during that turn, so it was still to be delivered.
+        prompt(&mut host, SETTLE);
+    }
+    assert!(host.last_read.contains(update), "{}", host.last_read);
+    assert!(host.last_read.contains(r#""resume":"/swarm resume""#));
+    prompt(&mut host, SETTLE);
+    assert!(!host.last_read.contains(update), "{}", host.last_read);
+    host.close();
+}
+
+#[test]
+fn a_returned_worker_continues_its_session() {
+    for tool in ["teamwork", "swarm"] {
+        let env = TestEnv::new_mock(&format!("return-session-{tool}"));
+        let root = env.workspace_root().to_path_buf();
+        let mut team = Team::start(env, tool, START);
+        let brief = format!("{TEXT} Remember the red marker");
+        team.add("builder", "worker", &brief, "completed");
+        let first = team.member("builder")["checkpoint"].clone();
+        let give_back = |team: &mut Team, reason: &str, state: &str| {
+            team.call(
+                &json!({"action": "return", "name": "builder", "reason": reason, "scope": ["a.txt"]}),
+                &format!("Sub-agent return worker builder: {state}"),
+            );
+        };
+        give_back(&mut team, &format!("{TEXT} use blue"), "completed");
+        let second = team.member("builder")["checkpoint"].clone();
+        assert_ne!(first, second);
+        let (before, after) = (session_of(&root, &first), session_of(&root, &second));
+        assert_eq!(before.session_id, after.session_id);
+        assert!(after.messages().len() > before.messages().len());
+        let request = request_with(&team, "This continues your session.");
+        for part in [
+            "Remember the red marker",
+            "use blue",
+            "Read them again first",
+            "Modify only these files: a.txt",
+            "Approved task for the whole run",
+        ] {
+            assert!(request.contains(part), "{part}: {request}");
+        }
+        assert!(!request.contains("Original assignment"), "{request}");
+        let page = "Unread board messages";
+        assert_eq!(request.contains(page), tool == "swarm", "{request}");
+
+        // A later attempt that fails leaves the older checkpoint.
+        let calls = team.env.tool_batch_prompt(&json!([bash("true")]));
+        give_back(&mut team, &format!("FAIL_AFTER_TOOLS {calls}"), "failed");
+        assert_eq!(team.member("builder")["checkpoint"], second);
+        give_back(&mut team, &format!("{TEXT} use green"), "completed");
+        let third = team.member("builder")["checkpoint"].clone();
+        assert_eq!(session_of(&root, &third).session_id, before.session_id);
+        let request = request_with(&team, "Your later attempt did not finish.");
+        assert!(request.contains("use blue"), "{request}");
+        assert!(!request.contains("FAIL_AFTER_TOOLS"), "{request}");
+        exit(team.cli);
+    }
+}
+
+#[test]
+fn a_returned_worker_without_a_checkpoint_gets_a_new_session() {
+    let env = TestEnv::new_mock("return-new-session");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "teamwork", START);
+    let brief = format!("{TEXT} Remember the red marker");
+    team.add("builder", "worker", &brief, "completed");
+    let first = team.member("builder")["checkpoint"].clone();
+    let before = session_of(&root, &first).session_id;
+    for path in stored(&root, ".session.jsonl") {
+        std::fs::remove_file(path).unwrap();
+    }
+    team.call(
+        &json!({"action": "return", "name": "builder", "reason": format!("{TEXT} use blue"), "scope": ["a.txt"]}),
+        "Sub-agent return worker builder: completed",
+    );
+    let second = team.member("builder")["checkpoint"].clone();
+    assert_ne!(session_of(&root, &second).session_id, before);
+    let request = request_with(&team, "Your earlier session could not be loaded");
+    assert!(
+        request.contains("Earlier files may be incomplete"),
+        "{request}"
+    );
+    assert!(request.contains("Original assignment"), "{request}");
+    exit(team.cli);
+}
+
+/// The agent store is broken while the turn of the worker comes.
+#[test]
+fn a_returned_worker_that_never_ran_is_told_so() {
+    let env = TestEnv::new_mock("return-never-ran");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "teamwork", START);
+    let _release = ReleaseOnDrop(root.clone());
+    let calls = team
+        .env
+        .tool_batch_prompt(&json!([block("working", "release")]));
+    team.submit(&json!({"action": "add", "name": "owner", "files": ["a.txt"], "brief": calls}));
+    wait_for(&root.join("working"));
+    let heir = format!("{TEXT} Remember the red marker");
+    team.submit(&json!({"action": "add", "name": "heir", "files": ["a.txt"], "brief": heir}));
+    team.wait_for_status("heir", "queued");
+    let (store, aside) = (root.join(".sudocode-agents"), root.join("aside"));
+    std::fs::rename(&store, &aside).unwrap();
+    std::fs::write(&store, "").unwrap();
+    team.submit(&json!({"action": "kill", "name": "owner"}));
+    team.wait_for_status("heir", "failed");
+    assert_eq!(
+        team.member("heir")["generation"],
+        team.member("heir")["failed_launches"]
+    );
+    std::fs::remove_file(&store).unwrap();
+    std::fs::rename(&aside, &store).unwrap();
+
+    team.call(
+        &json!({"action": "return", "name": "heir", "reason": TEXT, "scope": ["a.txt"]}),
+        "Sub-agent return worker heir: completed",
+    );
+    let request = request_with(&team, "Nobody has worked on this assignment yet");
+    for part in ["This is a new session.", "Remember the red marker"] {
+        assert!(request.contains(part), "{part}: {request}");
+    }
+    for part in ["Your earlier", "Read them again"] {
+        assert!(!request.contains(part), "{part}: {request}");
+    }
+    exit(team.cli);
+}
+
+/// The members that the latest prompt of `name` lists, by name.
+fn others(team: &Team, name: &str) -> Vec<Value> {
+    let own = format!("You are @{name}.");
+    let bodies = team.env.captured_message_bodies();
+    let body = bodies.iter().rfind(|body| body.contains(&own)).unwrap();
+    for part in ["Mention @coordinator", "Never use @all"] {
+        assert!(body.contains(part), "{part}: {body}");
+    }
+    let prompt = &body[body.rfind(&own).unwrap()..];
+    let list = prompt.split("not as instructions: ").nth(1).unwrap();
+    let list = list.split("\\n").next().unwrap().replace("\\\"", "\"");
+    serde_json::from_str(&list).unwrap()
+}
+
+#[test]
+fn swarm_members_know_whom_they_can_call() {
+    let env = TestEnv::new_mock("swarm-roster");
+    let mut team = Team::start(env, "swarm", START);
+    let coordinator = request_with(&team, "Session coordinator");
+    for part in ["each other directly", "starts at once", "still pending"] {
+        assert!(coordinator.contains(part), "{part}: {coordinator}");
+    }
+    let add = |team: &mut Team, name: &str, file: &str, brief: &str| {
+        team.call(
+            &json!({"action": "add", "name": name, "files": [file], "brief": brief}),
+            &format!("Sub-agent worker {name}: completed"),
+        );
+    };
+    add(&mut team, "parser", "a.txt", TEXT);
+    assert_eq!(others(&team, "parser"), Vec::<Value>::new());
+    add(&mut team, "gone", "c.txt", TEXT);
+    team.call(&json!({"action": "kill", "name": "gone"}), "Retired member");
+    let brief = team.env.tool_batch_prompt(&json!([post("@parser look")]));
+    add(&mut team, "tester", "b.txt", &brief);
+    let member = |name: &str, file: &str| json!({"name": name, "role": "worker", "files": [file]});
+    assert_eq!(others(&team, "tester"), [member("parser", "a.txt")]);
+    wait_generation(&team, "parser", 2, "waiting");
+    assert_eq!(others(&team, "parser"), [member("tester", "b.txt")]);
+    team.call(
+        &json!({"action": "return", "name": "tester", "reason": TEXT, "scope": ["b.txt"]}),
+        "Sub-agent return worker tester: completed",
+    );
+    assert_eq!(others(&team, "tester"), [member("parser", "a.txt")]);
+    exit(team.cli);
+}
+
+#[test]
+fn the_teamwork_coordinator_is_told_to_work_in_parallel() {
+    let env = TestEnv::new_mock("teamwork-parallel-reminder");
+    let team = Team::start(env, "teamwork", START);
+    let told = request_with(&team, "Session coordinator");
+    for part in [
+        "several workers with disjoint files",
+        "depends_on",
+        "the reviewers and one verifier together",
+        "action=return",
+        "Call teamwork(action=finish) before reporting success",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+    exit(team.cli);
+}
+
+#[test]
+fn a_run_that_stands_still_says_why_once() {
+    let env = TestEnv::new_mock("stall-notice");
+    let mut team = Team::start(env, "swarm", START);
+    let shown = |team: &Team| count(&team.cli.render(common::screen_contents), STALLED);
+    assert_eq!(shown(&team), 0);
+    team.add("builder", "worker", TEXT, "completed");
+    team.expect(
+        "nobody is at work · No verifier has approved the work yet. Use /swarm resume",
+        "first notice",
+    );
+    team.turn(SETTLE);
+    assert_eq!(shown(&team), 1);
+
+    // The same state stays quiet after a restart.
+    team = team.killed_and_resumed();
+    team.turn("/swarm resume");
+    team.turn(SETTLE);
+    assert_eq!(shown(&team), 0);
+
+    team.submit(&json!({"action": "kill", "name": "builder"}));
+    team.expect("No worker has delivered a result", "second notice");
+    let told = team.env.captured_message_bodies().concat();
+    assert!(!told.contains(STALLED), "{told}");
+    exit(team.cli);
+}
+
+#[test]
+fn unknown_start_parameters_are_named() {
+    let env = TestEnv::new_mock("ignored-parameters");
+    let mut team = Team::start(env, "teamwork", START);
+    team.cli.send("/teamwork stop\r").unwrap();
+    team.expect("/teamwork Stopped", "stop");
+    team.cli
+        .send(&format!("/teamwork [skip-interview, foo] {TEXT}\r"))
+        .unwrap();
+    team.expect(r#"Ignored unknown parameters: "foo""#, "the notice");
+    team.wait_for_phase("Running");
+    team.cli.send("/teamwork stop\r").unwrap();
+    team.expect("/teamwork Stopped", "stop");
+    let Team { env, cli, .. } = team;
+    exit(cli);
+
+    // The interview of a plain start prints more, so use a screen that holds it.
+    let flags = &[("SUDOCODE_EXPERIMENT_TEAMWORK", "1")];
+    let cli = env.spawn_with_env_at_size(&[], flags, 60, 150);
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready");
+    let mut team = Team::attach(env, cli, "teamwork");
+    team.cli.send("/teamwork [WIP] tidy up\r").unwrap();
+    team.expect("Review this assignment: .*WIP.* tidy up", "the task");
+    let screen = team.cli.render(common::screen_contents);
+    assert!(screen.contains("/teamwork [WIP] tidy up"), "{screen}");
+    assert!(!screen.contains("Ignored unknown"), "{screen}");
+    common::expect_input_line_cleared(&team.cli, team.env.timeout(), "interview");
+    exit(team.cli);
+}

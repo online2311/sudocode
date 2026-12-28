@@ -38,6 +38,7 @@ pub use runtime::attention::{AttentionRequest, AttentionState, RequestPhase};
 pub use runtime::background_tasks::{
     BackgroundTask, BackgroundTaskEvent, BackgroundTaskKind, BackgroundTaskStatus,
 };
+pub use runtime::collaboration::Stalled as CollaborationStalled;
 pub use runtime::compaction_scope::{CompactionDetail, CompactionPhase};
 pub use runtime::session_interactions::{
     Interaction, InteractionReply, InteractionRequest, InteractionSnapshot, InteractionStatus,
@@ -474,6 +475,9 @@ pub enum EngineEvent {
     /// The turn that just ran ended the session's goal, so no automatic turn
     /// follows.
     GoalStopped(GoalStopped),
+    /// Nobody works on the session's collaboration run after this turn, and
+    /// only the user can continue it.
+    CollaborationStalled(CollaborationStalled),
 }
 
 /// Control of durable requests; approval never changes the session's policy.

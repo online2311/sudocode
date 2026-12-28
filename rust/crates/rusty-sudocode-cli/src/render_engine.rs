@@ -563,6 +563,9 @@ impl EngineEventRenderer {
             EngineEvent::GoalStopped(goal) => {
                 self.render(EngineEvent::Notice { text: goal.notice() })
             }
+            EngineEvent::CollaborationStalled(stalled) => {
+                self.render(EngineEvent::Notice { text: stalled.notice() })
+            }
             EngineEvent::Notice { text } => {
                 if !text.is_empty() {
                     self.write_block(&text, OutputBlock::Notice);

@@ -85,6 +85,10 @@ pub struct SubagentLifecycle {
     /// task-notification format. Renderers enqueue it without interpreting
     /// the tool's private manifest schema.
     pub completion_notification: Option<String>,
+    /// The session started this agent outside a turn, so no tool result will
+    /// report the launch. Its completion is due as soon as it ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside_turn: bool,
 }
 
 impl SubagentLifecycle {
@@ -159,6 +163,12 @@ impl SubagentScope {
     #[must_use]
     pub fn assistant_message_id(&self) -> Option<&str> {
         self.assistant_message_id.as_deref()
+    }
+
+    /// Whether this agent's start was reported, so that its end must be too.
+    #[must_use]
+    pub fn started(&self) -> bool {
+        *self.lock_seq() > 0
     }
 
     fn lock_seq(&self) -> std::sync::MutexGuard<'_, u64> {

@@ -27,6 +27,16 @@ impl PermissionMode {
             Self::Allow => "allow",
         }
     }
+
+    /// The mode with less authority. `None` if neither contains the other:
+    /// `Prompt` asks the user about calls that another mode decides by itself.
+    #[must_use]
+    pub fn lower(self, other: Self) -> Option<Self> {
+        if self == other {
+            return Some(self);
+        }
+        (self != Self::Prompt && other != Self::Prompt).then(|| self.min(other))
+    }
 }
 
 /// Hook-provided override applied before standard permission evaluation.

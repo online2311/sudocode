@@ -198,10 +198,15 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             } else if count > 1
                 && matches!(
                     canonical.as_str(),
-                    "AskUserQuestion" | crate::interview::FINISH | "write_plan"
+                    "AskUserQuestion"
+                        | crate::interview::FINISH
+                        | crate::interview::DRAFT
+                        | "write_plan"
                 )
             {
-                "Submit a single question or handoff in its own response."
+                "Submit a single question, draft or handoff in its own response."
+            } else if canonical == "AskUserQuestion" && !policy.can_ask() {
+                crate::interview::NO_MORE_QUESTIONS
             } else if matches!(canonical.as_str(), crate::interview::FINISH | "write_plan")
                 && !policy.can_finish()
             {
@@ -579,12 +584,17 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         if self.context.as_ref().is_some_and(|ctx| ctx.interview)
             && matches!(
                 call.name.as_str(),
-                "AskUserQuestion" | crate::interview::FINISH | "write_plan"
+                "AskUserQuestion"
+                    | crate::interview::FINISH
+                    | crate::interview::DRAFT
+                    | "write_plan"
             )
         {
             use crate::interview::Outcome;
             self.interview = match output.interview.take() {
-                Some(event @ (Outcome::Stop(_) | Outcome::Skipped(_))) => Some(event),
+                Some(
+                    event @ (Outcome::Stop(_) | Outcome::Skipped(_) | Outcome::SkippedRest(_)),
+                ) => Some(event),
                 _ if is_error => Some(Outcome::Rejected),
                 other => other,
             };

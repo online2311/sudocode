@@ -3332,6 +3332,8 @@ pub(crate) async fn run_acp_on_transport(
     let peer_offers = Arc::new(PeerOffers::default());
     let subagent_completions = Arc::new(AtomicBool::new(false));
     let task_completions = Arc::new(AtomicBool::new(false));
+    // Per connection: whether this client answers interview questions.
+    let interviews = Arc::new(AtomicBool::new(false));
     let managed_mcp = Arc::new(Mutex::new(ManagedCapabilities::default()));
 
     Agent
@@ -3344,6 +3346,7 @@ pub(crate) async fn run_acp_on_transport(
                 let subagent_events = Arc::clone(&subagent_events);
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
+                let interviews = Arc::clone(&interviews);
                 let peer_offers = Arc::clone(&peer_offers);
                 async move |req: InitializeRequest,
                             responder: Responder<InitializeResponse>,
@@ -3425,6 +3428,7 @@ pub(crate) async fn run_acp_on_transport(
                         context: negotiate("knowledgeContext"),
                         evidence: negotiate("managedMcpEvidence"),
                     };
+                    interviews.store(negotiate("interview"), Ordering::SeqCst);
                     // Hosted sessions have no client of their own to own peer
                     // input; their host already routes it.
                     let input = peer_offers.input.get().expect("initialized above");
@@ -3469,6 +3473,7 @@ pub(crate) async fn run_acp_on_transport(
                 let subagent_events = Arc::clone(&subagent_events);
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
+                let interviews = Arc::clone(&interviews);
                 let peer_offers = Arc::clone(&peer_offers);
                 async move |req: NewSessionRequest,
                             responder: Responder<NewSessionResponse>,
@@ -3508,6 +3513,7 @@ pub(crate) async fn run_acp_on_transport(
                     let cx_notify = cx.clone();
                     let completions_enabled = subagent_completions.load(Ordering::SeqCst);
                     let tasks_enabled = task_completions.load(Ordering::SeqCst);
+                    let interviews = interviews.load(Ordering::SeqCst);
                     let subagent_events =
                         subagent_events.load(Ordering::SeqCst) || completions_enabled;
                     cx.spawn(async move {
@@ -3565,6 +3571,7 @@ pub(crate) async fn run_acp_on_transport(
                             Ok((engine, session_id, cwd)) => {
                                 let commands = session_ops::available_commands(&engine);
                                 engine.require_host_context(host_context);
+                                engine.allow_interview(interviews);
                                 let completion = if completions_enabled {
                                     match registry.completion_route(
                                         &engine.session_snapshot(),
@@ -3859,6 +3866,7 @@ pub(crate) async fn run_acp_on_transport(
                 let subagent_events = Arc::clone(&subagent_events);
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
+                let interviews = Arc::clone(&interviews);
                 let peer_offers = Arc::clone(&peer_offers);
                 async move |req: LoadSessionRequest,
                             responder: Responder<LoadSessionResponse>,
@@ -3893,6 +3901,7 @@ pub(crate) async fn run_acp_on_transport(
                     let cwd = req.cwd;
                     let completions_enabled = subagent_completions.load(Ordering::SeqCst);
                     let tasks_enabled = task_completions.load(Ordering::SeqCst);
+                    let interviews = interviews.load(Ordering::SeqCst);
                     let subagent_events =
                         subagent_events.load(Ordering::SeqCst) || completions_enabled;
                     cx.spawn(async move {
@@ -3969,6 +3978,7 @@ pub(crate) async fn run_acp_on_transport(
                             Ok((engine, session_id, cwd)) => {
                                 let commands = session_ops::available_commands(&engine);
                                 engine.require_host_context(host_context);
+                                engine.allow_interview(interviews);
                                 // A reload of a live session keeps its route, so
                                 // background agents it already spawned still
                                 // reach the client.

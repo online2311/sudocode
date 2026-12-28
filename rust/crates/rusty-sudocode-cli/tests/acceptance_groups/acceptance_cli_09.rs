@@ -17,6 +17,9 @@ mod pty_collaboration_permissions;
 #[path = "../pty_collaboration_resume.rs"]
 mod pty_collaboration_resume;
 
+#[path = "../pty_collaboration_rework.rs"]
+mod pty_collaboration_rework;
+
 #[path = "../pty_experimental_gating.rs"]
 mod pty_experimental_gating;
 
@@ -50,11 +53,17 @@ mod pty_run_stats;
 #[path = "../pty_swarm.rs"]
 mod pty_swarm;
 
+#[path = "../pty_swarm_direct_wake.rs"]
+mod pty_swarm_direct_wake;
+
 #[path = "../pty_task_decision_ledger.rs"]
 mod pty_task_decision_ledger;
 
 #[path = "../pty_teamwork.rs"]
 mod pty_teamwork;
+
+#[path = "../pty_teamwork_interview.rs"]
+mod pty_teamwork_interview;
 
 #[path = "../pty_teamwork_offer.rs"]
 mod pty_teamwork_offer;

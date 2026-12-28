@@ -75,6 +75,19 @@ impl CompletionState {
             .clone()
     }
 
+    /// Whether a finished agent's result waits for the end of this turn.
+    pub(crate) fn due(&self) -> bool {
+        if let Some(journal) = self.journal() {
+            return journal.due();
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .volatile
+            .0
+            .due()
+    }
+
     pub(crate) fn begin(&self, context: Option<&PromptContext>) -> Result<(), String> {
         let mut turn = self
             .inner

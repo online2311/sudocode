@@ -137,6 +137,12 @@ pub trait EngineDelegate: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// What the user can still do when a turn with these blocks ended before the
+    /// `/teamwork` interview that it asks for began.
+    fn undrafted(&self, _blocks: &[ContentBlock]) -> Option<String> {
+        None
+    }
+
     /// Execute session management under the same admission and commit boundary.
     fn run_management(
         &self,
@@ -1002,34 +1008,18 @@ fn execute_turn_worker(
                 }
             }
         }
-        if input.management.is_none() && worker.requires_host_context() {
-            let (answer_tx, answer_rx) = oneshot::channel();
-            let _lease = prompter.table.begin_request(
-                &prompter.tx,
-                PendingAnswer::HostContext(answer_tx),
-                |id| EngineEvent::HostContextRequest { id },
-            );
-            let context = futures::executor::block_on(answer_rx)
-                .map_err(|_| RuntimeError::new("host context resolution was cancelled"))?
-                .map_err(RuntimeError::new)?;
-            worker.apply_host_context(context)?;
+        let prompt = input
+            .blocks
+            .iter()
+            .find(|b| matches!(b, ContentBlock::Text { .. }));
+        let prompt = prompt.cloned();
+        let result = prepare_and_execute(worker, input, &mut observer, &mut prompter);
+        if !observer.interviewed && !result.as_ref().is_ok_and(|turn| !turn.cancelled) {
+            if let Some(text) = worker.undrafted(prompt.as_slice()) {
+                observer.on_text_delta(&format!("\n\n{text}"));
+            }
         }
-        if let Some(context) = input
-            .context
-            .as_mut()
-            .filter(|c| c.managed_mcp.is_some() || c.knowledge.is_some())
-        {
-            let turn = runtime::managed_tools::Turn::start(
-                context.managed_mcp.take(),
-                context.knowledge.take(),
-                Arc::new(PrompterAdapter {
-                    tx: turn_tx.clone(),
-                    table: turn_table.clone(),
-                }),
-            );
-            observer.managed_mcp = Some(turn);
-        }
-        execute_input(worker, input, &mut observer, &mut prompter)
+        result
     })();
     TurnOutcome::Finished(result.map(Box::new))
 }
@@ -1464,6 +1454,43 @@ async fn run_direct_tool(
     shutdown
 }
 
+/// Resolve what the host adds to an admitted input, then execute it.
+fn prepare_and_execute(
+    delegate: &dyn EngineDelegate,
+    mut input: TurnInput,
+    observer: &mut ObserverAdapter,
+    prompter: &mut PrompterAdapter,
+) -> Result<TurnComplete, RuntimeError> {
+    if input.management.is_none() && delegate.requires_host_context() {
+        let (answer_tx, answer_rx) = oneshot::channel();
+        let _lease = prompter.table.begin_request(
+            &prompter.tx,
+            PendingAnswer::HostContext(answer_tx),
+            |id| EngineEvent::HostContextRequest { id },
+        );
+        let context = futures::executor::block_on(answer_rx)
+            .map_err(|_| RuntimeError::new("host context resolution was cancelled"))?
+            .map_err(RuntimeError::new)?;
+        delegate.apply_host_context(context)?;
+    }
+    if let Some(context) = input
+        .context
+        .as_mut()
+        .filter(|c| c.managed_mcp.is_some() || c.knowledge.is_some())
+    {
+        let turn = runtime::managed_tools::Turn::start(
+            context.managed_mcp.take(),
+            context.knowledge.take(),
+            Arc::new(PrompterAdapter {
+                tx: prompter.tx.clone(),
+                table: prompter.table.clone(),
+            }),
+        );
+        observer.managed_mcp = Some(turn);
+    }
+    execute_input(delegate, input, observer, prompter)
+}
+
 fn execute_input(
     delegate: &dyn EngineDelegate,
     input: TurnInput,
@@ -1524,6 +1551,8 @@ struct ObserverAdapter {
     initial_inputs: Vec<engine_events::InputView>,
     /// Drawn by the host already: saved with the prompt, never announced.
     shown: Vec<engine_events::InputEcho>,
+    /// Whether the runtime ran an interview and so reported how it ended.
+    interviewed: bool,
 }
 
 #[async_trait::async_trait]
@@ -1557,6 +1586,7 @@ impl ObserverAdapter {
             subagents: None,
             initial_inputs: Vec::new(),
             shown: Vec::new(),
+            interviewed: false,
         }
     }
 
@@ -1669,6 +1699,20 @@ impl RuntimeObserver for ObserverAdapter {
 
     fn on_goal_stopped(&mut self, goal: &runtime::session_tasks::GoalStopped) {
         let _ = self.tx.send(EngineEvent::GoalStopped(goal.clone()));
+    }
+
+    fn on_interview(&mut self) {
+        self.interviewed = true;
+    }
+
+    fn on_collaboration_stalled(&mut self, stalled: &runtime::collaboration::Stalled) {
+        let _ = self
+            .tx
+            .send(EngineEvent::CollaborationStalled(stalled.clone()));
+    }
+
+    fn completion_due(&self) -> bool {
+        self.tx.completions.due()
     }
 
     fn redact_assistant_history(&self, blocks: &mut [ContentBlock]) {
