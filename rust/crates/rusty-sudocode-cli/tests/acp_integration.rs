@@ -6447,6 +6447,73 @@ async fn acp_grill_me_requires_a_single_explicit_plan_approval() {
     workspace.cleanup();
 }
 
+#[tokio::test]
+async fn acp_ask_user_question_rejects_invalid_outcomes_verbatim() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("stdio-question-invalid-outcome");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let mut client = spawn_stdio_client_danger(&workspace);
+    scenario_initialize(&mut client).await;
+    let sid = scenario_session_new(&mut client, &workspace.root).await;
+    for outcome in ["skip", "cancel", "skipped"] {
+        let calls = json!([{
+            "id": format!("question-outcome-{outcome}"),
+            "name": "AskUserQuestion",
+            "input": {"questions": [{"id": "q1", "prompt": "Choose an outcome"}]}
+        }]);
+        let before = server.captured_requests().await.len();
+        let prompt = client
+            .send_request_no_wait(
+                "session/prompt",
+                json!({
+                    "sessionId": sid,
+                    "prompt": [{"type": "text", "text": format!("{SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{calls}")}]
+                }),
+            )
+            .await;
+        let (_, question) = client
+            .recv_until(RECV_TIMEOUT, |m| {
+                is_server_request(m, "_scode/ask_user_question")
+            })
+            .await
+            .unwrap_or_else(|seen| panic!("missing question for outcome {outcome}: {seen:?}"));
+        assert!(
+            question["params"].get("presentation").is_none(),
+            "{question}"
+        );
+        client
+            .send_raw(&json!({
+                "jsonrpc": "2.0",
+                "id": question["id"],
+                "result": {"outcome": outcome}
+            }))
+            .await;
+        let (_, completed) = client
+            .recv_until(RECV_TIMEOUT, |m| is_response_to(m, prompt))
+            .await
+            .unwrap();
+        assert_eq!(completed["result"]["stopReason"], "end_turn", "{completed}");
+        let requests = server.captured_requests().await;
+        let msg_requests: Vec<_> = requests[before..]
+            .iter()
+            .filter(|r| r.path == "/v1/messages")
+            .collect();
+        assert_eq!(msg_requests.len(), 2, "outcome={outcome}");
+        let body = &msg_requests[1].raw_body;
+        assert!(
+            body.contains("Invalid question outcome"),
+            "outcome={outcome} must surface literal Invalid question outcome: {body}"
+        );
+        assert!(
+            !body.contains("Invalid interview outcome"),
+            "outcome={outcome} must not use interview error string: {body}"
+        );
+    }
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 #[cfg(unix)]
 async fn submit_acp_session_input(
     client: &mut AcpTestClient,

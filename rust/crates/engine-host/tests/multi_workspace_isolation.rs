@@ -186,6 +186,32 @@ fn assert_deferred_settings_isolation(ws_b: &Path, ws_c: &Path) {
     deferred_b.commands.send(EngineCommand::Close).unwrap();
     assert!(deferred_b.shutdown(Duration::from_secs(15)));
 
+    // Enter ws-c's scope (nonblockingInteractions=true, matching ws-a / WorkspaceSettings::first)
+    // while opening stored ws-b (false), proving stored_completion_engine uses deferred_in(ws_b).
+    let (stored_b, _stored_attach_b) = {
+        let _scope_c = WorkspaceRootScope::enter(ws_c);
+        engine_host::session::stored_completion_engine(&sess_b.session_id, ws_b)
+            .expect("stored_completion_engine for ws-b")
+    };
+    stored_b
+        .commands
+        .send(EngineCommand::Interactions {
+            id: 2,
+            action: InteractionAction::Configure {
+                enabled: true,
+                delivery: InteractionDeliveryOwner::Engine,
+            },
+        })
+        .unwrap();
+    let stored_err_b = recv_command_result(&stored_b, 2, Duration::from_secs(10))
+        .expect_err("stored ws-b has nonblockingInteractions=false and must reject");
+    assert!(
+        stored_err_b.contains("nonblockingInteractions is experimental and disabled"),
+        "unexpected error for stored ws-b: {stored_err_b}"
+    );
+    stored_b.commands.send(EngineCommand::Close).unwrap();
+    assert!(stored_b.shutdown(Duration::from_secs(15)));
+
     let sess_c = persist_session(ws_c);
     // Enter ws-b's scope (nonblockingInteractions=false) while opening ws-c (true).
     let (deferred_c, _attach_c) = {
@@ -196,14 +222,14 @@ fn assert_deferred_settings_isolation(ws_b: &Path, ws_c: &Path) {
     deferred_c
         .commands
         .send(EngineCommand::Interactions {
-            id: 2,
+            id: 3,
             action: InteractionAction::Configure {
                 enabled: true,
                 delivery: InteractionDeliveryOwner::Engine,
             },
         })
         .unwrap();
-    let res_c = recv_command_result(&deferred_c, 2, Duration::from_secs(10));
+    let res_c = recv_command_result(&deferred_c, 3, Duration::from_secs(10));
     assert_eq!(
         res_c,
         Err("session model is not loaded".into()),

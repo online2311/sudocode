@@ -287,11 +287,16 @@ fn returned_work_is_checked_under_a_new_name() {
 fn wait_for_flag(flag: &(std::sync::Mutex<bool>, std::sync::Condvar), label: &str) {
     let (lock, cv) = flag;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let mut ready = lock.lock().unwrap();
+    let mut ready = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     while !*ready {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         assert!(!remaining.is_zero(), "timed out waiting for {label}");
-        ready = cv.wait_timeout(ready, remaining).unwrap().0;
+        ready = cv
+            .wait_timeout(ready, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
     }
 }
 
@@ -428,7 +433,9 @@ fn a_verifier_can_check_a_server_that_it_started() {
     impl Drop for NotifyOnDrop {
         fn drop(&mut self) {
             let (lock, cv) = &*self.0;
-            *lock.lock().unwrap() = true;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             cv.notify_all();
         }
     }
@@ -443,9 +450,11 @@ fn a_verifier_can_check_a_server_that_it_started() {
     let root = env.workspace_root().to_path_buf();
     let server_up = root.join("server_up");
     let bg_failed = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    let _notify = NotifyOnDrop(std::sync::Arc::clone(&bg_failed));
     let _release = ReleaseOnDrop(root.clone());
     let capture = server_verifier_capture(server_up.clone(), std::sync::Arc::clone(&bg_failed));
+    // Declare after `capture` so `_notify` unblocks `wait_for_flag` before
+    // `CaptureServer::drop` joins `worker`.
+    let _notify = NotifyOnDrop(std::sync::Arc::clone(&bg_failed));
     capture.configure_env(env.config_home());
 
     let mut cli = spawn(&env, &[]);

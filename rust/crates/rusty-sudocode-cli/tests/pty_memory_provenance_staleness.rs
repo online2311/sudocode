@@ -221,6 +221,27 @@ fn memory_confines_staleness_to_workspace_rejects_bad_expiry_and_forgets_continu
     assert!(sys.contains("KEPT_CONTINUATION_LINE"), "{sys}");
 }
 
+fn assert_target_cwd_memory_prompt(text: &str) {
+    assert!(text.contains("TARGET_FACT_BODY"), "{text}");
+    assert!(text.contains("INLINE_COMMENT_BODY"), "{text}");
+    assert!(
+        text.contains("[stale: missing path src/only_in_ambient.rs — verify or remove]"),
+        "file missing from target cwd must be flagged stale without trailing YAML comment: {text}"
+    );
+    assert!(
+        !text.contains("only_in_target.rs"),
+        "src/only_in_target.rs exists in target cwd and must not have YAML comment appended: {text}"
+    );
+    assert!(
+        !text.contains("hash#ok.rs"),
+        "quoted path containing '#' must stay intact and not be flagged stale: {text}"
+    );
+    assert!(
+        !text.contains("[stale: missing path src/hash"),
+        "quoted path containing '#' must not be truncated at '#': {text}"
+    );
+}
+
 #[test]
 fn memory_staleness_follows_target_cwd_and_strips_yaml_path_comments() {
     let env = TestEnv::new_mock("memory-cwd-comments");
@@ -267,20 +288,7 @@ fn memory_staleness_follows_target_cwd_and_strips_yaml_path_comments() {
         String::from_utf8_lossy(&prompt_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&prompt_out.stdout);
-    assert!(stdout.contains("TARGET_FACT_BODY"), "{stdout}");
-    assert!(stdout.contains("INLINE_COMMENT_BODY"), "{stdout}");
-    assert!(
-        stdout.contains("[stale: missing path src/only_in_ambient.rs — verify or remove]"),
-        "file missing from target cwd must be flagged stale without trailing YAML comment: {stdout}"
-    );
-    assert!(
-        !stdout.contains("only_in_target.rs"),
-        "src/only_in_target.rs exists in target cwd and must not have YAML comment appended: {stdout}"
-    );
-    assert!(
-        !stdout.contains("hash#ok.rs"),
-        "quoted path containing '#' must stay intact and not be flagged stale: {stdout}"
-    );
+    assert_target_cwd_memory_prompt(&stdout);
 
     // 2. Spawn interactive session in `target_ws` and verify exact wire system prompt.
     let capture = CaptureServer::new(Box::new(
@@ -312,18 +320,5 @@ fn memory_staleness_follows_target_cwd_and_strips_yaml_path_comments() {
     assert_eq!(cli.expect_eof().unwrap(), 0);
 
     let sys = capture.bodies()[0]["system"].to_string();
-    assert!(sys.contains("TARGET_FACT_BODY"), "{sys}");
-    assert!(sys.contains("INLINE_COMMENT_BODY"), "{sys}");
-    assert!(
-        sys.contains("[stale: missing path src/only_in_ambient.rs — verify or remove]"),
-        "file missing from target cwd must be flagged stale without trailing YAML comment: {sys}"
-    );
-    assert!(
-        !sys.contains("only_in_target.rs"),
-        "src/only_in_target.rs exists in target cwd and must not have YAML comment appended: {sys}"
-    );
-    assert!(
-        !sys.contains("hash#ok.rs"),
-        "quoted path containing '#' must stay intact and not be flagged stale: {sys}"
-    );
+    assert_target_cwd_memory_prompt(&sys);
 }
