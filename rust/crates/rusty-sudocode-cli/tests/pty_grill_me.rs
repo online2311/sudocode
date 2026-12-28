@@ -458,7 +458,13 @@ fn cancel_review(escape: bool) {
     cli.send("2").unwrap();
     if escape {
         let ready = gate.with_extension("ready");
-        common::expect_screen(&cli, |_| ready.exists(), env.timeout(), "waiting for plan");
+        // The panel takes the keys until the footer of the running turn is back.
+        common::expect_screen(
+            &cli,
+            |s| ready.exists() && s.contains("Tab queue"),
+            env.timeout(),
+            "waiting for plan",
+        );
         cli.send("NEXT_TASK\t").unwrap();
         common::expect_screen(
             &cli,
