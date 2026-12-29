@@ -1211,7 +1211,10 @@ enum RuntimeErrorKind {
     /// This completion shape is unsupported; another compaction shape may work.
     CompactionPathNotSupported,
     /// A provider completed its response, but its summary cannot be installed.
-    InvalidCompactionSummary,
+    InvalidCompactionSummary {
+        /// The response stopped before the summary was complete.
+        cut_off: bool,
+    },
     /// The provider stream failed after delivering events. The partial reply
     /// and every tool result are saved, so the turn can continue from them.
     StreamInterrupted {
@@ -1253,14 +1256,29 @@ impl RuntimeError {
     pub fn invalid_compaction_summary(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            kind: RuntimeErrorKind::InvalidCompactionSummary,
+            kind: RuntimeErrorKind::InvalidCompactionSummary { cut_off: false },
+            retryable: false,
+        }
+    }
+
+    /// An invalid summary because the response did not end normally.
+    #[must_use]
+    pub fn cut_off_compaction_summary(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: RuntimeErrorKind::InvalidCompactionSummary { cut_off: true },
             retryable: false,
         }
     }
 
     #[must_use]
     pub fn is_invalid_compaction_summary(&self) -> bool {
-        self.kind == RuntimeErrorKind::InvalidCompactionSummary
+        matches!(self.kind, RuntimeErrorKind::InvalidCompactionSummary { .. })
+    }
+
+    #[must_use]
+    pub fn is_cut_off_compaction_summary(&self) -> bool {
+        self.kind == RuntimeErrorKind::InvalidCompactionSummary { cut_off: true }
     }
 
     #[must_use]
@@ -3217,7 +3235,7 @@ where
                     }
                     if completed && error.is_invalid_compaction_summary() {
                         if cache_safe
-                            && (message.contains("truncated")
+                            && (error.is_cut_off_compaction_summary()
                                 || message.contains("visible output ceiling"))
                         {
                             cache_safe = false;
@@ -3225,12 +3243,12 @@ where
                         if quality_responses >= 2 || snapshot.completed_responses >= 2 {
                             return Err(CompactionError::InvalidSummary(message));
                         }
-                        // Retrying a truncated checkpoint with fewer output
+                        // Retrying a cut off checkpoint with fewer output
                         // tokens only makes the next response more likely to
                         // truncate. Keep the cap when switching to the
                         // text-only request shape; tighten only complete but
                         // invalid checkpoints.
-                        if !message.contains("truncated") {
+                        if !error.is_cut_off_compaction_summary() {
                             cap = cap * 3 / 4;
                         }
                         continue;

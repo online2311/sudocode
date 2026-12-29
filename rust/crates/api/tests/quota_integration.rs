@@ -66,6 +66,16 @@ async fn serve(first: String, then: String) -> (String, Arc<AtomicUsize>) {
 }
 
 fn client(kind: ProviderKind, api_format: ApiFormat, name: &str, base_url: &str) -> ProviderClient {
+    client_for("test-model", kind, api_format, name, base_url)
+}
+
+fn client_for(
+    model: &str,
+    kind: ProviderKind,
+    api_format: ApiFormat,
+    name: &str,
+    base_url: &str,
+) -> ProviderClient {
     let credential = if kind == ProviderKind::Codex {
         Credential::Token("test-token".into())
     } else {
@@ -78,7 +88,7 @@ fn client(kind: ProviderKind, api_format: ApiFormat, name: &str, base_url: &str)
             api_format,
             base_url: base_url.into(),
             credential,
-            model_id: "test-model".into(),
+            model_id: model.into(),
             extra_body: serde_json::Map::new(),
             cache_ttl_1h: None,
         },
@@ -134,7 +144,8 @@ fn openai_rate_limited() -> Value {
 fn failed_stream(code: &str) -> String {
     let failed = json!({"type": "response.failed", "response": {
         "status": "failed",
-        "error": {"code": code, "message": "Rate limit reached."}
+        "error": {"code": code, "message": "Rate limit reached."},
+        "usage": null
     }});
     format!("event: response.failed\ndata: {failed}\n\n")
 }
@@ -172,13 +183,79 @@ async fn dashscope_token_throttling_is_retried() {
     assert_eq!(requests.load(Ordering::SeqCst), 2);
 }
 
+/// A gateway passes the error on under its own name and host, and can put its own
+/// value into `type` or `code`. What it reports about its own quota stays used up
+/// quota.
+#[tokio::test]
+async fn dashscope_is_known_by_its_models_behind_a_gateway() {
+    const PAYMENT: &str = "402 Payment Required";
+    let cases = [
+        (LIMITED, "insufficient_quota", "insufficient_quota", true),
+        (LIMITED, "insufficient_quota", "429", true),
+        (LIMITED, "429", "insufficient_quota", true),
+        (LIMITED, "new_api_error", "insufficient_user_quota", false),
+        (
+            LIMITED,
+            "insufficient_quota",
+            "insufficient_user_quota",
+            false,
+        ),
+        (
+            LIMITED,
+            "insufficient_user_quota",
+            "insufficient_quota",
+            false,
+        ),
+        (PAYMENT, "insufficient_quota", "402", false),
+        (PAYMENT, "402", "insufficient_quota", false),
+    ];
+    for model in ["qwen3-max", "Qwen/QwQ-32B"] {
+        for (status, kind, code, retried) in cases {
+            let error = json!({"error": {"message": MISLEADING, "type": kind, "code": code}});
+            for (provider, format) in [
+                (ProviderKind::OpenAi, ApiFormat::OpenAiCompletions),
+                (ProviderKind::Anthropic, ApiFormat::AnthropicMessages),
+            ] {
+                let limited = response(status, JSON, &error.to_string());
+                let refused = response("400 Bad Request", JSON, "{}");
+                let (base_url, requests) = serve(limited, refused).await;
+                let client = client_for(model, provider, format, "gateway", &base_url);
+                let answer = client.send_message(&hello(), None).await.unwrap_err();
+                assert_eq!(
+                    answer.exhausted_quota().is_none(),
+                    retried,
+                    "{error}: {answer}"
+                );
+                let expected = if retried { 2 } else { 1 };
+                assert_eq!(
+                    requests.load(Ordering::SeqCst),
+                    expected,
+                    "{model}, {error}: {answer}"
+                );
+            }
+        }
+    }
+}
+
 /// The same limit inside a stream that the provider already accepted.
 #[tokio::test]
 async fn dashscope_token_throttling_in_a_stream_is_retried() {
     let error = json!({"code": "insufficient_quota", "message": MISLEADING});
     let flat = json!({"type": "error", "code": "insufficient_quota", "message": MISLEADING});
     let chat = format!("data: {}\n\n", json!({ "error": error }));
+    let anthropic = |kind: &str, code: &str| {
+        let error = json!({"type": kind, "code": code, "message": MISLEADING});
+        error_event(&json!({"type": "error", "error": error}))
+    };
     for (format, stream) in [
+        (
+            ApiFormat::AnthropicMessages,
+            anthropic("rate_limit_error", "insufficient_quota"),
+        ),
+        (
+            ApiFormat::AnthropicMessages,
+            anthropic("insufficient_quota", "rate_limit_error"),
+        ),
         (ApiFormat::OpenAiResponses, error_event(&flat)),
         (
             ApiFormat::OpenAiResponses,
@@ -188,7 +265,12 @@ async fn dashscope_token_throttling_in_a_stream_is_retried() {
     ] {
         let throttled = response("200 OK", SSE, &stream);
         let (base_url, requests) = serve(throttled.clone(), throttled).await;
-        let error = stream_error(ProviderKind::OpenAi, format, "dashscope", &base_url).await;
+        let kind = if format == ApiFormat::AnthropicMessages {
+            ProviderKind::Anthropic
+        } else {
+            ProviderKind::OpenAi
+        };
+        let error = stream_error(kind, format, "dashscope", &base_url).await;
         assert!(error.is_retryable(), "{error}");
         assert!(error.to_string().contains("429"), "{error}");
         // The stream itself is asked again once.
@@ -284,6 +366,10 @@ async fn a_temporary_failure_in_a_stream_is_retried() {
 /// A chat stream has no error event, only an object in place of a chunk.
 #[tokio::test]
 async fn a_chat_stream_uses_the_same_error_table() {
+    const TOO_LONG: &str = "This model's maximum context length is 8192 tokens.";
+    const OVER_LIMIT: &str = "Input tokens exceed the configured limit of 272000 tokens. \
+                              Your messages resulted in 290000 tokens.";
+    const THROTTLED: &str = "Too many tokens, please wait before trying again.";
     for (status, retried, error) in [
         (
             "429",
@@ -297,7 +383,29 @@ async fn a_chat_stream_uses_the_same_error_table() {
         ),
         ("500", true, json!({"type": "server_error", "message": "x"})),
         ("500", true, json!("x")),
+        // A rate limit that names tokens says nothing about the context.
+        ("500", true, json!(THROTTLED)),
+        (
+            "429",
+            true,
+            json!({"type": "ThrottlingException", "message": THROTTLED}),
+        ),
+        (
+            "429",
+            true,
+            json!({"type": "throttling_error", "message": THROTTLED}),
+        ),
+        // The same request cannot succeed, only a shorter one.
+        ("400", false, json!(TOO_LONG)),
+        ("400", false, json!(OVER_LIMIT)),
+        ("400", false, json!({"message": TOO_LONG})),
+        (
+            "500",
+            true,
+            json!({"type": "server_error", "message": TOO_LONG}),
+        ),
         ("429", true, json!({"code": 429, "message": "x"})),
+        ("429", true, json!({"code": "429", "message": "x"})),
         (
             "503",
             true,
@@ -328,6 +436,8 @@ async fn a_chat_stream_uses_the_same_error_table() {
             let error = stream_error(ProviderKind::OpenAi, format, "test", &base_url).await;
             assert_eq!(error.is_retryable(), retried, "{stream}: {error}");
             assert!(error.to_string().contains(status), "{stream}: {error}");
+            let too_long = !retried && (stream.contains(TOO_LONG) || stream.contains(OVER_LIMIT));
+            assert_eq!(error.is_context_window_failure(), too_long, "{error}");
             let expected = if retried { 2 } else { 1 };
             assert_eq!(requests.load(Ordering::SeqCst), expected, "{stream}");
         }

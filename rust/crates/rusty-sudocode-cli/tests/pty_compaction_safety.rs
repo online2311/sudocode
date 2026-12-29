@@ -258,6 +258,8 @@ fn serve(
             usage_then_malformed_sse()
         } else if mode.starts_with("gemini-") {
             format!("data: {response}\n\n")
+        } else if mode.starts_with("responses-") {
+            responses_failure_sse(mode, number)
         } else if mode.starts_with("codex-") {
             codex_checkpoint_sse(mode, &response)
         } else if mode.starts_with("openai-") {
@@ -403,6 +405,27 @@ fn codex_checkpoint_sse(mode: &str, response: &Value) -> String {
         .unwrap();
     }
     body
+}
+
+/// Refuse the first two requests, a turn and its cache-preserving checkpoint,
+/// with a full context inside an accepted stream. `-always` refuses the rest too.
+/// `-temporary` always fails for another reason and reports usage.
+fn responses_failure_sse(mode: &str, number: usize) -> String {
+    const TOO_LONG: &str = "Your input exceeds the context window of this model.";
+    let usage = json!({"input_tokens": 1000, "output_tokens": 50});
+    let mut failed = json!({"status": "failed", "usage": null});
+    if mode.ends_with("-temporary") {
+        failed["error"] = json!({"code": "server_error", "message": "fixture failure"});
+        failed["usage"] = usage;
+    } else if number > 2 && !mode.ends_with("-always") {
+        return codex_checkpoint_sse(mode, &json!({ "usage": usage }));
+    } else if mode.contains("-text") {
+        failed["error"] = json!({"message": TOO_LONG});
+    } else {
+        failed["error"] = json!({"code": "context_length_exceeded", "message": TOO_LONG});
+    }
+    let event = json!({"type": "response.failed", "response": failed});
+    format!("event: response.failed\ndata: {event}\n\n")
 }
 
 fn usage_then_malformed_sse() -> String {
@@ -2986,6 +3009,135 @@ fn provider_prompt_length_rejection_compacts_before_resending_the_pending_turn()
     assert!(!workspace.root.join("SHOULD_NOT_EXIST").exists());
 }
 
+/// A model that answers with a Responses stream, from an API key or from Codex.
+fn responses_env(label: &str, provider: &Provider, codex: bool) -> (TestEnv, &'static str) {
+    let env = TestEnv::new_mock(label);
+    let auth = if codex { "subscription" } else { "api-key" };
+    let sample = runtime::SAMPLE_SUDOCODE_JSON
+        .replace("https://api.anthropic.com", &provider.url)
+        .replace("<YOUR_ANTHROPIC_API_KEY>", "test-overflow-key");
+    let mut config: Value = serde_json::from_str(&sample).unwrap();
+    if codex {
+        config["auth_modes"][auth]["codex"] =
+            json!({"baseUrl": provider.url, "token": "[REDACTED:SECRET]"});
+    }
+    let model = &mut config["models"]["claude-sonnet"];
+    model["contextWindow"] = json!(1_000_000);
+    model["maxOutputTokens"] = json!(1024);
+    if codex {
+        model["providers"][auth] = json!({"provider": "codex", "model": "codex/fixture-wire"});
+    } else {
+        model["providers"][auth]["model"] = json!("fixture-wire");
+        model["providers"][auth]["api"] = json!("openai-responses");
+    }
+    std::fs::write(env.config_home().join("sudocode.json"), config.to_string()).unwrap();
+    (env, auth)
+}
+
+/// A temporary failure inside a stream is no completed response, so only the
+/// limits of attempts and retries end it. What it reports as used is billed.
+#[test]
+fn a_temporary_failure_in_a_response_is_retried_within_the_budget_and_billed() {
+    for codex in [false, true] {
+        let mode = "responses-temporary";
+        let provider = Provider::new(mode);
+        let (env, auth) = responses_env(mode, &provider, codex);
+        let path = budget_fixture(&env);
+        let original = Session::load_from_path(&path).unwrap();
+        let (code, screen) = compact_env_with_auth(&env, &path, auth);
+        assert_ne!(code, 0, "{screen}");
+        assert_eq!(compaction_request_count(&provider), 3, "codex {codex}");
+        let restored = Session::load_from_path(&path).unwrap();
+        assert_eq!(restored.messages(), original.messages());
+        let report = restored.last_compaction_report.as_ref().unwrap();
+        assert_eq!(report.attempts, 3, "one request and two retries");
+        assert_eq!(report.completed_responses, 0);
+        assert_eq!(restored.maintenance_usage.len(), 3);
+        for receipt in &restored.maintenance_usage {
+            let usage = receipt.usage.as_ref().expect("the failure reported usage");
+            assert_eq!((usage.input_tokens, usage.output_tokens), (1000, 50));
+        }
+    }
+}
+
+/// A Responses stream reports a full context after its HTTP status was sent. The
+/// turn ends with that reason, and a checkpoint switches to the plain text request.
+#[test]
+fn a_full_context_in_a_failed_response_switches_to_the_plain_text_checkpoint() {
+    for (mode, codex) in [
+        ("responses-code", false),
+        ("responses-text", false),
+        ("responses-code", true),
+        ("responses-text", true),
+        ("responses-code-always", false),
+    ] {
+        let provider = Provider::new(mode);
+        let (env, auth) = responses_env(mode, &provider, codex);
+        let path = budget_fixture(&env);
+        let original = Session::load_from_path(&path).unwrap();
+        let mut cli = spawn_scode_in_dir_with_env(
+            env.workspace_root(),
+            &[
+                "--auth",
+                auth,
+                "--model",
+                "claude-sonnet",
+                "--resume",
+                path.to_str().unwrap(),
+            ],
+            Duration::from_secs(30),
+            &[
+                ("SUDO_CODE_CONFIG_HOME", env.config_home()),
+                ("HOME", &env.workspace_root().join("home")),
+            ],
+        )
+        .unwrap();
+        let compacts = !mode.ends_with("-always");
+        for (input, expected) in [
+            ("Continue PROJECT_ALPHA.", "Context window blocked"),
+            (
+                "/compact",
+                if compacts {
+                    "target_met"
+                } else {
+                    "history preserved"
+                },
+            ),
+        ] {
+            common::expect_input_line_cleared(&cli, Duration::from_secs(30), "input ready");
+            cli.send(input).unwrap();
+            common::expect_input_line(&cli, input, Duration::from_secs(30), "input entered");
+            cli.send("\r").unwrap();
+            cli.expect(expected).unwrap_or_else(|error| {
+                panic!(
+                    "{mode}, codex {codex}: {error}\n{}",
+                    cli.render(common::screen_contents)
+                )
+            });
+        }
+        common::expect_input_line_cleared(&cli, Duration::from_secs(30), "compaction ended");
+        cli.send("/exit\r").unwrap();
+        assert_eq!(cli.expect_eof().unwrap(), 0);
+
+        let requests = provider.requests.lock().unwrap();
+        let compactions: Vec<_> = requests.iter().map(is_compaction_request).collect();
+        assert_eq!(compactions, [false, true, true], "{mode}, codex {codex}");
+        assert!(requests[1]["tools"].is_array());
+        assert!(requests[2]["tools"].is_null());
+        let restored = Session::load_from_path(&path).unwrap();
+        assert_eq!(restored.compaction.is_some(), compacts);
+        let report = restored.last_compaction_report.as_ref().unwrap();
+        assert_eq!(report.attempts, 2);
+        assert_eq!(report.completed_responses, usize::from(compacts));
+        let receipts = restored.maintenance_usage.iter();
+        let known: Vec<_> = receipts.map(|receipt| receipt.usage.is_some()).collect();
+        assert_eq!(known, [false, compacts], "{mode}, codex {codex}");
+        if !compacts {
+            assert!(restored.messages().starts_with(original.messages()));
+        }
+    }
+}
+
 #[test]
 fn openai_compaction_validates_responses_and_preserves_history_on_failure() {
     for mode in [
@@ -3014,10 +3166,10 @@ fn openai_compaction_validates_responses_and_preserves_history_on_failure() {
             &workspace,
             &path,
             "claude-sonnet",
-            if succeeds {
-                "Messages removed"
-            } else {
-                "history preserved"
+            match mode {
+                _ if succeeds => "Messages removed",
+                "openai-truncated" => "did not end normally",
+                _ => "history preserved",
             },
         );
         assert_eq!(exit == 0, succeeds, "{mode}");
@@ -3207,7 +3359,7 @@ fn model_compaction_response(
             "200 OK",
             json!({"candidates":[candidate],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":50}}),
         )
-    } else if mode.starts_with("codex-") {
+    } else if mode.starts_with("codex-") || mode.starts_with("responses-") {
         (
             "200 OK",
             json!({"usage":{"input_tokens":1000,"output_tokens":50}}),

@@ -621,6 +621,15 @@ impl MessageStream {
     }
 }
 
+impl Drop for MessageStream {
+    fn drop(&mut self) {
+        // A stream that failed can have reported usage before.
+        if let Some(usage) = self.state.usage() {
+            runtime::compaction_scope::record_usage(usage.token_usage());
+        }
+    }
+}
+
 #[derive(Debug)]
 enum MessageStreamParser {
     Chat(OpenAiSseParser),
@@ -1471,19 +1480,21 @@ impl ResponsesStreamState {
             "error" => return Err(crate::sse::stream_error(&json)),
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let resp = json.get("response").unwrap_or(&json);
-                if let Some(u) = resp.get("usage") {
+                if let Some(u) = resp.get("usage").filter(|usage| !usage.is_null()) {
                     let usage: OpenAiUsage =
                         serde_json::from_value(u.clone()).map_err(|error| {
                             ApiError::json_deserialize("OpenAI", &self.model, &u.to_string(), error)
                         })?;
                     self.usage = Some(usage.to_api_usage());
                 }
-                runtime::compaction_scope::record_completed_response()
-                    .map_err(|error| ApiError::Configuration(error.to_string()))?;
                 let event_type = frame.event_type.as_str();
+                // A failure is no completed response, like one that has an HTTP
+                // status. Only then can a compaction try its other request.
                 if let Some(error) = crate::sse::failed_response(event_type, resp) {
                     return Err(error);
                 }
+                runtime::compaction_scope::record_completed_response()
+                    .map_err(|error| ApiError::Configuration(error.to_string()))?;
                 let refusal = responses_refusal(resp);
                 if runtime::compaction_scope::is_active()
                     && (event_type == "response.failed"

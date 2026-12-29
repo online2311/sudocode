@@ -39,20 +39,17 @@ const GENERIC_FATAL_WRAPPER_MARKERS: &[&str] = &[
     "please try again, or use /new to start a fresh session",
 ];
 
-const CONTEXT_WINDOW_ERROR_MARKERS: &[&str] = &[
+/// Texts that can only mean a context that is too long.
+const FULL_CONTEXT_MARKERS: &[&str] = &[
     "maximum context length",
     "maximum prompt length",
     "context window",
     "context length",
-    "too many tokens",
     "prompt is too long",
     "input is too long",
-    "input tokens exceed",
-    "configured limit",
+    // OpenAI: "Input tokens exceed the configured limit of N tokens. Your
+    // messages resulted in M tokens."
     "messages resulted in",
-    "completion tokens",
-    "prompt tokens",
-    "request is too large",
     // Anthropic, when `input + max_tokens` overflows the window: "input
     // length and `max_tokens` exceed context limit: N + M > W". With a 200K
     // model and 64K max_tokens that fires at 136K of input, long before
@@ -60,6 +57,17 @@ const CONTEXT_WINDOW_ERROR_MARKERS: &[&str] = &[
     // overflow a long agentic session actually gets. None of the markers
     // above match it.
     "context limit",
+];
+
+/// Texts that mean the same beside a status that refuses the request. A rate
+/// limit counts tokens too, so without such a status they say nothing.
+const REFUSED_REQUEST_MARKERS: &[&str] = &[
+    "too many tokens",
+    "input tokens exceed",
+    "configured limit",
+    "completion tokens",
+    "prompt tokens",
+    "request is too large",
 ];
 
 #[derive(Debug)]
@@ -177,10 +185,10 @@ pub enum ApiError {
 /// variant in every method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ErrorCategory {
-    /// `Http`, `Api`, `QuotaExhausted` or `RetriesExhausted` — callers inspect
-    /// these directly.
+    /// `Api`, `QuotaExhausted` or `RetriesExhausted` — callers inspect these
+    /// directly.
     Structured,
-    /// `IncompleteStream`, `InvalidSseFrame`, `BackoffOverflow`.
+    /// `Http`, `IncompleteStream`, `InvalidSseFrame`, `BackoffOverflow`.
     Transport,
     /// `MissingCredentials`, `ExpiredOAuthToken`, `Auth`.
     Auth,
@@ -386,13 +394,13 @@ impl ApiError {
         match self {
             // These carry data needed by each predicate method; callers
             // short-circuit before reaching categorize().
-            Self::Http(_)
-            | Self::Api { .. }
+            Self::Api { .. }
             | Self::QuotaExhausted { .. }
             | Self::RetriesExhausted { .. }
             | Self::ProviderRefusal { .. } => ErrorCategory::Structured,
-            // Transport failures: retryable, safe_failure_class = "provider_transport".
-            Self::IncompleteStream { .. }
+            // Transport failures: safe_failure_class = "provider_transport".
+            Self::Http(_)
+            | Self::IncompleteStream { .. }
             | Self::StreamStalled { .. }
             | Self::PartialStream { .. }
             | Self::RequestAttemptsExhausted { .. }
@@ -430,6 +438,20 @@ impl ApiError {
             | Self::PartialStream { request_id, .. } => request_id.as_deref(),
             Self::QuotaExhausted { source, .. } => source.request_id(),
             Self::RetriesExhausted { last_error, .. } => last_error.request_id(),
+            _ => None,
+        }
+    }
+
+    /// The HTTP status of the failure, if the provider answered. An error inside
+    /// a stream has the status that it names, or one that its code or text implies.
+    #[must_use]
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Api { status, .. } => Some(status.as_u16()),
+            Self::QuotaExhausted { source, .. } | Self::PartialStream { source, .. } => {
+                source.http_status()
+            }
+            Self::RetriesExhausted { last_error, .. } => last_error.http_status(),
             _ => None,
         }
     }
@@ -478,7 +500,7 @@ impl ApiError {
                 ErrorCategory::ContextWindow => "context_window",
                 ErrorCategory::RequestSize => "request_size",
                 ErrorCategory::RuntimeIo => "runtime_io",
-                // Structured (Http/Api/RetriesExhausted) already handled above.
+                // Structured (Api/RetriesExhausted) already handled above.
                 ErrorCategory::Structured => "provider_error",
             },
         }
@@ -744,17 +766,21 @@ impl From<VarError> for ApiError {
 }
 
 fn looks_like_generic_fatal_wrapper(text: &str) -> bool {
-    let lowered = text.to_ascii_lowercase();
-    GENERIC_FATAL_WRAPPER_MARKERS
-        .iter()
-        .any(|marker| lowered.contains(marker))
+    contains_marker(text, GENERIC_FATAL_WRAPPER_MARKERS)
+}
+
+/// Whether `text` alone, without a status, says that the context is too long.
+pub(crate) fn says_context_is_full(text: &str) -> bool {
+    contains_marker(text, FULL_CONTEXT_MARKERS)
 }
 
 fn looks_like_context_window_error(text: &str) -> bool {
+    says_context_is_full(text) || contains_marker(text, REFUSED_REQUEST_MARKERS)
+}
+
+fn contains_marker(text: &str, markers: &[&str]) -> bool {
     let lowered = text.to_ascii_lowercase();
-    CONTEXT_WINDOW_ERROR_MARKERS
-        .iter()
-        .any(|marker| lowered.contains(marker))
+    markers.iter().any(|marker| lowered.contains(marker))
 }
 
 /// Truncate `body` so the resulting snippet contains at most `max_chars`

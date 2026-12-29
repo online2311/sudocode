@@ -8303,6 +8303,15 @@ impl ProviderRuntimeClient {
                 let own = temporary.filter(|_| failure.exhausted_quota().is_some());
                 return Err(own.unwrap_or(failure));
             }
+            // The text can hold a key in a URL or parts of the conversation.
+            tracing::warn!(
+                model,
+                next = self.chain[next].model,
+                class = error.safe_failure_class(),
+                status = error.http_status(),
+                request_id = error.request_id(),
+                "a model failed, so the next one is asked"
+            );
             if error.is_retryable() {
                 temporary = Some(failure);
             }

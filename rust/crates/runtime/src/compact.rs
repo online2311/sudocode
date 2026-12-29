@@ -371,13 +371,11 @@ pub(crate) fn validate_completion(
     response: crate::conversation::TextCompletion,
 ) -> Result<String, crate::conversation::RuntimeError> {
     use crate::conversation::RuntimeError;
-    if matches!(
-        response.stop_reason.as_deref(),
-        Some("max_tokens" | "length" | "incomplete")
-    ) {
-        return Err(RuntimeError::invalid_compaction_summary(
-            "compaction summary was truncated at the output limit",
-        ));
+    if let Some(reason @ ("max_tokens" | "length" | "incomplete")) = response.stop_reason.as_deref()
+    {
+        return Err(RuntimeError::cut_off_compaction_summary(format!(
+            "the compaction summary did not end normally (stop reason: {reason})"
+        )));
     }
     if response.has_tool_calls {
         return Err(RuntimeError::invalid_compaction_summary(

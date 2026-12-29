@@ -100,7 +100,7 @@ impl ProviderClient {
         resolved: &ResolvedProvider,
         mode: Option<AuthMode>,
     ) -> Result<Self, ApiError> {
-        let dashscope = crate::quota::is_dashscope(&resolved.account, &resolved.base_url);
+        let dashscope = crate::quota::is_dashscope(resolved);
         match resolved.api_format {
             ApiFormat::AnthropicMessages => {
                 let auth = match &resolved.credential {

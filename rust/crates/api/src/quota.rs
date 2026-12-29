@@ -4,6 +4,7 @@
 //! count. The text of a message never does. One table serves every wire format,
 //! because a gateway can pass the error of another provider on.
 use crate::error::ApiError;
+use crate::providers::registry::ResolvedProvider;
 use reqwest::{header::HeaderMap, StatusCode};
 use runtime::QuotaUsage;
 use serde_json::Value;
@@ -45,10 +46,20 @@ fn payment_required(error: &ApiError) -> bool {
     matches!(error, ApiError::Api { status, .. } if *status == StatusCode::PAYMENT_REQUIRED)
 }
 
-/// Mark `error` as an exhausted quota if its status or its body says so.
-pub(crate) fn classify(error: ApiError, response: &Value) -> ApiError {
+/// Mark `error` as an exhausted quota if its status or its body says so. The code
+/// that says so can be in either field, so it becomes the `error_type`.
+pub(crate) fn classify(mut error: ApiError, response: &Value) -> ApiError {
     if !payment_required(&error) && !is_reported(response) {
         return error;
+    }
+    let fields = [&response["error"]["type"], &response["error"]["code"]];
+    let codes = fields.into_iter().filter_map(Value::as_str);
+    // `for_endpoint` can doubt `insufficient_quota`, but not a code beside it.
+    let code = codes
+        .filter(|code| CODES.contains(code))
+        .max_by_key(|code| *code != "insufficient_quota");
+    if let (ApiError::Api { error_type, .. }, Some(code)) = (&mut error, code) {
+        *error_type = Some(code.to_owned());
     }
     ApiError::QuotaExhausted {
         usage: QuotaUsage::default(),
@@ -56,23 +67,34 @@ pub(crate) fn classify(error: ApiError, response: &Value) -> ApiError {
     }
 }
 
-/// Whether the endpoint is Alibaba `DashScope`, by its host or by the name that
-/// `sudocode.json` gives the provider. `account` is `ResolvedProvider::account`.
-pub(crate) fn is_dashscope(account: &str, base_url: &str) -> bool {
-    let host = reqwest::Url::parse(base_url).ok();
+/// Whether Alibaba `DashScope` answers, by its host or by the name that
+/// `sudocode.json` gives the provider. A gateway hides both but passes the errors
+/// on, so there the model tells it.
+pub(crate) fn is_dashscope(provider: &ResolvedProvider) -> bool {
+    let host = reqwest::Url::parse(&provider.base_url).ok();
     let host = host.as_ref().and_then(reqwest::Url::host_str);
-    let name = account.split_once('/').map(|(_, name)| name);
+    let name = provider.account.split_once('/').map(|(_, name)| name);
+    let model = provider.model_id.to_ascii_lowercase();
+    let model = model.rsplit('/').next().unwrap_or_default();
     host.is_some_and(|host| host.ends_with(".aliyuncs.com"))
         || name.is_some_and(|name| name.eq_ignore_ascii_case("dashscope"))
+        || ["qwen", "qwq"]
+            .iter()
+            .any(|family| model.starts_with(family))
 }
 
 /// `DashScope` answers with `insufficient_quota` when the tokens per second or
 /// minute are over the limit, and also when a free quota is used up. No field
 /// tells the two apart, so both stay ordinary rate limiting. An error inside a
-/// stream has no status of its own, so it gets the one that this limit has.
+/// stream has no status of its own, so it gets the one that this limit has. The
+/// other codes come from a gateway and mean what they say.
 pub(crate) fn for_endpoint(error: ApiError, dashscope: bool) -> ApiError {
     let mut error = match error {
-        ApiError::QuotaExhausted { source, .. } if dashscope && !payment_required(&source) => {
+        ApiError::QuotaExhausted { source, .. }
+            if dashscope
+                && matches!(&*source, ApiError::Api { status, error_type: Some(code), .. }
+                    if code == "insufficient_quota" && *status != StatusCode::PAYMENT_REQUIRED) =>
+        {
             *source
         }
         other => return other,

@@ -694,7 +694,7 @@ impl StreamState {
 
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let resp = json.get("response").unwrap_or(&json);
-                if let Some(u) = resp.get("usage") {
+                if let Some(u) = resp.get("usage").filter(|usage| !usage.is_null()) {
                     self.usage = Some(Usage {
                         input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
                             as u32,
@@ -705,12 +705,14 @@ impl StreamState {
                         ..Usage::default()
                     });
                 }
-                runtime::compaction_scope::record_completed_response()
-                    .map_err(|error| ApiError::Configuration(error.to_string()))?;
                 let event_type = frame.event_type.as_str();
+                // A failure is no completed response, like one that has an HTTP
+                // status. Only then can a compaction try its other request.
                 if let Some(error) = crate::sse::failed_response(event_type, resp) {
                     return Err(error);
                 }
+                runtime::compaction_scope::record_completed_response()
+                    .map_err(|error| ApiError::Configuration(error.to_string()))?;
                 let refusal = resp
                     .get("output")
                     .and_then(Value::as_array)

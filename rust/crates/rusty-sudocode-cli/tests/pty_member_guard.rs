@@ -251,6 +251,36 @@ fn a_worker_cannot_write_a_run_saved_elsewhere() {
     exit(team.cli);
 }
 
+/// A backup opened as a session also ends when its source is marked as deleted.
+#[test]
+fn a_worker_cannot_mark_the_source_of_a_backup_as_deleted() {
+    let env = TestEnv::new_mock("member-guard-backup");
+    let root = env.workspace_root().canonicalize().unwrap();
+    let mut cli = spawn(&env, &[]);
+    let before = common::turn_status_marker(&cli);
+    cli.send("PARITY_SCENARIO:single_turn_text start\r")
+        .unwrap();
+    common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "first turn");
+    exit(cli);
+    let transcript = common::find_session_transcript(&root.join(".scode/sessions")).unwrap();
+    std::fs::create_dir(root.join("kept")).unwrap();
+    let backup = "kept/old.jsonl.before-clear-1.bak";
+    std::fs::rename(transcript, root.join(backup)).unwrap();
+
+    let cli = spawn(&env, &["--resume", backup]);
+    let mut team = Team::attach(env, cli, "swarm");
+    team.turn("/swarm PARITY_SCENARIO:single_turn_text start");
+    let mark = "kept/old.completions.json";
+    let brief = team.env.tool_batch_prompt(&json!([
+        {"id": "mark", "name": "write_file", "input": {"path": mark, "content": "{}"}}
+    ]));
+    team.add("builder", "worker", &brief, "completed");
+    let refused = result(&team, "mark");
+    assert!(refused.contains("is in the saved sessions"), "{refused}");
+    assert!(!root.join(mark).exists());
+    exit(team.cli);
+}
+
 /// The shell can show the workspace under another name than the system has.
 #[cfg(unix)]
 #[test]

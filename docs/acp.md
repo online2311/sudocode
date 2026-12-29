@@ -172,6 +172,9 @@ one that arrives while a turn is running is delivered at that turn's next
 model boundary, and otherwise it is queued and starts the next turn, as in
 the CLI. Journaled completions (`taskCompletions`, `subagentCompletions`,
 below) still deliver only after the parent turn commits.
+A client that has only answered a [deferred request](#session-interactions-experimental-v1)
+and never used `_sudocode/session/input` gets a turn for its answer, but no automatic
+turns for such notifications, for calls of the coordinator or for a goal.
 Cancellation through `session/cancel` always remains available and pauses
 unapplied input; an explicit human steer or flush resumes delivery. Delivery
 does not add a mandatory instruction to abandon the model's existing work.
@@ -1511,7 +1514,8 @@ transcript when available. `pid_output` keeps `result` absent, reports
 `result_status: "empty"`, and exposes `session_file` only after a successful
 save. Tool output and earlier progress text are never relabeled as a final
 answer. Normal results report `result_status: "available"`; unfinished retrieval
-reports `"pending"`.
+reports `"pending"`. For a cancelled agent, `pid_output` returns the `status`
+`cancelled` with whatever result was saved, also when it was stopped before the call.
 
 The controller replies only after committing its durable receipt:
 `{"completionId":"…","disposition":"stored"}`. A previously verified binding

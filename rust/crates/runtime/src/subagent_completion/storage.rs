@@ -352,7 +352,8 @@ fn owned_storage(
     Ok(owned.collect())
 }
 
-/// Everything that belongs to a session, also the binding that outlives it.
+/// Everything that belongs to a session, also the binding that outlives it. A
+/// session opened from a backup ends with the binding of its source as well.
 pub(crate) fn session_storage(
     fs: &dyn FsBackend,
     transcript: &Path,
@@ -360,6 +361,10 @@ pub(crate) fn session_storage(
 ) -> Result<Vec<PathBuf>, String> {
     let mut owned = owned_storage(fs, transcript, session_id)?;
     owned.push(binding_path(transcript));
+    let source = crate::session_backup::owner(transcript);
+    if source != transcript {
+        owned.push(binding_path(&source));
+    }
     Ok(owned)
 }
 
