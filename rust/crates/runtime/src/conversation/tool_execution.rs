@@ -189,6 +189,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
 
     /// Called once, after the provider closes the stream and before admission.
     pub(super) fn check_interview(&mut self, policy: &crate::interview::Interview) {
+        use crate::interview::Outcome;
         // Only one permission prompt may own input. Keep later reads queued
         // until the current read, including its permission decision, settles.
         self.limit = 1;
@@ -196,8 +197,9 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         for index in 0..count {
             let call = &self.calls[index];
             let canonical = crate::tool_names::canonicalize_tool_name(&call.name);
-            let reason = if !policy.phase.allows(&call.name) {
-                "Interview is read-only. Explore with read_file, glob_search or grep_search and ask one decision at a time."
+            let (reason, outcome) = if !policy.phase.allows(&call.name) {
+                let reason = format!("Interview is read-only, so `{}` is not available. Explore with read_file, glob_search or grep_search and ask one decision at a time.", call.name);
+                (reason, Outcome::RefusedTool)
             } else if count > 1
                 && matches!(
                     canonical.as_str(),
@@ -207,18 +209,32 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                         | "write_plan"
                 )
             {
-                "Submit a single question, draft or handoff in its own response."
+                (
+                    "Submit a single question, draft or handoff in its own response.".into(),
+                    Outcome::Rejected,
+                )
             } else if canonical == "AskUserQuestion" && !policy.can_ask() {
-                crate::interview::NO_MORE_QUESTIONS
+                (
+                    crate::interview::NO_MORE_QUESTIONS.into(),
+                    Outcome::Rejected,
+                )
             } else if matches!(canonical.as_str(), crate::interview::FINISH | "write_plan")
                 && !policy.can_finish()
             {
-                "Summarize the skipped decisions and stop, or ask them again with the same id and question text before handoff."
+                (
+                    "Summarize the skipped decisions and stop, or ask them again with the same id and question text before handoff.".into(),
+                    Outcome::Rejected,
+                )
             } else {
                 continue;
             };
-            self.interview = Some(crate::interview::Outcome::Rejected);
-            self.complete(index, denied(reason.into()), true, None);
+            // A response counts once, as malformed if any of its calls is.
+            let outcome = match self.interview {
+                Some(Outcome::Rejected) => Outcome::Rejected,
+                _ => outcome,
+            };
+            self.complete(index, denied(reason), true, None);
+            self.interview = Some(outcome);
         }
     }
 

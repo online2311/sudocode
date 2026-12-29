@@ -133,6 +133,52 @@ fn independent_cli_keeps_writing_the_active_trace_after_peer_rotation() {
     verify_ci_collection(first.workspace_root(), &path);
 }
 
+#[test]
+fn the_log_follows_the_global_config_directory() {
+    let env = TestEnv::new_mock("log-config-directory");
+    let home = env.workspace_root().join("home");
+    let default = home.join(".nexus/sudocode");
+    let named = env.workspace_root().join("named");
+    for copy in [&default, &named] {
+        fs::create_dir_all(copy).unwrap();
+        for entry in fs::read_dir(env.config_home()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                fs::copy(&path, copy.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+    let user_logs = home.join(".nexus/logs");
+    let chosen = env.workspace_root().join("chosen.log");
+    let global = ("SCODE_GLOBAL_CONFIG_DIR", named.to_str().unwrap());
+    let child = ("SUDOWORK_CHILD_PROCESS", "1");
+    let explicit = ("SCODE_LOG_PATH", chosen.to_str().unwrap());
+    // The harness sets SUDO_CODE_CONFIG_HOME, so the first case has only that.
+    for (variables, log) in [
+        (vec![], env.config_home().join("logs/scode.log")),
+        (vec![global], named.join("logs/scode.log")),
+        (vec![global, child, explicit], chosen.clone()),
+        // Sudowork reads this file, so it stays where it is.
+        (vec![global, child], user_logs.join("sudoclaw.log")),
+        // An empty override counts as unset.
+        (
+            vec![("SUDO_CODE_CONFIG_HOME", "")],
+            user_logs.join("scode.log"),
+        ),
+    ] {
+        // No earlier case wrote here, in particular not to the log of the user.
+        assert!(!log.exists(), "{}", log.display());
+        let mut all = vec![("HOME", home.to_str().unwrap())];
+        all.extend(variables);
+        let prompt = env.prompt("Calculate 2+2", "single_turn_text");
+        let mut cli = env.spawn_with_env(&["-p", &prompt], &all);
+        cli.expect("The answer is 4").expect("model answer");
+        assert_eq!(cli.expect_eof().unwrap(), 0);
+        assert!(log.is_file(), "{}", log.display());
+    }
+    assert!(!named.join("logs/sudoclaw.log").exists());
+}
+
 fn verify_ci_collection(workspace: &Path, path: &Path) {
     // Exercise the same CI entry point after the real writers have drained.
     // Evidence must survive a refusal, without copying malformed body bytes.

@@ -29,6 +29,7 @@ const GRILL_ME_OFF: (&str, &str) = ("SUDOCODE_EXPERIMENT_GRILL_ME", "0");
 const STALLED: &str = "nobody is at work";
 const UNAPPROVED: &str = "awaits the user's approval";
 const UNDRAFTED: &str = "No draft was saved";
+const REFUSED_TOOLS: &str = "stopped after three responses that called unavailable tools";
 const FORMAT: &str = "Which format should the export use?";
 
 fn text(text: &str) -> Value {
@@ -361,7 +362,7 @@ fn nothing_can_be_written_or_started_before_approval() {
     // Three refused calls end the interview, and the request stays.
     team.turn(&format!("/teamwork {REQUEST}"));
     let shown = screen(&team);
-    assert!(shown.contains("three invalid requests"), "{shown}");
+    assert!(shown.contains(REFUSED_TOOLS), "{shown}");
     assert!(shown.contains(UNDRAFTED), "{shown}");
     assert!(!marker.exists());
     assert_original_waits(&team, REQUEST);
@@ -371,6 +372,106 @@ fn nothing_can_be_written_or_started_before_approval() {
         .iter()
         .any(|body| body["messages"][0].to_string().contains("Approved task")));
     exit(team.cli);
+}
+
+/// The first calls of two runs with a real model. One of them ended here before
+/// the user saw a question.
+#[test]
+fn malformed_calls_of_real_runs_still_reach_the_user() {
+    const BLANK: &str =
+        "For the parser, how should blank or whitespace-only lines in the input be handled?";
+    const DISCOUNT: &str = "invoice_total(schedule, discount_percent): should the discount be taken off the sum of the schedule and rounded to cents once, or taken off each date's amount separately?";
+    let bash = |command: &str| tool("bash", &json!({"command": command}));
+    let blank = tool(
+        "AskUserQuestion",
+        &json!({"questions": [{"id": "blank_lines", "options": [
+            {"description": "Matches the literal \"every line is something like '3 x Apples @ 1.20'\" rule: any line not in that shape, including an empty one, is reported with its line number. Simplest and most predictable.", "label": "Treat as bad lines too", "recommended": true},
+            {"description": "An empty or whitespace-only line is silently ignored; anything else that isn't in the expected shape is an error with its line number. More forgiving for text pasted with trailing newlines.", "label": "Skip blank lines"}
+        ], "prompt": BLANK}]}),
+    );
+    // Without `value`, then also with it, but both times without `recommended`.
+    let mut discount = json!({"questions": [{"allowCustomInput": true, "id": "discount", "options": [
+        {"description": "Apply the discount to the sum of the schedule amounts and round the result to cents, half away from zero. Matches how an invoice total is normally computed.", "label": "Once on the total (Recommended)"},
+        {"description": "Apply the discount and round to cents on each date's amount, then add them up. The result may differ from rounding once by a cent.", "label": "Per date, then sum"}
+    ], "prompt": DISCOUNT}]});
+    let bare = tool("AskUserQuestion", &discount);
+    discount["questions"][0]["kind"] = json!("single_select");
+    for (index, value) in ["total", "per_date"].iter().enumerate() {
+        discount["questions"][0]["options"][index]["value"] = json!(value);
+    }
+    let unmarked = tool("AskUserQuestion", &discount);
+    discount["questions"][0]["options"][0]["recommended"] = json!(true);
+    let marked = tool("AskUserQuestion", &discount);
+    let explore = json!([
+        bash("ls -la"),
+        tool("read_file", &json!({"path": "README.md"}))
+    ]);
+
+    for (name, asked, value, mut steps) in [
+        (
+            "value",
+            "how should blank",
+            "Treat as bad lines too",
+            vec![bash("ls -la && git log --oneline -5"), blank],
+        ),
+        (
+            "recommended",
+            "invoice_total(schedule",
+            "total",
+            vec![explore, bare, unmarked, marked],
+        ),
+    ] {
+        let env = TestEnv::new_mock(&format!("interview-real-{name}"));
+        std::fs::write(env.workspace_root().join("README.md"), "RULES").unwrap();
+        let calls = steps.len();
+        steps.push(draft("Handle it", "It works."));
+        let server = model(&env, steps);
+        let mut team = start(env);
+        let turn = common::turn_status_marker(&team.cli);
+        team.cli.send("/teamwork Handle it\r").unwrap();
+        panel(&team.cli, asked);
+        team.cli.send("1").unwrap();
+        team.expect("/teamwork approve 2", "draft");
+        common::expect_turn_complete_after(&team.cli, &turn, TIMEOUT, "draft");
+
+        let requests = interviews(&server);
+        assert_eq!(requests.len(), calls + 1);
+        assert!(!requests[0]["tools"].to_string().contains("\"bash\""));
+        let mut results = results(requests.last().unwrap());
+        let answer = results.pop().unwrap();
+        assert_ne!(answer["is_error"], true, "{answer}");
+        let answer = answer["content"][0]["text"].as_str().unwrap();
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        assert_eq!(answer["answers"][0]["value"], value, "{answer}");
+        assert!(results[0].to_string().contains("`bash` is not available"));
+        for error in results.iter().filter(|r| r["is_error"] == true).skip(1) {
+            let error = error["content"][0]["text"].as_str().unwrap();
+            assert!(error.contains("Set `recommended` to true"), "{error}");
+            assert!(error.contains("Valid example: {"), "{error}");
+        }
+        exit(team.cli);
+    }
+}
+
+#[test]
+fn a_model_that_keeps_calling_refused_tools_ends_the_interview() {
+    let bash = || tool("bash", &json!({"command": "ls"}));
+    let read = || tool("read_file", &json!({"path": "README.md"}));
+    let unclear = || tool("AskUserQuestion", &json!({"questions": []}));
+    for (name, between) in [("reads", read as fn() -> Value), ("questions", unclear)] {
+        let env = TestEnv::new_mock(&format!("interview-refused-{name}"));
+        std::fs::write(env.workspace_root().join("README.md"), "RULES").unwrap();
+        let steps = vec![bash(), between(), bash(), between(), bash()];
+        let calls = steps.len();
+        let server = model(&env, steps);
+        let mut team = start(env);
+        team.turn("/teamwork Export the data");
+        let shown = screen(&team);
+        assert!(shown.contains(REFUSED_TOOLS), "{shown}");
+        assert!(shown.contains(UNDRAFTED), "{shown}");
+        assert_eq!(interviews(&server).len(), calls);
+        exit(team.cli);
+    }
 }
 
 #[test]

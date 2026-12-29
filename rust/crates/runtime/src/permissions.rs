@@ -534,7 +534,9 @@ impl std::str::FromStr for QuestionKind {
             "multi_select" => Ok(Self::MultiSelect),
             "text" => Ok(Self::Text),
             "boolean" => Ok(Self::Boolean),
-            _ => Err(format!("unknown question kind: {value}")),
+            _ => Err(format!(
+                "unknown `kind` {value:?}; use single_select, multi_select, text or boolean"
+            )),
         }
     }
 }

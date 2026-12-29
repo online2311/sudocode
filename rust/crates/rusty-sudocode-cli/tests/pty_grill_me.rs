@@ -293,13 +293,11 @@ fn three_invalid_recommendations_stop_the_interview() {
         assert_eq!(errors.len(), attempt);
         let error = errors.last().unwrap();
         assert_eq!(error["is_error"], true, "{error}");
-        assert!(
-            error["content"]
-                .as_str()
-                .unwrap()
-                .contains("exactly one option recommended"),
-            "{error}"
-        );
+        // The text names the field to correct and shows a call that works.
+        let field = ["recommended", "recommended", "description"][attempt - 1];
+        let content = error["content"].as_str().unwrap();
+        assert!(content.contains(&format!("`{field}`")), "{error}");
+        assert!(content.contains("Valid example: {"), "{error}");
     }
     exit(cli);
 }

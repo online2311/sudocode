@@ -372,7 +372,8 @@ impl TelemetrySink for JsonlTelemetrySink {
 /// This sink detects the runtime mode:
 /// - If `SCODE_LOG_PATH` environment variable is set, uses that path
 /// - If `SUDOWORK_CHILD_PROCESS` is set, writes to ~/.nexus/logs/sudoclaw.log (child process mode)
-/// - Otherwise, writes to ~/.nexus/logs/scode.log (standalone mode)
+/// - Otherwise, writes to scode.log (standalone mode), in `logs/` of the global config
+///   directory if the environment names one, else in ~/.nexus/logs
 ///
 /// Supports log rotation when file exceeds 10MB, keeping up to 3 rotated files.
 /// Processes sharing a path coordinate complete records and rotation through
@@ -414,32 +415,30 @@ impl SudoclawLogSink {
     /// Priority:
     /// 1. `SCODE_LOG_PATH` environment variable (if set)
     /// 2. `SUDOWORK_CHILD_PROCESS` environment variable (if set) -> ~/.nexus/logs/sudoclaw.log
-    /// 3. Default -> ~/.nexus/logs/scode.log
+    /// 3. Global config directory that the environment names -> its logs/scode.log
+    /// 4. Default -> ~/.nexus/logs/scode.log
     fn resolve_log_path() -> Result<PathBuf, std::io::Error> {
         // Check for explicit log path override
         if let Ok(log_path) = std::env::var("SCODE_LOG_PATH") {
             return Ok(PathBuf::from(log_path));
         }
 
-        // Determine log directory
-        let log_dir = dirs::home_dir()
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "Could not determine home directory",
-                )
-            })?
-            .join(".nexus")
-            .join("logs");
-
-        // Check if running as child process
+        // Sudowork reads the log of its child process, so that one never moves.
         let log_filename = if std::env::var("SUDOWORK_CHILD_PROCESS").is_ok() {
             "sudoclaw.log"
+        } else if let Some(config_dir) = global_config_dir_override() {
+            return Ok(config_dir.join("logs").join("scode.log"));
         } else {
             "scode.log"
         };
 
-        Ok(log_dir.join(log_filename))
+        let home = dirs::home_dir().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Could not determine home directory",
+            )
+        })?;
+        Ok(home.join(".nexus").join("logs").join(log_filename))
     }
 
     /// Returns the path to the log file.
@@ -464,6 +463,16 @@ impl TelemetrySink for SudoclawLogSink {
             eprintln!("[scode telemetry] Failed to write log: {error}");
         }
     }
+}
+
+/// The same rule as `runtime::config::global_config_dir_override`. The runtime
+/// depends on this crate, so it cannot be called here.
+fn global_config_dir_override() -> Option<PathBuf> {
+    ["SCODE_GLOBAL_CONFIG_DIR", "SUDO_CODE_CONFIG_HOME"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Formats a `TelemetryEvent` into a structured log entry.

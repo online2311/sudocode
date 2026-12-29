@@ -710,8 +710,10 @@ impl CliToolExecutor {
         value: serde_json::Value,
         ctx: &runtime::ToolDispatchContext,
     ) -> Result<ToolOutput, ToolError> {
-        let mut request = tools::parse_question_request(value).map_err(ToolError::invalid_input)?;
-        runtime::interview::prepare_question(&mut request).map_err(ToolError::invalid_input)?;
+        let invalid =
+            |error: String| ToolError::invalid_input(runtime::interview::with_example(&error));
+        let mut request = tools::parse_question_request(value).map_err(invalid)?;
+        runtime::interview::prepare_question(&mut request).map_err(invalid)?;
         if let Some(draft) = &ctx.task_draft {
             if !draft.assignment.draftable() {
                 return Ok(superseded_draft());

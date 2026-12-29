@@ -332,6 +332,12 @@ A relative project override resolves against the session working directory.
 A relative global override retains the existing process-cwd-relative behavior;
 use an absolute path for a global root shared across projects.
 
+The local log is `~/.nexus/logs/scode.log`. With an override of the global directory
+it is `logs/scode.log` in that directory instead, so an isolated run does not write
+to your log. When Sudowork starts `scode`, the log is always
+`~/.nexus/logs/sudoclaw.log`. `SCODE_LOG_PATH` names the file itself and takes
+priority over all of these.
+
 Within each root, `settings.json` contains runtime settings and `sudocode.json`
 contains model/provider configuration. The global `sudocode.json` supplies the
 base; the project file deep-merges on top. Project `settings.local.json` adds
@@ -708,7 +714,8 @@ selected `gh` queries, literal globs, and file input redirects; unknown or
 mutating flags remain serial.
 
 `AskUserQuestion` accepts a nonempty `questions[]`, with `id` and `prompt` on
-each question. Answers outside the suggested options are allowed by default;
+each question. An option needs a `label`; its `value`, which the answer returns,
+defaults to the label. Answers outside the suggested options are allowed by default;
 `allowCustomInput: false` requests a closed choice. Questions without options
 and text questions always accept typed answers. The terminal shows a `[+]` row
 for short lists. Searchable lists use Enter to select a match, or submit the
@@ -1150,9 +1157,13 @@ your answer even with `nonblockingInteractions` enabled.
 Each question times out 300 seconds after it appears; time spent waiting behind
 another prompt does not count. Set `SUDOCODE_GRILL_ME_TIMEOUT_SECONDS` to a value
 from 1 through 86400 to change the limit. Earlier answers stay in the
-conversation. The interview stops after three rejected requests without an
-answered or skipped question between them. These are malformed questions, calls
-to tools outside the interview, and refused handoffs. Refusing a permission
+conversation. The interview stops after three malformed requests without an
+answered or skipped question between them. These are malformed questions, a
+question together with other calls, and refused handoffs. The agent is told which
+field to correct and sees a valid example. An option without a `value` gets its
+label as the value. Calls to tools that the interview does not offer are refused
+and counted apart: three responses with such a call, also with reads between
+them, stop the interview too. Refusing a permission
 prompt also stops it. A permission rule only blocks the matching call.
 
 The agent summarizes the decisions, constraints, open issues and acceptance
@@ -1226,7 +1237,7 @@ Press **Esc** to end the interview. If it is cancelled, times out, fails, cannot
 begin or ends without a draft, your original request still waits for approval, also
 after a restart. A draft that arrives after you stopped or changed the assignment is
 refused. The interview needs only `experimental.teamwork`. Its questions follow the
-time limit and the limit on rejected requests of the
+time limit and the limits on malformed requests and refused tools of the
 [interview mode](#interview-mode-experimental). A task for a peer (`--peer`) is not
 interviewed. If the client cannot ask questions, or `--allowedTools` leaves out
 `AskUserQuestion`, you review your request as you typed it. `/teamwork revise` then

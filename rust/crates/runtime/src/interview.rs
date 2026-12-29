@@ -9,10 +9,11 @@ pub const NEEDS_UI: &str =
 pub const FINISH: &str = "finish_interview";
 const INSTRUCTIONS: &str = "<system-reminder>
 For this turn, interview the user until you share an understanding of their task.
+Until the user confirms a handoff, call no tool but read_file, glob_search, grep_search, AskUserQuestion and finish_interview. All others are refused, also bash.
 Explore the repository first for facts you can discover. Walk the design tree in dependency order.
 Ask only material unresolved decisions, one at a time, using AskUserQuestion alone in a response.
 Use one single_select or multi_select question, a unique id and at least two meaningful options.
-Mark exactly one option recommended and explain why in its description. Allow custom input.
+Set recommended to true on exactly one option and explain why in its description. Allow custom input.
 Wait for each answer, adapt to corrections, and record skipped items as unresolved.
 If the task is absent, use the current conversation only if its objective is clear. Otherwise show /grill-me <task> and stop.
 Summarize the objective, constraints, agreements, unresolved decisions and acceptance criteria in the user's language.
@@ -29,10 +30,11 @@ pub const SKIP_REST: &str = "skip the rest";
 pub const NO_MORE_QUESTIONS: &str = "The user skipped all remaining questions. Ask nothing more and call submit_task_draft now. The engine adds the skipped questions to the draft.";
 const DRAFT_INSTRUCTIONS: &str = "<system-reminder>
 For this turn, turn the user's /teamwork request into a task draft for a team. Do not work on the task. Nobody starts before the user approves the draft.
+Call no tool but read_file, glob_search, grep_search, AskUserQuestion and submit_task_draft. All others are refused, also bash.
 Explore the repository first for facts you can discover. Then ask only questions whose answers change the scope or the acceptance. If the request is already clear, ask nothing.
 Ask one question at a time, using AskUserQuestion alone in a response. Let earlier answers shape later questions.
 Use one single_select or multi_select question, a unique id and at least two meaningful options. An option offers only a choice that the user's words leave open.
-Mark exactly one option recommended and explain why in its description. Allow custom input.
+Set recommended to true on exactly one option and explain why in its description. Allow custom input.
 The user can skip a question, or all remaining ones. After that, ask nothing more and submit the draft at once.
 If the user's message corrects a draft, apply the correction, keep everything else and submit the whole new draft. Ask only what the correction itself leaves open.
 End with submit_task_draft, alone in a response. Follow these rules in the draft.
@@ -96,7 +98,11 @@ pub(crate) struct Interview {
     skipped: Vec<(String, String)>,
     /// Whether the user skipped all remaining questions.
     skips_rest: bool,
+    /// Malformed requests since the last answer.
     failures: u8,
+    /// Responses with a call to an unavailable tool since the last answer.
+    /// Counted apart, because they say nothing about the questions.
+    refusals: u8,
     /// What the model wrote in this turn, also in a response that failed.
     written: String,
 }
@@ -181,6 +187,7 @@ impl Interview {
             skipped: Vec::new(),
             skips_rest: false,
             failures: 0,
+            refusals: 0,
             written: String::new(),
         }))
     }
@@ -219,6 +226,11 @@ impl Interview {
         })
     }
 
+    fn progressed(&mut self) {
+        self.failures = 0;
+        self.refusals = 0;
+    }
+
     pub fn advance(&mut self, event: Option<&Outcome>) -> Transition {
         match event {
             Some(Outcome::Rejected) => {
@@ -227,12 +239,18 @@ impl Interview {
                     return Transition::Stop("Interview stopped after three invalid requests. Previous answers are in the conversation.".into());
                 }
             }
+            Some(Outcome::RefusedTool) => {
+                self.refusals += 1;
+                if self.refusals >= 3 {
+                    return Transition::Stop("Interview stopped after three responses that called unavailable tools. Previous answers are in the conversation.".into());
+                }
+            }
             Some(Outcome::Answered(id)) => {
-                self.failures = 0;
+                self.progressed();
                 self.skipped.retain(|skipped| skipped != id);
             }
             Some(event @ (Outcome::Skipped(id) | Outcome::SkippedRest(id))) => {
-                self.failures = 0;
+                self.progressed();
                 self.skips_rest |= matches!(event, Outcome::SkippedRest(_));
                 if !self.skipped.contains(id) {
                     self.skipped.push(id.clone());
@@ -243,7 +261,7 @@ impl Interview {
                 return Transition::Stop(view.clone());
             }
             Some(Outcome::Plan) => {
-                self.failures = 0;
+                self.progressed();
                 self.phase = Phase::Plan;
             }
             Some(Outcome::Implement) => return Transition::Release,
@@ -258,6 +276,8 @@ impl Interview {
 #[derive(Clone, Debug)]
 pub enum Outcome {
     Rejected,
+    /// A call to a tool that the interview does not offer.
+    RefusedTool,
     Answered((String, String)),
     Skipped((String, String)),
     /// This question and all later ones.
@@ -294,40 +314,66 @@ pub async fn answer_in_time<T>(
     }
 }
 
+/// Add a call that works to an error in a question, so that the model can
+/// correct everything at once.
+#[must_use]
+pub fn with_example(error: &str) -> String {
+    format!(
+        r#"{error} Valid example: {{"questions":[{{"id":"format","prompt":"Which format?","kind":"single_select","options":[{{"label":"JSON","value":"json","recommended":true,"description":"Other tools can read it."}},{{"label":"CSV","value":"csv"}}]}}]}}"#
+    )
+}
+
+fn distinct<'a>(texts: impl Iterator<Item = &'a String>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    texts
+        .map(|text| text.trim())
+        .all(|text| !text.is_empty() && seen.insert(text))
+}
+
 /// Apply stricter presentation rules only after parsing the shared question schema.
-pub fn prepare_question(request: &mut crate::QuestionPromptRequest) -> Result<(), &'static str> {
+/// An error names every field to correct.
+pub fn prepare_question(request: &mut crate::QuestionPromptRequest) -> Result<(), String> {
     let [field] = request.fields.as_mut_slice() else {
-        return Err("Ask exactly one question at a time");
+        return Err("Put exactly one question in `questions`.".into());
     };
-    if field.id.trim().is_empty()
-        || field.prompt.trim().is_empty()
-        || !matches!(
-            field.kind,
-            crate::QuestionKind::SingleSelect | crate::QuestionKind::MultiSelect
-        )
-    {
-        return Err("Use a nonempty id and prompt with single_select or multi_select");
+    let mut wrong = Vec::new();
+    if field.id.trim().is_empty() {
+        wrong.push("Give the question a nonempty `id`.");
     }
-    let mut values = std::collections::HashSet::new();
-    let mut labels = std::collections::HashSet::new();
-    if field.options.len() < 2
-        || field.options.iter().any(|o| {
-            o.label.trim().is_empty()
-                || o.value.trim().is_empty()
-                || !values.insert(o.value.trim())
-                || !labels.insert(o.label.trim())
-        })
-    {
-        return Err("Provide at least two options with distinct nonempty labels and values");
+    if field.prompt.trim().is_empty() {
+        wrong.push("Write the question in `prompt`.");
+    }
+    if !matches!(
+        field.kind,
+        crate::QuestionKind::SingleSelect | crate::QuestionKind::MultiSelect
+    ) {
+        wrong.push("Set `kind` to single_select or multi_select.");
+    }
+    if field.options.len() < 2 {
+        wrong.push("Put at least two options in `options`.");
+    }
+    if !distinct(field.options.iter().map(|o| &o.label)) {
+        wrong.push("Give each option its own nonempty `label`.");
+    }
+    if !distinct(field.options.iter().map(|o| &o.value)) {
+        wrong.push("Give each option its own nonempty `value`.");
     }
     let mut recommended = field.options.iter().filter(|o| o.recommended);
-    if recommended
-        .next()
-        .and_then(|o| o.description.as_deref())
-        .is_none_or(|s| s.trim().is_empty())
-        || recommended.next().is_some()
-    {
-        return Err("Mark exactly one option recommended and explain why in its description");
+    match (recommended.next(), recommended.next()) {
+        (Some(option), None) => {
+            let reason = option.description.as_deref().unwrap_or_default();
+            if reason.trim().is_empty() {
+                wrong.push(
+                    "Explain in the `description` of the recommended option why you recommend it.",
+                );
+            }
+        }
+        _ => wrong.push(
+            "Set `recommended` to true on exactly one option and explain why in its `description`.",
+        ),
+    }
+    if !wrong.is_empty() {
+        return Err(wrong.join(" "));
     }
     field.required = false;
     field.allow_custom_input = true;
