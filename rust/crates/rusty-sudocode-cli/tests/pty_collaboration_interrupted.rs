@@ -47,6 +47,14 @@ fn continues_after_a_crash(tool: &'static str) {
         ),
         "retired owner status notice",
     );
+    // A coordinator that goes on without the user learns what the user has to do.
+    let kill = json!({"action": "kill", "name": "builder"});
+    let early = json!([{"id": "early", "name": tool, "input": kill}]);
+    let early = team.env.tool_batch_prompt(&early);
+    team.turn(&early);
+    let told = team.env.captured_message_bodies().join("");
+    let refused = format!("Only the user can change that, with /{tool} resume");
+    assert!(told.contains(&refused), "{told}");
     team.turn(&format!("/{tool} resume"));
     let builder = team.member("builder");
     assert_eq!(builder["status"], "failed", "{builder:#}");

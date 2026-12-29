@@ -87,6 +87,9 @@ pub struct PermissionRequest {
     pub reason: Option<String>,
 }
 
+/// Why a call that the user did not approve has no result.
+pub const CALL_NOT_APPROVED: &str = "The user did not approve this call, so it did not run.";
+
 /// What an agent learns if the user did not approve its call. Its session can go
 /// on without the user, so it must not wait for another answer.
 pub const AGENT_CALL_NOT_APPROVED: &str = "The user did not approve this call, so it did not run. Do not try it again. Do something else, or report in your result what you could not do.";

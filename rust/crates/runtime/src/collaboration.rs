@@ -1638,7 +1638,8 @@ impl Binding {
         self.store.update_run(|slot| {
             let run = slot.as_mut().filter(|r| r.id == self.id).ok_or(ENDED)?;
             if run.owner.as_ref() != Some(&self.store.collaboration_owner()?) {
-                return Err("Resume this collaboration to claim its execution".into());
+                let slash = run.mode.slash();
+                return Err(format!("This session does not execute the {slash} run, so its members and its board are out of reach. Only the user can change that, with {slash} resume, or end the run with {slash} stop. Tell the user and wait; do not try again."));
             }
             let result = f(run)?;
             run.settle_blocks();

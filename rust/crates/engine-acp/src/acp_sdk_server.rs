@@ -3280,12 +3280,12 @@ fn map_permission_response(response: RequestPermissionResponse) -> PermissionPro
                 PermissionPromptDecision::Allow
             } else {
                 PermissionPromptDecision::Deny {
-                    reason: format!("user selected: {id_str}"),
+                    reason: runtime::CALL_NOT_APPROVED.into(),
                 }
             }
         }
         RequestPermissionOutcome::Cancelled | _ => PermissionPromptDecision::Deny {
-            reason: "user cancelled permission prompt".to_string(),
+            reason: runtime::CALL_NOT_APPROVED.into(),
         },
     }
 }

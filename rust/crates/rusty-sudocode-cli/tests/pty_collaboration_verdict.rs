@@ -265,7 +265,7 @@ fn a_review_that_is_not_finished_has_no_verdict() {
         let env = TestEnv::new_mock("verdict-unfinished");
         let settings = env.workspace_root().join(".nexus/sudocode");
         std::fs::create_dir_all(&settings).unwrap();
-        std::fs::write(settings.join("settings.json"), r#"{"maxSteps": 2}"#).unwrap();
+        std::fs::write(settings.join("settings.json"), r#"{"maxSteps": 8}"#).unwrap();
         let mut team = start_in(env);
         team.add("reviewer-all", "reviewer", &brief, "completed");
         let review = team.member("reviewer-all");

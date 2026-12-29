@@ -673,7 +673,7 @@ fn swarm_abandon_is_rejected_without_claiming_owner_and_idle_running_status_hint
         .unwrap();
     let gate_err = binding.authorize("swarm").unwrap_err();
     assert!(
-        gate_err.contains("Resume this collaboration to claim its execution"),
+        gate_err.contains("Only the user can change that, with /swarm resume"),
         "{gate_err}"
     );
 

@@ -616,7 +616,9 @@ Once a question has the keys:
 If you deny the call of a subagent or a team member, or leave its approval with
 **Esc** or **Ctrl+C**, the call does not run. A line such as
 `Not approved · builder · command cargo publish` stays in the transcript, and the
-agent is told that you did not approve the call and must not try it again.
+agent is told that you did not approve the call and must not try it again. In the
+separate panel of the experiment `nonblockingInteractions` there is no such line, and
+**Esc** only closes the panel; the request stays open.
 
 You are not asked about a call that a team or the role of an agent rules out, such
 as a command of the coordinator. The agent is told why.

@@ -1240,7 +1240,10 @@ fn a_headless_run_leaves_the_question_open() {
     run.set_default_timeout(TIMEOUT);
     run.expect_eof().unwrap();
     let refused = result_in(&env, "waive");
-    assert!(refused.contains("Resume this collaboration"), "{refused}");
+    assert!(
+        refused.contains("Only the user can change that, with /teamwork resume"),
+        "{refused}"
+    );
     assert_eq!(saved_run(&env)["requests"]["list"][0]["state"], "rejected");
 }
 

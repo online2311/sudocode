@@ -10589,7 +10589,7 @@ async fn direct_a2a_refusals_send_nothing() {
     assert!(
         resp["result"]["content"]
             .as_str()
-            .is_some_and(|text| text.contains("reject_once")),
+            .is_some_and(|text| text.contains("The user did not approve this call")),
         "the refusal is the client's denial: {resp}"
     );
 

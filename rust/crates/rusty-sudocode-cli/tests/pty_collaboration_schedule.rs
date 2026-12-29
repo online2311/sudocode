@@ -524,7 +524,10 @@ fn a_print_run_starts_no_member() {
     let code = print.expect_eof().unwrap();
     let told = env.captured_message_bodies().pop().unwrap();
     assert_eq!(code, 0, "{}", print.render(common::screen_contents));
-    assert!(told.contains("Resume this collaboration"), "{told}");
+    assert!(
+        told.contains("Only the user can change that, with /swarm resume"),
+        "{told}"
+    );
     let state = std::fs::read(transcript.with_extension("tasks.json")).unwrap();
     let state: Value = serde_json::from_slice(&state).unwrap();
     assert_eq!(state["collaboration"]["members"]["idle"], idle);

@@ -53,6 +53,8 @@ fn relay_prompt_reply<T: Send + 'static>(
 #[derive(Clone)]
 struct IocraftQuestionPrompter {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
+    /// Set if the engine took the request back before the user answered or left it.
+    withdrawn: Arc<std::sync::atomic::AtomicBool>,
     ui: repl_ui::UiCommandSender,
     output: repl_ui::OutputSender,
     pending_answer: PendingQuestionAnswer,
@@ -73,7 +75,8 @@ impl IocraftQuestionPrompter {
             pending_answer,
             request,
             agent: None,
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: Arc::default(),
+            withdrawn: Arc::default(),
         }
     }
 
@@ -118,7 +121,15 @@ impl runtime::QuestionPrompter for IocraftQuestionPrompter {
     fn cancel_pending(&mut self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        cancel_pending_question_answer(&self.pending_answer);
+        let open = self
+            .pending_answer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Dropping it wakes the waiting reply, which reads this.
+        self.withdrawn
+            .store(open.is_some(), std::sync::atomic::Ordering::SeqCst);
+        drop(open);
         self.ui.clear_turn_question();
     }
 
@@ -181,7 +192,7 @@ impl runtime::PermissionPrompter for IocraftQuestionPrompter {
             one_line(&format!("Not approved · {agent} · {call}"))
         });
         let output = self.output.clone();
-        let withdrawn = self.cancelled.clone();
+        let withdrawn = self.withdrawn.clone();
         let reply = runtime::QuestionPrompter::begin_question(self, &question, None);
         Box::pin(async move {
             match reply.await {
@@ -190,14 +201,14 @@ impl runtime::PermissionPrompter for IocraftQuestionPrompter {
                 }
                 _ => {
                     let reason = if let Some(notice) = notice {
-                        // The engine also withdraws a request, such as that of
-                        // an agent that ended. Then the user refused nothing.
+                        // The engine withdraws the request of an agent that
+                        // ended. Then the user refused nothing.
                         if !withdrawn.load(std::sync::atomic::Ordering::SeqCst) {
                             output.println(&format!("{DIM}{notice}{RESET}"));
                         }
                         runtime::AGENT_CALL_NOT_APPROVED
                     } else {
-                        "The user did not approve this call, so it did not run."
+                        runtime::CALL_NOT_APPROVED
                     };
                     runtime::PermissionPromptDecision::Deny {
                         reason: reason.into(),
