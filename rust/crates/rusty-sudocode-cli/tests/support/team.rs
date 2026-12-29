@@ -110,9 +110,8 @@ impl Team {
 
     /// Send a line that starts a turn, and wait for its end.
     pub fn turn(&mut self, line: &str) {
-        let before = common::turn_status_marker(&self.cli);
-        self.cli.send(&format!("{line}\r")).unwrap();
-        common::expect_turn_complete_after(&self.cli, &before, TIMEOUT, line);
+        // Resumed history can still be painting, and it ends as a turn does.
+        common::run_turn(&mut self.cli, line, TIMEOUT, line);
     }
 
     pub fn expect(&mut self, expected: &str, context: &str) {

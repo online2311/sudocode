@@ -4,7 +4,7 @@ mod common;
 mod team;
 
 use common::TestEnv;
-use serde_json::json;
+use serde_json::{json, Value};
 use team::{exit, spawn, wait_for, Team, APPROVE};
 
 const GUIDANCE: &str = "The process of the members marked interrupted ended. Their files may be incomplete and commands they started may still be running. Inspect both before you continue.";
@@ -19,6 +19,37 @@ impl Drop for ReleaseOnDrop {
 
 fn block(marker: &str) -> String {
     format!("touch {marker}; until [ -e release ]; do sleep 0.05; done")
+}
+
+/// What the tool calls of one turn return, as the model gets it.
+fn answers(team: &mut Team, calls: &Value) -> Vec<String> {
+    let line = team.env.tool_batch_prompt(calls);
+    team.turn(&line);
+    // A new agent can send its first request after the last one of this turn.
+    let id = calls[0]["id"].as_str().unwrap();
+    let mut bodies = team.env.captured_message_bodies().into_iter();
+    let body = bodies.rfind(|body| body.contains(id)).unwrap();
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let results = body["messages"].as_array().unwrap().iter();
+    let results = results.filter_map(|message| message["content"].as_array());
+    let results: Vec<_> = results.flatten().collect();
+    let answer = |call: &Value| {
+        let result = results.iter().find(|r| r["tool_use_id"] == call["id"]);
+        result.unwrap()["content"][0]["text"].as_str().unwrap()
+    };
+    let calls = calls.as_array().unwrap().iter();
+    calls.map(|call| answer(call).to_owned()).collect()
+}
+
+/// Every way to ask for one agent, and the list of all.
+fn questions(when: &str, pid: &str) -> Value {
+    json!([
+        {"id": format!("poll-{when}"), "name": "pid_output", "input": {"pid": pid, "block": false}},
+        {"id": format!("wait-{when}"), "name": "pid_output", "input": {"pid": pid, "block": true, "timeout_ms": 100}},
+        {"id": format!("one-{when}"), "name": "pid_status", "input": {"pid": pid}},
+        {"id": format!("all-{when}"), "name": "pid_status", "input": {}},
+        {"id": format!("active-{when}"), "name": "pid_status", "input": {"backgrounded_only": true}}
+    ])
 }
 
 fn continues_after_a_crash(tool: &'static str) {
@@ -39,7 +70,10 @@ fn continues_after_a_crash(tool: &'static str) {
     // The screen also says "queued" for input that waits for the turn.
     team.wait_for_status("later", "queued");
 
+    let dead = team.member("builder")["agent_id"].clone();
     team = team.killed_and_resumed();
+    // The user learns it without asking.
+    team.expect_stall("The process that ran the active members ended.");
     team.cli.send(&format!("/{tool} status\r")).unwrap();
     team.expect(
         &format!(
@@ -55,6 +89,10 @@ fn continues_after_a_crash(tool: &'static str) {
     let told = team.env.captured_message_bodies().join("");
     let refused = format!("Only the user can change that, with /{tool} resume");
     assert!(told.contains(&refused), "{told}");
+    for answer in &answers(&mut team, &questions("dead", dead.as_str().unwrap()))[..2] {
+        assert!(answer.contains("does not run in this process"), "{answer}");
+        assert!(answer.contains(&format!("/{tool} resume")), "{answer}");
+    }
     team.turn(&format!("/{tool} resume"));
     let builder = team.member("builder");
     assert_eq!(builder["status"], "failed", "{builder:#}");
@@ -120,6 +158,75 @@ fn swarm_continues_after_a_crash() {
     continues_after_a_crash("swarm");
 }
 
+/// The saved status of an agent stays "running" when its process is killed.
+#[test]
+fn an_agent_of_a_dead_process_is_not_said_to_run() {
+    let env = TestEnv::new_mock("interrupted-agent");
+    let root = env.workspace_root().to_path_buf();
+    let _release = ReleaseOnDrop(root.clone());
+    let cli = spawn(&env, &[]);
+    let mut team = Team::attach(env, cli, "swarm");
+    let prompt = team.runs(&block("working"));
+    let agent = answers(
+        &mut team,
+        &json!([{"id": "spawn", "name": "agent_spawn", "input": {
+            "description": "report", "prompt": prompt, "run_in_background": true
+        }}]),
+    );
+    let agent: Value = serde_json::from_str(&agent[0]).unwrap();
+    let pid = agent["agentId"].as_str().unwrap();
+    wait_for(&root.join("working"));
+    for answer in answers(&mut team, &questions("alive", pid)) {
+        assert!(answer.contains(r#""status": "running""#), "{answer}");
+    }
+
+    team = team.killed_and_resumed();
+    let answers = answers(&mut team, &questions("dead", pid));
+    for answer in &answers {
+        assert!(!answer.contains(r#""running""#), "{answer}");
+    }
+    for answer in &answers[..3] {
+        assert!(answer.contains("does not run in this process"), "{answer}");
+    }
+    assert!(
+        answers[3].contains("not running in this process"),
+        "{}",
+        answers[3]
+    );
+    assert!(answers[4].contains(r#""count": 0"#), "{}", answers[4]);
+    exit(team.cli);
+}
+
+/// The same notice for a user who switches to the session in an open terminal.
+#[test]
+fn resuming_an_interrupted_run_tells_the_user() {
+    opening_tells_the_user("/resume");
+}
+
+#[test]
+fn switching_to_an_interrupted_run_tells_the_user() {
+    opening_tells_the_user("/session switch");
+}
+
+fn opening_tells_the_user(command: &str) {
+    let env = TestEnv::new_mock("interrupted-switch");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    let _release = ReleaseOnDrop(root.clone());
+    let brief = team.runs(&block("working"));
+    team.submit(&json!({"action": "add", "name": "builder", "brief": brief}));
+    wait_for(&root.join("working"));
+    let session = common::find_session_transcript(&root.join(".scode/sessions")).unwrap();
+    let Team { env, cli, .. } = team;
+    drop(cli);
+    let cli = spawn(&env, &[]);
+    let mut team = Team::attach(env, cli, "swarm");
+    let switch = format!("{command} {}\r", session.display());
+    team.cli.send(&switch).unwrap();
+    team.expect_stall("The process that ran the active members ended.");
+    exit(team.cli);
+}
+
 #[test]
 fn a_live_run_cannot_be_taken_over() {
     let env = TestEnv::new_mock("interrupted-live");
@@ -141,6 +248,8 @@ fn a_live_run_cannot_be_taken_over() {
             .expect("Another session owns this collaboration")
             .unwrap();
     }
+    let screen = other.render(common::screen_contents);
+    assert!(!screen.contains("nobody is at work"), "{screen}");
     assert_eq!(team.member("builder")["status"], "working");
     std::fs::write(root.join("release"), "").unwrap();
     team.expect("Sub-agent worker builder: completed", "still running");

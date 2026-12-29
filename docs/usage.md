@@ -1894,8 +1894,9 @@ The status shows the same line as `Nobody is at work`, unless a result still wai
 its turn. The coordinator gets it at the start of its next turn, except for members
 that this turn starts. The line starts no turn by itself.
 
-If `scode` was killed while members were working, reopen the session and use the
-same `resume` command. Those members become `failed` with the reason
+If `scode` was killed while members were working, reopen the session. In the
+terminal, one line tells you that the run was interrupted. Use the same `resume`
+command. Those members become `failed` with the reason
 `interrupted`, and nothing runs again by itself. The coordinator inspects their
 files first, since an edit may be incomplete and a command that they started may
 still be running. It then returns an interrupted worker, and adds an interrupted check

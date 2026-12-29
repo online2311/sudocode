@@ -289,7 +289,28 @@ pub(crate) fn reporting<'a>(
     }
 }
 
+pub(super) const LEFT: &str = "The process that ran the active members ended.";
+
 impl TaskStore {
+    /// Tell a person who opens this session that its run was interrupted. It stays
+    /// true until the run is resumed or stopped.
+    pub fn collaboration_interrupted(&self) -> Result<Option<Stalled>, String> {
+        let run = self.collaboration()?;
+        let Some(run) = run.filter(|run| run.running_in(self.workspace())) else {
+            return Ok(None);
+        };
+        let Some(owner) = run.owner.as_ref().filter(|_| run.left_members()) else {
+            return Ok(None);
+        };
+        let ended = *owner != self.collaboration_owner()?
+            && self.check_collaboration_owner(owner, false).is_ok();
+        Ok(ended.then(|| Stalled {
+            mode: run.mode,
+            reason: LEFT.into(),
+            can_resume: true,
+        }))
+    }
+
     /// Why loading the session stopped its run, unless the user already knows.
     pub(crate) fn report_stop(&self) -> Result<Option<Stalled>, String> {
         self.update_run(|slot| {

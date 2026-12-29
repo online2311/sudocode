@@ -1802,6 +1802,8 @@ pub trait SessionLifecycle: Send + Sync + 'static {
     ) -> Result<runtime::collaboration::Reply, String>;
     fn goal_command(&self, args: &str) -> Result<String, String>;
     fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String>;
+    /// The notice for a user who opens a session whose run was interrupted.
+    fn interrupted_run(&self) -> Option<String>;
     fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput);
     /// Whether an input with this belongs to the session before the last switch.
     fn has_left(&self, brings: &runtime::turn_input::Brings) -> bool;
@@ -2061,6 +2063,15 @@ impl SessionLifecycle for SessionEngine {
             .slash(args)
     }
 
+    fn interrupted_run(&self) -> Option<String> {
+        let store = self.collaboration_tasks();
+        let run = store.and_then(|store| store.collaboration_interrupted());
+        let run = run.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not check the collaboration run");
+            None
+        });
+        run.map(|run| run.notice())
+    }
     fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String> {
         engine_core::EngineDelegate::goal_continuation(self)
     }

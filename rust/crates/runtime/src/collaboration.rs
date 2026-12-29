@@ -46,6 +46,7 @@ pub(crate) use reader::{first_post, is_page, CUT_PAGE};
 pub(crate) use record::directory as records;
 pub use requests::{Handoff, Waiver, WaiverQuestion};
 pub(crate) use stall::reporting;
+use stall::LEFT;
 pub use stall::{one_line, Stalled};
 pub use undecided::Undecided;
 pub(crate) use wake::remember;
@@ -757,7 +758,7 @@ impl TaskStore {
                     self.check_collaboration_owner(previous, terminal_cleanup)?;
                     if previous != &owner && !terminal_cleanup && run.left_members() {
                         if args != "resume" && run.phase == Phase::Running {
-                            return Err(format!("The process that ran the active members ended. Use {0} resume to continue without them, or {0} stop.", mode.slash()));
+                            return Err(format!("{LEFT} Use {0} resume to continue without them, or {0} stop.", mode.slash()));
                         }
                         run.interrupt();
                     }
@@ -806,7 +807,7 @@ impl TaskStore {
         Ok(if !can_resume {
             String::new()
         } else if run.left_members() {
-            format!("\nThe process that ran the active members ended. Use {slash} resume to continue without them, or {slash} stop.")
+            format!("\n{LEFT} Use {slash} resume to continue without them, or {slash} stop.")
         } else {
             format!("\nUse {slash} resume to claim execution in this session, or {slash} stop.")
         })

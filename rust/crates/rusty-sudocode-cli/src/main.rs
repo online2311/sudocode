@@ -3390,6 +3390,9 @@ fn run_repl_iocraft_dispatch(
     // Route LiveCli output through iocraft's OutputSender so it goes
     // through split_for_iocraft and renders correctly in raw mode.
     cli.iocraft_output = Some(repl_output.clone());
+    if let Some(notice) = cli.lifecycle.interrupted_run() {
+        repl_output.println(&notice);
+    }
     spawn_a2a_health_tip(session_agent_name.clone(), repl_ui_cmd.clone());
     // Consume the engine's one event stream even while the parent is idle.
     // Completion notifications re-enter through the ordinary input queue;
@@ -3413,6 +3416,7 @@ fn run_repl_iocraft_dispatch(
             // (`SubagentCompletionReady`); background tasks have no such
             // pre-deduped event, so that state stays here.
             let mut background = background_completion::Completions::default();
+            let mut idle = true;
             while let Ok(event) = engine_events.recv() {
                 if prompts.observe(&event) {
                     continue;
@@ -3446,7 +3450,15 @@ fn run_repl_iocraft_dispatch(
                         task_ui.agent_directory(result.clone());
                         continue;
                     }
-                    EngineEvent::State(state) => activity.observe_engine_state(*state),
+                    EngineEvent::State(state) => {
+                        idle = *state == engine_events::EngineState::Idle;
+                        activity.observe_engine_state(*state);
+                    }
+                    // Nothing renders the events of a turn before the next one.
+                    EngineEvent::CollaborationStalled(stalled) if idle => {
+                        notices.println(&stalled.notice());
+                        continue;
+                    }
                     EngineEvent::Compaction(progress) => {
                         if progress.trigger == "manual"
                             && progress.status == engine_events::CompactionStatus::Failed
@@ -6722,7 +6734,14 @@ impl LiveCli {
 
         self.lifecycle.resume_session(&session_ref)?;
         self.undone_tool_use_ids.clear();
+        self.tell_of_interrupted_run();
         Ok(true)
+    }
+
+    fn tell_of_interrupted_run(&self) {
+        if let Some(notice) = self.lifecycle.interrupted_run() {
+            self.out_println(notice);
+        }
     }
 
     fn handle_config_set(
@@ -7143,6 +7162,7 @@ impl LiveCli {
                     handle.path.display(),
                     message_count,
                 ));
+                self.tell_of_interrupted_run();
                 Ok(true)
             }
             Some("fork") => {

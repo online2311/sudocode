@@ -398,6 +398,14 @@ impl AgentCompletionRegistry {
         );
     }
 
+    /// Whether this process runs the agent or ran it.
+    fn knows(&self, agent_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(agent_id)
+    }
+
     /// Mark an agent as finished and wake any waiters.
     fn mark_done(&self, manifest: &AgentOutput) {
         let mut map = self
@@ -464,11 +472,12 @@ impl AgentCompletionRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !map.contains_key(agent_id) {
-            // Not registered in-process — try to read from the manifest file.
             drop(map);
-            return read_manifest_from_store(agent_id, fs)
-                .map(Box::new)
-                .map(AgentWait::Finished);
+            let manifest = read_agent_manifest(agent_id, fs)?.ok_or_else(|| {
+                format!("agent {agent_id} not found (no in-process record, no manifest file)")
+            })?;
+            refuse_if_gone(&manifest)?;
+            return Ok(AgentWait::Finished(Box::new(manifest)));
         }
         let pending = |map: &mut BTreeMap<String, AgentCompletionEntry>| {
             map.get(agent_id)
@@ -501,22 +510,18 @@ impl AgentCompletionRegistry {
     }
 }
 
-/// Fall back to reading the manifest from the agent store on disk.
-fn read_manifest_from_store(agent_id: &str, fs: &dyn FsBackend) -> Result<AgentOutput, String> {
-    let manifest = read_agent_manifest(agent_id, fs)?.ok_or_else(|| {
-        format!("agent {agent_id} not found (no in-process record, no manifest file)")
-    })?;
-    if matches!(
-        manifest.status.as_str(),
-        "completed" | "failed" | "cancelled" | PAUSED_AGENT_STATUS
-    ) {
-        Ok(manifest)
-    } else {
-        Err(format!(
-            "agent {agent_id} exists on disk but is still '{}'",
-            manifest.status
-        ))
+/// Whether the saved status says that the agent works although this process does
+/// not run it. The process that ran it wrote that status and has usually ended.
+fn is_gone(agent_id: &str, status: &str) -> bool {
+    !is_terminal_agent_status(status) && !global_agent_registry().knows(agent_id)
+}
+
+fn refuse_if_gone(manifest: &AgentOutput) -> Result<(), String> {
+    let agent_id = &manifest.agent_id;
+    if !is_gone(agent_id, &manifest.status) {
+        return Ok(());
     }
+    Err(format!("Agent {agent_id} does not run in this process. If the process that ran it has ended, the agent ended with it: no result will come, and its files may be incomplete. Do not wait for it. A /teamwork or /swarm run that it belongs to continues once the user typed /teamwork resume or /swarm resume."))
 }
 
 fn read_agent_manifest(agent_id: &str, fs: &dyn FsBackend) -> Result<Option<AgentOutput>, String> {
@@ -2222,6 +2227,7 @@ fn run_pid_status(input: &Value, fs: &dyn FsBackend) -> Result<String, String> {
             .map_err(|e| format!("read agent manifest {}: {e}", path.display()))?;
         let manifest: AgentOutput =
             serde_json::from_str(&text).map_err(|e| format!("parse agent manifest: {e}"))?;
+        refuse_if_gone(&manifest)?;
         return to_pretty_json(json!({
             "pid": manifest.agent_id,
             "status": manifest.status,
@@ -2236,7 +2242,15 @@ fn run_pid_status(input: &Value, fs: &dyn FsBackend) -> Result<String, String> {
         .get("backgrounded_only")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let agents = list_agent_snapshots_from_store_with(backgrounded_only, fs).unwrap_or_default();
+    let mut agents =
+        list_agent_snapshots_from_store_with(backgrounded_only, fs).unwrap_or_default();
+    agents.retain_mut(|agent| {
+        let gone = is_gone(&agent.agent_id, &agent.status);
+        if gone {
+            agent.status = "not running in this process".into();
+        }
+        !(gone && backgrounded_only)
+    });
 
     to_pretty_json(json!({
         "agents": agents,
@@ -2596,23 +2610,11 @@ fn await_agent_output(
 
     if !block {
         // Non-blocking: read manifest from disk and return current state.
-        if let Ok(manifest) = read_manifest_from_store(agent_id, fs) {
-            return format_agent_output(&manifest, "success");
-        }
-        // Try reading the manifest even if status is still running.
-        let store = agent_store_dir(fs)?;
-        let path = store_path(&store, &format!("{agent_id}.json"), fs);
-        return match fs.read_to_string(&path.to_string_lossy()) {
-            Ok(contents) => {
-                let manifest: AgentOutput =
-                    serde_json::from_str(&contents).map_err(|e| e.to_string())?;
-                format_agent_output(&manifest, "not_ready")
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(format!("agent not found: {agent_id}"))
-            }
-            Err(e) => Err(e.to_string()),
-        };
+        let manifest = read_agent_manifest(agent_id, fs)?
+            .ok_or_else(|| format!("agent not found: {agent_id}"))?;
+        refuse_if_gone(&manifest)?;
+        let ended = is_terminal_agent_status(&manifest.status);
+        return format_agent_output(&manifest, if ended { "success" } else { "not_ready" });
     }
 
     // Blocking: use condvar registry for instant wake.
@@ -6014,21 +6016,23 @@ where
         .permission_sink
         .as_ref()
         .is_some_and(runtime::PermissionPromptSink::is_session_owned);
+    let agent_id = manifest.agent_id.clone();
+    global_agent_registry().register(&agent_id);
     if threshold.is_none() && !session_prompts {
         // Auto-bg disabled — original fully-sync path.
         let abort_signal = job.abort_signal.clone();
-        let outcome = work_fn(job).map_err(AgentFailure::from);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work_fn(job)));
+        let outcome = result.unwrap_or_else(|_| Err("sub-agent panicked".into()));
+        let outcome = outcome.map_err(AgentFailure::from);
         let outcome = persist_agent_outcome(&manifest, outcome, &abort_signal, fs.as_ref());
         if let Some(link) = &subagent {
             link.emit_finished(&manifest, abort_signal.is_aborted(), fs.as_ref());
         }
+        notify_agent_completion(&manifest, fs.as_ref());
         return outcome.and_then(|()| reload_manifest_or_fallback(manifest, fs.as_ref()));
     }
 
     // Auto-bg enabled: run on a worker thread + await up to threshold.
-    let agent_id = manifest.agent_id.clone();
-    global_agent_registry().register(&agent_id);
-
     let bg_manifest = manifest.clone();
     let workspace = job.workspace.clone();
     let bg_abort_signal = job.abort_signal.clone();
