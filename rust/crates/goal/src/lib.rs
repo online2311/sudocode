@@ -102,20 +102,27 @@ pub fn code_span(text: &str) -> String {
     format!("{mark}{pad}{text}{pad}{mark}")
 }
 
-/// Commands as one short line for a person, each named once.
+/// Commands as one line for a person, each named once. A long one is cut inside its
+/// code span, and the line says how many it leaves out.
 pub fn quote_commands<'a>(commands: impl IntoIterator<Item = &'a str>) -> String {
-    const LIMIT: usize = 200;
+    const LENGTH: usize = 200;
+    const NAMED: usize = 8;
     let mut names: Vec<String> = Vec::new();
     for command in commands {
-        let name = code_span(command.replace(char::is_control, " ").trim());
+        let name = command.replace(char::is_control, " ").trim().to_owned();
         if !names.contains(&name) {
             names.push(name);
         }
     }
-    let line = names.join(", ");
-    match line.char_indices().nth(LIMIT) {
-        Some((end, _)) => format!("{}…", &line[..end]),
-        None => line,
+    let quote = |name: &String| match name.char_indices().nth(LENGTH) {
+        Some((end, _)) => code_span(&format!("{}…", &name[..end])),
+        None => code_span(name),
+    };
+    let line = names.iter().take(NAMED).map(quote);
+    let line = line.collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(NAMED) {
+        0 => line,
+        more => format!("{line} and {more} more"),
     }
 }
 

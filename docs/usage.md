@@ -1298,6 +1298,16 @@ Commands in backticks in `how_to_verify` are required checks. A verifier must ru
 each one exactly as written, and the run cannot finish until they pass. As for
 [goals](#what-completes-a-goal), a verifier's Bash command does not count if its
 exit code can hide a failure, and its result says which command gave no evidence.
+The verifier learns that at once. The result of such a command, for example
+`pytest | tail` or `pytest; echo $?`, has a `check_note` that says why and how to run the
+check by itself. If that passes later in the same check, the first command counts for
+nothing. The two are the same check only if they run the same commands in the same order.
+Commands that only show text, such as `echo`, `cat`, `tail` or `ls` without a file, do
+not matter for that. A file that a command writes does, so `pytest > log` and `pytest`
+differ.
+If the command has to fail, `command; test $? -eq 2` with its exact exit code settles it
+as well. Tests cannot be expected to fail. A program from a virtual environment runs by
+itself with its path, as in `.venv/bin/python -m pytest`, not after `source`.
 A server can run in the background while another command checks it. Beside the
 required checks, such a command may only show text. Without required checks, or if
 a command fails, the whole check gives no evidence. Write other conditions in plain
@@ -1305,6 +1315,29 @@ words, for example `The title is centred`. The reviewer judges them. The assignm
 and `/teamwork status` list the `Required checks`, or `none`. A passing verifier's
 evidence in the status is the commands that passed.
 This proves that they passed, not that they test the right thing.
+
+A command that has to fail, such as a test of an error exit, counts in a form that passes
+only then: `command; test $? -eq 2` with its exact exit code, or `! command`. Only text
+can follow, for example `&& echo ok`. A command that failed without this form leaves the
+check without evidence, whatever the verifier says about it. The `check_note` in its
+result names the form for the next check. No form counts for a command that runs tests:
+they have to pass. The verifier alone decides what has to fail, so
+the coordinator's result and the evidence in the status list these commands after
+`Expected to fail`.
+
+A command that you or a rule refused never ran, so it says nothing about the work. The
+result and the evidence name the refused commands, up to 8 of them, and who refused them,
+so that you see what was not checked.
+
+Work that cannot even start passes a command that has to fail, and a refused command
+proves nothing. So a check with either of them counts only if every required command
+passed. Without required checks, tests have to pass in it by themselves. scode knows
+`ctest`, `jest`, `mocha`, `phpunit`, `pytest`, `rspec`, `tox`, `unittest`, `vitest`, and
+`test` of the usual build tools, such as `cargo test`, `go test`, `make test`,
+`npm run test:unit` or `npx playwright test`. It does not see how many tests ran. Other
+commands, such as `git status`, `python3 --version` or a script of your own, are not
+enough there. Name such a script as a required check instead, or leave the other command
+out of the check.
 
 Every member receives the approved task beside the coordinator's brief, and
 follows the task where the two conflict. Reviewers and verifiers also get the
@@ -1343,7 +1376,9 @@ check that reports problems has also finished. Reviews and checks also wait for
 active work to end. Then several reviewers and one verifier can run at the same
 time. A second verifier waits, and no worker starts while a check runs. Once the
 result of a member is saved, every member that can run now starts, also while the
-coordinator does something else. It gets the lower of two permission modes: that
+coordinator does something else. If the coordinator calls `finish` before all members
+are settled, the reply names each of them with what holds it up, such as `verify (verifier) is
+still working`, and what to do next. A member gets the lower of two permission modes: that
 of the finished member and the session's current mode. A member that another one
 started, directly or through a chain of members, also uses the model and effort of
 the coordinator turn that began the chain. If the result cannot be saved, the

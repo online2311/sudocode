@@ -4,6 +4,9 @@ use std::path::Path;
 
 use tree_sitter::{Node, Parser};
 
+mod alone;
+pub use alone::{check_alone, expects_failure};
+
 /// Commands that show text or prepare a check. Nobody claims that they passed.
 const QUIET: &[&str] = &[
     ":", "awk", "cat", "cd", "column", "cut", "date", "echo", "export", "head", "kill", "less",

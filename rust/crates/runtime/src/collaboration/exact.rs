@@ -54,7 +54,8 @@ pub(crate) fn line(text: &str) -> String {
 }
 
 /// A name for a sentence or a status field, on one line and with nothing hidden.
-pub(crate) fn name(text: &str) -> String {
+#[must_use]
+pub fn name(text: &str) -> String {
     reveal(&line(text))
 }
 

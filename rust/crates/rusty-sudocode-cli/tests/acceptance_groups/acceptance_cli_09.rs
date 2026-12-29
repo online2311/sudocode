@@ -107,6 +107,9 @@ mod pty_teamwork_retry;
 #[path = "../pty_tool_failure_kind.rs"]
 mod pty_tool_failure_kind;
 
+#[path = "../pty_verifier_evidence.rs"]
+mod pty_verifier_evidence;
+
 #[path = "../pty_workspace_changes.rs"]
 mod pty_workspace_changes;
 

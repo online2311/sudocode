@@ -37,7 +37,7 @@ pub(crate) use draft::is_draft_prompt;
 pub use draft::{check_question, InterviewStart};
 pub use evidence::Artifacts;
 use evidence::Observed;
-pub(crate) use exact::name as shown_name;
+pub use exact::name as shown_name;
 pub use goal::quote_commands;
 pub use pause::Pause;
 pub use peer::{check_peer, PEER_KIND};
@@ -1401,16 +1401,7 @@ impl Run {
                 .is_some_and(|checked| observed.outdates(checked).is_none())
         };
         let delivered = Member::delivered;
-        let has_work = self.remote.as_ref().is_some_and(peer::Remote::confirmed)
-            || self
-                .members
-                .values()
-                .any(|m| m.role == "worker" && delivered(m));
-        if !has_work || self.members.values().any(Member::unresolved) {
-            return Err(
-                "Unverified work. Resolve outstanding assignments before finishing.".into(),
-            );
-        }
+        self.check_settled()?;
         self.check_reviews(observed)?;
         self.check_findings("verifier", observed)?;
         let verifiers: Vec<&Member> = self

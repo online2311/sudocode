@@ -403,7 +403,7 @@ fn a_verifier_that_reports_failure_gives_no_evidence() {
         joined.contains("the verifier reported a failure"),
         "{joined}"
     );
-    assert!(!joined.contains("a shell call was refused"), "{joined}");
+    assert!(!joined.contains("a shell call did not end"), "{joined}");
     let sessions = env.workspace_root().join(".scode/sessions");
     let tasks_path = common::find_session_transcript(&sessions)
         .unwrap()

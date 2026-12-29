@@ -8613,7 +8613,7 @@ impl ToolExecutor for SubagentToolExecutor {
         tokio::task::spawn_blocking(move || {
             let _operation = work_operation;
             let _workspace = workspace.enter();
-            let output = if abort.as_ref().is_some_and(HookAbortSignal::is_aborted) {
+            let mut output = if abort.as_ref().is_some_and(HookAbortSignal::is_aborted) {
                 Err(ToolError::new("tool cancelled before execution"))
             } else {
                 let _mailbox = runtime::mailbox::MailboxScope::enter(mailbox);
@@ -8633,8 +8633,9 @@ impl ToolExecutor for SubagentToolExecutor {
                     ctx.background_tasks.as_ref(),
                     fs.as_ref(),
                 );
-                if output.is_ok() {
+                if let Ok(result) = &mut output {
                     recorded.map_err(ToolError::new)?;
+                    member.annotate(started, result);
                 }
             }
             output

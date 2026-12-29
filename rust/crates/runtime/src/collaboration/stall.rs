@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
 mod missing;
+mod unsettled;
 
 /// A run that continues only when the user acts.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -446,7 +446,7 @@ impl<'a> Launch<'a> {
         let (preset, instruction) = match self.member.role.as_str() {
             "worker" => ("general-purpose", "Report the actual result and any blockers."),
             "reviewer" => ("Explore", review.as_str()),
-            "verifier" => ("Verification", "Run the required foreground checks and report failures. Run each check by itself, because its exit code is the evidence. If verification fails or no command can verify the task, begin your reply with VERIFICATION_FAILED and explain why. Never modify the implementation."),
+            "verifier" => ("Verification", "Run the required foreground checks and report failures. Run each check by itself, because its exit code is the evidence. Do not add `| tail` or `; echo $?`, which hide it. Run a command that has to fail as `command; test $? -eq 2` with its exact exit code, or in a test that asserts the error. That form counts only if the tests of the project or the required checks also pass. If verification fails or no command can verify the task, begin your reply with VERIFICATION_FAILED and explain why. Never modify the implementation."),
             _ => return Err("Expected a worker, reviewer or verifier role".into()),
         };
         let args = from_value(&json!({
