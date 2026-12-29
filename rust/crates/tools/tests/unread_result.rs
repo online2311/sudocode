@@ -5,6 +5,9 @@ use runtime::{Session, ToolDispatchContext};
 use serde_json::json;
 use std::collections::BTreeMap;
 
+#[path = "../../runtime/tests/common/config_home.rs"]
+mod config_home;
+
 const UNREAD: &str = "you have not read their results";
 
 fn context(store: &TaskStore) -> ToolDispatchContext {
@@ -45,6 +48,7 @@ fn read_result(status: &str, block: bool) {
     let agents = dir.join("agents");
     std::fs::create_dir_all(&agents).unwrap();
     std::env::set_var("SUDOCODE_AGENT_STORE", &agents);
+    config_home::use_own_config_home();
     runtime::experiments::init_workspace_flags(&dir, BTreeMap::from([("swarm".into(), true)]));
     let path = dir.join("session.jsonl");
     let session = Session::new()

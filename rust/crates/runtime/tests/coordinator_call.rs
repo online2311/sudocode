@@ -12,6 +12,9 @@ use runtime::{HookAbortSignal, Session, ToolDispatchContext};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+#[path = "common/config_home.rs"]
+mod config_home;
+
 const NOW: &str = "The coordinator gets it in its current turn, or in the next one. That starts by itself, unless the user paused the inputs.";
 
 /// A swarm whose workers have the names of their agents.
@@ -38,6 +41,7 @@ impl Place {
 
     fn without_turns(workers: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        config_home::use_own_config_home();
         init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
         let path = dir.path().join("session.jsonl");
         let session = Session::new()

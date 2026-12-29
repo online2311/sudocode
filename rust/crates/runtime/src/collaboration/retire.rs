@@ -22,23 +22,29 @@ impl Run {
             })
     }
 
+    /// Why the coordinator cannot retire `name` now.
+    pub(super) fn check_retire(&self, name: &str) -> Result<(), String> {
+        let member = self.members.get(name).ok_or("Unknown member")?;
+        if !self.unanswered(name) {
+            return Ok(());
+        }
+        Err(match member.status.as_str() {
+            "working" | "queued" | "blocked" | "environment_blocked" => return Ok(()),
+            PAUSED if member.findings_ended() => return Ok(()),
+            PAUSED => self.describe_pause(name).unwrap_or_default(),
+            _ if member.findings.is_some() => format!("{} {name} needs no retiring. Its findings stay on record, so that rejected content cannot come back. They do not block finish once a new {} approved corrected work. If they do not hold, add the same check again with a revised brief.", member.title(), member.role),
+            _ => "Add the unresolved check again before you retire it".into(),
+        })
+    }
+
     /// Retire `name`, or end only its present attempt if the check still needs
     /// an answer. Returns the agent to stop.
     pub(super) fn retire(&mut self, name: &str) -> Result<String, String> {
+        self.check_retire(name)?;
         let unanswered = self.unanswered(name);
-        let pause = self.describe_pause(name);
         let member = self.members.get_mut(name).ok_or("Unknown member")?;
         let working = member.status == "working";
         if unanswered {
-            match member.status.as_str() {
-                "working" | "queued" | "blocked" | "environment_blocked" => {}
-                PAUSED if member.findings_ended() => {}
-                PAUSED => return Err(pause.unwrap_or_default()),
-                _ if member.findings.is_some() => {
-                    return Err(format!("{} {name} needs no retiring. Its findings stay on record, so that rejected content cannot come back. They do not block finish once a new {} approved corrected work. If they do not hold, add the same check again with a revised brief.", member.title(), member.role));
-                }
-                _ => return Err("Add the unresolved check again before you retire it".into()),
-            }
             member.fail();
             member.reason = Some("stopped, its earlier result stays on record".into());
         } else {

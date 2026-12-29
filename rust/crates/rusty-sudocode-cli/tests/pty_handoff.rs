@@ -549,6 +549,12 @@ fn a_killed_member_leaves_its_request_to_the_coordinator() {
         "Retired member",
     );
     assert_eq!(team.run()["requests"]["list"][0]["state"], "exception");
+    // The call that retired it already tells what that left.
+    let left = "Retired member helper. These requests wait for you: R1.";
+    wait_until("the result", &team, || {
+        let (_, results) = received(&team.env);
+        results.iter().any(|(_, text)| text.contains(left))
+    });
     team.turn(SETTLE);
     wait_until("the reminder", &team, || {
         reminders(&team).iter().any(|text| {
@@ -1445,6 +1451,60 @@ fn a_recipient_that_waits_for_its_own_answer_is_not_reminded() {
         told.iter().flatten().all(|r| r["reminder"].is_null()),
         "{told:#?}"
     );
+    exit(team.cli);
+}
+
+/// Each of three members ends with a question that only the next one can answer.
+/// Nobody can start another, so the coordinator opens the circle.
+#[test]
+fn members_that_wait_for_each_other_are_named_until_the_coordinator_opens_the_circle() {
+    let (mut team, root, _release) = start("circle", "teamwork");
+    let names = ["first", "second", "third"];
+    let scripts: Vec<_> = (0..3)
+        .map(|index| {
+            let (name, next) = (names[index], names[(index + 1) % 3]);
+            let calls = json!([hold(name), ask("ask", next, "Which color?")]);
+            let script = Script::new(&team, name, &calls);
+            let brief = script.brief(&team);
+            add(&mut team, name, &[&format!("{name}.txt")], &brief);
+            wait_for(&root.join(format!("at-{name}")));
+            script
+        })
+        .collect();
+    for (index, name) in names.iter().enumerate() {
+        scripts[index].set(&json!([]));
+        release(&root, name);
+        wait_until("the question", &team, || {
+            let list = &team.run()["requests"]["list"];
+            list.as_array().is_some_and(|list| list.len() == index + 1)
+        });
+    }
+    let circle = "R1, R2, R3 wait for each other: first waits for second, second waits for third, third waits for first.";
+    let reason = format!("Open request R1 round 1 · first → second · pending · waiting: first · responsible: coordinator · next: take it with to=coordinator · {circle}");
+    team.expect_stall(&reason);
+    team.turn(SETTLE);
+    assert_eq!(team.shows(circle), 1);
+    let told = reminders(&team).pop().unwrap();
+    let hint = format!("Nobody is at work now: \"{reason}\" Act on that first");
+    assert!(told.contains(&hint), "{told}");
+
+    let at = |mut call: Value, revision: u64| {
+        call["input"]["revision"] = json!(revision);
+        call
+    };
+    let confirm = |request: &str| step(&format!("confirm-{request}"), "resolve", request, "");
+    let reply = |request: &str| step(&format!("answer-{request}"), "reply", request, "blue");
+    scripts[0].set(&json!([at(confirm("R1"), 2), reply("R3")]));
+    scripts[1].set(&json!([confirm("R2")]));
+    scripts[2].set(&json!([confirm("R3"), reply("R2")]));
+    let mut take = step("take", "request", "R1", "Mine");
+    take["input"]["to"] = json!("coordinator");
+    let taken = coordinate(&mut team, "take", &take["input"]);
+    assert!(taken.contains("\"recipient\":\"coordinator\""), "{taken}");
+    coordinate(&mut team, "blue", &at(reply("R1"), 2)["input"]);
+    for index in 0..3 {
+        wait_request(&team, index, "resolved");
+    }
     exit(team.cli);
 }
 

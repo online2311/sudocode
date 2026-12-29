@@ -96,6 +96,35 @@ impl Observed {
         Ok(Self { artifacts, moves })
     }
 
+    /// The same as the check of `checked` saw it, for a look that reads no files.
+    /// Files that became deliverables since then, or stopped being one, count as
+    /// changed, and every commit as the present one.
+    pub(super) fn as_checked(checked: &Artifacts, run: &Run) -> Self {
+        let mut artifacts = checked.clone();
+        let deliverables = run.deliverables();
+        let remote = run.remote.as_ref().filter(|remote| remote.confirmed());
+        let delivered: BTreeMap<_, _> = remote
+            .into_iter()
+            .flat_map(Remote::files)
+            .map(|path| (super::path_key(path), path))
+            .collect();
+        artifacts.files.retain(|path, _| {
+            deliverables.contains_key(path) || delivered.contains_key(&super::path_key(path))
+        });
+        for path in deliverables.into_keys() {
+            artifacts.files.entry(path).or_default();
+        }
+        // A worker can have declared a delivered file with another spelling.
+        for path in delivered.into_values() {
+            if artifacts.digest_of(path).is_none() {
+                artifacts.files.insert(path.clone(), None);
+            }
+        }
+        let judged = run.members.values().filter_map(|m| m.artifacts.as_ref());
+        let moves = judged.map(|a| (a.head.clone(), None)).collect();
+        Self { artifacts, moves }
+    }
+
     /// Work that began since then can have ended, so this does not show it.
     pub(super) fn check_revision(&self, revision: u64) -> Result<(), String> {
         if self.artifacts.revision == revision {

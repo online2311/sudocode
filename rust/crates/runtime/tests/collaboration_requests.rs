@@ -14,6 +14,9 @@ use runtime::{
 };
 use serde_json::{json, Value};
 
+#[path = "common/config_home.rs"]
+mod config_home;
+
 /// New work stops when the snapshot has this many bytes.
 const ROOM: usize = 2 * 1024 * 1024 / 4 * 3;
 
@@ -145,6 +148,7 @@ impl Team {
         let dir = tempfile::tempdir().unwrap();
         let scope = WorkspaceRootScope::enter(dir.path());
         let flags = ["teamwork", "swarm"].map(|flag| (flag.to_owned(), true));
+        config_home::use_own_config_home();
         init_workspace_flags(dir.path(), BTreeMap::from(flags));
         let session = Session::new().with_workspace_root(dir.path().to_path_buf());
         let path = dir.path().join("session.jsonl");

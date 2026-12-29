@@ -14,6 +14,9 @@ use runtime::turn_input::InputDelivery;
 use runtime::{Session, ToolDispatchContext};
 use serde_json::{json, Value};
 
+#[path = "common/config_home.rs"]
+mod config_home;
+
 const RUN: &str = "5ef7c432-e225-43c0-9384-8d73fb3f1ffb";
 
 fn wait_for(path: &Path) {
@@ -119,6 +122,7 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
         .status();
     assert!(made.unwrap().success());
     std::fs::write(root.join("a.txt"), "done").unwrap();
+    config_home::use_own_config_home();
     init_workspace_flags(&root, BTreeMap::from([("teamwork".to_owned(), true)]));
     let session = Session::new()
         .with_persistence_path(dir.path().join("session.jsonl"))

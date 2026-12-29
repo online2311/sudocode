@@ -124,6 +124,30 @@ impl Team {
         }
     }
 
+    /// How often the terminal shows `text`, wherever its lines break.
+    pub fn shows(&self, text: &str) -> usize {
+        let plain = |text: &str| -> String { text.split_whitespace().collect() };
+        let screen = plain(&self.cli.render(common::screen_contents));
+        screen.matches(&plain(text)).count()
+    }
+
+    /// Wait for the notice that nobody is at work because of `reason`.
+    pub fn expect_stall(&self, reason: &str) {
+        let slash = self.tool;
+        let notice =
+            format!("/{slash} · nobody is at work · {reason} Use /{slash} resume to continue.");
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while self.shows(&notice) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing: {notice}\n{}\n{:#}",
+                self.cli.render(common::screen_contents),
+                self.run()["requests"]
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn submit(&mut self, input: &Value) {
         self.calls += 1;
         let id = format!("call-{}", self.calls);

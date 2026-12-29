@@ -157,7 +157,8 @@ fn a_call_starts_a_turn_while_the_member_works_on() {
     release(&place, "end");
     wait_for_input(&team, RESULT);
     // That turn does nothing about it, and then the user has to act.
-    team.expect(STALLED, "the notice");
+    let unread = "Posts that call the coordinator and that it has not read: #1 from @caller. The next step is for coordinator: read the board with swarm_read_board.";
+    team.expect_stall(unread);
     assert_eq!(inputs(&team.env, CALL).len(), 1);
 
     // The call stays unread until the post is really read.
@@ -165,12 +166,30 @@ fn a_call_starts_a_turn_while_the_member_works_on() {
     team.turn("/swarm resume");
     team.cli.send("/swarm status\r").unwrap();
     team.expect("coordinator read #0 · unread calls #1", "after a restart");
+    // The state is the same, so there was no other notice. The coordinator still
+    // has to be told.
+    assert_eq!(team.shows(STALLED), 0);
+    let told = wait_for_input(&team, &format!("Nobody is at work now: \"{unread}\""));
+    assert!(told.contains("Act on that first"), "{told}");
     read_board(&mut team);
+    team.expect_stall(
+        "No verifier has approved the work yet. The next step is for coordinator: add a verifier.",
+    );
     team.cli.send("/swarm status\r").unwrap();
     team.expect("coordinator read #1", "after reading");
     let screen = team.cli.render(common::screen_contents);
     let line = screen.lines().find(|line| line.contains("read #1"));
     assert!(!line.unwrap().contains("unread"), "{screen}");
+
+    // A post that calls nobody brings no other notice, also once it is read.
+    let noticed = team.run()["stall_notice"].clone();
+    assert!(noticed.is_string(), "{noticed}");
+    let note = team.env.tool_batch_prompt(&json!([post("Tabs it is.")]));
+    team.turn(&note);
+    read_board(&mut team);
+    team.cli.send("/swarm status\r").unwrap();
+    team.expect("coordinator read #2", "after another post");
+    assert_eq!(team.run()["stall_notice"], noticed);
     exit(team.cli);
 }
 
@@ -464,7 +483,14 @@ fn an_unread_result_gets_an_input_once_nobody_works() {
     let text = format!("Results that you have not read: caller (pid {pid}). Read each one with pid_output(pid). Then decide. If you have already dealt with this, end your turn.");
     assert!(told.ends_with(&text), "{told}");
     // It does nothing about that, and is not told again.
-    team.expect(STALLED, "the notice");
+    let reason = format!("Results that the coordinator has not read: caller (pid {pid}). The next step is for coordinator: read each one with pid_output(pid).");
+    team.expect_stall(&reason);
+    let input = team.env.prompt("do nothing", "single_turn_text");
+    team.turn(&input);
+    let told = wait_for_input(&team, "do nothing");
+    let hint = format!("Nobody is at work now: \"{reason}\"");
+    assert!(told.contains(&hint), "{told}");
+    assert_eq!(team.shows(STALLED), 1);
     assert_eq!(inputs(&team.env, "Results that you have not read").len(), 1);
     assert_eq!(inputs(&team.env, RESULT).len(), 0);
     exit(team.cli);

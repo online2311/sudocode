@@ -124,9 +124,9 @@ fn an_exhausted_quota_pauses_a_worker_until_it_is_returned() {
         "event",
     );
     team.expect("Sub-agent worker builder: paused", "end");
-    // The notice above gave the reason, so it is not repeated.
+    // The notice above gave the reason, so only the step follows.
     team.expect(
-        r"nobody is at work · The worker builder is paused\. Use",
+        r"nobody is at work · The worker builder is paused\. The next step is for coordinator: return builder once it can go on\. Use",
         "stall",
     );
 

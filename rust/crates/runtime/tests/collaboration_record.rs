@@ -23,6 +23,9 @@ use runtime::{
 };
 use serde_json::{json, Value};
 
+#[path = "common/config_home.rs"]
+mod config_home;
+
 /// Where the next write stops, as if the process ended there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stop {
@@ -254,6 +257,7 @@ impl FsBackend for Interrupted {
 
 fn workspace() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
+    config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
     let path = dir.path().join("session.jsonl");
     let session = Session::new().with_workspace_root(dir.path().to_path_buf());
@@ -506,6 +510,7 @@ fn a_repeated_event_counts_once_and_a_changed_one_is_an_error() {
 #[test]
 fn a_record_survives_a_restart_stays_with_its_session_and_is_deleted_with_it() {
     let dir = tempfile::tempdir().unwrap();
+    config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
     let store = SessionStore::from_cwd(dir.path()).unwrap();
     let mut session = Session::new().with_workspace_root(dir.path().to_path_buf());
@@ -593,6 +598,7 @@ fn a_swarm_of_an_earlier_version_is_stopped_with_a_reason() {
 #[test]
 fn a_teamwork_run_of_an_earlier_version_goes_on() {
     let dir = tempfile::tempdir().unwrap();
+    config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("teamwork".to_owned(), true)]));
     let path = dir.path().join("session.jsonl");
     let session = Session::new().with_workspace_root(dir.path().to_path_buf());

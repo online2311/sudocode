@@ -777,9 +777,8 @@ fn a_run_that_stands_still_says_why_once() {
     let shown = |team: &Team| count(&team.cli.render(common::screen_contents), STALLED);
     assert_eq!(shown(&team), 0);
     team.add("builder", "worker", TEXT, "completed");
-    team.expect(
-        "nobody is at work · No verifier has approved the work yet. Use /swarm resume",
-        "first notice",
+    team.expect_stall(
+        "No verifier has approved the work yet. The next step is for coordinator: add a verifier.",
     );
     team.turn(SETTLE);
     assert_eq!(shown(&team), 1);

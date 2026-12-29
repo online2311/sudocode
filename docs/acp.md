@@ -975,9 +975,13 @@ When a turn ends and nobody works on an unfinished `/teamwork` or `/swarm` run,
 scode sends a `session_info_update` with `_meta.sudocode.collaboration`:
 
 ```json
-{"mode": "swarm", "status": "stalled", "reason": "No verifier has approved the work yet.",
+{"mode": "swarm", "status": "stalled",
+ "reason": "No verifier has approved the work yet. The next step is for coordinator: add a verifier.",
  "resume": "/swarm resume"}
 ```
+
+`reason` is a text for the user with the next step, not a stable code.
+[Status and recovery](usage.md#status-and-recovery) lists the reasons.
 
 It is sent once for each state of the run, but not while the run has no members, after
 a cancelled or failed turn, or once the rework limit stopped the run. A

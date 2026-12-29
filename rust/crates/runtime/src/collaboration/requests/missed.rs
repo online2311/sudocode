@@ -83,6 +83,12 @@ impl Run {
     /// The question of its own that the recipient of `request` waits for. One that
     /// it asked before `request` came does not count, whoever has to answer it now.
     /// So of members that wait for each other, one always has no such question.
+    ///
+    /// A question to somebody else counts as well, and can end without an answer
+    /// after its member did, for example because the recipient is retired. The
+    /// members that then still wait for each other can all be without a reminder.
+    /// Nobody makes up for that, because the coordinator gets the whole circle as
+    /// the reason why the run stands still.
     pub(super) fn own_question(&self, request: &Request) -> Option<&Request> {
         let came = request.owed_since()?.seq;
         self.requests.list.iter().find(|own| {

@@ -1,10 +1,11 @@
 //! What waits for the coordinator: calls on the board, requests and the results
 //! of members that no turn brought to it.
 use super::reader::COORDINATOR;
-use super::{Binding, Member, Mode, Phase, Run, ENDED};
+use super::{stall::Reason, Binding, Member, Mode, Phase, Run, ENDED};
 use crate::background_tasks::{BackgroundTasks, Event};
 use crate::session_tasks::TaskStore;
 use crate::session_writer::ExecutionOwner;
+use serde_json::{json, Value};
 use std::fmt::Write as _;
 
 /// Calls that became one input for the coordinator.
@@ -70,6 +71,34 @@ impl Run {
         })
     }
 
+    /// What the coordinator has not read, and how it does that.
+    pub(super) fn unread(&self) -> Option<Reason> {
+        let results: Vec<_> = self.unread_agents().map(result_of).collect();
+        if !results.is_empty() {
+            let results = first(&results);
+            return Some((
+                format!("Results that the coordinator has not read: {results}."),
+                Some("read each one with pid_output(pid)".into()),
+            ));
+        }
+        let posts = self.coordinator_calls();
+        let posts: Vec<_> = posts.map(post_of).collect();
+        (!posts.is_empty()).then(|| {
+            let posts = first(&posts);
+            (
+                format!("Posts that call the coordinator and that it has not read: {posts}."),
+                Some("read the board with swarm_read_board".into()),
+            )
+        })
+    }
+
+    /// What the text of [`Self::unread`] depends on.
+    pub(super) fn unread_state(&self) -> Value {
+        let results: Vec<_> = self.unread_agents().map(|(_, pid)| pid).collect();
+        let posts = self.coordinator_calls();
+        json!([results, posts.map(|(seq, _)| seq).collect::<Vec<_>>()])
+    }
+
     /// The inputs of another session of this run are lost, so the coordinator has
     /// to read the results that waited there.
     fn recover_results(&mut self, session: &ExecutionOwner) {
@@ -112,6 +141,20 @@ fn result_of((name, pid): (&str, &str)) -> String {
     format!("{name} (pid {pid})")
 }
 
+fn post_of((seq, actor): (u64, &str)) -> String {
+    format!("#{seq} from @{actor}")
+}
+
+/// The first of `all`, so that a notice has room for them.
+fn first(all: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let shown = all[..all.len().min(SHOWN)].join(", ");
+    match all.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 impl Binding {
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         self.id == other.id
@@ -149,7 +192,7 @@ impl Binding {
         for (seq, actor) in run.unread_posts() {
             if events.contains(&Event::Post(seq)) {
                 posts.push(seq);
-                from.push(format!("#{seq} from @{actor}"));
+                from.push(post_of((seq, actor)));
             }
         }
         let mut id = format!("called:{}", self.id);

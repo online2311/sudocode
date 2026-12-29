@@ -15,6 +15,9 @@ use runtime::workspace_root::WorkspaceRootScope;
 use runtime::{HookAbortSignal, Session, ToolDispatchContext};
 use serde_json::{json, Value};
 
+#[path = "common/config_home.rs"]
+mod config_home;
+
 struct Place {
     dir: tempfile::TempDir,
     store: TaskStore,
@@ -41,6 +44,7 @@ fn swarm() -> Place {
 fn place(mode: Mode, task: &str) -> Place {
     let dir = tempfile::tempdir().unwrap();
     let flags = ["teamwork", "swarm"].map(|flag| (flag.to_owned(), true));
+    config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from(flags));
     let store = open(dir.path(), Session::new());
     store.collaborate(mode, task).unwrap();
@@ -257,7 +261,7 @@ fn the_stall_notice_waits_until_the_return_is_settled() {
     assert!(tasks.take_returned());
     assert!(!tasks.take_returned());
     let notice = place.stalled(&tasks).unwrap();
-    let expected = "The worker one stopped when you took control and waits for the next turn. Use /swarm resume";
+    let expected = "The worker one stopped when the user took control and continues once the tools are returned, at the latest with the next turn. Use /swarm resume";
     assert!(notice.contains(expected), "{notice}");
     assert_eq!(place.stalled(&tasks), None);
 

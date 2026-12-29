@@ -31,6 +31,11 @@ impl Member {
         self.status == PAUSED
     }
 
+    /// Whether it needs the user before it can go on.
+    pub(super) fn out_of_quota(&self) -> bool {
+        self.paused() && !self.taken_over()
+    }
+
     /// Why this member is paused and which model answers it, for its status.
     pub(super) fn notes(&self) -> impl Iterator<Item = String> + '_ {
         let pause = self.pause.as_ref().filter(|_| self.paused());

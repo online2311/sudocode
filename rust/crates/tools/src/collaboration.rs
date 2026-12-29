@@ -739,6 +739,10 @@ fn kill(
     } else {
         format!("Stopped the latest attempt of {name}, but did not retire it, because its earlier result stays on record. To repeat it, add it again under the same name")
     };
+    let requests = match binding.waiting_requests()? {
+        requests if requests.is_empty() => requests,
+        requests => format!(".{requests}"),
+    };
     let pids = binding.member_agent_ids(name)?;
     let deadline = std::time::Instant::now() + KILL_WAIT;
     request_stop_for_pids(tasks.as_ref(), &pids);
@@ -750,7 +754,7 @@ fn kill(
         let _ = binding.member_stopped(&latest);
         // Its agent still counted as at work when it ended.
         binding.call_for_results(tasks.as_ref());
-        return Ok(ended);
+        return Ok(format!("{ended}{requests}"));
     }
     let binding = binding.clone();
     std::thread::spawn(move || {
@@ -759,7 +763,7 @@ fn kill(
         binding.call_for_results(tasks.as_ref());
     });
     Ok(format!(
-        "{ended}. Its last command has not ended yet, so its files stay reserved until then"
+        "{ended}. Its last command has not ended yet, so its files stay reserved until then{requests}"
     ))
 }
 

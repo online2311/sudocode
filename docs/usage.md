@@ -1654,11 +1654,18 @@ happen later, for example when a worker changes other files. The status, `finish
 the notice of a run that stands still then name who waits for whom and what the
 coordinator can do.
 
+Workers that have started can also end while each of them waits for the answer of the
+next one. Nobody starts any more then. The same places name all these requests and who
+waits for whom, for example `R1, R2, R3 wait for each other: a waits for b, b waits for
+c, c waits for a.` The coordinator takes one of the requests and answers it, or gives it
+to a worker outside of the circle.
+
 Members find each other by name, role or file. A request to an unknown or retired
 name, or to a reviewer or verifier, is refused with its own reason. Checks also send
 no requests. If a worker fails or is retired with an open question, the question
 goes back to the one that asked, or to the coordinator. The same happens to open
-questions and answers if you change the task.
+questions and answers if you change the task. If the coordinator retires a
+worker, the result of the tool names the requests that wait for the coordinator then.
 
 A request has at most 8 rounds, and a run has at most 64 unsettled requests. Beyond
 that, new questions are refused with the reason. The existing ones can still be
@@ -1697,12 +1704,36 @@ question or an answer to the coordinator gets it a turn, like a
 
 Use `/teamwork status` or `/swarm status` to inspect the phase and members.
 If a coordinator turn ends, nobody is at work and the run is not finished, one line
-names the reason, for example a failed worker that holds its files or a missing
-check. It appears again only after the state of the run changed. It does not appear
+names the reason and the next step. It appears again only after the state of the run
+changed. It does not appear
 while the run has no members, after a cancelled or failed turn, or once the rework
 limit stopped the run. Use
 `/teamwork resume` or `/swarm resume` to continue. `/teamwork stop` and
 `/swarm stop` end the run and request cancellation of working members.
+
+If there are several reasons, the line names the first of these:
+
+1. Members that the next turn starts.
+2. A check that could not run, or a member that failed or is blocked, unless an open
+   request has to be settled first.
+3. Results that the coordinator has not read.
+4. Calls on the board that the coordinator has not read.
+5. An open request, with who has to act on it. This includes one that was read and not
+   answered, and members that wait for each other.
+6. A worker that is paused because its model has no quota left. Only you can change that.
+7. A check that found problems or gave no evidence.
+8. A check that is paused because its model has no quota left.
+9. What else is missing until the run can finish, for example a worker, a review or a
+   check.
+
+The run accepts the next step as it is now, with one exception. The line does not look at
+the files. If they or the commit changed after a check, `finish` refuses and names the
+check that has to run again. If the run has no place left for
+the work that it still needs, only a new run leads on.
+
+The status shows the same line as `Nobody is at work`, unless a result still waits for
+its turn. The coordinator gets it at the start of its next turn, except for members
+that this turn starts. The line starts no turn by itself.
 
 If `scode` was killed while members were working, reopen the session and use the
 same `resume` command. Those members become `failed` with the reason

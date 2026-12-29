@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 mod advice;
 mod missed;
 mod waiver;
-use advice::Room;
+pub(super) use advice::Room;
 pub(super) use missed::Report;
 pub use waiver::{Waiver, WaiverQuestion};
 
@@ -244,11 +244,6 @@ impl Requests {
     pub(super) fn events(&self) -> impl Iterator<Item = &EventRef> {
         let entries = self.list.iter().flat_map(|request| &request.entries);
         entries.map(|entry| &entry.event)
-    }
-
-    /// Grows with every event of a request.
-    pub(super) const fn count(&self) -> u64 {
-        self.seq
     }
 
     fn open(&self) -> impl Iterator<Item = &Request> {
@@ -685,6 +680,35 @@ impl Run {
         None
     }
 
+    /// The requests of idle members that each wait for the answer of the next one,
+    /// from `request` on. Each of them saw the question and ended without an
+    /// answer, so another round would likely end the same way.
+    fn deadlock<'a>(&'a self, request: &'a Request) -> Option<Vec<&'a Request>> {
+        let waits = |r: &Request| r.state.is_unanswered() && self.rests(&r.to);
+        let mut seen = BTreeSet::from([request.number]);
+        let mut open: Vec<_> = waits(request).then(|| vec![request]).into_iter().collect();
+        while let Some(path) = open.pop() {
+            let to = &path[path.len() - 1].to;
+            if *to == request.from {
+                return Some(path);
+            }
+            let mut next: Vec<_> = self.requests.open().collect();
+            next.retain(|r| r.from == *to && waits(r) && seen.insert(r.number));
+            open.extend(next.iter().map(|r| [path.as_slice(), &[*r]].concat()));
+        }
+        None
+    }
+
+    /// The same as text.
+    fn deadlocked(&self, request: &Request) -> Option<String> {
+        let path = self.deadlock(request)?;
+        let ids: Vec<_> = path.iter().map(|r| r.id()).collect();
+        let mut names: Vec<_> = path.iter().map(|r| r.from.as_str()).collect();
+        names.push(&request.from);
+        let ids = ids.join(", ");
+        Some(format!("{ids} wait for each other: {}.", links(&names)))
+    }
+
     /// Why nobody could go on if `from` asked `to`.
     fn would_block(&self, from: &str, to: &str) -> Option<String> {
         let links = links(&self.circle(from, to)?);
@@ -736,7 +760,7 @@ impl Run {
 
     /// The member that keeps `name` from working until the coordinator does
     /// something about it. That can be `name` itself.
-    fn obstacle<'a>(&'a self, name: &'a str) -> Option<&'a String> {
+    pub(super) fn obstacle<'a>(&'a self, name: &'a str) -> Option<&'a String> {
         let mut seen = BTreeSet::new();
         let mut waiting = vec![name];
         while let Some(name) = waiting.pop() {
@@ -1355,11 +1379,15 @@ impl Run {
             }
             _ if request.state == State::Exception => return ("blocked", request.reason.clone()),
             _ if recipient == COORDINATOR && entry.actor == COORDINATOR => {
-                let reason = "It is yours now. Answer it with reply.";
+                let reason = "The coordinator has it now and has to answer it with reply.";
                 return ("running", Some(reason.into()));
             }
             _ if recipient == COORDINATOR => {
-                let reason = "The coordinator sees it in its next turn.";
+                let reason = if request.state == State::Pending {
+                    "The coordinator has read it and not answered it."
+                } else {
+                    "The coordinator sees it in its next turn."
+                };
                 return ("queued", Some(reason.into()));
             }
             _ => {}
@@ -1379,10 +1407,15 @@ impl Run {
                 } else {
                     "It ended its run without an answer."
                 };
-                let waits = self
-                    .own_question(request)
-                    .map_or_else(String::new, |own| format!(" It waits for {}.", own.id()));
-                ("finished", asks.then(|| format!("{silent}{waits}")))
+                let waits = || {
+                    let own = self.own_question(request);
+                    own.map_or_else(String::new, |own| format!(" It waits for {}.", own.id()))
+                };
+                let why = || {
+                    let circle = self.deadlocked(request);
+                    circle.unwrap_or_else(|| format!("{silent}{}", waits()))
+                };
+                ("finished", asks.then(why))
             }
             status => {
                 if let Some(circle) = self.blocks(request) {
@@ -1519,7 +1552,7 @@ fn links(names: &[&str]) -> String {
 
 /// Whether a check of `paths` judges the worker `m`. Without any it judges
 /// everything.
-fn judges<'a>(paths: &(impl Iterator<Item = &'a String> + Clone), m: &Member) -> bool {
+pub(super) fn judges<'a>(paths: &(impl Iterator<Item = &'a String> + Clone), m: &Member) -> bool {
     paths.clone().next().is_none()
         || m.paths()
             .any(|own| paths.clone().any(|path| paths_overlap(own, path)))
@@ -1709,6 +1742,11 @@ impl Binding {
         let run = self.store.collaboration()?;
         let run = run.filter(|run| run.id == self.id);
         run.map(|run| run.receipt(event)).transpose()
+    }
+
+    /// The requests that go on only if the coordinator acts, as a hint for it.
+    pub fn waiting_requests(&self) -> Result<String, String> {
+        self.update(|run| Ok(run.requests_for_coordinator()))
     }
 
     /// What the member `pid` has to do about requests, for the prompt that

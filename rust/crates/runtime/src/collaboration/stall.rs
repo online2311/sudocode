@@ -1,8 +1,14 @@
 //! Tell the user once why nobody works on a run that is not finished.
-use super::{exact, peer, Binding, Member, Mode, Phase, Run, TaskStore};
+use super::{
+    exact, peer, reader::COORDINATOR, requests::Room, Binding, Member, Mode, Phase, Run, TaskStore,
+};
+use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::background_tasks::BackgroundTasks;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+
+mod missing;
 
 /// A run that continues only when the user acts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,20 +34,23 @@ impl Stalled {
     }
 }
 
-/// Reasons can quote commands and errors, so keep them short and on one line.
+/// Why nobody works, and a step for the coordinator if the reason names none.
+pub(super) type Reason = (String, Option<String>);
+
+/// Reasons can quote commands and errors, so keep them short, on one line and with
+/// nothing hidden.
 pub(super) fn one_line(text: &str) -> String {
     shorten(text, 240)
 }
 
 /// At most `bytes` of `text`, and a mark if something is missing.
 fn shorten(text: &str, bytes: usize) -> String {
-    let line = exact::line(text);
-    let mut short: String = line.chars().filter(|c| !c.is_control()).collect();
-    short.truncate(short.floor_char_boundary(bytes));
-    if short.len() < line.len() {
-        short.push('…');
+    let mut line = exact::name(text);
+    if line.len() > bytes {
+        line.truncate(line.floor_char_boundary(bytes));
+        line.push('…');
     }
-    short
+    line
 }
 
 impl Run {
@@ -50,18 +59,46 @@ impl Run {
         self.stop_unreported
     }
 
-    /// Whether nothing moves this run. `reporting` tells whether the result of
-    /// an agent is still on its way, which starts the next turn by itself.
-    fn stalls(&self, reporting: &dyn Fn(&str) -> bool) -> bool {
+    /// Whether nobody works on this run, although it is not finished.
+    fn is_idle(&self) -> bool {
         self.phase == Phase::Running
             && !self.members.is_empty()
             && !self.working()
             && self.limit().is_none()
             && self.remote.as_ref().is_none_or(peer::Remote::permits)
-            && !self.members.values().any(|m| reporting(&m.agent_id))
     }
 
-    /// Changes whenever the members, their calls or the work change.
+    /// Whether nothing moves this run. `reporting` tells whether the result of
+    /// an agent is still on its way, which starts the next turn by itself.
+    fn stalls(&self, reporting: &dyn Fn(&str) -> bool) -> bool {
+        self.is_idle() && !self.members.values().any(|m| reporting(&m.agent_id))
+    }
+
+    /// Add to the status why nobody works. A result in the queue of the session
+    /// starts a turn by itself. The reminder of that turn does not look at this,
+    /// because it is written before the turn has the result.
+    pub(super) fn describe_stall(&self, status: &mut String) {
+        let mut members = self.members.values();
+        if self.is_idle() && members.all(|m| m.queued_results.is_empty()) {
+            let _ = write!(status, "\nNobody is at work: {}", self.stall_text());
+        }
+    }
+
+    /// The same for the reminder of the coordinator. It does not name members that
+    /// start with the turn.
+    pub(super) fn stall_hint(&self) -> String {
+        if !self.is_idle() || !self.ready().is_empty() {
+            return String::new();
+        }
+        let text = json!(neutralize_untrusted_markup(&self.stall_text()));
+        format!(" Nobody is at work now: {text} Act on that first, unless the user asks for something else. If only the user can decide, say what you need and end your turn.")
+    }
+
+    /// Changes whenever the members, their calls, the work, the requests or what
+    /// the coordinator has not read change. The room that is left also decides what
+    /// the text names, but is no part of this, because each saved word changes it. So
+    /// a run that fills up without any other change gets no second notice. The
+    /// status and the reminder always have the present text.
     fn stall_state(&self) -> String {
         let members: Vec<_> = self
             .members
@@ -81,49 +118,48 @@ impl Run {
             self.revision,
             self.specs.len(),
             members,
-            self.requests.count()
+            self.requests_state(),
+            self.unread_state()
         ]);
         format!("{:x}", Sha256::digest(state.to_string()))
     }
 
-    fn stall_reason(&self) -> String {
-        let find = |test: &dyn Fn(&Member) -> bool| self.members.iter().find(|(_, m)| test(m));
-        let why = |m: &Member| {
-            let reason = m.reason.as_ref();
-            reason.map_or_else(String::new, |reason| format!(": {reason}"))
+    /// The reason and the next step. A long reason must not hide the step.
+    fn stall_text(&self) -> String {
+        // Room for a request with the way out and who waits for whom.
+        const BYTES: usize = 480;
+        let (reason, step) = self.stall_reason();
+        let step = step.map(|step| format!(" The next step is for {COORDINATOR}: {step}."));
+        let step = step.unwrap_or_default();
+        shorten(&reason, BYTES.saturating_sub(step.len())) + &step
+    }
+
+    /// Why nobody works, and what the coordinator can do about it if the reason
+    /// does not say that. Whoever can go on without the coordinator comes first.
+    fn stall_reason(&self) -> Reason {
+        let room = Room::of(self);
+        let open = || {
+            let request = self.first_request(None)?;
+            Some((format!("Open request {request}"), None))
         };
-        if let Some((name, m)) = find(&Member::taken_over) {
-            let why = match self.can_continue(m) {
-                Ok(()) => "waits for the next turn".into(),
-                Err(why) => format!("cannot continue: {why}"),
-            };
-            let line = format!(
-                "The {} {name} stopped when you took control and {why}",
-                m.role
-            );
-            return format!("{}.", line.trim_end_matches('.'));
-        }
-        // The notice of the pause already gave the reason and the way out.
-        if let Some((name, m)) = find(&Member::paused) {
-            return format!("The {} {name} is paused.", m.role);
-        }
-        if let Some((name, _)) = find(&Member::holding) {
-            return format!(
-                "Worker {name} failed and holds its files until it is returned or retired."
-            );
-        }
-        if let Some((name, m)) = find(&|m| m.status == "environment_blocked") {
-            return format!("Check {name} could not run{}.", why(m));
-        }
-        let blocked = self
-            .members
-            .iter()
-            .find_map(|(name, m)| Some((name, self.blocked_by(name, m)?)));
-        if let Some((name, cause)) = blocked {
-            return format!("Member {name} is {cause}.");
-        }
-        if let Some((name, m)) = find(&|m| m.status == "failed" && !m.findings_ended()) {
-            return format!("Member {name} failed{}.", why(m));
+        self.starting()
+            .or_else(|| self.stuck_member(&room))
+            .or_else(|| self.unread())
+            .or_else(open)
+            .or_else(|| self.paused(&room, |m| m.role == "worker"))
+            .unwrap_or_else(|| {
+                let (reason, step) = self.missing(&room);
+                (reason, Some(step))
+            })
+    }
+
+    /// Who starts with the next turn.
+    fn starting(&self) -> Option<Reason> {
+        let mut members = self.members.iter();
+        if let Some((name, m)) = members.find(|(_, m)| self.can_continue(m).is_ok()) {
+            // The run does not know whether the user still has control.
+            let why = "continues once the tools are returned, at the latest with the next turn";
+            return Some((stopped(name, m, why), None));
         }
         let ready: Vec<_> = self
             .ready()
@@ -138,57 +174,99 @@ impl Run {
             })
             .collect();
         if !ready.is_empty() {
-            return format!("Ready but not started: {}.", ready.join(", "));
+            let ready = ready.join(", ");
+            return Some((format!("Ready to start with the next turn: {ready}."), None));
         }
-        if let Some((name, m)) = find(&|m| m.status == "waiting" && m.has_work()) {
-            return match m.pending {
-                Some(seq) => {
-                    format!("Worker {name} cannot answer the call in #{seq}{}.", why(m))
-                }
-                None => self.first_request(Some(name)).map_or_else(
-                    || format!("Worker {name} cannot start its new work{}.", why(m)),
-                    |request| format!("Open request {request}"),
-                ),
-            };
-        }
-        if let Some(request) = self.first_request(None) {
-            return format!("Open request {request}");
-        }
-        if let Some((name, _)) = find(&|m| m.status == "queued") {
-            return format!("Member {name} is queued and cannot start.");
-        }
-        let check = |m: &Member| m.role != "worker" && m.delivered();
-        if let Some((name, _)) =
-            find(&|m| check(m) && m.revision == self.revision && m.evidence.is_none())
-        {
-            return format!("Check {name} found problems or gave no evidence.");
-        }
-        if !self
-            .members
-            .values()
-            .any(|m| m.role == "worker" && m.delivered())
-            && !self.remote.as_ref().is_some_and(peer::Remote::confirmed)
-        {
-            return "No worker has delivered a result.".into();
-        }
-        let needed: &[&str] = match self.mode {
-            Mode::Teamwork => &["reviewer", "verifier"],
-            Mode::Swarm => &["verifier"],
-        };
-        let missing = needed.iter().find(|role| {
-            !self.members.values().any(|m| {
-                m.role == **role
-                    && check(m)
-                    && m.evidence.is_some()
-                    && (m.role != "reviewer" || self.reviewed_all(m))
-            })
-        });
-        match missing {
-            Some(&"reviewer") => "No reviewer has approved all deliverables together yet.".into(),
-            Some(role) => format!("No {role} has approved the work yet."),
-            None => "The work is delivered but not finished.".into(),
-        }
+        None
     }
+
+    /// A member that has no quota left. The coordinator cannot do anything about
+    /// that, so what it can do comes first.
+    fn paused(&self, room: &Room<'_>, which: fn(&Member) -> bool) -> Option<Reason> {
+        let mut members = self.members.iter();
+        let (name, m) = members.find(|(_, m)| m.out_of_quota() && which(m))?;
+        let step = self.way_past(name, room);
+        let step = step.unwrap_or_else(|| self.go_without(name, room));
+        Some((format!("The {} {name} is paused.", m.role), Some(step)))
+    }
+
+    /// The member that keeps the run from going on, and the way on. One without
+    /// any is left out, because an open request has to be settled first then.
+    fn stuck_member(&self, room: &Room<'_>) -> Option<Reason> {
+        let answered = self.check_requests().is_ok();
+        let way = |name: &str, m: &Member| {
+            let without = || self.go_without(name, room);
+            // An answer does not bring back what a blocked member depends on.
+            let settled = m.status == "blocked" || answered;
+            self.way_past(name, room).or_else(|| settled.then(without))
+        };
+        let stuck = |reason: &dyn Fn(&str, &Member) -> Option<String>| {
+            let mut members = self.members.iter();
+            members.find_map(|(name, m)| Some((reason(name, m)?, Some(way(name, m)?))))
+        };
+        let why = |m: &Member| {
+            let reason = m.reason.as_ref();
+            reason.map_or_else(String::new, |reason| format!(": {reason}"))
+        };
+        // Whoever comes back is held up by another member or by a request.
+        let spent = |name: &str, m: &Member| {
+            let why = self
+                .can_continue(m)
+                .err()
+                .filter(|_| m.taken_over() && !m.comes_back())?;
+            Some(stopped(name, m, &format!("cannot continue: {why}")))
+        };
+        let holding = |name: &str, m: &Member| {
+            let failed = m.holding() && !m.out_of_quota();
+            failed.then(|| {
+                format!("Worker {name} failed and holds its files until it is returned or retired.")
+            })
+        };
+        let no_environment = |name: &str, m: &Member| {
+            let blocked = m.status == "environment_blocked";
+            blocked.then(|| format!("Check {name} could not run{}.", why(m)))
+        };
+        let blocked = |name: &str, m: &Member| {
+            let cause = self.blocked_by(name, m)?;
+            Some(format!("Member {name} is {cause}."))
+        };
+        let failed = |name: &str, m: &Member| {
+            let failed = m.status == "failed" && !m.findings_ended();
+            failed.then(|| format!("Member {name} failed{}.", why(m)))
+        };
+        let called = |name: &str, m: &Member| {
+            // The pause itself is the reason then, and what the coordinator can do
+            // comes before it.
+            let pause = self.obstacle(name).map(|name| &self.members[name]);
+            if m.status != "waiting" || !m.has_work() || pause.is_some_and(Member::out_of_quota) {
+                return None;
+            }
+            Some(match m.pending {
+                Some(seq) => format!("Worker {name} cannot answer the call in #{seq}{}.", why(m)),
+                None => format!("Worker {name} cannot start its new work{}.", why(m)),
+            })
+        };
+        let asked = || {
+            let mut members = self.members.iter();
+            let (name, _) = members
+                .find(|(_, m)| m.status == "waiting" && m.has_work() && m.pending.is_none())?;
+            let request = self.first_request(Some(name))?;
+            Some((format!("Open request {request}"), None))
+        };
+        stuck(&no_environment)
+            .or_else(|| stuck(&spent))
+            .or_else(|| stuck(&holding))
+            .or_else(|| stuck(&blocked))
+            .or_else(|| stuck(&failed))
+            .or_else(asked)
+            .or_else(|| stuck(&called))
+    }
+}
+
+/// The user interrupted `m`, and `why` tells what becomes of it.
+fn stopped(name: &str, m: &Member, why: &str) -> String {
+    let (role, why) = (&m.role, why.trim_end_matches('.'));
+    format!("The {role} {name} stopped when the user took control and {why}.")
 }
 
 /// Whether the result of an agent is still on its way. `due` is told the agent
@@ -257,8 +335,7 @@ impl Binding {
             run.stall_notice = Some(run.stall_state());
             Ok(Some(Stalled {
                 mode: run.mode,
-                // Room for a request with the way out and who waits for whom.
-                reason: shorten(&run.stall_reason(), 480),
+                reason: run.stall_text(),
                 can_resume: true,
             }))
         })

@@ -9,13 +9,13 @@ use std::fmt::Write as _;
 
 /// The space for more work in a run that does not change meanwhile. Looking
 /// for it writes out the whole run, so this happens at most once.
-pub(super) struct Room<'a> {
+pub(in super::super) struct Room<'a> {
     run: &'a Run,
     bytes: OnceCell<usize>,
 }
 
 impl<'a> Room<'a> {
-    pub(super) const fn of(run: &'a Run) -> Self {
+    pub(in super::super) const fn of(run: &'a Run) -> Self {
         Self {
             run,
             bytes: OnceCell::new(),
@@ -27,6 +27,12 @@ impl<'a> Room<'a> {
     pub(super) fn holds(&self, kept: usize, needed: usize) -> bool {
         let missing = needed.saturating_sub(kept);
         missing == 0 || self.left() / EVENT_BYTES >= missing
+    }
+
+    /// Whether another member with a brief of a usual length fits.
+    pub(in super::super) fn takes_member(&self) -> bool {
+        const BYTES: usize = 4096;
+        self.left() >= BYTES
     }
 
     /// Whether another attempt of the check `member` fits beside this one.
@@ -54,10 +60,18 @@ impl Run {
             && self.cannot_answer(to).is_none()
     }
 
-    /// Whether another worker than now could answer `request`.
-    fn has_other(&self, request: &Request, actor: &str, room: &Room<'_>) -> bool {
+    /// Whether another worker than now could answer `request`. Those that wait for
+    /// each other in `circle` could not.
+    fn has_other(
+        &self,
+        request: &Request,
+        actor: &str,
+        room: &Room<'_>,
+        circle: &[&Request],
+    ) -> bool {
         self.members.iter().any(|(name, member)| {
             member.role == "worker"
+                && circle.iter().all(|r| r.to != *name)
                 && *name != request.to
                 && *name != request.from
                 && self.can_ask(request, actor, name, room)
@@ -122,11 +136,12 @@ impl Run {
         let coordinates = actor == COORDINATOR;
         let mut steps = Vec::new();
         let mut why = String::new();
+        let circle = self.deadlock(request).unwrap_or_default();
         if state.is_unanswered() && !self.rests(to) {
             steps.extend(self.way_past(to, room));
-        } else if asks(to) {
+        } else if circle.is_empty() && asks(to) {
             steps.push("request another round".into());
-        } else {
+        } else if circle.is_empty() {
             let dead_end = self.dead_end(request, actor, to, room);
             if coordinates && self.can_return(to) {
                 if state.is_unanswered() {
@@ -137,7 +152,7 @@ impl Run {
             }
             why = dead_end.map_or_else(String::new, |why| format!(", because {why}"));
         }
-        let other = self.has_other(request, actor, room);
+        let other = self.has_other(request, actor, room, &circle);
         if other {
             steps.push("give it to another worker with `to`".into());
         }
@@ -158,24 +173,15 @@ impl Run {
 
     /// What the coordinator can do now about the member that keeps `to` from
     /// starting.
-    fn way_past(&self, to: &str, room: &Room<'_>) -> Option<String> {
+    pub(in super::super) fn way_past(&self, to: &str, room: &Room<'_>) -> Option<String> {
         let name = self.obstacle(to)?;
         let member = &self.members[name];
         let step = if member.role == "worker" {
             self.can_return(name).then(|| format!("return {name}"))?
         } else {
-            let revised = self.retries(member)?;
-            self.check_attempt(member).ok()?;
-            // The worker whose request it would wait for can wait for this one.
-            self.check_askers(&member.paths()).ok()?;
-            room.repeats(member).then_some(())?;
-            if self.blocked_by_repeat(name).is_some() {
-                return None;
-            }
-            let brief = if revised { " with a revised brief" } else { "" };
-            format!("add the check {name} again{brief}")
+            self.repeat(name, room)?
         };
-        let when = if member.paused() {
+        let when = if member.out_of_quota() {
             " once it can go on"
         } else {
             ""
@@ -188,8 +194,23 @@ impl Run {
         Some(format!("{step}{when}{why}"))
     }
 
+    /// Repeat the check `name`, if that is possible now.
+    pub(in super::super) fn repeat(&self, name: &str, room: &Room<'_>) -> Option<String> {
+        let member = self.members.get(name)?;
+        let revised = self.retries(member)?;
+        self.check_attempt(member).ok()?;
+        // The worker whose request it would wait for can wait for this one.
+        self.check_askers(&member.paths()).ok()?;
+        room.repeats(member).then_some(())?;
+        if self.blocked_by_repeat(name).is_some() {
+            return None;
+        }
+        let brief = if revised { " with a revised brief" } else { "" };
+        Some(format!("add the check {name} again{brief}"))
+    }
+
     /// Whether the coordinator can return `name` with all its files.
-    pub(super) fn can_return(&self, name: &str) -> bool {
+    pub(in super::super) fn can_return(&self, name: &str) -> bool {
         self.members.get(name).is_some_and(|member| {
             let files: Vec<_> = member.paths().cloned().collect();
             self.check_return(name, &files).is_ok()
@@ -226,14 +247,32 @@ impl Run {
         line
     }
 
-    /// The open request that holds up a run in which nobody works. With `name`,
-    /// only one that this member was called for.
+    /// The open request that holds up a run in which nobody works. Members that
+    /// wait for each other also hold up whoever waits for them. A recipient that
+    /// waits for an answer of its own needs that one first. With `name`, only a
+    /// request that this member was called for.
     pub(in super::super) fn first_request(&self, name: Option<&str>) -> Option<String> {
         let open = self.requests.open();
         let first = open
             .filter(|request| name.is_none_or(|name| request.needs(name)))
-            .min_by_key(|request| self.responsible(request) != COORDINATOR);
+            .min_by_key(|request| {
+                let decides = self.responsible(request) == COORDINATOR;
+                let circle = self.deadlock(request).is_some();
+                let waits = !circle && self.own_question(request).is_some();
+                (!decides, !circle, waits)
+            });
         first.map(|request| self.describe_request(request, &Room::of(self)))
+    }
+
+    /// What the advice about the open requests depends on. An event that came too
+    /// late changes nothing.
+    pub(in super::super) fn requests_state(&self) -> serde_json::Value {
+        let open = self.requests.open().map(|request| {
+            let latest = request.latest().map(|entry| entry.seq);
+            let responsible = self.responsible(request);
+            (request.number, latest, request.state, responsible)
+        });
+        serde_json::json!(open.collect::<Vec<_>>())
     }
 
     fn open_requests(&self) -> String {

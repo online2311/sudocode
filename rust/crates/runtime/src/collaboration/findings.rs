@@ -82,9 +82,11 @@ struct Delivery {
     files: Vec<String>,
 }
 
+/// Files that a text names.
+pub(super) const SHOWN: usize = 8;
+
 /// File names for a refusal. A peer can choose them.
-fn quote_files<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
-    const SHOWN: usize = 8;
+pub(super) fn quote_files<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
     let files: Vec<_> = files.into_iter().map(|file| json!(file)).collect();
     let mut text = files
         .iter()
@@ -99,7 +101,7 @@ fn quote_files<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
 }
 
 impl Member {
-    fn covers(&self, file: &str) -> bool {
+    pub(super) fn covers(&self, file: &str) -> bool {
         let key = path_key(file);
         self.files.is_empty() || self.files.iter().any(|own| path_key(own) == key)
     }
@@ -113,6 +115,12 @@ impl Member {
     fn open_on_everything(&self) -> Option<&Findings> {
         let findings = self.findings.as_ref();
         findings.filter(|_| self.has_findings() && self.files.is_empty())
+    }
+
+    /// Whether `observed` has content that this check rejected.
+    pub(super) fn found_in(&self, observed: &Observed) -> bool {
+        let findings = self.findings.as_ref().filter(|_| self.status != "killed");
+        findings.is_some_and(|findings| findings.judged_in(&observed.artifacts))
     }
 
     /// The files that this check covers, for a sentence.
@@ -376,25 +384,17 @@ impl Run {
             return Err(missing());
         }
         let files = observed.artifacts.digests();
-        let needed: Vec<_> = files
-            .iter()
-            .filter(|(file, digest)| digest.is_some() || !self.only_planned(file))
-            .map(|(file, _)| file)
-            .collect();
         let approves_any = |m: &Member| files.keys().any(|file| m.approves(file, observed));
         let approves_all = |m: &Member| {
             // The name does not matter to a reviewer of everything.
             (m.files.is_empty() && m.approves("", observed))
-                || (approves_any(m) && needed.iter().all(|file| m.approves(file, observed)))
+                || (approves_any(m) && self.to_review(observed).all(|f| m.approves(f, observed)))
         };
         if reviewers.iter().any(|m| approves_all(m)) {
             return Ok(());
         }
         let any_reviewed = reviewers.iter().any(|m| approves_any(m));
-        let uncovered: Vec<_> = needed
-            .into_iter()
-            .filter(|file| !reviewers.iter().any(|m| m.approves(file, observed)))
-            .collect();
+        let uncovered = self.unreviewed(observed);
         if self.mode == Mode::Swarm && any_reviewed && uncovered.is_empty() {
             return Ok(());
         }
@@ -421,6 +421,22 @@ impl Run {
                 "{gap} Once a run has a reviewer, every deliverable needs a valid review, unless you kill all reviewers. Add a reviewer for these files, or omit files to check all deliverables."
             ),
         })
+    }
+
+    /// The deliverables that need a review.
+    fn to_review<'a>(&'a self, observed: &'a Observed) -> impl Iterator<Item = &'a String> {
+        let files = observed.artifacts.digests().iter();
+        files
+            .filter(|(file, digest)| digest.is_some() || !self.only_planned(file))
+            .map(|(file, _)| file)
+    }
+
+    /// Those that no reviewer has approved as they are.
+    pub(super) fn unreviewed<'a>(&'a self, observed: &'a Observed) -> Vec<&'a String> {
+        let reviewers = self.members.values().filter(|m| m.status != "killed");
+        let approved = |file: &str| reviewers.clone().any(|m| m.approves(file, observed));
+        let files = self.to_review(observed);
+        files.filter(|file| !approved(file)).collect()
     }
 
     /// Whether nobody ever saw or changed `file`, so that its absence is no

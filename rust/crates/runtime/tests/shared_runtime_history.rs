@@ -24,6 +24,8 @@ type Requests = Arc<Mutex<Vec<Vec<ConversationMessage>>>>;
 #[path = "support/file_cas.rs"]
 mod file_cas;
 
+#[path = "common/config_home.rs"]
+mod config_home;
 #[path = "common/live_nexus.rs"]
 mod live_nexus;
 
@@ -494,6 +496,7 @@ fn shared_goal_claims_progress_reviews_and_forks_have_distinct_ownership() {
     use runtime::goal::{Command as GoalCommand, TaskSpec};
     use runtime::session_tasks::TaskTurn;
     use runtime::{Todo, TodoStatus};
+    config_home::use_own_config_home();
 
     std::env::set_var("SUDOCODE_EXPERIMENT_SHARED_SESSION_HISTORY", "1");
     let root = std::env::temp_dir().join(format!("scode-task-shared-{}", uuid::Uuid::new_v4()));

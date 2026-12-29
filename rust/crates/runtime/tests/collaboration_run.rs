@@ -8,8 +8,12 @@ use runtime::session_tasks::{TaskStore, TaskTurn};
 use runtime::{ExhaustedQuota, QuotaUsage, Session, ToolDispatchContext};
 use serde_json::json;
 
+#[path = "common/config_home.rs"]
+mod config_home;
+
 fn swarm() -> (tempfile::TempDir, TaskStore, Binding) {
     let dir = tempfile::tempdir().unwrap();
+    config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
     let path = dir.path().join("session.jsonl");
     let session = Session::new()
@@ -616,6 +620,7 @@ fn a_full_run_still_records_results() {
 #[test]
 fn swarm_abandon_is_rejected_without_claiming_owner_and_idle_running_status_hints_resume() {
     let dir = tempfile::tempdir().unwrap();
+    config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
     let session_path = dir.path().join("session.jsonl");
     {
@@ -676,6 +681,7 @@ fn cancelled_unaccepted_peer_offer_blocks_approve_and_shows_stop_guidance() {
     use runtime::turn_input::InputDelivery;
 
     let dir = tempfile::tempdir().unwrap();
+    config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("teamwork".to_owned(), true)]));
     let session = Session::new()
         .with_persistence_path(dir.path().join("session.jsonl"))
@@ -845,6 +851,7 @@ fn confirmed_peer_run() -> (
         .success());
 
     let scope = runtime::WorkspaceRootScope::enter(&root);
+    config_home::use_own_config_home();
     init_workspace_flags(&root, BTreeMap::from([("teamwork".to_owned(), true)]));
     let session = Session::new()
         .with_persistence_path(dir.path().join("session.jsonl"))
@@ -918,6 +925,7 @@ fn scoped_reviewer_reports_file_digest_change_without_head_move_and_directory_re
 ) {
     let dir = tempfile::tempdir().unwrap();
     let _scope = runtime::WorkspaceRootScope::enter(dir.path());
+    config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("teamwork".to_owned(), true)]));
     let session = Session::new()
         .with_persistence_path(dir.path().join("session.jsonl"))
@@ -1008,6 +1016,7 @@ fn scoped_reviewer_reports_file_digest_change_without_head_move_and_directory_re
 #[test]
 fn multi_generation_member_retains_past_agent_ids_and_stopping_reserves_files() {
     let dir = tempfile::tempdir().unwrap();
+    config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
     let session = Session::new()
         .with_persistence_path(dir.path().join("session.jsonl"))
@@ -1399,7 +1408,7 @@ fn a_killed_member_whose_end_could_not_be_saved_frees_its_files_later() {
     });
     // Nobody else runs, so the check for a stalled run settles it.
     let stalled = binding.stalled(&|_| false).unwrap().unwrap();
-    assert_eq!(stalled.reason, "Ready but not started: heir.");
+    assert_eq!(stalled.reason, "Ready to start with the next turn: heir.");
     let report = status(&store);
     assert!(report.contains("old (worker) killed"), "{report}");
     assert!(!report.contains("stopping"), "{report}");
@@ -1710,7 +1719,7 @@ fn a_stall_is_reported_once_per_state() {
     binding.member_done(&owner, None, None).unwrap();
     // Its result is still on the way to the coordinator.
     assert_eq!(binding.stalled(&|pid| pid == owner).unwrap(), None);
-    let held = "Worker owner failed and holds its files until it is returned or retired.";
+    let held = "Worker owner failed and holds its files until it is returned or retired. The next step is for coordinator: return owner.";
     assert_eq!(reason().as_deref(), Some(held));
     assert_eq!(reason(), None);
     // A turn of a reopened session reads the same saved state.
@@ -1722,7 +1731,7 @@ fn a_stall_is_reported_once_per_state() {
     kill(&binding, "owner");
     assert_eq!(
         reason().as_deref(),
-        Some("Ready but not started: later."),
+        Some("Ready to start with the next turn: later."),
         "{}",
         status(&store)
     );
@@ -1730,11 +1739,12 @@ fn a_stall_is_reported_once_per_state() {
     let seq = post(&binding, "pid-later", "done");
     assert_eq!(seq, 1);
     done(&binding, "pid-later", None);
-    let missing = "No verifier has approved the work yet.";
+    let missing =
+        "No verifier has approved the work yet. The next step is for coordinator: add a verifier.";
     assert_eq!(reason().as_deref(), Some(missing));
     let check = start(&binding, "check", "verifier", &[]);
     done(&binding, &check, None);
-    let failed = "Check check found problems or gave no evidence.";
+    let failed = "Check check found problems or gave no evidence. The next step is for coordinator: add the check check again with a revised brief.";
     assert_eq!(reason().as_deref(), Some(failed));
     store.collaborate(Mode::Swarm, "stop").unwrap();
     assert_eq!(reason(), None);
@@ -1781,6 +1791,7 @@ async fn a_result_on_its_way_is_no_stall() {
     use runtime::background_tasks::{BackgroundTask, BackgroundTaskKind, BackgroundTaskStatus};
     use runtime::{SubagentIdentity, SubagentLifecycle, SubagentPhase};
     let dir = tempfile::tempdir().unwrap();
+    config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
     let session = Session::new()
         .with_persistence_path(dir.path().join("session.jsonl"))
@@ -1853,7 +1864,10 @@ async fn a_result_on_its_way_is_no_stall() {
         .run_turn_with_blocks(prompt("here it is"), None, Some(&mut host))
         .await
         .unwrap();
-    assert_eq!(host.stalls, ["No verifier has approved the work yet."]);
+    assert_eq!(
+        host.stalls,
+        ["No verifier has approved the work yet. The next step is for coordinator: add a verifier."]
+    );
 }
 
 /// Local work replaces a delivered file. Nothing else excuses a difference.
@@ -1893,7 +1907,8 @@ fn only_files_of_local_workers_may_differ_from_a_peer_delivery() {
     assert!(error.contains("base revision mismatch"), "{error}");
 }
 
-const NO_OVERALL_REVIEW: &str = "No reviewer has approved all deliverables together yet.";
+const NO_OVERALL_REVIEW: &str = "No reviewer has approved all deliverables together yet. The next step is for coordinator: add a reviewer without files.";
+const NOT_FINISHED: &str = "The work is delivered but not finished. The next step is for coordinator: call teamwork(action=finish).";
 const OMIT_FILES: &str = "Omit files, so that it checks all deliverables.";
 
 /// A running collaboration whose deliverables are real files.
@@ -1914,6 +1929,7 @@ impl Work {
         let dir = tempfile::tempdir().unwrap();
         let scope = runtime::WorkspaceRootScope::enter(dir.path());
         let flags = ["teamwork", "swarm"].map(|flag| (flag.to_owned(), true));
+        config_home::use_own_config_home();
         init_workspace_flags(dir.path(), BTreeMap::from(flags));
         let session = Session::new()
             .with_persistence_path(dir.path().join("session.jsonl"))
@@ -2698,6 +2714,19 @@ fn a_running_check_without_open_findings_is_retired() {
     }
 }
 
+#[test]
+fn a_run_that_stands_still_after_findings_names_the_way_on() {
+    let work = Work::delivered(Mode::Swarm, &["a.rs"]);
+    work.report_findings("critic", &["a.rs"]);
+    let expected = "Check critic found problems or gave no evidence. The next step is for coordinator: return the work to its worker, then add the check critic again.";
+    assert_eq!(work.stall(), expected);
+    work.correct("a.rs", "second");
+    let pid = "critic-2";
+    work.retry("critic", "Do it", pid, &["a.rs"]).unwrap();
+    done(&work.binding, pid, Some("ok"));
+    assert!(work.stall().starts_with("No verifier has approved"));
+}
+
 /// Somebody has to remember the rejected content, also while it is corrected.
 #[test]
 fn a_teamwork_reviewer_with_findings_is_never_retired() {
@@ -2721,7 +2750,7 @@ fn a_teamwork_reviewer_with_findings_is_never_retired() {
     assert!(work.finish().is_err(), "its agent can still change files");
     work.binding.member_stopped("pid-hangs").unwrap();
     let stalled = work.binding.stalled(&|_| false).unwrap().unwrap();
-    assert_eq!(stalled.reason, "The work is delivered but not finished.");
+    assert_eq!(stalled.reason, NOT_FINISHED);
     work.write("a.rs", "first");
     work.assert_open("critic");
     work.write("a.rs", "second");
@@ -2819,7 +2848,8 @@ fn a_scoped_review_makes_a_review_of_every_deliverable_necessary() {
             assert!(!refused.contains("for these files"), "{refused}");
             work.approve("whole", "reviewer", &[]);
         }
-        assert_eq!(work.stall(), "The work is delivered but not finished.");
+        let expected = NOT_FINISHED.replace("teamwork", mode.tool());
+        assert_eq!(work.stall(), expected);
         work.finish().unwrap();
     }
 }
@@ -2846,7 +2876,7 @@ fn a_reviewer_of_all_listed_deliverables_is_enough_until_one_changes() {
         work.approve("verify", "verifier", &[]);
         assert_eq!(work.stall(), NO_OVERALL_REVIEW);
         work.approve("both", "reviewer", files);
-        assert_eq!(work.stall(), "The work is delivered but not finished.");
+        assert_eq!(work.stall(), NOT_FINISHED);
 
         for file in ["a.rs", "b.rs"] {
             work.write(file, "changed");
@@ -2999,7 +3029,7 @@ fn a_deleted_file_of_a_peer_delivery_needs_a_review() {
         assert!(finish().unwrap_err().contains("covers only some"));
         assert_eq!(stall(), NO_OVERALL_REVIEW);
         approve("whole", "reviewer", reviewer_files);
-        assert_eq!(stall(), "The work is delivered but not finished.");
+        assert_eq!(stall(), NOT_FINISHED);
         finish().unwrap();
     }
 }

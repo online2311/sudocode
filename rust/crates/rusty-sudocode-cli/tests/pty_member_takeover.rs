@@ -449,7 +449,8 @@ fn hears_who_waits(name: &str, acknowledged_before_the_return: bool) {
     let notice = run
         .host
         .expect_line(&format!("[^\\r\\n]*{STALLED}[^\\r\\n]*"));
-    let reason = "The worker builder stopped when you took control and waits for the next turn.";
+    let reason =
+        "The worker builder stopped when the user took control and continues once the tools are returned, at the latest with the next turn.";
     assert!(
         notice.as_ref().is_ok_and(|n| n.contains(reason)),
         "{notice:?}"
