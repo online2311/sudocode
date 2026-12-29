@@ -420,7 +420,9 @@ pub(crate) fn path_key(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-pub(super) fn path_within(allowed: &str, path: &str) -> bool {
+/// Whether `path` is `allowed` or below it. Both are as [`artifact_path`] spells them.
+#[must_use]
+pub fn path_within(allowed: &str, path: &str) -> bool {
     let allowed = path_key(allowed);
     let path = path_key(path);
     allowed == path
@@ -1118,7 +1120,9 @@ impl Run {
     /// Block members whose required upstream did not finish, and queue them
     /// again once that upstream is retried or returned.
     fn settle_blocks(&mut self) {
-        loop {
+        // Each pass settles one more level. Only members of a damaged snapshot
+        // that wait for each other in a circle would need more.
+        for _ in 0..self.members.len() {
             let changed: Vec<String> = self
                 .members
                 .iter()
@@ -1130,7 +1134,7 @@ impl Run {
                 .map(|(name, _)| name.clone())
                 .collect();
             if changed.is_empty() {
-                return self.settle_requests();
+                break;
             }
             for name in changed {
                 if let Some(member) = self.members.get_mut(&name) {
@@ -1143,6 +1147,7 @@ impl Run {
                 }
             }
         }
+        self.settle_requests();
     }
 
     fn blocked_by(&self, name: &str, member: &Member) -> Option<String> {

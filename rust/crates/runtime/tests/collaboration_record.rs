@@ -709,6 +709,50 @@ fn a_damaged_record_stops_the_board_with_a_next_step() {
     }
 }
 
+/// Whoever can change the snapshot must not lead the runtime to other files.
+#[test]
+fn a_record_name_that_leaves_its_directory_opens_nothing() {
+    for posted in [false, true] {
+        let (dir, path) = workspace();
+        let session = load(&path, &Interrupted::default());
+        let binding = bind(&session, "split the work");
+        if posted {
+            post(&binding, "one", &response()).unwrap();
+        }
+        let runs = path.with_extension("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        // An append would cut off the last line, because it has no end.
+        let foreign = "first line\nlast line";
+        let absolute = dir.path().join("y.jsonl");
+        for (name, file) in [
+            ("../x.jsonl", dir.path().join("x.jsonl")),
+            (absolute.to_str().unwrap(), absolute.clone()),
+            ("notes.txt", runs.join("notes.txt")),
+            // The kernel file system takes this for the first one.
+            (r"..\x.jsonl", runs.join(r"..\x.jsonl")),
+        ] {
+            std::fs::write(&file, foreign).unwrap();
+            let tasks = path.with_extension("tasks.json");
+            let mut state: Value = serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+            state["collaboration"]["record"]["file"] = json!(name);
+            std::fs::write(&tasks, state.to_string()).unwrap();
+
+            let mut results = vec![post(&binding, "two", &response())];
+            if posted {
+                results.push(board(&binding).map(|texts| texts.join("\n")));
+            }
+            for result in results {
+                let error = result.expect_err(name);
+                assert!(
+                    error.contains("lost events") && error.contains("/swarm stop"),
+                    "{name}: {error}"
+                );
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), foreign, "{name}");
+        }
+    }
+}
+
 /// The log of a cluster can show an append, or the log itself, a little later.
 #[test]
 fn posts_and_reads_wait_for_a_lagging_record() {

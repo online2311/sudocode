@@ -1046,6 +1046,17 @@ impl Run {
             };
             if let Some(late) = late {
                 if answers {
+                    let kept = self.requests.list[index]
+                        .entries
+                        .iter()
+                        .find(|e| e.late.is_some() && e.round == round && e.actor == *actor);
+                    if let Some(kept) = kept {
+                        return Err(format!(
+                            "Nothing was saved, because {late}, and event {} already keeps a late answer of {actor} to round {round} of {}. Do not send it again. Put it into your result.",
+                            kept.event.id,
+                            self.requests.list[index].id()
+                        ));
+                    }
                     let seq = self.keep(index, caller, Some(late), new);
                     self.check_room()?;
                     return Ok(seq);

@@ -3,7 +3,7 @@
 //! The task snapshot is the only authority. An event is written first and the
 //! snapshot that refers to it second, under the session's write lock. An event
 //! without such a reference was interrupted in between and has no effect.
-use super::{Run, TaskStore};
+use super::{Binding, Run, TaskStore};
 use crate::fs_backend::{FsBackend, RecordLog, RecordLogMode};
 use crate::ToolDispatchContext;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,17 @@ fn failed(action: &str, error: &io::Error) -> String {
 /// The records of all runs of a session.
 pub(crate) fn directory(transcript: &Path) -> PathBuf {
     transcript.with_extension("runs")
+}
+
+impl Binding {
+    /// Where the session of this run is saved, which can be anywhere.
+    pub fn saved_in(&self) -> Result<Vec<PathBuf>, String> {
+        crate::subagent_completion::session_storage(
+            self.store.collaboration_fs(),
+            self.store.transcript(),
+            self.store.collaboration_sid(),
+        )
+    }
 }
 
 /// The tool call that an event comes from. Some providers number the calls of
@@ -298,6 +309,13 @@ fn open(
     file: &str,
     mode: RecordLogMode,
 ) -> Result<Arc<dyn RecordLog>, String> {
+    // The name comes from the snapshot. Anything but a plain one names a file
+    // that is not ours. Some backends split a path at `\` on every platform.
+    let plain =
+        !file.contains('\\') && Path::new(file).file_name().is_some_and(|name| name == file);
+    if !plain || Path::new(file).extension().is_none_or(|end| end != "jsonl") {
+        return Err(LOST.into());
+    }
     let path = directory(transcript).join(file);
     let deadline = Instant::now() + LAG;
     loop {

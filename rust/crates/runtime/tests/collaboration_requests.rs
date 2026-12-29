@@ -569,8 +569,10 @@ fn a_late_answer_changes_nothing() {
     // Another agent replaced this one, although it answers the current round.
     binding.member_done("helper-2", None, None).unwrap();
     team.give_back("helper", "helper-3");
-    send(binding, "asker", &step("request", "R1", 2, "And now?"));
-    late(binding, "helper-2", 3, "has ended or was replaced");
+    for round in 2..=4 {
+        send(binding, "asker", &step("request", "R1", round, "And now?"));
+    }
+    late(binding, "helper-2", 5, "has ended or was replaced");
     let events = history(binding, "asker");
     let kept: Vec<_> = events
         .iter()
@@ -590,7 +592,7 @@ fn a_late_answer_changes_nothing() {
     let patch = r#"spec {"objective":"another task"}"#;
     team.store.collaborate(Mode::Teamwork, patch).unwrap();
     team.assert_exception(0, "The task was revised");
-    late(binding, "helper-3", 3, "task was revised");
+    late(binding, "helper-3", 4, "task was revised");
     team.store.collaborate(Mode::Teamwork, "approve 2").unwrap();
     late(binding, "helper-3", 2, "task was revised");
     let revised = bind(&team.store);
@@ -600,6 +602,43 @@ fn a_late_answer_changes_nothing() {
     let reason = receipt["reason"].as_str().unwrap();
     assert!(reason.contains("run does not go on"), "{reason}");
     team.assert_exception(0, "The task was revised");
+}
+
+/// Otherwise one member could fill the room of the run.
+#[test]
+fn a_member_keeps_one_late_answer_for_each_round() {
+    let team = Team::pair();
+    let binding = &team.binding;
+    ask(binding, "asker", "helper", "Which port?");
+    team.wake("helper", "helper-2");
+    for round in 1..=2 {
+        send(binding, "asker", &step("request", "R1", round, "And now?"));
+    }
+    let answer = step("reply", "R1", 1, "8080");
+    let (first, _) = try_send(binding, "helper-2", "one", &answer).unwrap();
+    assert_eq!(first["delivery"], "late", "{first}");
+    let saved = team.saved();
+    for answer in [&answer, &step("reject", "R1", 1, "No")] {
+        let refused = refuse(binding, "helper-2", answer);
+        for part in [
+            "Nothing was saved",
+            "Put it into your result",
+            "round 1 of R1",
+            first["event_id"].as_str().unwrap(),
+        ] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+    }
+    let (again, repeated) = try_send(binding, "helper-2", "one", &answer).unwrap();
+    assert!(repeated);
+    assert_eq!(again, first);
+    assert_eq!(team.saved(), saved);
+
+    // Each round has its own, and the present one is not late.
+    let other = send(binding, "helper-2", &step("reply", "R1", 2, "8081"));
+    assert_eq!(other["delivery"], "late", "{other}");
+    let present = send(binding, "helper-2", &step("reply", "R1", 3, "8082"));
+    assert_eq!(present["delivery"], "committed", "{present}");
 }
 
 #[test]
@@ -2130,8 +2169,10 @@ fn only_the_present_recipient_answers_a_request_that_was_given_away() {
     send(binding, "", &give("R1", 2, "helper"));
     let late = send(binding, "other-2", &step("reject", "R1", 2, "No"));
     assert!(late_reason(&late).contains("in round 3"), "{late}");
-    let late = send(binding, "helper-2", &step("reply", "R1", 1, "8081"));
-    assert!(late_reason(&late).contains("in round 3"), "{late}");
+    let refused = refuse(binding, "helper-2", &step("reply", "R1", 1, "8081"));
+    for part in ["in round 3", "already keeps a late answer"] {
+        assert!(refused.contains(part), "{refused}");
+    }
     let shown = kinds("other-2");
     assert_eq!(shown.len(), 2, "{shown:?}");
     assert!(shown.iter().all(|(round, _)| round == 2), "{shown:?}");

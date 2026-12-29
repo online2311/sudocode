@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
+mod guard;
 mod handoff;
 mod launch;
 mod takeover;
@@ -102,7 +103,7 @@ impl Assignment {
     ) -> Result<Option<Started>, ToolError> {
         match tool {
             "write_file" | "edit_file" => {
-                let (path, redirected) = effective_write_path(tool, input, fs)?;
+                let (path, redirected) = effective_write_path(tool, input, &self.binding, fs)?;
                 // Read before the claim. Content that a parallel call writes
                 // after it then never looks untouched.
                 let file = workspace_file(&path, fs).map_err(ToolError::new)?;
@@ -431,16 +432,32 @@ fn reject_workspace_symlinks(raw: &str, rel: &str, fs: &dyn FsBackend) -> Result
     walk_no_symlinks(&root, Path::new(rel), rel, fs)
 }
 
+/// The file system of a session splits a path at `\` on every platform, but only
+/// Windows does so when paths are compared. Elsewhere a file with such a name is
+/// out of its reach, so the other spelling of a path has no use.
+fn one_spelling(path: &str) -> Result<(), String> {
+    if !cfg!(windows) && path.contains('\\') {
+        return Err(format!(
+            "Expected / between folders instead of \\ in {}",
+            json!(path)
+        ));
+    }
+    Ok(())
+}
+
 fn effective_write_path(
     tool: &str,
     input: &Value,
+    binding: &Binding,
     fs: &dyn FsBackend,
 ) -> Result<(String, Option<String>), ToolError> {
     let raw = input["path"]
         .as_str()
         .ok_or_else(|| ToolError::invalid_input("Expected a file path"))?;
+    one_spelling(raw).map_err(ToolError::invalid_input)?;
     let raw_rel = workspace_path(&input["path"], fs).map_err(ToolError::invalid_input)?;
     reject_workspace_symlinks(raw, &raw_rel, fs)?;
+    guard::check(&raw_rel, binding, fs)?;
 
     let root = fs
         .working_root()
@@ -794,6 +811,7 @@ fn optional<T: for<'de> serde::Deserialize<'de>>(
 
 fn parse_rel_paths(input: &Value, key: &str) -> Result<Vec<String>, String> {
     let raw: Vec<String> = optional(input, key)?.unwrap_or_default();
+    raw.iter().try_for_each(|path| one_spelling(path))?;
     raw.iter()
         .map(|path| artifact_path(std::path::Path::new(path)).filter(|path| path.len() <= 1024))
         .collect::<Option<Vec<_>>>()

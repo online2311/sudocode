@@ -53,6 +53,9 @@ mod pty_handoff;
 #[path = "../pty_member_contract.rs"]
 mod pty_member_contract;
 
+#[path = "../pty_member_guard.rs"]
+mod pty_member_guard;
+
 #[path = "../pty_member_quota.rs"]
 mod pty_member_quota;
 

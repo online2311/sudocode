@@ -3330,3 +3330,32 @@ fn the_list_of_other_members_is_bounded() {
     // Workers come first, because only they can be called.
     assert!(check.starts_with("[{") && check.contains("other-0"));
 }
+
+/// No tool makes such members, but whoever changed the snapshot could.
+#[test]
+fn members_of_a_damaged_run_that_wait_for_each_other_end_no_command() {
+    let (dir, store, binding) = swarm();
+    for name in ["one", "two"] {
+        enqueue(&binding, name, "worker", &[]);
+    }
+    let path = dir.path().join("session.tasks.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let members = &mut state["collaboration"]["members"];
+    members["one"]["depends_on"] = json!(["two"]);
+    members["two"]["depends_on"] = json!(["one"]);
+    members["two"]["status"] = json!("blocked");
+    std::fs::write(&path, state.to_string()).unwrap();
+
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        enqueue(&binding, "three", "worker", &["c.txt"]);
+        done.send(binding.ready_members().unwrap()).unwrap();
+    });
+    let ready = ended
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the change of the run never ends");
+    assert_eq!(ready, ["three"]);
+    let stopped = store.collaborate(Mode::Swarm, "stop").unwrap().message;
+    assert!(stopped.contains("Stopped"), "{stopped}");
+}

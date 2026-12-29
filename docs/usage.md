@@ -1276,6 +1276,22 @@ listed. The home and temporary directory of the sandboxed shell, `.sandbox-home`
 directly in the home are, such as `.sandbox-home/.profile`. If Git cannot list the
 changes, the reviewer is told so. Swarm members get the original request the same way.
 
+The file tools of a member write only inside the workspace. They refuse three places
+in it, and the member is told why:
+
+- The saved sessions in `.scode/sessions`. They hold the state and the evidence of the
+  run, which no member may change by itself. A session that you opened by its path is
+  protected where it is.
+- The agent store, by default `.sudocode-agents`. A member that continues loads its
+  history from there.
+- Git's own data, which is everything named `.git`, at any depth. Its settings can name
+  programs that the next Git command starts. Files such as `.gitignore` stay writable.
+
+Outside Windows, a path of a member must use `/` between folders. One with `\` is
+refused, because it would be a second name for the same file.
+
+This does not limit shell commands. They follow the permission mode of the session.
+
 The coordinator can add members before their turn comes. A member stays `queued`
 until the members in its `depends_on` list finish and no active member owns the
 same files. A finished worker that got new work since has to finish that first. A
@@ -1659,7 +1675,8 @@ two newer. The note at the worker's result tells the coordinator what was done.
 
 The worker that asked can also give its request to another worker or to the
 coordinator. This begins a new round, and only the new recipient can answer it. What
-the earlier one still sends is kept in the history as late. The coordinator can do
+the earlier one still sends is kept in the history as late. The run keeps one late
+answer of a member for each round and refuses more. The coordinator can do
 this with every open request at any time, also after it was answered. That answer
 then no longer counts, and the result of the tool names it. The coordinator can take
 the request itself, answer it and, if the worker that asked cannot go on, confirm
