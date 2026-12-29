@@ -5102,12 +5102,25 @@ run. The coordinator delegates through the existing subagent runtime and
 permission checks. The REPL reads run and member status through the engine.</p>
 <p><code>/teamwork</code> offers assignment approval, local delegation and
 peer handoff. A peer accepts or declines the offer. After delivery the sender
-can start local verification. Completion requires review and verification.
-<code>/swarm</code> coordinates named workers through a shared, sequenced board
-and requires verification. File ownership depends on how the coordinator
-divides the work.</p>
-<p>Before graduation, verify interrupted delivery, cancellation across peers,
-member wake-up after restart and rejection of stale verification results.
+can start local verification. Completion requires verification and one review
+that covers all deliverables together. <code>/swarm</code> coordinates named
+workers through a shared, sequenced board and requires verification. File
+ownership depends on how the coordinator divides the work.</p>
+<p><b>Within one run.</b> Members and the coordinator send each other requests
+that keep their rounds and answers, and an open request blocks completion. Only
+the user can waive one. A mention or a request starts an idle worker, and calls
+the coordinator. Repeating a check starts a new session on the current files.
+If a member ends without an answer, the runtime passes on its final text or
+reminds it once, and then the coordinator decides. A run that stands still names
+one reason and who can go on. Board texts and request texts live in a record
+beside the transcript, and the run continues from it after a restart.</p>
+<p>Before graduation, verify interrupted delivery and cancellation across peers.
+Within one session, waking members after a restart and rejecting stale
+verification results have terminal tests. Also open: how many reviews and
+returns a run needs with real models, and a comparison with CCB.</p>
+<p>Requests reach only members of the same run. Requests to other runs or
+machines, board channels, quota warnings and an event view for clients are not
+started.
 See the <a href="docs/usage.md#teamwork-and-swarm-in-the-repl-experimental">REPL guide</a>.</p>
 
 <h3 id="agent-attention">Agent attention and inline navigation</h3>
