@@ -1308,36 +1308,55 @@ differ.
 If the command has to fail, `command; test $? -eq 2` with its exact exit code settles it
 as well. Tests cannot be expected to fail. A program from a virtual environment runs by
 itself with its path, as in `.venv/bin/python -m pytest`, not after `source`.
-A server can run in the background while another command checks it. Beside the
-required checks, such a command may only show text. Without required checks, or if
-a command fails, the whole check gives no evidence. Write other conditions in plain
-words, for example `The title is centred`. The reviewer judges them. The assignment
-and `/teamwork status` list the `Required checks`, or `none`. A passing verifier's
-evidence in the status is the commands that passed.
-This proves that they passed, not that they test the right thing.
+A server can run in the background while another command checks it. Write other
+conditions in plain words, for example `The title is centred`. The reviewer judges
+them. The assignment and `/teamwork status` list the `Required checks`, or `none`. A
+passing verifier's evidence in the status is the commands that passed. This proves that
+they passed, not that they test the right thing.
 
-A command that has to fail, such as a test of an error exit, counts in a form that passes
-only then: `command; test $? -eq 2` with its exact exit code, or `! command`. Only text
-can follow, for example `&& echo ok`. A command that failed without this form leaves the
-check without evidence, whatever the verifier says about it. The `check_note` in its
-result says so and can name the form for the next check. No form counts for a command
-that runs tests: they have to pass. The verifier alone decides what has to fail, so
-the coordinator's result and the evidence in the status list these commands after
-`Expected to fail`.
+A check gives evidence if every required command passed by itself. Without required
+checks, tests have to pass by themselves. scode knows `ctest`, `jest`, `mocha`,
+`phpunit`, `pytest`, `rspec`, `tox`, `unittest`, `vitest`, and `test` of the usual build
+tools, such as `cargo test`, `go test`, `make test`, `npm run test:unit` or
+`npx playwright test`. A command that only lists or builds tests, such as `make -n test`
+or `pytest --fixtures`, does not count. scode does not see how many tests ran, or who wrote
+them: one that the verifier wrote itself outside the project counts too, so name the
+commands that matter as required checks, also a script of your own. A check without any of
+these gives evidence only if all its commands passed by themselves, none had to fail and
+none was refused.
 
-A command that you or a rule refused never ran, so it says nothing about the work. The
-result and the evidence name the refused commands, up to 8 of them, and who refused them,
-so that you see what was not checked.
+Verifiers also write small probes, and these can be wrong themselves. Beside the evidence,
+the coordinator's result and the status list these other commands, up to 8 of each kind:
 
-Work that cannot even start passes a command that has to fail, and a refused command
-proves nothing. So a check with either of them counts only if every required command
-passed. Without required checks, tests have to pass in it by themselves. scode knows
-`ctest`, `jest`, `mocha`, `phpunit`, `pytest`, `rspec`, `tox`, `unittest`, `vitest`, and
-`test` of the usual build tools, such as `cargo test`, `go test`, `make test`,
-`npm run test:unit` or `npx playwright test`. It does not see how many tests ran. Other
-commands, such as `git status`, `python3 --version` or a script of your own, are not
-enough there. Name such a script as a required check instead, or leave the other command
-out of the check.
+- `Failed, but the verifier accepts the work`: decide whether the failure matters.
+- `Can hide a failure, so not counted`: for example `git log | head`.
+- `Expected to fail`: commands in a form that passes only then, which is
+  `command; test $? -eq 2` with its exact exit code, or `! command`. Only text can follow,
+  for example `&& echo ok`. Before a pipe, only `echo` and the like can come, as in
+  `printf 'a' | command; test $? -eq 2`. The verifier alone decides what has to fail.
+- `Refused, so not run`: commands that you or a rule refused, and who did.
+
+There is still no evidence if the verifier's reply has `VERIFICATION_FAILED` anywhere in
+it, or if a required check in any form fails, or if another command that may run tests
+fails or hides its exit code. scode decides that by the words of a command:
+
+- `test` or the name of a test tool in any word, or `spec` as a part of one, means that it
+  may run tests, for example in `python3 tests/run_all.py`, but also in `contest`. So do
+  `t`, `check` and `verify` behind a build tool, as in `npm t` or `make check`. The path of
+  the workspace itself does not matter.
+- Tests that run under another name, such as `./run_all.sh`, are only listed when they fail.
+  Name them as required checks.
+- Commands that only look at files, such as `ls`, `grep`, `jq` or `git log`, run no tests.
+  Neither does Python code in the command itself if `test` is only in its strings and it
+  starts no programs. scode does not read other code, so `node -e` with `test` in it counts
+  as a test.
+- A test tool that is not installed tests nothing. If the shell does not find `pytest` or
+  Python has `No module named pytest`, that is only listed, unless it is a required check.
+  A test run such as `npm test` that misses a program stops the check until its
+  environment is repaired. Only listed, too, are
+  questions about a tool, such as `pytest --version` or `pip show pytest`.
+
+The `check_note` in the result of a command tells the verifier what a failure means.
 
 Every member receives the approved task beside the coordinator's brief, and
 follows the task where the two conflict. Reviewers and verifiers also get the

@@ -50,13 +50,13 @@ fn python(command: &str) -> String {
 /// Let the verifier run `commands` one after another. Returns its evidence and what
 /// the models were told since.
 fn verify(team: &mut Team, commands: &[&str]) -> (Value, String) {
-    let before = submit(team, commands);
+    let before = submit(team, commands, "");
     judged(team, before)
 }
 
 /// The same, with a user who is asked about every command and refuses `mktemp`.
 fn verify_asking(team: &mut Team, commands: &[&str]) -> (Value, String) {
-    let before = submit(team, commands);
+    let before = submit(team, commands, "");
     for command in commands {
         let shown = json!({"command": python(command)}).to_string();
         let asks = |screen: &str| {
@@ -75,17 +75,22 @@ fn verify_asking(team: &mut Team, commands: &[&str]) -> (Value, String) {
     judged(team, before)
 }
 
-fn submit(team: &mut Team, commands: &[&str]) -> usize {
+/// Start a check of `commands`, whose brief can end with a reply in `says`.
+fn submit(team: &mut Team, commands: &[&str], says: &str) -> usize {
     let calls = commands.iter().enumerate().map(|(at, command)| {
         json!({"id": format!("c{at}"), "name": "bash", "input": {"command": python(command)}})
     });
-    let brief = team.env.tool_batch_prompt(&calls.collect());
+    let brief = team.env.tool_batch_prompt(&calls.collect()) + says;
     let before = team.env.captured_message_bodies().len();
     team.submit(&json!({"action": "add", "name": "verify", "role": "verifier", "brief": brief}));
     before
 }
 
-const LOST: &str = "This command failed. As long as its last foreground run fails";
+const FAILED: &str =
+    "This command failed. If the work is at fault, begin your reply with VERIFICATION_FAILED";
+const LOST: &str = "your whole check gives no evidence";
+const ACCEPTS: &str = "Failed, but the verifier accepts the work:";
+const HIDES: &str = "Can hide a failure, so not counted:";
 
 /// How often a request has `text`. Each also holds what the earlier ones had.
 fn mentions(bodies: &[String], text: &str) -> usize {
@@ -145,7 +150,6 @@ fn a_masked_check_stays_without_evidence_when_in_doubt() {
     let store = "python3 -m unittest test_store";
     let masked = "python3 -m unittest test_store 2>&1 | tail -4";
     let broken = "python3 -m unittest test_broken 2>&1 | tail -15; echo \"EXIT=$?\"";
-    let wrong = "python3 store.py | grep 'Total: 12'";
     for commands in [
         // It never ran by itself.
         &[masked][..],
@@ -160,13 +164,6 @@ fn a_masked_check_stays_without_evidence_when_in_doubt() {
             "mkdir -p sub; cd sub; python3 -m unittest test_store | tail -4",
             store,
         ],
-        // `grep` was the check, and it failed.
-        &[wrong, "python3 store.py", store],
-        &[
-            "python3 store.py | grep 'Total: 12'; echo done",
-            "python3 store.py",
-            store,
-        ],
         // Nobody can tell what this loop checked.
         &[
             "for t in test_store test_broken; do python3 -m unittest $t; done; true",
@@ -175,8 +172,8 @@ fn a_masked_check_stays_without_evidence_when_in_doubt() {
     ] {
         let (evidence, told) = verify(&mut team, commands);
         assert_eq!(evidence, Value::Null, "{commands:?}");
-        let masks = !commands.contains(&wrong);
-        assert_eq!(told.contains(NOTE), masks, "{commands:?}: {told}");
+        assert!(told.contains(NOTE), "{commands:?}: {told}");
+        assert!(told.contains(LOST), "{commands:?}: {told}");
     }
     team.finish("failed verifier evidence");
     exit(team.cli);
@@ -249,7 +246,8 @@ fn a_check_keeps_what_its_result_depends_on() {
     let joined = "python3 store.py bad && ls missing || python3 store.py && python3 store.py";
     let (evidence, told) = verify(&mut team, &[masked, joined]);
     assert_eq!(evidence, Value::Null, "{told}");
-    assert!(told.contains("Nothing can make up for that"), "{told}");
+    assert!(told.contains("Nothing can settle that"), "{told}");
+    assert!(!told.contains(".venv/bin"), "{told}");
     team.finish("failed verifier evidence");
     exit(team.cli);
 }
@@ -276,7 +274,6 @@ fn a_check_that_writes_a_file_or_repeats_its_exit_code_can_count() {
 }
 
 const FORM: &str = "run each command by itself in the foreground";
-const FAILS: &str = "run a command that has to fail as `command; test $? -eq 2`";
 const TESTS: &str = "python3 -m unittest test_store";
 /// Why nothing else is enough beside a command that was refused or had to fail.
 const UNTESTED: &str = "no command of a known test tool passed";
@@ -328,7 +325,7 @@ fn a_refused_command_does_not_void_a_check_that_others_prove() {
     let result = format!("Refused, so not run: {}.", refusals(true));
     let expected = format!("`{}` · {result}", python(TESTS));
     assert_eq!(evidence, json!(expected), "{told}");
-    assert!(!told.contains(LOST), "{told}");
+    assert!(!told.contains(FAILED), "{told}");
     team.turn(START);
     let told = team.env.captured_message_bodies().join("");
     assert!(told.contains(&result), "{told}");
@@ -344,8 +341,6 @@ fn a_check_without_evidence_names_the_refused_command() {
         // Nothing else shows that the work is right.
         (&[TEMP][..], None),
         (&["ls -la", TEMP, "pwd"], None),
-        // The failure counts whatever was refused.
-        (&[TEMP, TESTS, BAD], Some(FAILS)),
         (
             &[TEMP, "python3 -m unittest test_broken | tail -5"],
             Some(FORM),
@@ -357,11 +352,15 @@ fn a_check_without_evidence_names_the_refused_command() {
         assert!(note.contains(&named), "{commands:?}: {note}");
         assert_eq!(note.contains(UNTESTED), other.is_none(), "{note}");
         assert!(note.contains("ask the user to allow them"), "{note}");
-        for advice in [FORM, FAILS] {
-            assert_eq!(note.contains(advice), other == Some(advice), "{note}");
-        }
+        assert_eq!(note.contains(FORM), other == Some(FORM), "{note}");
     }
     team.finish("failed verifier evidence");
+    // Beside tests, a failure and a refusal are both facts for the user.
+    let (evidence, told) = verify_asking(&mut team, &[TEMP, TESTS, BAD]);
+    let refused = refusals(false);
+    let shown = format!("`{TESTS}` · {ACCEPTS} `{BAD}`. · Refused, so not run: {refused}.");
+    assert_eq!(evidence, json!(python(&shown)), "{told}");
+    team.finish("/swarm Verified");
     exit(team.cli);
 }
 
@@ -378,6 +377,8 @@ fn a_command_that_has_to_fail_counts_if_its_form_proves_that() {
         "python3 store.py bad 2>/dev/null; [ $? -eq 2 ] && echo OK",
         "python3 -c \"import store; store.total('9:00-10:00')\"; test $? -eq 1",
         "python3 - <<'PY'\nimport store\nstore.total(None)\nPY\ntest $? -eq 1",
+        // The exit code of a pipe is that of its last command.
+        "printf 'a\\n' | python3 store.py bad; test $? -eq 2",
     ] {
         let (evidence, told) = verify(&mut team, &[expected, TESTS]);
         let shown = format!("`{TESTS}` · Expected to fail: `{expected}`.").replace('\n', " ");
@@ -396,9 +397,7 @@ fn an_expected_failure_does_not_stand_for_work_that_fails() {
         &["! python3 store.py bad"][..],
         &["ls -la", proven],
         &["! python3 missing.py", "pwd"],
-        // Nobody can say afterwards that a failure was expected.
-        &[BAD, TESTS],
-        &[BAD, proven, TESTS],
+        &[BAD, "python3 store.py"],
         &["python3 -m unittest test_broken", TESTS],
         &[
             "python3 -m unittest test_broken",
@@ -410,11 +409,6 @@ fn an_expected_failure_does_not_stand_for_work_that_fails() {
             "python3 -c \"import test_broken; test_broken.missing\"",
             TESTS,
         ],
-        // It failed in another way, or did not run.
-        &["python3 store.py bad; test $? -eq 1", TESTS],
-        &["! python3 store.py", TESTS],
-        &["python3 store.py bad; test $? -ne 0", TESTS],
-        &["no-such-command; test $? -eq 127", TESTS],
         // The other command is the one that failed.
         &[
             "python3 -m unittest test_broken && python3 store.py bad; test $? -eq 1",
@@ -429,28 +423,25 @@ fn an_expected_failure_does_not_stand_for_work_that_fails() {
             TESTS,
         ],
         &["! python3 -m unittest test_broken 2>&1 | tail -4", TESTS],
+        &[
+            "python3 -m unittest test_broken | tail -4; test $? -eq 1",
+            TESTS,
+        ],
     ] {
         let (evidence, told) = verify(&mut team, commands);
         assert_eq!(evidence, Value::Null, "{commands:?}");
         let note = last_note(&told);
         assert!(note.contains("that keeps its tests"), "{note}");
-        let failed = commands.contains(&BAD);
-        // Tests have to pass, so nobody is told how to expect their failure.
-        let can_fail = note.contains(" failed") && !commands[0].contains("test_broken");
-        assert_eq!(note.contains(FAILS), can_fail, "{note}");
-        let alone = note.contains(UNTESTED);
-        assert_eq!(alone, !commands.contains(&TESTS), "{commands:?}: {note}");
-        // The verifier learns from the result that its check is lost, also if the
-        // command only names a test file, and which form to use.
-        let lost = told.contains(LOST);
-        assert_eq!(lost, note.contains(" failed"), "{commands:?}: {told}");
-        assert_eq!(
-            told.contains("If the command has to fail"),
-            failed,
-            "{told}"
-        );
-        let form = python(&format!("the next check: `{proven}`"));
-        assert_eq!(told.contains(&form), failed, "{commands:?}: {told}");
+        let untested = !commands.contains(&TESTS);
+        assert_eq!(note.contains(UNTESTED), untested, "{commands:?}: {note}");
+        // The verifier learns from the result what a failure means, and which form to use
+        // unless tests failed.
+        let failed = told.contains(FAILED);
+        assert_eq!(failed, note.contains("` failed"), "{commands:?}: {told}");
+        let form = python(&format!("If it has to fail, show that with `{proven}`"));
+        let fails = commands.contains(&BAD);
+        assert_eq!(told.contains(&form), fails, "{commands:?}: {told}");
+        assert_eq!(told.contains(LOST), !untested, "{commands:?}: {told}");
     }
     team.finish("failed verifier evidence");
     exit(team.cli);
@@ -568,13 +559,8 @@ fn a_masked_command_that_has_to_fail_can_still_be_settled() {
     // Any word can be how a project runs its tests.
     let unknown = "python3 store.py bad test";
     for commands in [
-        // The masked run is the last one, or it is another command.
-        &[proven, masked, TESTS][..],
-        &["python3 store.py bad now; echo done", proven, TESTS],
-        // By itself it failed like a check that should pass.
-        &[masked, BAD, proven, TESTS],
         // Tests have to pass.
-        &[broken, rewritten, TESTS],
+        &[broken, rewritten, TESTS][..],
         &[
             &format!("{unknown}; echo \"exit=$?\""),
             &format!("{unknown}; test $? -eq 2"),
@@ -597,6 +583,179 @@ fn a_masked_command_that_has_to_fail_can_still_be_settled() {
         let shown = format!("`{TESTS}` · Expected to fail: `{proven}`.");
         assert_eq!(evidence, json!(python(&shown)), "{masked}: {told}");
         assert!(told.contains(&advice), "{masked}: {told}");
+    }
+    // The masked run is the last one.
+    let (evidence, told) = verify(&mut team, &[proven, masked, TESTS]);
+    let shown = format!("`{TESTS}` · Expected to fail: `{proven}`. · {HIDES} `{masked}`.");
+    assert_eq!(evidence, json!(python(&shown)), "{told}");
+    team.finish("/swarm Verified");
+    exit(team.cli);
+}
+
+/// Python 3.9 has no `sys.stdlib_module_names`. The name of a test file in this code runs
+/// no test.
+const PROBE: &str = "python3 - <<'EOF'\nimport ast, sys\nfor fn in (\"store.py\", \"test_store.py\"):\n    tree = ast.parse(open(fn).read())\n    mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}\n    print(fn, mods - set(sys.no_such_module_names))\nEOF";
+
+#[test]
+fn a_failed_probe_beside_passing_tests_is_listed() {
+    // The path of the workspace has the word too.
+    let mut team = start("evidence-probe-my-test");
+    team::sh(team.env.workspace_root(), "git init -q");
+    let root = std::fs::canonicalize(team.env.workspace_root()).unwrap();
+    let absolute = &format!("python3 {}/store.py bad", root.display());
+    let look = "ls -la store.py test_store.py && git -C . status --short && git -C . log --oneline -5 2>/dev/null | head -5";
+    for (probe, fact) in [
+        (PROBE, ACCEPTS),
+        // It ends with 2, as it should.
+        (BAD, ACCEPTS),
+        (absolute, ACCEPTS),
+        ("python3 store.py | grep 'Total: 12'", ACCEPTS),
+        ("python3 store.py bad; test $? -eq 1", ACCEPTS),
+        ("no-such-command", ACCEPTS),
+        // As `cat -A` on macOS.
+        ("cat --no-such-option store.py", ACCEPTS),
+        ("grep -n skip test_store.py", ACCEPTS),
+        (look, HIDES),
+        ("python3 store.py | grep 'Total: 12'; echo done", HIDES),
+        // The first command is the check, and the last one decides the exit code.
+        ("python3 store.py | grep 'Total: 12'; test $? -eq 1", HIDES),
+        // `cat` is the command that fails.
+        (
+            "set -o pipefail; cat missing | python3 store.py; test $? -eq 1",
+            HIDES,
+        ),
+        // These only look at a test file.
+        ("git grep -n skip test_store.py", ACCEPTS),
+        ("git check-ignore test_store.py", ACCEPTS),
+        ("jq .missing test_store.py", ACCEPTS),
+        (
+            "python3 - <<'EOF'\n# It doesn't run test_store.\nimport store\nstore.total(None)\nEOF",
+            ACCEPTS,
+        ),
+        // The tool is not there, so nothing was tested. `-S` hides installed packages.
+        (".venv/bin/pytest -q", ACCEPTS),
+        ("no-such-pytest -q 2>&1 | tail -4", HIDES),
+        ("python3 -S -m pytest -q", ACCEPTS),
+        ("python3 -S -m pytest -q 2>&1 | tail -4", HIDES),
+        ("python3 -S -c \"import pytest\"", ACCEPTS),
+        ("python3 -S -m pip show pytest", ACCEPTS),
+    ] {
+        let (evidence, told) = verify(&mut team, &[probe, TESTS]);
+        let shown = format!("`{TESTS}` · {fact} ");
+        let evidence = evidence
+            .as_str()
+            .unwrap_or_else(|| panic!("{probe}: {told}"));
+        assert!(evidence.starts_with(&python(&shown)), "{evidence}");
+        let start: String = python(probe).replace('\n', " ").chars().take(100).collect();
+        assert!(evidence.contains(&start), "{evidence}");
+        let failed = told.contains(FAILED);
+        assert_eq!(failed, fact == ACCEPTS, "{probe}: {told}");
+        assert!(!told.contains(LOST), "{probe}: {told}");
+        assert!(told.contains("only if tests of the project pass"), "{told}");
+    }
+    // The workspace is only a part of this name.
+    let beside = format!("python3 {}-more/run.py", root.display());
+    let (evidence, told) = verify(&mut team, &[&beside, TESTS]);
+    assert_eq!(evidence, Value::Null, "{told}");
+    verify(&mut team, &[BAD, TESTS]);
+    team.turn(START);
+    let told = team.env.captured_message_bodies().join("");
+    let fact = python(&format!("{ACCEPTS} `{BAD}`."));
+    assert!(told.contains(&fact), "{told}");
+    team.finish("/swarm Verified");
+    exit(team.cli);
+}
+
+#[test]
+fn a_failed_probe_does_not_stand_for_tests() {
+    let mut team = start("evidence-probe-alone");
+    let ran = "python3 -c \"import subprocess, sys; sys.exit(subprocess.call([sys.executable, '-m', 'unittest', 'test_broken']))\"";
+    for commands in [
+        // Nothing but probes passed.
+        &[PROBE, "python3 store.py"][..],
+        &["ls -la store.py && git log --oneline -5 2>/dev/null | head -5"],
+        // These run tests, and one fails.
+        &["python3 -m unittest test_broken", PROBE, TESTS],
+        &["sh -c 'python3 -m unittest test_broken'", TESTS],
+        &[
+            "python3 - <<'EOF'\nimport unittest, test_broken\nunittest.main(test_broken)\nEOF",
+            TESTS,
+        ],
+        &[ran, TESTS],
+        &[
+            "cat test_missing.py | python3 -; python3 test_missing.py",
+            TESTS,
+        ],
+    ] {
+        let (evidence, told) = verify(&mut team, commands);
+        assert_eq!(evidence, Value::Null, "{commands:?}: {told}");
+        assert!(last_note(&told).contains("that keeps its tests"), "{told}");
+    }
+    // The verifier says that the work is at fault.
+    let says = r#" REVIEW_SAYS:["VERIFICATION_FAILED: the total is wrong"]"#;
+    let before = submit(&mut team, &[BAD, TESTS], says);
+    let (evidence, told) = judged(&mut team, before);
+    assert_eq!(evidence, Value::Null, "{told}");
+    let note = last_note(&told);
+    assert!(note.contains("the verifier reported a failure"), "{note}");
+    team.finish("failed verifier evidence");
+    exit(team.cli);
+}
+
+/// scode knows them by a word in the command, wherever it is.
+#[test]
+fn tests_under_other_names_take_the_evidence() {
+    let mut team = start("evidence-other-names");
+    let root = team.env.workspace_root();
+    team::sh(root, "mkdir tests; echo 'raise SystemExit(1)' | tee tests/run_all.py > runtests.py; echo 'exit 1' | tee gradlew > tests/run.sh; mkdir bin; echo no-such-reporter > bin/npm; chmod +x gradlew bin/npm; echo 'def test(): raise ValueError' >> store.py");
+    for failed in [
+        "python3 tests/run_all.py",
+        "sh tests/run.sh",
+        "python3 runtests.py",
+        "python3 -mpytest --no-such-option",
+        "./gradlew testDebugUnitTest",
+        "./gradlew check",
+        // Python code runs tests if it names them outside a string.
+        "python3 -c \"import store; store.test()\"",
+        "cd tests && python3 -c \"import run_all\"",
+        "python3 - <<'EOF'\nfrom store import (\n    test_total,\n)\nEOF",
+        "python3 -c \"`cat test_broken.py`\nmissing\"",
+    ] {
+        let (evidence, told) = verify(&mut team, &[TESTS, failed]);
+        assert_eq!(evidence, Value::Null, "{failed}: {told}");
+        assert!(told.contains(LOST), "{failed}: {told}");
+        assert!(!told.contains("If it has to fail"), "{failed}: {told}");
+    }
+    team.finish("failed verifier evidence");
+    // It ends with 127, but not because `npm` is missing.
+    submit(&mut team, &[TESTS, "./bin/npm test"], "");
+    team.wait_for_status("verify", "environment_blocked");
+    exit(team.cli);
+}
+
+#[test]
+fn a_command_that_only_names_tests_proves_nothing() {
+    let mut team = start("evidence-no-run");
+    let root = team.env.workspace_root();
+    team::sh(root, "mkdir bin; for tool in cargo ctest go make phpunit pytest; do printf '#!/bin/sh\\n' > bin/$tool; chmod +x bin/$tool; done");
+    for shows in [
+        "./bin/make -n test",
+        "./bin/ctest -N",
+        "./bin/cargo nextest list",
+        "./bin/cargo help test",
+        "./bin/phpunit --list-tests",
+        "./bin/go test -c",
+        "./bin/pytest --fixtures",
+    ] {
+        let (evidence, told) = verify(&mut team, &[shows, BAD]);
+        assert_eq!(evidence, Value::Null, "{shows}: {told}");
+        assert!(last_note(&told).contains(UNTESTED), "{shows}: {told}");
+    }
+    team.finish("failed verifier evidence");
+    for tests in ["./bin/make -j4 test", "./bin/pytest -n 4 -c setup.cfg"] {
+        let (evidence, told) = verify(&mut team, &[tests, BAD]);
+        let shown = format!("`{tests}` · {ACCEPTS} `{BAD}`.");
+        assert_eq!(evidence, json!(python(&shown)), "{told}");
     }
     team.finish("/swarm Verified");
     exit(team.cli);
@@ -628,7 +787,7 @@ fn the_coordinator_sees_which_failures_were_expected() {
         let (evidence, told) = verify(&mut team, &[broken, TESTS]);
         assert_eq!(evidence, Value::Null, "{broken}");
         assert!(told.contains("tests have to pass"), "{told}");
-        assert!(!told.contains(FAILS), "{told}");
+        assert!(!told.contains("If it has to fail"), "{told}");
     }
     let bad = "python3 store.py bad; test $? -eq 2";
     let (evidence, _) = verify(&mut team, &[bad, TESTS]);
@@ -678,9 +837,49 @@ fn a_required_check_counts_beside_an_expected_failure() {
     team.expect("Required checks . `test -s store.py`", "the approval view");
     team.turn("/teamwork approve 2");
     deliver(&mut team, Vec::new());
+    let required = "test -s store.py";
     let expected = "! python3 store.py bad";
-    let (evidence, told) = verify(&mut team, &["test -s store.py", expected]);
-    let shown = format!("`test -s store.py` · Expected to fail: `{expected}`.");
+    let (evidence, told) = verify(&mut team, &[required, expected]);
+    let shown = format!("`{required}` · Expected to fail: `{expected}`.");
     assert_eq!(evidence, json!(python(&shown)), "{told}");
+    let (evidence, told) = verify(&mut team, &[required, BAD]);
+    let shown = format!("`{required}` · {ACCEPTS} `{BAD}`.");
+    assert_eq!(evidence, json!(python(&shown)), "{told}");
+    // The task names other checks, but tests that fail or hide it still count.
+    for broken in [
+        "python3 -m unittest test_broken",
+        "python3 -m unittest test_broken | tail -4",
+    ] {
+        let (evidence, told) = verify(&mut team, &[required, broken]);
+        assert_eq!(evidence, Value::Null, "{broken}: {told}");
+        assert!(told.contains(LOST), "{broken}: {told}");
+    }
+    exit(team.cli);
+}
+
+#[test]
+fn a_required_check_in_another_form_takes_the_evidence() {
+    let mut team = Team::start(TestEnv::new_mock("evidence-form"), "teamwork", START);
+    let required = "stat flag";
+    let spec = json!({"how_to_verify": format!("Run `{required}`.")});
+    team.cli.send(&format!("/teamwork spec {spec}\r")).unwrap();
+    team.expect("Required checks . `stat flag`", "the approval view");
+    team.turn("/teamwork approve 2");
+    deliver(&mut team, Vec::new());
+    let other = "stat flag 2>&1";
+    let (evidence, told) = verify(&mut team, &["touch flag", required, "rm flag", other]);
+    assert_eq!(evidence, Value::Null, "{told}");
+    assert!(told.contains(LOST), "{told}");
+    let (evidence, told) = verify(&mut team, &["touch flag", required, other]);
+    assert!(evidence.is_string(), "{told}");
+    // To look at its output again takes nothing away, but does not replace it.
+    let look = "stat flag | head -3";
+    let (evidence, told) = verify(&mut team, &["touch flag", required, look]);
+    let shown = format!("{HIDES} `{look}`");
+    assert!(evidence.as_str().unwrap().contains(&shown), "{told}");
+    assert!(!told.contains(NOTE), "{told}");
+    let (evidence, told) = verify(&mut team, &["touch flag", look]);
+    assert_eq!(evidence, Value::Null, "{told}");
+    assert!(told.contains("exactly as `stat flag`."), "{told}");
     exit(team.cli);
 }

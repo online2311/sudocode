@@ -1,7 +1,8 @@
 //! The check in a Bash call without what only shows its result, and commands that
 //! pass because another one failed.
 use super::{
-    and_stages, children, hidden_failure, is_stdin_redirect, named, Shell, LITERAL_PRODUCERS,
+    and_stages, children, hidden_failure, is_stdin_redirect, named, stages, Shell,
+    LITERAL_PRODUCERS,
 };
 use tree_sitter::{Node, Parser, Tree};
 
@@ -118,7 +119,7 @@ fn asserted_code(test: &str) -> Option<u8> {
     }
 }
 
-fn parse(command: &str) -> Option<Tree> {
+pub(super) fn parse(command: &str) -> Option<Tree> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
@@ -169,13 +170,24 @@ impl<'a> Shell<'a> {
         }
     }
 
-    /// Whether no other command decides the exit code, as in `a && b` or `sh -c`.
+    /// Whether no other command decides the exit code, as in `a && b` or `sh -c`. In a
+    /// pipe the last one decides it, or with `pipefail` any of them, so the others may
+    /// only print text of their own, as in `printf x | a`.
     fn is_one_command(self, node: Node<'_>) -> bool {
-        let body = match node.named_child(0) {
-            Some(body) if node.kind() == "redirected_statement" => body,
-            _ => node,
-        };
-        body.kind() == "command" && !self.invokes_shell(body)
+        match (node.kind(), node.named_child(0)) {
+            ("redirected_statement", Some(body)) => self.is_one_command(body),
+            ("pipeline", _) => {
+                let stages = stages(node);
+                let Some((last, input)) = stages.split_last() else {
+                    return false;
+                };
+                let prints = |stage: &Node<'_>| {
+                    stage.kind() == "command" && self.is_literal_producer(*stage)
+                };
+                self.is_one_command(*last) && input.iter().all(prints)
+            }
+            (kind, _) => kind == "command" && !self.invokes_shell(node),
+        }
     }
 
     fn only_output(self, redirected: Node<'_>) -> bool {

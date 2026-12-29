@@ -2063,7 +2063,7 @@ fn verdict_answer(request: &MessageRequest) -> Option<String> {
     Some(final_text_sse(&answer))
 }
 
-/// What the brief makes a reviewer say.
+/// What the brief makes a reviewer say, or a verifier after its commands.
 fn review_says(request: &MessageRequest) -> Vec<String> {
     let says = brief_value(request, "REVIEW_SAYS:");
     says.map_or_else(Vec::new, |says| {
@@ -2197,7 +2197,11 @@ fn stream_spinner_activity(_request: &MessageRequest, _scenario: Scenario) -> St
 fn stream_tool_concurrency(request: &MessageRequest, _scenario: Scenario) -> String {
     let calls = pending_concurrency_calls(request);
     if calls.is_empty() {
-        final_text_sse("Concurrency batch done.")
+        let says = review_says(request);
+        final_text_sse(
+            says.first()
+                .map_or("Concurrency batch done.", String::as_str),
+        )
     } else {
         let input = |call: &ConcurrencyCall| {
             let raw = call.stream_input.clone();

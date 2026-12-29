@@ -269,7 +269,8 @@ fn a_required_check_can_start_with_cd_and_stand_beside_others() {
     ]));
     team.add("verify", "verifier", &brief, "completed");
     team.finish("/teamwork Verified");
-    assert_eq!(team.member("verify")["evidence"], "`test -d .`");
+    let evidence = "`test -d .` · Can hide a failure, so not counted: `test -d / | head -3`.";
+    assert_eq!(team.member("verify")["evidence"], evidence);
     exit(team.cli);
 }
 

@@ -5,7 +5,9 @@ use std::path::Path;
 use tree_sitter::{Node, Parser};
 
 mod alone;
+mod reads;
 pub use alone::{check_alone, expects_failure};
+pub use reads::{only_looks, tool_call};
 
 /// Commands that show text or prepare a check. Nobody claims that they passed.
 const QUIET: &[&str] = &[
