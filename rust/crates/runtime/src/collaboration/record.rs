@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const LOST: &str = "The run record lost events that this session refers to, so the board of this run cannot be used any more. The user has to stop the run with /swarm stop and start a new one with /swarm <task>.";
-const LATE: &str = "The run record does not show its last events yet. Try again once. If that fails too, the record lost events that this session refers to. The user then has to stop the run with /swarm stop and start a new one with /swarm <task>.";
+const LOST: &str = "The run record lost events that this session refers to, so its posts and requests cannot be used any more. The user has to stop the run with /teamwork stop or /swarm stop and start a new one.";
+const LATE: &str = "The run record does not show its last events yet. Try again once. If that fails too, the record lost events that this session refers to. The user then has to stop the run with /teamwork stop or /swarm stop and start a new one.";
 /// How long to wait for the next event of a replicated log, which can lag
 /// behind its own last append.
 const LAG: Duration = Duration::from_secs(1);

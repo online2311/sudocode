@@ -602,9 +602,11 @@ impl Run {
         }))
     }
 
-    /// A result goes to the peer only when no worker has anything left to do.
+    /// A result goes to the peer only when no worker has anything left to do. One
+    /// that `finish` goes without does not count here either.
     fn check_workers_done(&self) -> Result<(), String> {
-        let done = |name: &str, m: &Member| m.status == "killed" || self.is_done(name, m, None);
+        let given_up = |m: &Member| !m.delivered() && !m.unresolved() && !m.holding();
+        let done = |name: &str, m: &Member| given_up(m) || self.is_done(name, m, None);
         if self
             .members
             .iter()

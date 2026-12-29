@@ -723,7 +723,7 @@ const CASES: &[Case] = &[
             run.binding.activate_queued("a", "a").unwrap();
             run.start("c", "worker");
             run.exhaust("a");
-            run.binding.call_worker("b").unwrap();
+            run.post("c", "@b look");
             run.done_unread("c");
         },
         reason: "Results that the coordinator has not read: c (pid c). The next step is for coordinator: read each one with pid_output(pid).",
@@ -1072,6 +1072,38 @@ fn whoever_can_act_alone_comes_before_the_coordinator() {
     next("Ready to start with the next turn: a.");
 }
 
+/// Finish goes without them, so neither is the reason why nobody works.
+#[test]
+fn optional_members_that_never_ran_are_not_in_the_way() {
+    let run = Team::new(Mode::Swarm);
+    run.deliver("a");
+    run.enqueue("gone", "worker", &[]);
+    for (name, depends_on) in [("failed", None), ("blocked", Some("gone"))] {
+        let optional = NewMember {
+            required: false,
+            depends_on: depends_on.into_iter().map(str::to_owned).collect(),
+            ..member(name, "worker", &[name])
+        };
+        run.binding.enqueue(&optional).unwrap();
+    }
+    run.kill("gone");
+    for attempt in 0..3 {
+        let pid = format!("failed-{attempt}");
+        run.binding.activate_queued("failed", &pid).unwrap();
+        run.binding.release_launch(&pid, "no model").unwrap();
+    }
+    for name in ["failed", "blocked"] {
+        let member = run.binding.describe(name).unwrap();
+        assert_eq!(member["status"], name, "{member}");
+    }
+    let missing = run.stall().unwrap();
+    assert!(missing.contains("add a verifier"), "{missing}");
+    run.check("check", "verifier", &[], true);
+    let done = run.stall().unwrap();
+    assert!(done.contains("finish"), "{done}");
+    finish(&run);
+}
+
 /// The user interrupted the first member for the last time. The other one still
 /// starts by itself.
 #[test]
@@ -1275,6 +1307,8 @@ struct Walk {
     /// States from which the named steps led to the end of the run.
     known: BTreeSet<String>,
     seen: BTreeSet<String>,
+    /// How often [`End::Lost`] was reached. A run can refuse its request.
+    lost: usize,
 }
 
 impl Walk {
@@ -1462,7 +1496,10 @@ impl Walk {
             }
             End::Lost => {
                 self.deliver(name, &pid);
-                self.team.binding.call_worker(name).unwrap();
+                let ask = json!({"action": "request", "to": name});
+                if self.handoff("", ask).is_err() {
+                    return false;
+                }
                 for _ in 0..3 {
                     let pid = self.pid(name);
                     if self.team.binding.reserve(name, &pid).is_err() {
@@ -1470,6 +1507,7 @@ impl Walk {
                     }
                     self.team.binding.release_launch(&pid, "none").unwrap();
                 }
+                self.lost += 1;
             }
             End::Good if worker => {
                 for request in self.pending(&pid) {
@@ -1676,6 +1714,16 @@ impl Walk {
             "resolve" => input["action"] = json!("resolve"),
             "request another round" => {}
             "take it with to=coordinator" => input["to"] = json!("coordinator"),
+            "give it to another worker with `to`" => {
+                let run = self.run();
+                let mut names = run["members"].as_object().unwrap().keys();
+                let taken = names.any(|name| {
+                    input["to"] = json!(name);
+                    request["to"] != *name && self.handoff("", input.clone()).is_ok()
+                });
+                assert!(taken, "nobody takes {request}");
+                return;
+            }
             _ => panic!("{step}"),
         }
         self.handoff("", input).unwrap();
@@ -1741,6 +1789,7 @@ fn the_named_steps_finish(mode: Mode) {
         calls: 0,
         known: BTreeSet::new(),
         seen: BTreeSet::new(),
+        lost: 0,
     };
     for file in ["a.rs", "b.rs"] {
         walk.team.write(file, FIRST);
@@ -1752,6 +1801,7 @@ fn the_named_steps_finish(mode: Mode) {
         assert!(walk.happens(Event::Run(name, End::Good)));
     }
     walk.explore("After the work:", 2);
+    assert!(walk.lost > 0, "no launch failed three times");
 }
 
 #[test]

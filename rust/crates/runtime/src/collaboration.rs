@@ -141,7 +141,9 @@ struct Member {
     pending: Option<u64>,
     #[serde(default)]
     work: wake::Work,
-    any_post: bool,
+    /// The generation that waits for any post, unless it waited for a call since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    any_post_for: Option<u32>,
     generation: u32,
     checkpoint: Option<String>,
     evidence: Option<String>,
@@ -177,7 +179,8 @@ struct Member {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     findings: Option<findings::Findings>,
     /// Why it is paused. A generation that continues after the user had control
-    /// keeps this until it ends, because it may never run.
+    /// keeps this until it ends, because it may never run. So does a member that
+    /// failed because the process ended meanwhile, until it starts again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pause: Option<Pause>,
     /// What the user changed in its files since it last delivered.
@@ -199,6 +202,9 @@ const ENDED: &str = "Collaboration is stopped, superseded or awaiting approval";
 
 /// Why a member failed when its process ended first.
 const INTERRUPTED: &str = "interrupted";
+
+/// Why a check failed that waited to run again.
+const REVISED: &str = "the task was revised before it ran again, so add it again";
 
 /// What the coordinator asked a new member to do.
 #[derive(Debug, Clone)]
@@ -234,7 +240,7 @@ impl Member {
             staged_read: None,
             pending: None,
             work: wake::Work::default(),
-            any_post: false,
+            any_post_for: None,
             generation: 0,
             checkpoint: None,
             evidence: None,
@@ -745,7 +751,7 @@ impl TaskStore {
                 if let Some(previous) = &run.owner {
                     self.check_collaboration_owner(previous, terminal_cleanup)?;
                     if previous != &owner && !terminal_cleanup && run.left_members() {
-                        if args != "resume" {
+                        if args != "resume" && run.phase == Phase::Running {
                             return Err(format!("The process that ran the active members ended. Use {0} resume to continue without them, or {0} stop.", mode.slash()));
                         }
                         run.interrupt();
@@ -861,6 +867,15 @@ impl Run {
         });
         for member in self.members.values_mut() {
             member.evidence = None;
+            // So does a check that waited to run again, also after the user had
+            // control. What it found before counts.
+            if matches!(member.status.as_str(), "queued" | "blocked")
+                || (member.role != "worker" && member.taken_over())
+            {
+                member.status = "failed".into();
+                member.reason = Some(REVISED.into());
+                member.pause = None;
+            }
         }
         self.settle_requests();
         Ok(())
@@ -874,9 +889,9 @@ impl Run {
             if member.status == "working" {
                 member.fail();
             } else if member.taken_over() {
-                // It ended as a failed one does, apart from its status.
+                // It ended as a failed one does, apart from its status. Its pause
+                // still tells how its files were when the user took control.
                 member.status = "failed".into();
-                member.pause = None;
             } else {
                 continue;
             }
@@ -944,6 +959,7 @@ impl Run {
                         .is_some_and(|r| r.incoming() || r.cancel_requested()) => {}
             "approve" if self.mode == Mode::Teamwork && self.phase == Phase::Interview => {
                 self.phase = Phase::Running;
+                self.rework.resume();
                 start = true;
                 if self.current_draft().1.is_none() {
                     request = Some(self.request.clone());
@@ -1259,12 +1275,16 @@ impl Run {
     }
 
     fn permits(&self) -> Result<(), String> {
-        if self.remote.as_ref().is_some_and(|r| !r.permits()) {
-            return Err(
+        match &self.remote {
+            Some(peer) if peer.cancel_requested() => Err(
+                "The peer requested cancellation. The user has to acknowledge it with /teamwork stop."
+                    .into(),
+            ),
+            Some(peer) if !peer.permits() => Err(
                 "Wait for the assigned peer and confirm the result before adding members".into(),
-            );
+            ),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn check_capacity(&self, role: &str) -> Result<(), String> {
@@ -1480,7 +1500,7 @@ impl Run {
                 let _ = write!(s, " · {}", remote.status());
             }
         }
-        if let Some(limit) = self.limit().filter(|_| self.active()) {
+        if let Some(limit) = self.limit() {
             let _ = write!(s, "\n{limit}");
         }
         for (name, m) in &self.prior_checks {
@@ -1502,7 +1522,8 @@ impl Run {
             if m.stopping {
                 s.push_str(" · stopping");
             }
-            if m.holding() {
+            // In another phase nobody can return or kill it.
+            if self.phase == Phase::Running && m.holding() {
                 s.push_str(if m.comes_back() {
                     " · keeps its files"
                 } else {
@@ -1823,7 +1844,7 @@ impl Binding {
             let paused = member.paused();
             member.start(pid, revision);
             member.return_scope = Some(scope.to_vec());
-            member.reason = Some(format!("returned: {reason}"));
+            member.reason = Some(format!("{}{reason}", takeover::RETURNED));
             Ok(paused)
         })?;
         // Continuing after a pause corrects nothing.
@@ -1957,7 +1978,7 @@ impl Binding {
                 // pending after us. Only acknowledge a contiguous saved page.
                 if role == "worker" {
                     m.delivered_revision = Some(m.revision);
-                    m.pending = reader::pending_post(&run.post_index, &name, m.read, m.any_post);
+                    m.pending = reader::pending_post(&run.post_index, &name, m.read, m.hears_all());
                 }
             } else {
                 m.fail();

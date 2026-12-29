@@ -450,9 +450,9 @@ fn a_hanging_retry_is_stopped_and_its_findings_stay() {
     exit(team.cli);
 }
 
-#[test]
-fn four_rounds_without_progress_stop_until_the_user_resumes() {
-    let env = TestEnv::new_mock("rework-limit");
+/// A run that four rounds of the same failed check stopped.
+fn stopped_by_the_limit(name: &str) -> Team {
+    let env = TestEnv::new_mock(name);
     let mut team = Team::start(env, "teamwork", START);
     team.add("builder", "worker", TEXT, "completed");
     let failing = team.runs("false");
@@ -463,6 +463,12 @@ fn four_rounds_without_progress_stop_until_the_user_resumes() {
         team.add("verify", "verifier", &failing, "completed");
     }
     team.finish(LIMIT);
+    team
+}
+
+#[test]
+fn four_rounds_without_progress_stop_until_the_user_resumes() {
+    let mut team = stopped_by_the_limit("rework-limit");
     let retry = json!({"action": "add", "name": "verify", "role": "verifier", "brief": "again"});
     team.call(&retry, LIMIT);
     team.call(
@@ -481,6 +487,26 @@ fn four_rounds_without_progress_stop_until_the_user_resumes() {
     assert_eq!(team.run()["phase"], "Running");
     team.turn("/teamwork resume");
     // Only a changed file ends what the checks found.
+    let correction = team.env.tool_batch_prompt(&json!([
+        {"id": "w", "name": "write_file", "input": {"path": "a.txt", "content": "fixed"}}
+    ]));
+    give_back(&mut team, &correction);
+    team.check("", "true");
+    team.finish("/teamwork Verified");
+    exit(team.cli);
+}
+
+/// The user approves a revised task instead, which allows more rounds as well.
+#[test]
+fn an_approved_revision_ends_the_rework_limit() {
+    let mut team = stopped_by_the_limit("rework-limit-spec");
+    team.cli.resize(50, 400).unwrap();
+    let revised = r#"/teamwork spec {"constraints": "keep it short"}"#;
+    team.cli.send(&format!("{revised}\r")).unwrap();
+    team.expect("Use /teamwork approve 2 to dispatch", "the revised task");
+    assert_eq!(team.shows("/teamwork resume"), 0);
+    team.turn("/teamwork approve 2");
+
     let correction = team.env.tool_batch_prompt(&json!([
         {"id": "w", "name": "write_file", "input": {"path": "a.txt", "content": "fixed"}}
     ]));

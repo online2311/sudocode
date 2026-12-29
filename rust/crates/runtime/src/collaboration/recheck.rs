@@ -82,6 +82,8 @@ impl Binding {
                     brief: String::new(),
                     artifacts: None,
                     findings: None,
+                    unread_results: Vec::new(),
+                    queued_results: Vec::new(),
                     ..previous
                 };
                 run.prior_checks.push((spec.name.clone(), prior));

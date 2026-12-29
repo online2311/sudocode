@@ -335,6 +335,21 @@ fn a_new_process_asks_the_coordinator() {
     assert_eq!(member["reason"], "interrupted", "{member:#}");
     assert_eq!(member["generation"], 1, "{member:#}");
     drop(release);
+
+    // The worker must not overwrite what the user did meanwhile.
+    team.call(
+        &json!({
+            "action": "return", "name": "builder", "scope": ["own.txt"],
+            "reason": "PARITY_SCENARIO:single_turn_text go on"
+        }),
+        "Sub-agent return worker builder: completed",
+    );
+    let told = team.env.captured_message_bodies().into_iter().any(|body| {
+        body.contains("Your earlier attempt was interrupted.")
+            && body.contains("The user took control of the tools during an earlier attempt")
+            && body.contains(r#"changed meanwhile: [\"own.txt\"]"#)
+    });
+    assert!(told, "the worker did not learn what changed");
     exit(team.cli);
 }
 

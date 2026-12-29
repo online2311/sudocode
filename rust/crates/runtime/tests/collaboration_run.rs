@@ -1,7 +1,7 @@
 //! State of a collaboration run that no terminal journey can hold still.
 use std::collections::BTreeMap;
 
-use runtime::collaboration::{Binding, Mode, NewMember, Pause, ResultWaits};
+use runtime::collaboration::{Binding, Handoff, Mode, NewMember, Pause, ResultWaits};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::StdFsBackend;
 use runtime::session_tasks::{TaskStore, TaskTurn};
@@ -159,6 +159,26 @@ fn a_failed_worker_keeps_its_files_until_it_is_returned_or_killed() {
     assert_eq!(binding.ready_members().unwrap(), ["same", "wrote"]);
 }
 
+/// Only a running run has the commands that release them.
+#[test]
+fn the_status_names_held_files_only_while_they_can_be_released() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    let lost = start(&work.binding, "lost", "worker", &["b.rs"]);
+    work.binding.member_done(&lost, None, None).unwrap();
+    let run = |args: &str| work.store.collaborate(Mode::Teamwork, args).unwrap();
+    let held = "holds its files until returned or killed";
+    let failed = "lost (worker) failed";
+    assert!(run("status").message.contains(held));
+    let revised = run(r#"spec {"constraints":"keep it short"}"#).message;
+    assert!(revised.contains(failed), "{revised}");
+    assert!(!revised.contains(held), "{revised}");
+    assert!(run("approve 2").message.contains(held));
+    run("stop");
+    let stopped = run("status").message;
+    assert!(stopped.contains(failed), "{stopped}");
+    assert!(!stopped.contains(held), "{stopped}");
+}
+
 fn pause(binding: &Binding, pid: &str) -> String {
     let quota = ExhaustedQuota {
         model: "some-model".into(),
@@ -210,7 +230,7 @@ fn a_paused_worker_keeps_its_files_and_unread_calls() {
     );
     // Nothing starts it, takes its files or gives up on it.
     assert_eq!(binding.ready_members().unwrap(), ["other"]);
-    binding.call_worker("first").unwrap();
+    ask(&binding, "", "first", "Which port?");
     assert_eq!(binding.ready_members().unwrap(), ["other"]);
     assert!(wake(&binding, "first", "pid-woken").is_err());
     let waiting = &binding.called_since(1).unwrap()[0];
@@ -673,12 +693,96 @@ fn swarm_abandon_is_rejected_without_claiming_owner_and_idle_running_status_hint
     );
 }
 
+/// The session `lead` sends this to the session of `store`. Returns the notice.
+fn peer_event(
+    store: &TaskStore,
+    mailbox: &runtime::mailbox::Mailbox,
+    event: &str,
+    seq: u8,
+    text: &str,
+) -> String {
+    let run_id = "5ef7c432-e225-43c0-9384-8d73fb3f1f10";
+    let eid = format!("0b1f7a52-3c1e-4d0a-9f55-0000000000{seq:02x}");
+    let body = json!({
+        "run": run_id,
+        "event": event,
+        "event_id": eid,
+        "assignment_id": run_id,
+        "spec_revision": 1,
+        "attempt": 1,
+        "text": text,
+    });
+    let envelope = runtime::agent_mailbox::MailboxEnvelope {
+        from: "lead".into(),
+        to: "author".into(),
+        kind: runtime::collaboration::PEER_KIND.into(),
+        request_id: Some(run_id.into()),
+        send_id: Some(eid),
+        timestamp: 0,
+        summary: None,
+        color: None,
+        delivery: runtime::turn_input::InputDelivery::Queue,
+        body: body.to_string(),
+    };
+    store.receive_assignment(&envelope, mailbox).unwrap()
+}
+
+/// Ask the worker `to`. `pid` is the member that asks, or the coordinator if it
+/// is empty. Returns the number of the event.
+fn ask(binding: &Binding, pid: &str, to: &str, text: &str) -> u64 {
+    let input = json!({"action": "request", "to": to, "text": text});
+    let context = call(&format!("{pid}-{input}"));
+    let pid = (!pid.is_empty()).then_some(pid);
+    match binding.handoff(pid, &input, &context).unwrap() {
+        Handoff::Saved { event, .. } => event,
+        Handoff::Page(page) => panic!("{page}"),
+    }
+}
+
+/// The member `pid` answers `request` of the coordinator, which accepts that.
+fn settle(binding: &Binding, pid: &str, request: &str) {
+    for (pid, action) in [(Some(pid), "reply"), (None, "resolve")] {
+        let input = json!({"action": action, "request_id": request, "revision": 1, "text": "8080"});
+        let context = call(&input.to_string());
+        binding.handoff(pid, &input, &context).unwrap();
+    }
+}
+
+#[test]
+fn a_peer_that_cancels_keeps_a_delivered_worker_from_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    config_home::use_own_config_home();
+    init_workspace_flags(dir.path(), BTreeMap::from([("teamwork".to_owned(), true)]));
+    let session = Session::new()
+        .with_persistence_path(dir.path().join("session.jsonl"))
+        .with_workspace_root(dir.path().to_path_buf());
+    let store = session.task_store().unwrap();
+    let mailbox = runtime::mailbox::Mailbox::workspace_local(dir.path(), "author".into());
+    peer_event(&store, &mailbox, "assign", 1, "Write report.txt");
+    store.collaborate(Mode::Teamwork, "accept").unwrap();
+    assert!(store.send_assignment(&mailbox).unwrap());
+    let turn = TaskTurn::begin(store.clone(), None).unwrap().0;
+    let binding = turn.collaboration.unwrap();
+    let writer = start(&binding, "writer", "worker", &["report.txt"]);
+    done(&binding, &writer, None);
+    peer_event(&store, &mailbox, "cancel_request", 2, "");
+
+    let event = ask(&binding, "", "writer", "Which port?");
+    // The run would refuse it, so nobody tries.
+    assert!(binding.reserve("writer", "pid-again").is_err());
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    let receipt = binding.handoff_receipt(event).unwrap().unwrap();
+    assert_eq!(receipt["execution"], "queued", "{receipt}");
+    let reason = receipt["reason"].to_string();
+    assert!(
+        reason.contains("The peer requested cancellation"),
+        "{receipt}"
+    );
+}
+
 #[test]
 fn cancelled_unaccepted_peer_offer_blocks_approve_and_shows_stop_guidance() {
-    use runtime::agent_mailbox::MailboxEnvelope;
-    use runtime::collaboration::PEER_KIND;
     use runtime::mailbox::Mailbox;
-    use runtime::turn_input::InputDelivery;
 
     let dir = tempfile::tempdir().unwrap();
     config_home::use_own_config_home();
@@ -688,37 +792,7 @@ fn cancelled_unaccepted_peer_offer_blocks_approve_and_shows_stop_guidance() {
         .with_workspace_root(dir.path().to_path_buf());
     let store = session.task_store().unwrap();
     let mailbox = Mailbox::workspace_local(dir.path(), "author".into());
-    let run_id = "5ef7c432-e225-43c0-9384-8d73fb3f1f10";
-
-    let send_event = |event: &str, seq: u8, text: &str| {
-        let eid = format!("0b1f7a52-3c1e-4d0a-9f55-0000000000{seq:02x}");
-        let body = json!({
-            "run": run_id,
-            "event": event,
-            "event_id": eid,
-            "assignment_id": run_id,
-            "spec_revision": 1,
-            "attempt": 1,
-            "text": text,
-        });
-        store
-            .receive_assignment(
-                &MailboxEnvelope {
-                    from: "lead".into(),
-                    to: "author".into(),
-                    kind: PEER_KIND.into(),
-                    request_id: Some(run_id.into()),
-                    send_id: Some(eid),
-                    timestamp: 0,
-                    summary: None,
-                    color: None,
-                    delivery: InputDelivery::Queue,
-                    body: body.to_string(),
-                },
-                &mailbox,
-            )
-            .unwrap()
-    };
+    let send_event = |event: &str, seq, text: &str| peer_event(&store, &mailbox, event, seq, text);
 
     let intake = send_event("assign", 1, "Write report.txt");
     assert!(intake.contains("/teamwork accept"), "{intake}");
@@ -1361,8 +1435,48 @@ fn a_post_around_a_wait_starts_the_member_once() {
             assert_eq!(binding.ready_members().unwrap(), [""; 0], "{case}");
             done(&binding, "pid-reader-2", None);
             assert_eq!(binding.ready_members().unwrap(), [""; 0], "{case}");
+            // The wait was over once it started again.
+            post(&binding, &poster, "for nobody");
+            assert_eq!(binding.ready_members().unwrap(), [""; 0], "{case}");
             assert_eq!(binding.member_agent_ids("reader").unwrap().len(), 2);
         }
+    }
+}
+
+/// Nothing ran for the request, so the member still hears what it waited for.
+#[test]
+fn a_failed_launch_does_not_end_a_wait_for_any_post() {
+    for moment in ["after", "during"] {
+        let (_dir, _store, binding) = swarm();
+        let reader = start(&binding, "reader", "worker", &["a.txt"]);
+        let poster = start(&binding, "poster", "worker", &["b.txt"]);
+        let input = json!({"mentions_only": false});
+        let context = call("wait");
+        binding
+            .board(Some(&reader), "swarm_wait", &input, &context)
+            .unwrap();
+        done(&binding, &reader, None);
+        ask(&binding, "", "reader", "Which port?");
+        for attempt in ["pid-lost-1", "pid-lost-2"] {
+            wake(&binding, "reader", attempt).unwrap();
+            if moment == "during" && attempt == "pid-lost-2" {
+                post(&binding, &poster, "look");
+            }
+            binding.release_launch(attempt, "no model").unwrap();
+        }
+        let give = json!({"action": "request", "request_id": "R1", "revision": 1, "to": "poster", "text": "Which port?"});
+        binding.handoff(None, &give, &call("give")).unwrap();
+        if moment == "after" {
+            assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+            post(&binding, &poster, "look");
+        }
+        assert_eq!(binding.ready_members().unwrap(), ["reader"], "{moment}");
+        wake(&binding, "reader", "pid-reader-2").unwrap();
+        assert_eq!(read(&binding, "pid-reader-2"), ["look"], "{moment}");
+        done(&binding, "pid-reader-2", None);
+        // Now the wait is over.
+        post(&binding, &poster, "for nobody");
+        assert_eq!(binding.ready_members().unwrap(), [""; 0], "{moment}");
     }
 }
 
@@ -1394,6 +1508,8 @@ fn a_failed_launch_gives_the_place_back_a_few_times() {
     assert_eq!(calls.len(), 1);
     let reason = calls[0].reason.as_deref().unwrap();
     assert!(reason.contains("3 launches failed") && reason.contains("no model"));
+    // It does not start for this call by itself.
+    assert!(calls[0].refused, "{calls:?}");
 
     for name in ["idle", "new"] {
         give_back(&binding, name, &format!("pid-{name}-back"), "a.txt").unwrap();
@@ -1620,7 +1736,7 @@ fn a_dependent_waits_while_its_upstream_has_new_work() {
         next.depends_on = vec!["on-a".into()];
         binding.enqueue(&next).unwrap();
         assert_eq!(binding.ready_members().unwrap(), ["next"]);
-        binding.call_worker("on-a").unwrap();
+        ask(binding, "", "on-a", "Which port?");
         assert_eq!(binding.ready_members().unwrap(), ["on-a"]);
         assert!(binding.activate_queued("next", "pid-early").is_err());
         if mode == Mode::Swarm {
@@ -1630,6 +1746,7 @@ fn a_dependent_waits_while_its_upstream_has_new_work() {
             assert_eq!(reason, Some("It waits for on-a."));
         }
         wake(binding, "on-a", "pid-again").unwrap();
+        settle(binding, "pid-again", "R1");
         done(binding, "pid-again", None);
         assert_eq!(binding.ready_members().unwrap(), ["next"]);
     }
@@ -1665,6 +1782,48 @@ fn a_corrected_task_drops_members_that_never_ran() {
         binding.enqueue(&again).unwrap();
     }
     assert_eq!(binding.ready_members().unwrap(), ["failed", "waits"]);
+}
+
+/// Their briefs were written for the earlier task, but what they found still counts.
+#[test]
+fn a_corrected_task_does_not_repeat_a_check_by_itself() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    let binding = &work.binding;
+    work.report_findings("queued", &["a.rs"]);
+    let mut check = binding.assignment("queued").unwrap();
+    check.name = "blocked".into();
+    check.depends_on = vec!["on-a".into()];
+    binding.enqueue(&check).unwrap();
+    binding.activate_queued("blocked", "pid-blocked").unwrap();
+    done(binding, "pid-blocked", None);
+    give_back(binding, "on-a", "pid-lost", "a.rs").unwrap();
+    binding.member_done("pid-lost", None, None).unwrap();
+    let checks = ["blocked", "queued"];
+    for name in checks {
+        let mut again = binding.assignment(name).unwrap();
+        again.brief = "Judge the first task".into();
+        binding.recheck(&again).unwrap();
+        assert_eq!(binding.describe(name).unwrap()["status"], name);
+    }
+
+    let command = |args: &str| work.store.collaborate(Mode::Teamwork, args).unwrap();
+    command(r#"spec {"objective":"another task"}"#);
+    command("approve 2");
+    let turn = TaskTurn::begin(work.store.clone(), None).unwrap().0;
+    let binding = turn.collaboration.unwrap();
+    give_back(&binding, "on-a", "pid-back", "a.rs").unwrap();
+    done(&binding, "pid-back", None);
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    let report = command("status").message;
+    for name in checks {
+        let failed = format!("\n{name} (reviewer) failed");
+        assert!(report.contains(&failed), "{report}");
+        assert!(report.contains("the task was revised"), "{report}");
+        let mut again = binding.assignment(name).unwrap();
+        again.brief = "Judge the other task".into();
+        binding.recheck(&again).unwrap();
+    }
+    assert_eq!(binding.ready_members().unwrap(), checks);
 }
 
 /// The user can go on as soon as the session can be saved again.
@@ -1750,7 +1909,7 @@ fn a_call_says_what_each_member_waits_for() {
     }
 }
 
-/// Requests between Teamwork members use this. No board shows them.
+/// No board shows a request between Teamwork members.
 #[test]
 fn new_work_starts_a_delivered_teamwork_worker_once() {
     let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
@@ -1761,10 +1920,11 @@ fn new_work_starts_a_delivered_teamwork_worker_once() {
     };
     shown("on-a (worker) delivered");
     assert_eq!(binding.describe("on-a").unwrap()["status"], "delivered");
-    assert!(binding.call_worker("nobody").is_err());
+    let input = json!({"action": "request", "to": "nobody", "text": "Which port?"});
+    assert!(binding.handoff(None, &input, &call("nobody")).is_err());
     assert_eq!(binding.ready_members().unwrap(), [""; 0]);
 
-    binding.call_worker("on-a").unwrap();
+    ask(binding, "", "on-a", "Which port?");
     shown("has new work");
     assert_eq!(binding.ready_members().unwrap(), ["on-a"]);
     wake(binding, "on-a", "pid-lost").unwrap();
@@ -1774,18 +1934,25 @@ fn new_work_starts_a_delivered_teamwork_worker_once() {
     wake(binding, "on-a", "pid-again").unwrap();
     assert_eq!(binding.ready_members().unwrap(), [""; 0]);
     // This generation may not see what arrives while it runs.
-    binding.call_worker("on-a").unwrap();
+    ask(binding, "", "on-a", "Which path?");
+    settle(binding, "pid-again", "R1");
     done(binding, "pid-again", None);
     assert_eq!(binding.ready_members().unwrap(), ["on-a"]);
-    let finish = binding.manage("finish", &json!({}), &StdFsBackend);
-    assert!(finish.unwrap_err().contains("outstanding assignments"));
+    let assert_open = || {
+        let finish = binding.manage("finish", &json!({}), &StdFsBackend);
+        let refused = finish.unwrap_err();
+        assert!(refused.contains("R2 round 1"), "{refused}");
+    };
+    assert_open();
 
     // What a failed generation took is not done either.
     wake(binding, "on-a", "pid-failed").unwrap();
+    assert!(binding.requests_for("pid-failed").unwrap().is_some());
     binding.member_done("pid-failed", None, None).unwrap();
     give_back(binding, "on-a", "pid-back", "a.rs").unwrap();
     done(binding, "pid-back", None);
     assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    assert_open();
 }
 
 /// A finished member and the coordinator can look for ready members at once.
@@ -1794,7 +1961,7 @@ fn one_of_several_starters_gets_a_member() {
     for mode in [Mode::Teamwork, Mode::Swarm] {
         let work = Work::delivered(mode, &["a.rs"]);
         let binding = &work.binding;
-        binding.call_worker("on-a").unwrap();
+        ask(binding, "", "on-a", "Which port?");
         enqueue(binding, "new", "worker", &["b.rs"]);
         let barrier = std::sync::Barrier::new(6);
         let won = std::thread::scope(|scope| {

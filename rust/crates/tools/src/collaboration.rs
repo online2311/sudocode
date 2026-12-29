@@ -568,7 +568,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
             ),
             (
                 "swarm_wait",
-                "Yield this turn when caught up. A mention wakes a waiting worker or the coordinator, and with mentions_only=false any post of somebody else does. Requests wake them too, and results wake the coordinator. Posts never wake a reviewer or verifier. The coordinator first gets every post that it has not read, and its wait for any post ends once it reads a new one.",
+                "Yield this turn when caught up. A mention wakes a waiting worker or the coordinator, and with mentions_only=false any post of somebody else does. Requests wake them too, and results wake the coordinator. Posts never wake a reviewer or verifier. The coordinator first gets every post that it has not read, and its wait for any post ends once it reads a new one. The one of a worker ends when it starts again.",
                 json!({"type":"object","properties":{"since":{"type":"integer"},"mentions_only":{"type":"boolean"}}}),
             ),
         ] {
@@ -864,8 +864,8 @@ fn wake(
     ctx: &ToolDispatchContext,
     fs: &Arc<dyn FsBackend>,
 ) -> Result<String, String> {
-    // The turn loop or another member can start it after the coordinator last
-    // looked, and a launch that is refused leaves a failed job behind.
+    // The run itself only refuses a member that conflicts with one at work. A
+    // check also has to come after work that is ready but not started yet.
     if !binding.ready_members()?.iter().any(|ready| ready == name) {
         return Ok(binding.describe(name)?.to_string());
     }
@@ -885,9 +885,11 @@ fn return_work(
     let member = binding.assignment(name)?;
     let title = format!("return {}", member.title());
     let earlier = binding.earlier_work(name)?;
+    let changes = binding.changed_by_user(name, fs.as_ref())?;
     let returned = Returned {
         reason,
         scope: &scope,
+        changes: &changes,
         interrupted,
         unfinished: earlier.unfinished,
         ran: earlier.ran,

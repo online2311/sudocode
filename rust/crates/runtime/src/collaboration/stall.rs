@@ -139,7 +139,7 @@ impl Run {
     fn stall_reason(&self) -> Reason {
         let room = Room::of(self);
         let open = || {
-            let request = self.first_request(None)?;
+            let request = self.first_request(None, &room)?;
             Some((format!("Open request {request}"), None))
         };
         self.starting()
@@ -226,12 +226,13 @@ impl Run {
             let blocked = m.status == "environment_blocked";
             blocked.then(|| format!("Check {name} could not run{}.", why(m)))
         };
+        // The run finishes without one that is not required.
         let blocked = |name: &str, m: &Member| {
-            let cause = self.blocked_by(name, m)?;
+            let cause = self.blocked_by(name, m).filter(|_| m.unresolved())?;
             Some(format!("Member {name} is {cause}."))
         };
         let failed = |name: &str, m: &Member| {
-            let failed = m.status == "failed" && !m.findings_ended();
+            let failed = m.status == "failed" && m.unresolved();
             failed.then(|| format!("Member {name} failed{}.", why(m)))
         };
         let called = |name: &str, m: &Member| {
@@ -250,7 +251,7 @@ impl Run {
             let mut members = self.members.iter();
             let (name, _) = members
                 .find(|(_, m)| m.status == "waiting" && m.has_work() && m.pending.is_none())?;
-            let request = self.first_request(Some(name))?;
+            let request = self.first_request(Some(name), room)?;
             Some((format!("Open request {request}"), None))
         };
         stuck(&no_environment)

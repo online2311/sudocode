@@ -217,7 +217,7 @@ impl Run {
             .iter_mut()
             .filter(|(name, m)| *name != actor && m.role == "worker" && m.status != "killed")
             .collect::<Vec<_>>();
-        for (_, member) in workers.iter_mut().filter(|(_, m)| m.any_post) {
+        for (_, member) in workers.iter_mut().filter(|(_, m)| m.hears_all()) {
             member.pending = Some(seq);
         }
         let mut calls: Vec<String> = Vec::new();
@@ -458,7 +458,7 @@ impl Binding {
                 since = read;
                 let any_post = input["mentions_only"].as_bool() == Some(false);
                 match run.members.get_mut(&actor) {
-                    Some(member) => member.any_post = any_post,
+                    Some(member) => member.any_post_for = any_post.then_some(member.generation),
                     None => run.coordinator.any_post_from = any_post.then_some(read),
                 }
                 // Nobody may be at work who could wake the coordinator later, so

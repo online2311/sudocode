@@ -232,6 +232,8 @@ pub(super) fn start_member(
 pub(super) struct Returned<'a> {
     pub reason: &'a str,
     pub scope: &'a [String],
+    /// What the user changed in its files since it last delivered.
+    pub changes: &'a str,
     /// Its process ended during the latest attempt.
     pub interrupted: bool,
     /// The latest attempt ran and did not finish.
@@ -261,6 +263,9 @@ impl Returned<'_> {
             self.reason,
             self.scope.join(", ")
         );
+        if !self.changes.is_empty() {
+            let _ = write!(brief, "\n{}", self.changes);
+        }
         if !continues {
             let _ = write!(brief, "\nOriginal assignment: {}", member.brief);
         }

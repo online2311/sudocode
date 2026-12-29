@@ -37,6 +37,24 @@ impl Changes {
     pub(super) fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The same for the worker, or nothing if nothing changed.
+    fn told(&self) -> String {
+        let names =
+            |paths: &[String]| -> Value { paths.iter().map(|path| untrusted_json(path)).collect() };
+        let mut text = String::new();
+        if !self.by_user.is_empty() {
+            let _ = write!(text, " These of your files changed meanwhile: {}. Keep what the user changed unless your task requires otherwise.", names(&self.by_user));
+        }
+        if !self.unknown.is_empty() {
+            let _ = write!(
+                text,
+                " These could not be compared: {}.",
+                names(&self.unknown)
+            );
+        }
+        text
+    }
 }
 
 impl Display for TakeOver {
@@ -45,7 +63,7 @@ impl Display for TakeOver {
     }
 }
 
-const RETURNED: &str = "returned: ";
+pub(super) const RETURNED: &str = "returned: ";
 
 /// The files that can be compared. A directory has no digest.
 fn digests<'a>(
@@ -95,10 +113,28 @@ impl Member {
 
     /// Everything that this member may have changed, each path once.
     fn touched(&self) -> impl Iterator<Item = &String> {
-        let scope = self.return_scope.iter().flatten();
+        let scope = self.return_scope.iter().chain(&self.held).flatten();
         let mut seen = BTreeSet::new();
         let all = self.files.iter().chain(&self.written).chain(scope);
         all.filter(move |path| seen.insert(path_key(path)))
+    }
+
+    /// What it has to know about its files, which were as in `taken` when the user
+    /// took control. This reads them.
+    fn changes_since(&self, taken: &TakeOver, fs: &dyn FsBackend) -> Changes {
+        let now = digests(fs, self.touched());
+        let mut changes = self.changes.clone();
+        for path in self.touched() {
+            let list = match (taken.files.get(path), now.get(path)) {
+                (Some(before), Some(now)) if before == now => continue,
+                (Some(_), Some(_)) => &mut changes.by_user,
+                _ => &mut changes.unknown,
+            };
+            if !list.contains(path) {
+                list.push(path.clone());
+            }
+        }
+        changes
     }
 }
 
@@ -220,36 +256,18 @@ impl Binding {
         else {
             return Ok(None);
         };
-        let now = digests(fs, member.touched());
-        let mut changes = member.changes.clone();
-        for path in member.touched() {
-            let list = match (taken.files.get(path), now.get(path)) {
-                (Some(before), Some(now)) if before == now => continue,
-                (Some(_), Some(_)) => &mut changes.by_user,
-                _ => &mut changes.unknown,
-            };
-            if !list.contains(path) {
-                list.push(path.clone());
-            }
-        }
-        let Changes { by_user, unknown } = self.update(|run| {
+        let changes = member.changes_since(&taken, fs);
+        self.update(|run| {
             let mut members = run.members.values_mut();
             let member = members.find(|m| m.agent_id == pid && m.continues());
             member.ok_or("Stale member generation")?.changes = changes.clone();
-            Ok(changes)
+            Ok(())
         })?;
-        let names =
-            |paths: &[String]| -> Value { paths.iter().map(|path| untrusted_json(path)).collect() };
         let mut text = "The user took control of the tools while you worked, which stopped you, and returned it now.".to_owned();
-        if by_user.is_empty() && unknown.is_empty() {
+        if changes.is_empty() {
             text.push_str(" None of your files changed meanwhile.");
         }
-        if !by_user.is_empty() {
-            let _ = write!(text, " These of your files changed meanwhile: {}. Keep what the user changed unless your task requires otherwise.", names(&by_user));
-        }
-        if !unknown.is_empty() {
-            let _ = write!(text, " These could not be compared: {}.", names(&unknown));
-        }
+        text.push_str(&changes.told());
         text.push_str(" A command that you ran when you were stopped may have written something, so check the present state before you continue.");
         if let Some(scope) = &member.return_scope {
             let reason = taken.returned.as_deref().unwrap_or("not recorded");
@@ -260,5 +278,34 @@ impl Binding {
             );
         }
         Ok(Some(neutralize_untrusted_markup(&text)))
+    }
+
+    /// What the user changed in the files of the worker `name` since it last
+    /// delivered, for its return, or nothing. Call this before the claim, which
+    /// forgets how the files were when the user took control.
+    pub fn changed_by_user(&self, name: &str, fs: &dyn FsBackend) -> Result<String, String> {
+        let member = self.update(|run| {
+            let member = run.members.get(name).cloned();
+            member.ok_or_else(|| "Unknown member".into())
+        })?;
+        let changes = match &member.pause {
+            Some(Pause::User(taken)) => member.changes_since(taken, fs),
+            _ => member.changes,
+        };
+        if changes.is_empty() {
+            return Ok(String::new());
+        }
+        self.update(|run| {
+            let current = run.members.get_mut(name);
+            // Otherwise somebody else started it, and the claim fails.
+            if let Some(current) = current.filter(|m| m.agent_id == member.agent_id) {
+                current.changes = changes.clone();
+            }
+            Ok(())
+        })?;
+        let told = changes.told();
+        let text =
+            format!("The user took control of the tools during an earlier attempt of yours.{told}");
+        Ok(neutralize_untrusted_markup(&text))
     }
 }

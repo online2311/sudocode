@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use runtime::background_tasks::{
     BackgroundTask, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTasks,
 };
-use runtime::collaboration::{Binding, Mode, NewMember};
+use runtime::collaboration::{Binding, Mode, NewMember, Pause};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::StdFsBackend;
 use runtime::session_tasks::{TaskStore, TaskTurn};
@@ -98,6 +98,12 @@ impl Place {
         self.binding.since_take_over(pid, &StdFsBackend).unwrap()
     }
 
+    /// What a worker that the coordinator returns learns.
+    fn changed(&self, name: &str) -> String {
+        let _root = WorkspaceRootScope::enter(self.dir.path());
+        self.binding.changed_by_user(name, &StdFsBackend).unwrap()
+    }
+
     fn member(&self, name: &str) -> Value {
         self.run()["members"][name].clone()
     }
@@ -127,6 +133,15 @@ impl Place {
     fn finish(&self) -> Result<String, String> {
         let _root = WorkspaceRootScope::enter(self.dir.path());
         self.binding.manage("finish", &json!({}), &StdFsBackend)
+    }
+
+    /// The process that ran the members ends, and another one loads the session.
+    fn restart(&mut self) {
+        let gone = swarm();
+        self.store = gone.store;
+        self.binding = gone.binding;
+        let session = Session::load_from_path(self.dir.path().join("session.jsonl")).unwrap();
+        self.store = open(self.dir.path(), session);
     }
 
     fn give_back(&self, name: &str, file: &str, pid: &str) -> Result<(), String> {
@@ -510,6 +525,38 @@ fn what_the_user_changed_is_named_until_the_worker_delivers() {
     assert!(news.contains("None of your files changed"), "{news}");
 }
 
+/// The coordinator returns a worker whose next attempt ended without a result.
+#[test]
+fn a_return_names_what_the_user_changed_before_the_attempt_that_ended() {
+    let place = swarm();
+    place.write("a.txt", "before");
+    let one = place.start("one", "worker", &["a.txt", "b.txt"]);
+    assert_eq!(place.changed("one"), "");
+    place.take(&one);
+    place.write("a.txt", "by the user");
+    place.binding.continue_member("one", "pid-2").unwrap();
+    place.since("pid-2").unwrap();
+    // Its own work after that is not the user's.
+    place.write("b.txt", "by the worker");
+    let quota =
+        json!({"cause": "quota", "model": "small", "usage": {"used": null, "remaining": null}});
+    let quota: Pause = serde_json::from_value(quota).unwrap();
+    place.binding.pause("pid-2", &quota).unwrap();
+    let told = r#"changed meanwhile: ["a.txt"]"#;
+    let news = place.changed("one");
+    assert!(news.contains(told), "{news}");
+    assert!(news.contains("user took control"), "{news}");
+
+    // Also after another attempt that failed, and only until it delivers.
+    place.give_back("one", "a.txt", "pid-3").unwrap();
+    place.binding.member_done("pid-3", None, None).unwrap();
+    let news = place.changed("one");
+    assert!(news.contains(told), "{news}");
+    place.give_back("one", "a.txt", "pid-4").unwrap();
+    place.done("pid-4", None);
+    assert_eq!(place.changed("one"), "");
+}
+
 /// JSON writes a line break in a name as two characters, which would hide a tag.
 #[cfg(unix)]
 #[test]
@@ -682,13 +729,8 @@ fn a_new_process_leaves_the_decision_to_the_coordinator() {
     let mut place = swarm();
     let one = place.start("one", "worker", &["a.txt"]);
     place.take(&one);
-    let path = place.dir.path().join("session.jsonl");
-    // The process that ran the members ends.
-    let gone = swarm();
-    place.store = gone.store;
-    place.binding = gone.binding;
-    let session = Session::load_from_path(&path).unwrap();
-    let store = open(place.dir.path(), session);
+    place.restart();
+    let store = place.store.clone();
     place.binding = bind(&store);
     assert!(place.binding.ready_members().is_err());
     let status = store.collaborate(Mode::Swarm, "status").unwrap().message;
@@ -701,6 +743,154 @@ fn a_new_process_leaves_the_decision_to_the_coordinator() {
     let scope = ["a.txt".to_owned()];
     let interrupted = place.binding.check_return("one", "go on", &scope);
     assert!(interrupted.unwrap());
+}
+
+/// Nobody compared the files before the process ended.
+#[test]
+fn a_return_names_what_the_user_changed_while_the_process_ended() {
+    let mut place = swarm();
+    for file in ["same.txt", "edited.txt", "scope.txt"] {
+        place.write(file, "before");
+    }
+    let one = place.start("one", "worker", &["same.txt", "edited.txt"]);
+    place.binding.member_done(&one, None, None).unwrap();
+    place.give_back("one", "scope.txt", "pid-2").unwrap();
+    place.take("pid-2");
+    place.restart();
+    for file in ["edited.txt", "scope.txt"] {
+        place.write(file, "by the user");
+    }
+    place.store.collaborate(Mode::Swarm, "resume").unwrap();
+    place.binding = bind(&place.store);
+
+    let told = r#"changed meanwhile: ["edited.txt","scope.txt"]"#;
+    let news = place.changed("one");
+    assert!(news.contains(told), "{news}");
+    assert!(!news.contains("same.txt"), "{news}");
+    // The next attempt never runs, and what it wrote would be its own.
+    place.give_back("one", "same.txt", "pid-3").unwrap();
+    assert_eq!(place.member("one").get("pause"), None);
+    place.write("same.txt", "by the worker");
+    place.binding.fail_launch("pid-3", "no host").unwrap();
+    let news = place.changed("one");
+    assert!(news.contains(told), "{news}");
+}
+
+/// Only the approval can go on then, because resume needs an approved run.
+#[test]
+fn a_task_revised_after_a_pause_can_be_approved_by_a_new_process() {
+    let mut place = place(Mode::Teamwork, "[skip-interview] write the page");
+    let one = place.start("one", "worker", &["a.txt"]);
+    place.take(&one);
+    let run = |place: &Place, args: &str| place.store.collaborate(Mode::Teamwork, args);
+    run(&place, r#"spec {"constraints": "keep it short"}"#).unwrap();
+    place.restart();
+    assert_eq!(place.member("one")["status"], "paused");
+    let resume = run(&place, "resume").err().unwrap();
+    assert!(resume.contains("Only an approved"), "{resume}");
+    run(&place, "approve 2").unwrap();
+    assert_eq!(place.run()["phase"], "Running");
+    let member = place.member("one");
+    assert_eq!(member["status"], "failed", "{member:#}");
+    assert_eq!(member["reason"], "interrupted", "{member:#}");
+    place.binding = bind(&place.store);
+    assert_eq!(place.ready(), Vec::<String>::new());
+    place.give_back("one", "a.txt", "pid-2").unwrap();
+}
+
+/// Their briefs were written for the earlier task, but what they found still counts.
+#[test]
+fn a_revised_task_does_not_continue_the_checks_that_the_user_stopped() {
+    let place = place(Mode::Teamwork, "[skip-interview] write the page");
+    let one = place.start("one", "worker", &["a.txt"]);
+    place.done(&one, None);
+    place.write("a.txt", "a");
+    let again = place.start("again", "reviewer", &["a.txt"]);
+    place.judge(&again);
+    place.done(&again, None);
+    let mut check = place.binding.assignment("again").unwrap();
+    check.brief = "Look once more".into();
+    place.binding.recheck(&check).unwrap();
+    place
+        .binding
+        .activate_queued("again", "pid-again-2")
+        .unwrap();
+    let new = place.start("new", "verifier", &[]);
+    for pid in ["pid-again-2", &new] {
+        place.take(pid);
+    }
+    let checks = ["again", "new"];
+    assert_eq!(place.ready(), checks);
+
+    let run = |args: &str| place.store.collaborate(Mode::Teamwork, args).unwrap();
+    let findings = place.member("again")["findings"].clone();
+    run(r#"spec {"objective": "write another page"}"#);
+    run("approve 2");
+    let binding = bind(&place.store);
+    assert_eq!(binding.ready_members().unwrap(), [""; 0]);
+    for name in checks {
+        let member = place.member(name);
+        assert_eq!(member["status"], "failed", "{member:#}");
+        let reason = member["reason"].as_str().unwrap();
+        assert!(reason.contains("the task was revised"), "{member:#}");
+        assert_eq!(member.get("pause"), None, "{member:#}");
+        assert!(binding.continue_member(name, "pid-late").is_err());
+        let mut check = binding.assignment(name).unwrap();
+        check.brief = "Judge the other task".into();
+        binding.recheck(&check).unwrap();
+    }
+    assert!(findings.is_object(), "{findings}");
+    assert_eq!(place.member("again")["findings"], findings);
+    assert_eq!(binding.ready_members().unwrap(), checks);
+}
+
+/// Nobody can resume a task that waits for its approval, and the approval lifts
+/// the limit.
+#[test]
+fn a_task_revised_at_the_rework_limit_asks_for_no_resume() {
+    let place = place(Mode::Teamwork, "[skip-interview] write the page");
+    let one = place.start("one", "worker", &["a.txt"]);
+    place.done(&one, None);
+    for round in 1..=4 {
+        let check = place.start(&format!("check-{round}"), "reviewer", &["a.txt"]);
+        place.done(&check, None);
+        let pid = format!("pid-again-{round}");
+        place.give_back("one", "a.txt", &pid).unwrap();
+        place.done(&pid, None);
+    }
+    let last = place.start("last", "reviewer", &["a.txt"]);
+    let beside = place.start("beside", "verifier", &[]);
+    place.take(&beside);
+    place.done(&last, None);
+
+    let run = |args: &str| place.store.collaborate(Mode::Teamwork, args).unwrap();
+    let status = run("status").message;
+    assert!(status.contains("with /teamwork resume"), "{status}");
+    for refused in [
+        place
+            .binding
+            .check_return("one", "again", &["a.txt".into()])
+            .unwrap_err(),
+        place.finish().unwrap_err(),
+        place
+            .binding
+            .continue_member("beside", "pid-early")
+            .unwrap_err(),
+    ] {
+        assert!(refused.contains("Rework limit reached"), "{refused}");
+    }
+    let status = run(r#"spec {"constraints": "keep it short"}"#).message;
+    assert!(status.contains("beside (verifier)"), "{status}");
+    assert!(!status.contains("/teamwork resume"), "{status}");
+    run("approve 2");
+    let status = run("status").message;
+    assert!(!status.contains("Rework limit"), "{status}");
+    let binding = bind(&place.store);
+    assert_eq!(binding.rework_limit().unwrap(), None);
+    let scope = ["a.txt".to_owned()];
+    binding
+        .prepare_return("one", "again", &scope, "pid-new")
+        .unwrap();
 }
 
 /// The pause arrives while a member ends anyway, or right after the coordinator

@@ -6,8 +6,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use runtime::agent_mailbox::MailboxEnvelope;
-use runtime::collaboration::{Mode, NewMember, PEER_KIND};
+use runtime::collaboration::{Binding, Mode, NewMember, PEER_KIND};
 use runtime::experiments::init_workspace_flags;
+use runtime::fs_backend::StdFsBackend;
 use runtime::mailbox::Mailbox;
 use runtime::session_tasks::{TaskStore, TaskTurn};
 use runtime::turn_input::InputDelivery;
@@ -108,6 +109,48 @@ fn accept_offer(store: &TaskStore, dir: &Path) {
     assert!(store.send_assignment(&mailbox).unwrap());
 }
 
+/// Finish goes without optional workers that never ran, so the delivery does too.
+fn finish_without_optional_workers(binding: &Binding) {
+    let add = |name: &str, role: &str, files: &[&str], depends_on: &[&str], required| {
+        let member = NewMember {
+            name: name.into(),
+            role: role.into(),
+            brief: "Do it".into(),
+            files: files.iter().map(ToString::to_string).collect(),
+            depends_on: depends_on.iter().map(ToString::to_string).collect(),
+            required,
+        };
+        binding.enqueue(&member).unwrap();
+    };
+    let manage = |input: Value| {
+        let action = input["action"].as_str().unwrap();
+        binding.manage(action, &input, &StdFsBackend).unwrap()
+    };
+    add("gone", "worker", &["gone.txt"], &[], true);
+    add("blocked", "worker", &["blocked.txt"], &["gone"], false);
+    manage(json!({"action": "kill", "name": "gone"}));
+    add("failed", "worker", &["failed.txt"], &[], false);
+    for attempt in 0..3 {
+        let pid = format!("pid-failed-{attempt}");
+        binding.activate_queued("failed", &pid).unwrap();
+        binding.release_launch(&pid, "no host").unwrap();
+    }
+    for (name, role) in [("review", "reviewer"), ("verify", "verifier")] {
+        add(name, role, &[], &[], true);
+        binding.activate_queued(name, name).unwrap();
+        let artifacts = binding.artifacts(&StdFsBackend).unwrap();
+        binding.record_artifacts(name, artifacts).unwrap();
+        let evidence = Some("ok".to_owned());
+        binding
+            .member_done(name, Some(name.into()), evidence)
+            .unwrap();
+    }
+    let finished = manage(json!({"action": "finish"}));
+    for left in ["blocked (worker) blocked", "failed (worker) failed"] {
+        assert!(finished.contains(left), "{left}: {finished}");
+    }
+}
+
 #[test]
 fn a_delivery_does_not_hold_the_session_while_git_answers() {
     let dir = tempfile::tempdir().unwrap();
@@ -165,25 +208,8 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
     assert!(error.contains("The run changed"), "{error}");
 
     binding
-        .manage(
-            "kill",
-            &json!({"name":"b"}),
-            &runtime::fs_backend::StdFsBackend,
-        )
+        .manage("kill", &json!({"name":"b"}), &StdFsBackend)
         .unwrap();
-    // A delivered worker gets new work while Git answers.
-    for file in ["asked", "answer"] {
-        std::fs::remove_file(shim.join(file)).unwrap();
-    }
-    let delivery = deliver();
-    wait_for(&shim.join("asked"));
-    binding.call_worker("a").unwrap();
-    std::fs::write(shim.join("answer"), "").unwrap();
-    for delivery in [delivery, deliver()] {
-        let error = delivery.join().unwrap().map(|r| r.message).unwrap_err();
-        assert!(error.contains("Resolve unfinished workers"), "{error}");
-    }
-    binding.reserve("a", "pid-a2").unwrap();
     let handoff = |pid: Option<&str>, input: Value| {
         let call = ToolDispatchContext {
             tool_use_id: Some(input.to_string()),
@@ -191,8 +217,23 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
         };
         binding.handoff(pid, &input, &call).unwrap();
     };
-    let answer =
-        |action: &str| json!({"action": action, "request_id": "R1", "revision": 1, "text": "8080"});
+    let answer = |action: &str, id: &str| json!({"action": action, "request_id": id, "revision": 1, "text": "8080"});
+    // A delivered worker gets new work while Git answers.
+    for file in ["asked", "answer"] {
+        std::fs::remove_file(shim.join(file)).unwrap();
+    }
+    let delivery = deliver();
+    wait_for(&shim.join("asked"));
+    let work = json!({"action": "request", "to": "a", "text": "Which host?"});
+    handoff(None, work);
+    std::fs::write(shim.join("answer"), "").unwrap();
+    for delivery in [delivery, deliver()] {
+        let error = delivery.join().unwrap().map(|r| r.message).unwrap_err();
+        assert!(error.contains("Resolve unfinished workers"), "{error}");
+    }
+    binding.reserve("a", "pid-a2").unwrap();
+    handoff(Some("pid-a2"), answer("reply", "R1"));
+    handoff(None, answer("resolve", "R1"));
     // It ends with a question, so its work is not complete.
     let question = json!({"action": "request", "to": "coordinator", "text": "Which port?"});
     handoff(Some("pid-a2"), question);
@@ -200,10 +241,12 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
     done("pid-a2");
     let error = deliver().join().unwrap().map(|r| r.message).unwrap_err();
     assert!(error.contains("Resolve unfinished workers"), "{error}");
-    handoff(None, answer("reply"));
+    handoff(None, answer("reply", "R2"));
     binding.reserve("a", "pid-a3").unwrap();
-    handoff(Some("pid-a3"), answer("resolve"));
+    handoff(Some("pid-a3"), answer("resolve", "R2"));
     done("pid-a3");
+
+    finish_without_optional_workers(&binding);
     let delivered = deliver().join().unwrap().map(|r| r.message).unwrap();
     assert!(delivered.contains("Delivered"), "{delivered}");
 }

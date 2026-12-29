@@ -868,7 +868,9 @@ the next launch.
 Markdown uses Codex's typographic hierarchy: headings and emphasis keep the
 terminal foreground, inline code and file links use the syntax theme's green,
 and web links are blue and underlined. Inline code omits literal backticks;
-fenced code has no extra frame or background. Amber remains the UI brand accent.
+fenced code has no extra frame or background. An indented code block keeps its
+indentation of four spaces, and its long lines wrap between words. Amber remains
+the UI brand accent.
 Tables follow Codex's column allocation: paths and long tokens surrender width
 before prose and compact values. Cells wrap with their styles and links;
 tables that cannot remain readable become labeled key/value records. Layout
@@ -1362,7 +1364,8 @@ is stopped and does not continue.
 
 If scode ends while you have control, a loaded session starts nobody. Send
 `/teamwork resume` or `/swarm resume`, and the coordinator decides how the
-interrupted members go on.
+interrupted members go on. A worker that it returns, then or after a failure, learns
+which of its files you changed.
 
 A pause does not answer what a Teamwork check found before it. A reviewer or verifier
 that ended without an approval cannot be retired until its findings end, and it does
@@ -1405,7 +1408,8 @@ used up quota is treated as ordinary rate limiting:
 
 - The Gemini API for its daily limits.
 - Alibaba Cloud DashScope, which sends `insufficient_quota` both for too many
-  tokens per minute and for a used up free quota.
+  tokens per minute and for a used up free quota. Behind a gateway, this holds for
+  every model whose name starts with `qwen` or `qwq`.
 - A new-api gateway that reports its own used up balance on the Anthropic protocol
   only as `new_api_error`.
 
@@ -1471,7 +1475,7 @@ not run or was interrupted does not count. After the stop, running members finis
 but nothing new starts and the run cannot become `Verified`. File changes stay. The
 coordinator reports the open findings as unverified, and `/teamwork status` names
 the reason and the open checks. Only you can continue, with `/teamwork resume` or
-`/swarm resume`. This starts the count again.
+`/swarm resume`, or by approving a revised Teamwork task. This starts the count again.
 
 A verdict covers the files and the Git commit that the check started with. If one of
 these files or the commit is different at the end of the check, the check fails. A

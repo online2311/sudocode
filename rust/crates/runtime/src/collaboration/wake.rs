@@ -1,7 +1,7 @@
 //! Which members can start now, and what became of a call.
 use super::{
-    admits, pause::PAUSED, Binding, DepState, Member, Mode, Pause, ResultWaits, Run, TaskStore,
-    ROLES,
+    admits, pause::PAUSED, reader, Binding, DepState, Member, Mode, Pause, ResultWaits, Run,
+    TaskStore, ROLES,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -145,6 +145,16 @@ impl Member {
             || (self.status == "working" && generation == self.generation)
     }
 
+    /// Whether any post calls it. A wait lasts until the next generation, and a
+    /// launch that failed was none.
+    pub(super) fn hears_all(&self) -> bool {
+        let latest = match self.status.as_str() {
+            "waiting" => self.work.settled,
+            _ => self.generation,
+        };
+        self.any_post_for == Some(latest)
+    }
+
     pub(super) fn check_launches(&self) -> Result<(), String> {
         if self.lost_launches < LAUNCHES {
             return Ok(());
@@ -179,7 +189,9 @@ impl Run {
             .iter()
             .flat_map(|role| self.members.iter().filter(move |(_, m)| m.role == *role));
         for (name, m) in in_order {
-            let wakes = m.called() && self.check_holds(&m.role, &m.paths()).is_ok();
+            let wakes = m.called()
+                && self.permits().is_ok()
+                && self.check_holds(&m.role, &m.paths()).is_ok();
             if (wakes || self.can_start(name, m).is_ok() || self.can_continue(m).is_ok())
                 && admits(active.iter().copied(), &m.role, &m.paths()).is_ok()
             {
@@ -212,10 +224,10 @@ impl Run {
     }
 
     fn end(&mut self, ended: &Ended) -> Result<(), String> {
-        let member = self.members.values_mut().find(|m| ended.is_open(m));
+        let member = self.members.iter_mut().find(|(_, m)| ended.is_open(m));
         if ended.end == End::Stopped {
             // Its status is settled already. Most members end without a kill.
-            if let Some(member) = member {
+            if let Some((_, member)) = member {
                 member.stopping = false;
             }
             return Ok(());
@@ -223,7 +235,7 @@ impl Run {
         if let End::Paused(pause) = &ended.end {
             return self.pause(&ended.pid, pause).map(|_| ());
         }
-        let member = member.ok_or("Stale member generation")?;
+        let (name, member) = member.ok_or("Stale member generation")?;
         if let End::Unrecorded(waits) = ended.end {
             member.fail();
             member.keep_result(&ended.pid, waits);
@@ -259,17 +271,10 @@ impl Run {
             Ok(()) => format!("Could not start: {}", ended.reason),
             Err(limit) => format!("{limit} {}", ended.reason),
         });
-        Ok(())
-    }
-
-    /// See [`Binding::call_worker`]. For a caller that commits more with it.
-    pub(super) fn call_worker(&mut self, name: &str) -> Result<(), String> {
-        let member = self
-            .members
-            .get_mut(name)
-            .filter(|m| m.role == "worker" && m.status != "killed")
-            .ok_or_else(|| format!("Unknown worker: {name}"))?;
-        member.work.new = true;
+        if member.hears_all() {
+            // A post since the claim did not call it.
+            member.pending = reader::pending_post(&self.post_index, name, member.read, true);
+        }
         Ok(())
     }
 
@@ -288,7 +293,9 @@ impl Run {
     pub(super) fn waits_for(&self, name: &str, member: &Member) -> Option<String> {
         let waits = matches!(member.status.as_str(), "queued" | "waiting");
         let limit = self.limit().filter(|_| waits);
+        let peer = || self.permits().err().filter(|_| member.waits());
         limit
+            .or_else(peer)
             .or_else(|| self.in_the_way(name, member))
             .or_else(|| member.reason.clone())
     }
@@ -329,9 +336,19 @@ impl Run {
 
     pub(super) fn waiting(&self, name: &str, member: &Member) -> Waiting {
         let status = member.status.as_str();
-        let refused = status == "waiting" && member.generation >= GENERATIONS;
-        let reason = match status {
-            _ if refused => Some("Its wake budget is exhausted.".into()),
+        // It does not start by itself any more, whatever else is in its way.
+        let refusal = match status {
+            "waiting" if member.generation >= GENERATIONS => {
+                Some("Its wake budget is exhausted.".into())
+            }
+            "waiting" => {
+                let error = member.check_launches().err();
+                error.map(|error| member.reason.clone().unwrap_or(error))
+            }
+            _ => None,
+        };
+        let refused = refusal.is_some();
+        let reason = refusal.or_else(|| match status {
             "working" => Some("It is at work and continues with this afterwards.".into()),
             "queued" | "blocked" | "waiting" => self
                 .waits_for(name, member)
@@ -349,7 +366,7 @@ impl Run {
                 let held = held.map_or_else(String::new, |held| format!(" {held}"));
                 Some(format!("It is {status}{why}.{way_on}{held}"))
             }
-        };
+        });
         Waiting {
             name: name.to_owned(),
             refused,
@@ -374,12 +391,6 @@ impl Run {
 }
 
 impl Binding {
-    /// Give a worker work that no board post shows, such as a request. It starts
-    /// with the next evaluation of the members that can run.
-    pub fn call_worker(&self, name: &str) -> Result<(), String> {
-        self.update(|run| run.call_worker(name))
-    }
-
     /// The workers with a call from post `seq` or a later one, and why each has
     /// not started on it.
     pub fn called_since(&self, seq: u64) -> Result<Vec<Waiting>, String> {
@@ -393,8 +404,8 @@ impl Binding {
     }
 
     /// Queued members that can all start now, and waiting ones that can all be
-    /// woken. Launching one that would be refused leaves a failed job behind, so
-    /// conflicting members stay as they are. Checks come after the work.
+    /// woken. Of members that conflict, only the first is here. Checks come after
+    /// the work.
     pub fn ready_members(&self) -> Result<Vec<String>, String> {
         self.update(|run| Ok(run.ready()))
     }

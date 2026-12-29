@@ -72,6 +72,16 @@ fn ask(binding: &Binding, pid: &str, to: &str, text: &str) -> Value {
     send(binding, pid, &input)
 }
 
+/// Start the idle worker `name` again as `pid`, for a question of the coordinator
+/// that is settled at once.
+fn run_again(binding: &Binding, name: &str, pid: &str) {
+    let asked = ask(binding, "", name, &format!("Question for {pid}"));
+    binding.reserve(name, pid).unwrap();
+    let id = asked["request_id"].as_str().unwrap();
+    send(binding, pid, &step("reply", id, 1, "Yes"));
+    send(binding, "", &step("resolve", id, 1, ""));
+}
+
 fn step(action: &str, request: &str, revision: u64, text: &str) -> Value {
     json!({"action": action, "request_id": request, "revision": revision, "text": text})
 }
@@ -864,9 +874,7 @@ fn work_that_ends_while_finish_reads_the_files_is_not_verified() {
     team.verify("check");
     let file = team.dir.path().join("work.rs");
     let refused = team.finish_while(move |binding, _| {
-        binding.call_worker("work").unwrap();
-        let wake = binding.reserve("work", "work-2");
-        wake.unwrap();
+        run_again(binding, "work", "work-2");
         std::fs::write(file, "second").unwrap();
         let done = binding.member_done("work-2", Some("work-2".into()), None);
         done.unwrap();
@@ -1175,27 +1183,26 @@ fn a_member_without_runs_left_cannot_be_asked() {
     let team = Team::pair();
     let binding = &team.binding;
     for run in 2..=64 {
-        binding.call_worker("helper").unwrap();
-        team.wake("helper", &format!("helper-{run}"));
+        run_again(binding, "helper", &format!("helper-{run}"));
         if run < 64 {
             team.done(&format!("helper-{run}"));
         }
     }
     ask(binding, "asker", "helper", "Which port?");
     team.done("helper-64");
-    team.assert_exception(0, "used up its 64 runs");
+    team.assert_exception(63, "used up its 64 runs");
     let input = json!({"action": "request", "to": "helper", "text": "Which path?"});
     let error = refuse(binding, "asker", &input);
     assert!(error.contains("used up its 64 runs"), "{error}");
     // Both sides see the cause and a step that works.
     let why = "helper used up its 64 runs.";
-    assert_told(&team, "asker", "R1", ESCALATE, why);
+    assert_told(&team, "asker", "R64", ESCALATE, why);
     binding.member_done("asker", None, None).unwrap();
     let expected = "return helper, then request another round, or take it with to=coordinator";
-    assert_told(&team, "", "R1", expected, why);
+    assert_told(&team, "", "R64", expected, why);
     team.give_back("helper", "helper-65");
-    send(binding, "", &step("request", "R1", 1, "Which port?"));
-    assert_eq!(start_page(binding, "helper-65").0[0]["request_id"], "R1");
+    send(binding, "", &step("request", "R64", 1, "Which port?"));
+    assert_eq!(start_page(binding, "helper-65").0[0]["request_id"], "R64");
 }
 
 #[test]
@@ -1827,12 +1834,11 @@ fn another_round_that_would_close_a_circle_is_refused() {
     team.queue_behind("next", "asker");
     team.queue_behind("last", "next");
     binding.activate_queued("next", "next").unwrap();
-    binding.call_worker("asker").unwrap();
-    team.wake("asker", "asker-2");
+    run_again(binding, "asker", "asker-2");
     ask(binding, "asker-2", "last", "Which name?");
     binding.release_launch("next", "no model").unwrap();
     let before = team.saved();
-    let again = step("request", "R1", 1, "Which name?");
+    let again = step("request", "R2", 1, "Which name?");
     let error = refuse(binding, "asker-2", &again);
     let chain = "last waits for next, next waits for asker, and asker would wait for last";
     assert!(error.contains(chain), "{error}");
@@ -2057,8 +2063,7 @@ fn an_asker_without_runs_left_does_not_hold_the_others_for_ever() {
     team.queue_behind("next", "asker");
     team.done("asker");
     for run in 2..=64 {
-        binding.call_worker("asker").unwrap();
-        team.wake("asker", &format!("asker-{run}"));
+        run_again(binding, "asker", &format!("asker-{run}"));
         if run < 64 {
             team.done(&format!("asker-{run}"));
         }
@@ -2066,12 +2071,12 @@ fn an_asker_without_runs_left_does_not_hold_the_others_for_ever() {
     ask(binding, "asker-64", "coordinator", "Which port?");
     team.done("asker-64");
     assert_eq!(team.ready(), [""; 0]);
-    send(binding, "", &step("reply", "R1", 1, "8080"));
+    send(binding, "", &step("reply", "R64", 1, "8080"));
     assert_eq!(team.ready(), [""; 0]);
     let expected = "responsible: coordinator · next: resolve";
     let stalled = binding.stalled(&|_| false).unwrap().expect("a notice");
     assert!(stalled.reason.contains(expected), "{stalled:?}");
-    send(binding, "", &step("resolve", "R1", 1, "It is free"));
+    send(binding, "", &step("resolve", "R64", 1, "It is free"));
     assert_eq!(team.ready(), ["next"]);
 }
 
@@ -2270,24 +2275,23 @@ fn the_coordinator_opens_a_circle_that_closed_later() {
         for file in ["asker.rs", "helper.rs", "more.rs", "next.rs"] {
             std::fs::write(team.dir.path().join(file), "").unwrap();
         }
-        let (pid, links) = if later == "another file" {
+        let (pid, id, links) = if later == "another file" {
             team.enqueue("part", "reviewer", &["more.rs"], "").unwrap();
             team.queue_behind("last", "part");
             ask(binding, "asker", "last", "Which name?");
             assert_eq!(advice(binding, "asker").0, "last");
             binding.record_write("asker", "more.rs").unwrap();
-            ("asker", "last waits for part, part waits for asker")
+            ("asker", "R1", "last waits for part, part waits for asker")
         } else {
             team.done("asker");
             team.queue_behind("next", "asker");
             team.queue_behind("last", "next");
             binding.activate_queued("next", "next").unwrap();
-            binding.call_worker("asker").unwrap();
-            team.wake("asker", "asker-2");
+            run_again(binding, "asker", "asker-2");
             ask(binding, "asker-2", "last", "Which name?");
             assert_eq!(advice(binding, "asker-2").0, "last");
             binding.release_launch("next", "no model").unwrap();
-            ("asker-2", "last waits for next, next waits for asker")
+            ("asker-2", "R2", "last waits for next, next waits for asker")
         };
         team.done(pid);
         assert_eq!(team.ready(), [""; 0]);
@@ -2298,13 +2302,13 @@ fn the_coordinator_opens_a_circle_that_closed_later() {
             let line = text.lines().find(|line| line.contains(exit));
             assert!(line.is_some_and(|line| line.contains(&circle)), "{text}");
         }
-        let taken = send(binding, "", &give("R1", 1, "coordinator"));
+        let taken = send(binding, "", &give(id, 1, "coordinator"));
         assert_eq!(taken["execution"], "running", "{taken}");
         assert!(taken["reason"].as_str().unwrap().contains("with reply"));
-        send(binding, "", &step("reply", "R1", 2, "port"));
+        send(binding, "", &step("reply", id, 2, "port"));
         assert_eq!(team.ready(), ["asker"]);
         team.wake("asker", "asker-3");
-        send(binding, "asker-3", &step("resolve", "R1", 2, ""));
+        send(binding, "asker-3", &step("resolve", id, 2, ""));
         team.done("asker-3");
         assert_eq!(team.ready().len(), 1, "{:?}", team.ready());
     }
@@ -2341,8 +2345,7 @@ fn a_repeated_check_that_would_close_a_circle_is_refused() {
             binding.member_done("check", None, None).unwrap();
         }
         team.queue_behind("next", "check");
-        binding.call_worker("asker").unwrap();
-        team.wake("asker", "asker-2");
+        run_again(binding, "asker", "asker-2");
         ask(binding, "asker-2", "next", "Which name?");
         if !approved {
             let take = "give it to another worker with `to`, or take it with to=coordinator";
@@ -2351,7 +2354,7 @@ fn a_repeated_check_that_would_close_a_circle_is_refused() {
 
         let before = team.saved();
         let refused = binding.recheck(&check).unwrap_err();
-        let circle = "next waits for check, check waits for asker, and asker waits for next. Settle R1 first. The next step is for ";
+        let circle = "next waits for check, check waits for asker, and asker waits for next. Settle R2 first. The next step is for ";
         assert!(refused.contains(circle), "{refused}");
         // Only a member that can start is named.
         let step = if approved {
@@ -2361,7 +2364,7 @@ fn a_repeated_check_that_would_close_a_circle_is_refused() {
         };
         assert!(refused.ends_with(step), "{refused}");
         assert_eq!(team.saved(), before);
-        send(binding, "", &give("R1", 1, "coordinator"));
+        send(binding, "", &give("R2", 1, "coordinator"));
         binding.recheck(&check).unwrap();
     }
 }
@@ -2389,8 +2392,7 @@ fn a_repeat_that_would_be_refused_is_not_advised() {
     binding.activate_queued("look", "look").unwrap();
     binding.member_done("look", None, None).unwrap();
     team.queue_behind("next", "look");
-    binding.call_worker("asker").unwrap();
-    team.wake("asker", "asker-2");
+    run_again(binding, "asker", "asker-2");
     ask(binding, "asker-2", "next", "Which name?");
     let others = "give it to another worker with `to`, or take it with to=coordinator";
     let repeat = format!("add the check look again, because next waits for it, or {others}");
@@ -2480,8 +2482,7 @@ fn the_way_past_a_member_is_one_that_works() {
             std::fs::write(team.dir.path().join("session.tasks.json"), before).unwrap();
         }
         // It can wait for a worker, but not for one that waits for its answer.
-        binding.call_worker("asker").unwrap();
-        team.wake("asker", "asker-2");
+        run_again(binding, "asker", "asker-2");
         assert_eq!(advice(binding, ""), named);
         again(binding).unwrap();
         assert_eq!(binding.describe("check").unwrap()["status"], "queued");
@@ -2535,8 +2536,7 @@ fn the_coordinator_acts_for_a_requester_that_cannot_go_on() {
     let without_runs = |team: &Team| {
         team.done("asker");
         for run in 2..=64 {
-            team.binding.call_worker("asker").unwrap();
-            team.wake("asker", &format!("asker-{run}"));
+            run_again(&team.binding, "asker", &format!("asker-{run}"));
             if run < 64 {
                 team.done(&format!("asker-{run}"));
             }
@@ -2570,12 +2570,24 @@ fn the_coordinator_acts_for_a_requester_that_cannot_go_on() {
     assert!(refused.contains("cannot confirm its own"), "{refused}");
 }
 
+/// A request to it would need the coordinator then. A post still calls it.
 #[test]
 fn a_dependency_that_cannot_start_again_is_in_the_way() {
-    let team = Team::pair();
+    let team = Team::new(Mode::Swarm);
     let binding = &team.binding;
+    team.idle("helper", &["helper.rs"]);
+    team.start("asker", "worker", &["asker.rs"]);
     team.queue_behind("next", "helper");
-    binding.call_worker("helper").unwrap();
+    let board = |pid, tool, input: &Value| {
+        binding
+            .board(Some(pid), tool, input, &context(tool))
+            .unwrap()
+    };
+    board(
+        "asker",
+        "swarm_post_message",
+        &json!({"text": "@helper look"}),
+    );
     ask(binding, "asker", "next", "Which name?");
     for attempt in 0..3 {
         assert_eq!(advice(binding, "asker").0, "next");
@@ -2588,6 +2600,7 @@ fn a_dependency_that_cannot_start_again_is_in_the_way() {
     let back = "return helper, because next waits for it";
     assert!(step.starts_with(back), "{step}");
     team.give_back("helper", "helper-3");
+    board("helper-3", "swarm_read_board", &json!({}));
     team.done("helper-3");
     assert_eq!(advice(binding, "asker").0, "next");
 }
@@ -3001,12 +3014,16 @@ impl Walk<'_> {
             "killed" => self.team.kill(name),
             "lost" => {
                 self.team.done(&pid);
-                binding.call_worker(name).unwrap();
+                let ask = json!({"action": "request", "to": name, "text": "Are you there?"});
+                let asked = self.act("", &ask).unwrap();
                 for _ in 0..3 {
                     self.wake(name);
                     let pid = self.pid(name);
                     self.team.binding.release_launch(&pid, "none").unwrap();
                 }
+                // Only the request of the case stays open.
+                let (id, round) = number(&asked);
+                self.follow("", "drop it with waive if it is not needed", &id, round);
             }
             _ => panic!("{status}"),
         }

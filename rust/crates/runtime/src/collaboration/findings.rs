@@ -375,13 +375,6 @@ impl Run {
                 self.revision
             )
         };
-        // Runs saved by an earlier version did not record what was judged.
-        if reviewers
-            .iter()
-            .any(|m| m.revision == self.revision && m.evidence.is_none() && m.findings.is_none())
-        {
-            return Err(missing());
-        }
         let files = observed.artifacts.digests();
         let approves_any = |m: &Member| files.keys().any(|file| m.approves(file, observed));
         let approves_all = |m: &Member| {

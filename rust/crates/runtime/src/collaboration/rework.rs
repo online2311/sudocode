@@ -1,5 +1,5 @@
 //! Stop a run whose checks keep failing although the work changes.
-use super::{path_key, pause::PAUSED, Run};
+use super::{path_key, pause::PAUSED, Phase, Run};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -19,7 +19,8 @@ pub(super) struct Rework {
     /// The work that closed the latest round.
     closed: Option<u64>,
     streaks: Vec<Streak>,
-    /// Why nothing new starts until the user resumes the run.
+    /// Why nothing new starts until the user resumes the run or approves a
+    /// revised task.
     stopped: Option<String>,
 }
 
@@ -112,9 +113,11 @@ impl Run {
         rework.stopped.get_or_insert(reason);
     }
 
-    /// Why nothing new may start, once the rework limit is reached.
+    /// Why nothing new may start, once the rework limit is reached. Only a running
+    /// task can resume. The approval of a revised one lifts the limit as well.
     pub(super) fn limit(&self) -> Option<String> {
-        let reason = self.rework.stopped.as_ref()?;
+        let running = self.phase == Phase::Running;
+        let reason = self.rework.stopped.as_ref().filter(|_| running)?;
         let open: Vec<&str> = self
             .members
             .iter()

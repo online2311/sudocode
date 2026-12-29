@@ -251,7 +251,11 @@ impl Run {
     /// wait for each other also hold up whoever waits for them. A recipient that
     /// waits for an answer of its own needs that one first. With `name`, only a
     /// request that this member was called for.
-    pub(in super::super) fn first_request(&self, name: Option<&str>) -> Option<String> {
+    pub(in super::super) fn first_request(
+        &self,
+        name: Option<&str>,
+        room: &Room<'_>,
+    ) -> Option<String> {
         let open = self.requests.open();
         let first = open
             .filter(|request| name.is_none_or(|name| request.needs(name)))
@@ -261,7 +265,7 @@ impl Run {
                 let waits = !circle && self.own_question(request).is_some();
                 (!decides, !circle, waits)
             });
-        first.map(|request| self.describe_request(request, &Room::of(self)))
+        first.map(|request| self.describe_request(request, room))
     }
 
     /// What the advice about the open requests depends on. An event that came too
