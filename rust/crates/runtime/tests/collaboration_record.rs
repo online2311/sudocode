@@ -64,6 +64,8 @@ struct RecordReads {
     /// How long each read takes, and how many there were.
     millis: AtomicU64,
     count: AtomicUsize,
+    /// How many bytes the reads of a local log returned.
+    bytes: AtomicUsize,
     /// Whether the session lock was free during each read, if a test asks.
     unlocked: Mutex<Option<Vec<bool>>>,
     /// Happens once, during the next read.
@@ -174,7 +176,9 @@ impl RecordLog for InterruptedLog {
                 };
             }
         }
-        self.log.read(cursor)
+        let read = self.log.read(cursor)?;
+        self.fs.1.bytes.fetch_add(read.0.len(), Ordering::SeqCst);
+        Ok(read)
     }
 }
 
@@ -657,7 +661,7 @@ fn a_damaged_record_stops_the_board_with_a_next_step() {
         fs.1.replicated.store(replicated, Ordering::SeqCst);
         let session = load(&path, &fs);
         let binding = bind(&session, "split the work");
-        for text in ["one", "two"] {
+        for text in ["one", "two", "three"] {
             post(&binding, text, &response()).unwrap();
         }
         // The wait returns only what others posted.
@@ -676,15 +680,14 @@ fn a_damaged_record_stops_the_board_with_a_next_step() {
 
         let store = session.task_store().unwrap();
         let read = |tool| binding.board(None, tool, &json!({}), &call(&response()));
+        // A reader finds the damage to an event that this process had checked.
+        let mut results = vec![
+            read("swarm_read_board"),
+            read("swarm_wait"),
+            store.collaborate(Mode::Swarm, "board").map(|r| r.message),
+        ];
         // More posts than the lost ones, whose room they would fill.
-        let posts = (0..4).map(|_| post(&binding, "three", &response()));
-        let mut results: Vec<_> = posts
-            .chain([
-                read("swarm_read_board"),
-                read("swarm_wait"),
-                store.collaborate(Mode::Swarm, "board").map(|r| r.message),
-            ])
-            .collect();
+        results.extend((0..4).map(|_| post(&binding, "four", &response())));
         if shortened {
             let behind = json!({"since": 1});
             let read = || binding.board(None, "swarm_read_board", &behind, &call(&response()));
@@ -842,6 +845,91 @@ fn a_post_does_not_read_a_checked_stream_again() {
     std::fs::write(record(&path), "").unwrap();
     post(&binding, "lost", &response()).unwrap_err();
     assert_eq!(std::fs::read(record(&path)).unwrap(), b"");
+}
+
+/// A long run keeps its whole board when its session is loaded again, with who was called
+/// and asked early and did not react.
+#[test]
+fn three_hundred_posts_and_what_is_unread_survive_restarts() {
+    const POSTS: usize = 300;
+    let (_dir, path) = workspace();
+    let fs = Interrupted::default();
+    let mut session = load(&path, &fs);
+    let mut binding = bind(&session, "split the work");
+    let owner = NewMember {
+        name: "owner".into(),
+        role: "worker".into(),
+        brief: "Do it".into(),
+        files: vec!["a.txt".into()],
+        depends_on: Vec::new(),
+        required: true,
+    };
+    binding.enqueue(&owner).unwrap();
+    binding.activate_queued("owner", "pid").unwrap();
+    let writer = |seq| if seq <= 5 { "owner" } else { "coordinator" };
+    let text = |seq: usize| {
+        let calls = match seq {
+            1..=5 => "@coordinator",
+            7 => "@owner",
+            _ => "nobody",
+        };
+        let text = format!("post {seq} for {calls} goes on from #{} ", seq - 1);
+        format!("{text:-<4096}")
+    };
+    for seq in 1..=POSTS {
+        let input = json!({ "text": text(seq) });
+        let pid = (writer(seq) == "owner").then_some("pid");
+        let posted = binding.board(pid, "swarm_post_message", &input, &call(&response()));
+        let posted: Value = serde_json::from_str(&posted.unwrap()).unwrap();
+        assert_eq!(posted["seq"], seq);
+        if seq == 5 {
+            binding
+                .member_done("pid", Some("pid".into()), None)
+                .unwrap();
+            let ask = json!({"action": "request", "to": "owner", "text": "Which port?"});
+            binding.handoff(None, &ask, &call(&response())).unwrap();
+        }
+        if seq % 100 == 0 {
+            drop((binding, session));
+            session = load(&path, &fs);
+            binding = bind(&session, "resume");
+        }
+    }
+
+    let (mut since, mut pages) = (0, 0);
+    while since < POSTS {
+        let input = json!({"since": since, "limit": 50});
+        let page = binding.board(None, "swarm_read_board", &input, &call(&response()));
+        let page: Value = serde_json::from_str(&page.unwrap()).unwrap();
+        for post in page["messages"].as_array().unwrap() {
+            since += 1;
+            assert_eq!(post["seq"], since);
+            assert_eq!(post["actor"], writer(since));
+            assert!(post["text"] == text(since), "post {since}");
+        }
+        assert_eq!(page["next"], since);
+        assert_eq!(page["has_more"], since < POSTS);
+        pages += 1;
+        assert!(pages <= POSTS, "an empty page");
+    }
+    assert!(pages > 6, "{pages}");
+    let store = session.task_store().unwrap();
+    let status = store.collaborate(Mode::Swarm, "status").unwrap().message;
+    for part in [
+        "unread calls #1, #2, #3 and 2 more",
+        "called by #7",
+        "Requests: 1 open",
+        "R1 round 1",
+    ] {
+        assert!(status.contains(part), "{part}: {status}");
+    }
+
+    // A post does not get slower with each earlier one.
+    post(&binding, "one more", &response()).unwrap();
+    fs.1.bytes.store(0, Ordering::SeqCst);
+    post(&binding, "the last", &response()).unwrap();
+    let read = fs.1.bytes.load(Ordering::SeqCst);
+    assert!(read < 8 * 1024, "{read} bytes");
 }
 
 #[test]

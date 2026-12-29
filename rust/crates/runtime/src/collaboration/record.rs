@@ -23,8 +23,7 @@ const LATE: &str = "The run record does not show its last events yet. Try again 
 const LAG: Duration = Duration::from_secs(1);
 const PAUSE: Duration = Duration::from_millis(20);
 
-/// How far this process has checked the records that need several reads. The name
-/// of a record is unique.
+/// How far this process has checked each record. The name of a record is unique.
 static CHECKED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 fn failed(action: &str, error: &io::Error) -> String {
@@ -200,16 +199,15 @@ impl Record {
         Ok(())
     }
 
-    /// The events that `references` name, in their order, and how many reads of
-    /// the log returned any.
+    /// The events that `references` name, in their order.
     fn read(
         &self,
         fs: &dyn FsBackend,
         transcript: &Path,
         references: &[&EventRef],
-    ) -> Result<(Vec<Event>, usize), String> {
+    ) -> Result<Vec<Event>, String> {
         let Some(mut cursor) = references.iter().map(|reference| reference.from).min() else {
-            return Ok((Vec::new(), 0));
+            return Ok(Vec::new());
         };
         let file = self.file.as_deref().ok_or("The run has no record")?;
         let log = open(fs, transcript, file, RecordLogMode::Existing)?;
@@ -217,7 +215,6 @@ impl Record {
             .iter()
             .map(|reference| (reference.id.as_str(), None))
             .collect();
-        let mut reads = 0;
         let mut deadline = Instant::now() + LAG;
         while cursor < self.end {
             let (lines, next) = log.read(cursor).map_err(|error| failed("read", &error))?;
@@ -229,7 +226,6 @@ impl Record {
                 continue;
             }
             cursor = next;
-            reads += 1;
             deadline = Instant::now() + LAG;
             for line in lines.split(|byte| *byte == b'\n') {
                 let Ok(event) = serde_json::from_slice::<Event>(line) else {
@@ -246,14 +242,13 @@ impl Record {
             }
         }
         let missing = if cursor < self.end { LATE } else { LOST };
-        let events: Result<_, _> = references
+        references
             .iter()
             .map(|reference| {
                 let event = found.get(reference.id.as_str()).cloned().flatten();
                 event.ok_or_else(|| format!("{missing} (event {} is missing)", reference.id))
             })
-            .collect();
-        Ok((events?, reads))
+            .collect()
     }
 }
 
@@ -265,15 +260,6 @@ impl TaskStore {
         record: &Record,
         references: &[&EventRef],
     ) -> Result<Vec<Event>, String> {
-        self.read_events(record, references)
-            .map(|(events, _)| events)
-    }
-
-    fn read_events(
-        &self,
-        record: &Record,
-        references: &[&EventRef],
-    ) -> Result<(Vec<Event>, usize), String> {
         let events = record.read(self.collaboration_fs(), self.transcript(), references);
         if let (Err(_), Some(file)) = (&events, &record.file) {
             checked().remove(file);
@@ -281,9 +267,9 @@ impl TaskStore {
         events
     }
 
-    /// Check that all events that `references` name can be read. A native log comes in one read, so this checks all of it. A
-    /// stream needs a read for each event. Of what this process has checked, only
-    /// the last event is read again, because the stream can have been replaced.
+    /// Check that all events that `references` name can be read. Of what this
+    /// process has checked, only the last event is read again, because the log can
+    /// have been cut or replaced. So a long run does not make each post slower.
     pub(super) fn check_events(
         &self,
         record: &Record,
@@ -295,10 +281,8 @@ impl TaskStore {
         references.sort_by_key(|reference| reference.from);
         let known = checked().get(file).copied().unwrap_or(0);
         let new = references.partition_point(|reference| reference.from < known);
-        let (_, reads) = self.read_events(record, &references[new.saturating_sub(1)..])?;
-        if reads > 1 {
-            checked().insert(file.clone(), record.end);
-        }
+        self.events(record, &references[new.saturating_sub(1)..])?;
+        checked().insert(file.clone(), record.end);
         Ok(())
     }
 }

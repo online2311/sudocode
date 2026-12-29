@@ -1,5 +1,6 @@
 //! The board as its participants read it, in pages that fit a tool result.
 use super::record::{Call, EventRef, Record};
+use super::requests::TEXT_BYTES;
 use super::{exact, field, Binding, Mode, Phase, Run, TaskStore};
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::background_tasks::Event;
@@ -386,7 +387,8 @@ impl Binding {
         Ok(page.text)
     }
 
-    /// Nobody can read past a damaged event, so nobody may write behind one.
+    /// Nobody can read past a damaged event, so nobody should write behind one. Damage to
+    /// what this process has checked before shows only when somebody reads it.
     pub(super) fn check_record(&self) -> Result<(), String> {
         let run = self.store.collaboration()?;
         let Some(run) = run.filter(|run| run.id == self.id) else {
@@ -413,8 +415,11 @@ impl Binding {
             if let Some(post) = posts.find(|post| post.event.id == event.id) {
                 return Ok(json!({"seq": post.seq}));
             }
-            if text.len() > 4096 || run.post_index.len() >= 256 {
-                return Err("Board capacity exceeded (256 posts, 4096 bytes each)".into());
+            if text.len() > TEXT_BYTES {
+                return Err(format!(
+                    "A post has at most {TEXT_BYTES} bytes, and this text has {}. Nothing was saved.",
+                    text.len()
+                ));
             }
             let seq = run.board_head() + 1;
             let (calls, unmatched) = run.call_members(&actor, text, seq);

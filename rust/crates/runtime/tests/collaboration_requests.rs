@@ -1069,6 +1069,179 @@ fn a_full_run_keeps_room_for_the_answers() {
     assert_eq!(team.saved_request(0).0, "resolved");
 }
 
+/// Every request that a run can have open goes through all of its rounds, beside a
+/// long board and while its session is loaded again.
+#[test]
+fn a_run_holds_1024_events_of_requests_and_300_posts() {
+    let mut team = Team::new(Mode::Swarm);
+    let workers: Vec<_> = (1..=8).map(|number| format!("worker-{number}")).collect();
+    for name in &workers {
+        team.idle(name, &[&format!("{name}.rs")]);
+    }
+    let text = |kind: &str, id: &str, round: u64| {
+        let head = format!("{kind} {id} {round} ");
+        format!("{head:-<4096}")
+    };
+    let mut posts = 0;
+    for round in 1..=8 {
+        for number in 1..=64 {
+            let id = format!("R{number}");
+            let question = text("question", &id, round);
+            let asked = if round == 1 {
+                ask(&team.binding, "", &workers[number % 8], &question)
+            } else {
+                let again = step("request", &id, round - 1, &question);
+                send(&team.binding, "", &again)
+            };
+            assert_eq!(asked["request_id"], id);
+            assert_eq!(asked["revision"], round);
+        }
+        while posts < 300 * round / 8 {
+            posts += 1;
+            let input = json!({ "text": text("post", "", posts) });
+            let call = context(&format!("post-{posts}"));
+            let posted = team
+                .binding
+                .board(None, "swarm_post_message", &input, &call);
+            assert_eq!(posted.unwrap(), json!({ "seq": posts }).to_string());
+        }
+        // Another process gets the answers of each second round.
+        if round % 2 == 0 {
+            team = team.restart();
+        }
+        let mut answered = 0;
+        for name in &workers {
+            team.run_while_called(name, |pid, request| {
+                let id = request["request_id"].as_str().unwrap();
+                assert_eq!(request["text"], text("question", id, round));
+                let answer = step("reply", id, round, &text("answer", id, round));
+                send(&team.binding, pid, &answer);
+                answered += 1;
+            });
+        }
+        assert_eq!(answered, 64);
+    }
+
+    let team = team.restart();
+    let binding = &team.binding;
+    let saved: Value = serde_json::from_slice(&team.saved()).unwrap();
+    let run = &saved["collaboration"];
+    assert_eq!(run["requests"]["seq"], 1024);
+    assert_eq!(run["post_index"].as_array().unwrap().len(), 300);
+    for name in &workers {
+        let generation = run["members"][name]["generation"].as_u64().unwrap();
+        assert!(generation <= 64, "{name}: {generation}");
+    }
+    // The first and the last events are still there for everybody who may see them.
+    for (after, kind, round) in [(0, "question", 1), (1023, "answer", 8)] {
+        let events = page(binding, "", &json!({"action": "history", "after": after}));
+        let event = &events["events"][0];
+        assert_eq!(event["seq"], after + 1);
+        let id = event["request_id"].as_str().unwrap();
+        assert_eq!(event["text"], text(kind, id, round));
+    }
+    let status = team.status();
+    assert!(status.contains("Requests: 64 open"), "{status}");
+    for number in 1..=64 {
+        let confirm = step("resolve", &format!("R{number}"), 8, "Checked");
+        send(binding, "", &confirm);
+    }
+    let status = team.status();
+    assert!(status.contains("Requests: 0 open, 64 resolved"), "{status}");
+    // The texts are not in the snapshot, so most of the room is left.
+    let left = status
+        .split_once("requests and members: ")
+        .expect(&status)
+        .1;
+    let left: usize = left.split_once('%').unwrap().0.parse().unwrap();
+    assert!((80..90).contains(&left), "{left}%");
+}
+
+/// A full run refuses new text and says what goes on. All of that is saved then.
+#[test]
+fn a_full_run_takes_no_new_text_and_still_comes_to_its_end() {
+    for finishes in [true, false] {
+        let team = Team::new(Mode::Swarm);
+        let binding = &team.binding;
+        for name in ["owner", "other"] {
+            let file = format!("{name}.rs");
+            std::fs::write(team.dir.path().join(&file), "text").unwrap();
+            team.start(name, "worker", &[&file]);
+        }
+        ask(binding, "", "owner", "Which port?");
+        team.enqueue("check", "verifier", &[], "Run the tests")
+            .unwrap();
+        assert!(team
+            .status()
+            .contains("\nRoom left for new posts, requests and members: 99%"));
+
+        // The six events that R1 can still need are reserved.
+        let left = ROOM - team.saved().len() - 6 * 512;
+        let result = "x".repeat(left - 2000);
+        team.binding
+            .member_done("other", Some("other".into()), Some(result))
+            .unwrap();
+        let status = team.status();
+        assert!(status.contains("members: less than 1%"), "{status}");
+        let post = |number: usize| {
+            let input = json!({ "text": "x".repeat(4096) });
+            let call = context(&format!("post-{number}"));
+            binding.board(None, "swarm_post_message", &input, &call)
+        };
+        let posted = (0..100).find(|number| post(*number).is_err()).unwrap();
+        assert!(posted > 1, "{posted}");
+
+        let saved = team.saved();
+        let ask = json!({"action": "request", "to": "other", "text": "Which path?"});
+        let refusals = [
+            post(posted).unwrap_err(),
+            refuse(binding, "", &ask),
+            team.enqueue("more", "worker", &["more.rs"], &"x".repeat(300))
+                .unwrap_err(),
+        ];
+        for refused in refusals {
+            for part in [
+                "no room for more text, so nothing was saved",
+                "Open requests can still be answered and confirmed",
+                "use /swarm stop and start a new one",
+            ] {
+                assert!(refused.contains(part), "{part}: {refused}");
+            }
+        }
+        assert!(team.saved() == saved, "a refusal changed the run");
+
+        // The results of the members and the open request.
+        team.done("owner");
+        team.wake("owner", "owner-2");
+        start_page(binding, "owner-2");
+        send(binding, "owner-2", &step("reply", "R1", 1, &long(1)));
+        team.done("owner-2");
+        send(binding, "", &step("resolve", "R1", 1, &long(2)));
+        let team = team.restart();
+        assert!(team.status().contains("Requests: 0 open, 1 resolved"));
+        if !finishes {
+            let stopped = team.store.collaborate(team.mode, "stop").unwrap().message;
+            assert!(stopped.contains("Stopped"), "{stopped}");
+            assert!(!stopped.to_lowercase().contains("room left"), "{stopped}");
+            continue;
+        }
+        team.binding.activate_queued("check", "check").unwrap();
+        let artifacts = team.binding.artifacts(&StdFsBackend).unwrap();
+        team.binding.record_artifacts("check", artifacts).unwrap();
+        // This result takes the run beyond its limit.
+        let result = Some("x".repeat(8192));
+        let done = team
+            .binding
+            .member_done("check", Some("check".into()), result);
+        done.unwrap();
+        let full = "\nNo room left for new posts, requests and members. Open requests can";
+        let status = team.status();
+        assert!(status.contains(full), "{status}");
+        let finished = team.finish().unwrap();
+        assert!(finished.contains("Verified"), "{finished}");
+    }
+}
+
 #[test]
 fn each_problem_with_a_recipient_has_its_own_error() {
     let team = Team::pair();

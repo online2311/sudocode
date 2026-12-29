@@ -51,6 +51,9 @@ pub use undecided::Undecided;
 pub(crate) use wake::remember;
 pub use wake::{EarlierWork, Waiting};
 
+/// The size of the saved run from which on it takes no new text.
+const ROOM_BYTES: usize = MAX_BYTES / 4 * 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
     Teamwork,
@@ -1323,8 +1326,8 @@ impl Run {
         let room = self.room_beside(self.requests.closing_bytes())?;
         room.map(drop).ok_or_else(|| {
             format!(
-                "The run has no room for more text. Finish it, or use {} stop and start a new one.",
-                self.mode.slash()
+                "The run has no room for more text, so nothing was saved. {}",
+                self.goes_on_without_room()
             )
         })
     }
@@ -1332,7 +1335,7 @@ impl Run {
     /// The bytes that are left beside `reserved`. This writes out the whole run.
     fn room_beside(&self, reserved: usize) -> Result<Option<usize>, String> {
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?.len();
-        Ok((MAX_BYTES / 4 * 3).checked_sub(bytes + reserved))
+        Ok(ROOM_BYTES.checked_sub(bytes + reserved))
     }
 
     /// Why an accepted verdict stopped counting, for a run that has no other.
@@ -1569,6 +1572,7 @@ impl Run {
     }
     fn status(&self) -> String {
         let mut status = self.report();
+        self.describe_room(&mut status);
         self.describe_stall(&mut status);
         status
     }

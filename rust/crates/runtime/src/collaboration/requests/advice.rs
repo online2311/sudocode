@@ -1,7 +1,7 @@
 //! What can be done about a request now, in the words that everybody gets.
 //!
 //! A step is named only if the check of the action itself allows it.
-use super::super::{Member, Phase, Run};
+use super::super::{Member, Mode, Phase, Run, ROOM_BYTES};
 use super::{one_line, Kind, Request, State, COORDINATOR, EVENT_BYTES, ROUNDS, SHOWN};
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use std::cell::OnceCell;
@@ -277,6 +277,35 @@ impl Run {
             (request.number, latest, request.state, responsible)
         });
         serde_json::json!(open.collect::<Vec<_>>())
+    }
+
+    /// Add how much new text a run that goes on can still take to its status.
+    pub(in super::super) fn describe_room(&self, status: &mut String) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        let new = match self.mode {
+            Mode::Teamwork => "new requests and members",
+            Mode::Swarm => "new posts, requests and members",
+        };
+        let left = self.room_beside(self.requests.closing_bytes());
+        let _ = match left.ok().flatten().map(|left| left * 100 / ROOM_BYTES) {
+            Some(0) => write!(status, "\nRoom left for {new}: less than 1%"),
+            Some(percent) => write!(status, "\nRoom left for {new}: {percent}%"),
+            None => write!(
+                status,
+                "\nNo room left for {new}. {}",
+                self.goes_on_without_room()
+            ),
+        };
+    }
+
+    /// What still works in a run that takes no new text.
+    pub(in super::super) fn goes_on_without_room(&self) -> String {
+        format!(
+            "Open requests can still be answered and confirmed, and members can still deliver their results. Finish the run if it needs no further check, which would be a new member. Otherwise use {} stop and start a new one.",
+            self.mode.slash()
+        )
     }
 
     fn open_requests(&self) -> String {

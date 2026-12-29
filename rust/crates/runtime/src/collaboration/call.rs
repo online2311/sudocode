@@ -58,7 +58,7 @@ impl Run {
             .map(|(seq, _)| format!("#{seq}"))
             .collect();
         if !calls.is_empty() {
-            let _ = write!(status, " · unread calls {}", calls.join(", "));
+            let _ = write!(status, " · unread calls {}", first(&calls));
         }
     }
 
@@ -145,7 +145,7 @@ fn post_of((seq, actor): (u64, &str)) -> String {
     format!("#{seq} from @{actor}")
 }
 
-/// The first of `all`, so that a notice has room for them.
+/// The first of `all`, so that a notice or a status has room for them.
 fn first(all: &[String]) -> String {
     const SHOWN: usize = 3;
     let shown = all[..all.len().min(SHOWN)].join(", ");
@@ -217,11 +217,11 @@ impl Binding {
             return Ok(None);
         }
         let mut prompt = String::new();
-        if !from.is_empty() {
+        let from = (!from.is_empty()).then(|| first(&from));
+        if let Some(from) = &from {
             let _ = write!(
                 prompt,
-                "Board posts that call you: {}. Read the board with swarm_read_board. ",
-                from.join(", ")
+                "Board posts that call you: {from}. Read the board with swarm_read_board. "
             );
         }
         if !requests.is_empty() {

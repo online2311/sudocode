@@ -28,7 +28,8 @@ pub use waiver::{Waiver, WaiverQuestion};
 const ROUNDS: u32 = 8;
 /// Unfinished requests of a run.
 const OPEN: usize = 64;
-const TEXT_BYTES: usize = 4096;
+/// The longest text of an event, also of a post.
+pub(super) const TEXT_BYTES: usize = 4096;
 /// What the snapshot needs at most for one event of a request, with a reason of
 /// [`one_line`], which counts bytes and not characters.
 const EVENT_BYTES: usize = 512;

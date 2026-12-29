@@ -381,8 +381,8 @@ fn a_waiting_coordinator_first_gets_what_a_member_posted() {
     exit(team.cli);
 }
 
-/// End the process and save its run as an earlier version did.
-fn saved_by_earlier_version(team: Team) -> TestEnv {
+/// End the process and change its saved run.
+fn ended_with(team: Team, change: impl FnOnce(&mut Value)) -> TestEnv {
     let Team { env, cli, .. } = team;
     drop(cli);
     let sessions = env.workspace_root().join(".scode/sessions");
@@ -390,14 +390,74 @@ fn saved_by_earlier_version(team: Team) -> TestEnv {
         .unwrap()
         .with_extension("tasks.json");
     let mut state: Value = serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
-    let run = state["collaboration"].as_object_mut().unwrap();
-    for field in ["post_index", "record", "coordinator"] {
-        assert!(run.remove(field).is_some(), "{field}");
-    }
-    let old = json!({"seq": 1, "actor": "coordinator", "text": "old", "key": "call_0"});
-    run.insert("posts".into(), json!([old]));
+    change(&mut state["collaboration"]);
     std::fs::write(&tasks, state.to_string()).unwrap();
     env
+}
+
+/// End the process and save its run as an earlier version did.
+fn saved_by_earlier_version(team: Team) -> TestEnv {
+    ended_with(team, |run| {
+        let run = run.as_object_mut().unwrap();
+        for field in ["post_index", "record", "coordinator"] {
+            assert!(run.remove(field).is_some(), "{field}");
+        }
+        let old = json!({"seq": 1, "actor": "coordinator", "text": "old", "key": "call_0"});
+        run.insert("posts".into(), json!([old]));
+    })
+}
+
+/// The user sees in time that a run fills up, and what a full one still does.
+#[test]
+fn the_status_shows_the_room_that_is_left_and_a_full_run_refuses_a_post() {
+    let mut team = Team::start(TestEnv::new_mock("board-full"), "swarm", START);
+    call(&mut team, &json!([post("first", "the parser is ready")]));
+    team.add("owner", "worker", START, "completed");
+    team.cli.send("/swarm status\r").unwrap();
+    team.expect(
+        "Room left for new posts, requests and members: 99%",
+        "the status",
+    );
+
+    // As if many members had worked in this run before.
+    let env = ended_with(team, |run| {
+        let mut retired = run["members"]["owner"].clone();
+        retired["status"] = json!("killed");
+        retired["brief"] = json!("x".repeat(2 * 1024 * 1024 / 4 * 3));
+        run["members"]["retired"] = retired;
+    });
+    let cli = team::spawn(&env, &["--resume", "latest"]);
+    let mut team = Team::attach(env, cli, "swarm");
+    // A debug build reads the full state slowly.
+    let slow = Duration::from_secs(60);
+    team.cli.set_default_timeout(slow);
+    let turn = |team: &mut Team, line: &str| {
+        let before = common::turn_status_marker(&team.cli);
+        team.cli.send(&format!("{line}\r")).unwrap();
+        common::expect_turn_complete_after(&team.cli, &before, slow, line);
+    };
+    turn(&mut team, "/swarm resume");
+    team.cli.send("/swarm status\r").unwrap();
+    team.expect(
+        "No room left for new posts, requests and members",
+        "the status",
+    );
+    let line = team
+        .env
+        .tool_batch_prompt(&json!([post("second", "one more")]));
+    turn(&mut team, &line);
+    let refused = result(&team.env, "second");
+    for part in [
+        "no room for more text",
+        "Open requests can still be answered",
+    ] {
+        assert!(refused.contains(part), "{part}: {refused}");
+    }
+    assert!(team.shows("The run has no room for more text") > 0);
+    assert_eq!(team.run()["post_index"].as_array().unwrap().len(), 1);
+    team.cli.send("/swarm stop\r").unwrap();
+    team.wait_for_phase("Stopped");
+    exit(team.cli);
 }
 
 #[test]

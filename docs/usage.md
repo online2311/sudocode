@@ -1647,7 +1647,9 @@ immediately. Give workers separate files to limit conflicting edits. The
 coordinator can post follow-ups for named members with `@name` on a shared
 board. Use `/swarm board` to see up to 50 recent posts in sequence order.
 Use `/swarm board 0 10` for the first ten posts, then follow the displayed
-next command. Reading history leaves member cursors unchanged. Each post starts with
+next command. A post has at most 4,096 bytes. The number of posts has no fixed limit, see
+[Room in a long run](#room-in-a-long-run). Reading history leaves member cursors unchanged.
+Each post starts with
 `- #` and its number at the margin. The further lines of a post are indented, and
 hidden characters are written out, such as `\u{200b}`.
 
@@ -1712,7 +1714,8 @@ there meanwhile, it can be told only once the last of them has ended.
 In terminals and in ACP clients that use the session's input queue, the turn starts by
 itself. In other clients the coordinator sees the call in its next turn, and the caller
 is told so. `/swarm status` shows how far the coordinator has read the board and which
-calls it has not read, for example `coordinator read #2 · unread calls #5, #7`. This
+calls it has not read, for example `coordinator read #2 · unread calls #5, #7`. It names
+the first three and counts the others. This
 stays until it has read those posts, also after a restart.
 
 The coordinator and the members follow the same rules for posts:
@@ -1812,8 +1815,8 @@ A request has at most 8 rounds, and a run has at most 64 unsettled requests. Bey
 that, new questions are refused with the reason. The existing ones can still be
 answered and confirmed. After the last round, only the coordinator can go on with a
 request. It gives it to somebody else as a new request, and the old one counts as
-replaced. In a run that has almost no space left, the coordinator can still take each
-request and settle it.
+replaced. In a [run that has almost no room left](#room-in-a-long-run), the coordinator
+can still take each request and settle it.
 
 A request that is not needed any more, for example after you changed the task, can also
 be dropped. Only the coordinator can propose this, and only you decide. You are asked in
@@ -1840,6 +1843,21 @@ of the tool says so to the coordinator.
 open ones of a stopped run count as cancelled. A
 question or an answer to the coordinator gets it a turn, like a
 [call on the board](#calls-of-the-coordinator).
+
+### Room in a long run
+
+A run saves its members with their briefs and the state of each post and request in one
+file, and takes new text until this has about 1.5 MiB. The texts of posts and requests are saved
+beside it and do not count. So 300 posts and 64 requests with 8 rounds each take less than
+a fifth of the room. Long briefs of members take more.
+
+The status shows what is left, for example `Room left for new posts, requests and
+members: 82%`. What the open requests still need is already taken off. Once a post, a
+request, a member or a changed task does not fit any more, it is refused and nothing of
+it is saved. The error and the status say what goes on: open requests can still be
+answered and confirmed, members can still deliver their results, and the run can finish
+or stop. A check that is missing for `finish` is a new member, so add the checks while
+there is room for them. Otherwise stop the run and start a new one.
 
 ### Status and recovery
 
