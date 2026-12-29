@@ -113,7 +113,11 @@ fn start(env: TestEnv) -> Team {
 fn panel(cli: &PtySession, expected: &str) -> String {
     common::expect_screen(
         cli,
-        |screen| common::input_and_footer_of(screen).is_some_and(|area| area.contains(expected)),
+        |screen| {
+            common::input_and_footer_of(screen).is_some_and(|area| {
+                area.contains(expected) && !area.lines().any(|line| line.trim() == "…")
+            })
+        },
         TIMEOUT,
         expected,
     )

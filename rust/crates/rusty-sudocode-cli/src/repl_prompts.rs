@@ -7,16 +7,20 @@ use crate::repl_ui;
 use engine_core::{EngineCommand, EngineEvent};
 use runtime::{PermissionPrompter, QuestionPrompter};
 
-pub(crate) type PendingQuestionAnswer = Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>;
+pub(crate) type PendingQuestionAnswer =
+    Arc<Mutex<Option<(repl_ui::QuestionId, tokio::sync::oneshot::Sender<String>)>>>;
 
+/// Answer the question `id`. Another one can wait by now, if the engine took
+/// back the one that was on screen.
 pub(crate) fn consume_pending_question_answer(
     pending: &PendingQuestionAnswer,
+    id: repl_ui::QuestionId,
     text: String,
 ) -> bool {
-    let Some(tx) = pending
+    let Some((_, tx)) = pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
+        .take_if(|(waiting, _)| *waiting == id)
     else {
         return false;
     };
@@ -48,14 +52,20 @@ struct IocraftQuestionPrompter {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     ui: repl_ui::UiCommandSender,
     pending_answer: PendingQuestionAnswer,
+    request: engine_core::RequestId,
     agent: Option<String>,
 }
 
 impl IocraftQuestionPrompter {
-    fn new(ui: repl_ui::UiCommandSender, pending_answer: PendingQuestionAnswer) -> Self {
+    fn new(
+        ui: repl_ui::UiCommandSender,
+        pending_answer: PendingQuestionAnswer,
+        request: engine_core::RequestId,
+    ) -> Self {
         Self {
             ui,
             pending_answer,
+            request,
             agent: None,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -73,10 +83,13 @@ impl IocraftQuestionPrompter {
             (Some(agent), None) => Some(agent.clone()),
             (None, title) => title.clone(),
         };
-        self.ui.show_turn_question(field);
+        self.ui.show_turn_question(field, (self.request, index));
     }
 
-    fn prepare_answer_receiver(&self) -> Result<tokio::sync::oneshot::Receiver<String>, String> {
+    fn prepare_answer_receiver(
+        &self,
+        index: usize,
+    ) -> Result<tokio::sync::oneshot::Receiver<String>, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut pending = self
@@ -89,7 +102,7 @@ impl IocraftQuestionPrompter {
             if pending.is_some() {
                 return Err("question prompt already pending".to_string());
             }
-            *pending = Some(tx);
+            *pending = Some(((self.request, index), tx));
         }
         Ok(rx)
     }
@@ -123,7 +136,7 @@ impl runtime::QuestionPrompter for IocraftQuestionPrompter {
                 vec![None; request.fields.len()];
             let mut index = 0;
             while index < request.fields.len() {
-                let rx = this.prepare_answer_receiver()?;
+                let rx = this.prepare_answer_receiver(index)?;
                 this.show_field(&request, index, answers[index].as_deref());
                 let Ok(raw) = rx.await else {
                     this.ui.clear_turn_question();
@@ -227,7 +240,7 @@ impl SessionPrompts {
             _ => return false,
         };
         self.clear();
-        let mut prompter = IocraftQuestionPrompter::new(self.ui.clone(), self.pending.clone());
+        let mut prompter = IocraftQuestionPrompter::new(self.ui.clone(), self.pending.clone(), id);
         // Provenance comes from the request owner, never from generated text.
         prompter.agent = self
             .attention

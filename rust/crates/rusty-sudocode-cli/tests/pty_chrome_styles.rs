@@ -433,6 +433,7 @@ fn question_title_resets_restore_terminal_foreground_not_parent_color() {
         let marker = common::turn_status_marker(&sess);
         // A sole option is already selected; digit shortcuts are enabled only
         // for multi-option DialPad questions. Enter confirms the visible row.
+        common::expect_question(&sess, "Choose style answer", common::DEFAULT_TIMEOUT);
         sess.send("\r").unwrap();
         common::expect_turn_complete_after(
             &sess,

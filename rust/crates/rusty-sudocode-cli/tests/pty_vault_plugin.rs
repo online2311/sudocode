@@ -213,6 +213,7 @@ fn vault_use_stops_at_the_permission_prompt_in_a_workspace_write_session() {
         env.timeout(),
         "the native permission prompt for vault_use",
     );
+    common::expect_question(&session, "Allow this tool call?", env.timeout());
     session.send("1\r").unwrap();
     common::expect_turn_complete_after(&session, &marker, env.timeout(), "vault_use answered");
     let bodies = env.captured_message_bodies();

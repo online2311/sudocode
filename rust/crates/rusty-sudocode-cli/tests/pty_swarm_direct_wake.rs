@@ -271,6 +271,7 @@ fn a_woken_member_asks_the_user_through_the_session() {
         "the approval of the woken member",
     );
     assert!(!root.join("approved.txt").exists());
+    common::expect_question(&team.cli, "Allow once", Duration::from_secs(20));
     team.cli.send("1").unwrap();
     wait_for(&root.join("approved.txt"));
     wait_generation(&team, "idle", 2, "waiting");

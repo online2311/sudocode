@@ -3978,7 +3978,7 @@ fn run_repl_iocraft_dispatch(
                 }
                 // Esc closes a settings picker opened during the turn and leaves
                 // the turn running.
-                repl_ui::InputEvent::Abort if mid_turn_selection.is_some() => {
+                repl_ui::InputEvent::Abort { .. } if mid_turn_selection.is_some() => {
                     mid_turn_selection = None;
                     repl_ui_cmd.clear_question();
                     if !coord.lock().unwrap().is_running() {
@@ -4001,8 +4001,9 @@ fn run_repl_iocraft_dispatch(
                 }
                 // Ctrl+C always cancels. What Esc does is the coordinator's
                 // decision: flush, interrupt for a held message, or cancel.
-                event @ (repl_ui::InputEvent::Abort | repl_ui::InputEvent::Cancel) => {
-                    let escape = if matches!(event, repl_ui::InputEvent::Abort) {
+                event @ (repl_ui::InputEvent::Abort { keeps_question }
+                | repl_ui::InputEvent::Cancel { keeps_question }) => {
+                    let escape = if matches!(event, repl_ui::InputEvent::Abort { .. }) {
                         coord.lock().unwrap().escape()
                     } else {
                         input_queue::Escape::Cancel
@@ -4018,8 +4019,11 @@ fn run_repl_iocraft_dispatch(
                             questions.dismiss(&repl_ui_cmd);
                             let closed_picker = pending_slash_selection.take().is_some()
                                 | mid_turn_selection.take().is_some();
-                            cancel_pending_question_answer(&pending_question_answer);
-                            repl_ui_cmd.clear_question();
+                            // The engine takes back what the turn itself asked.
+                            if !keeps_question {
+                                cancel_pending_question_answer(&pending_question_answer);
+                                repl_ui_cmd.clear_question();
+                            }
                             if runner_handle.is_some() {
                                 // An interrupted turn is already cancelling,
                                 // with its queue set to go on when it ends.
@@ -4470,10 +4474,16 @@ fn run_repl_iocraft_dispatch(
                         stage_turn_input(&coord, human(text), delivery, &commands, &repl_ui_cmd);
                     }
                 }
-                repl_ui::InputEvent::QuestionAnswer(text) => {
+                repl_ui::InputEvent::QuestionAnswer { id, answer: text } => {
                     // Answers arrive in screen order with `QuestionSuperseded`,
                     // so a picker still recorded here is the one that was shown.
-                    if let Some(handler) = mid_turn_selection.take() {
+                    if let Some(id) = id {
+                        if !consume_pending_question_answer(&pending_question_answer, id, text) {
+                            repl_output.println(&format!(
+                                "{DIM}(the question is gone; nothing was answered){RESET}"
+                            ));
+                        }
+                    } else if let Some(handler) = mid_turn_selection.take() {
                         // Recorded without the session; applied when the turn ends.
                         mid_turn_selection = (handler.0)(&text, &cli_shared, &repl_output);
                         if mid_turn_selection.is_none() && !coord.lock().unwrap().is_running() {
@@ -4508,10 +4518,6 @@ fn run_repl_iocraft_dispatch(
                         {
                             let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
                         }
-                    } else if !consume_pending_question_answer(&pending_question_answer, text) {
-                        repl_output.println(&format!(
-                            "{DIM}(no question is waiting for an answer){RESET}"
-                        ));
                     }
                 }
             },
@@ -7807,10 +7813,11 @@ mod auth_mode_tests {
     #[test]
     fn pending_question_consumes_next_iocraft_question_answer() {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let pending = Arc::new(Mutex::new(Some(tx)));
+        let pending = Arc::new(Mutex::new(Some(((1, 0), tx))));
 
         assert!(consume_pending_question_answer(
             &pending,
+            (1, 0),
             "answer from ui".to_string()
         ));
         assert_eq!(
@@ -7826,6 +7833,7 @@ mod auth_mode_tests {
 
         assert!(!consume_pending_question_answer(
             &pending,
+            (1, 0),
             "normal prompt".to_string()
         ));
     }

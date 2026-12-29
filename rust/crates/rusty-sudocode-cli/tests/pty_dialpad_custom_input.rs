@@ -106,6 +106,8 @@ fn dialpad_custom_input_row_accepts_typed_text_in_place() {
         );
     }
 
+    common::expect_question(&sess, "Choose an action", env.timeout());
+
     // Arrow down past the 4 options onto the `[+]` custom-input row, then type
     // DIRECTLY (no Enter first) — the previously-broken path.
     for _ in 0..4 {
@@ -168,6 +170,8 @@ fn dialpad_custom_input_row_accepts_bracketed_paste() {
             sess.render(common::screen_contents)
         );
     }
+
+    common::expect_question(&sess, "Choose an action", env.timeout());
 
     // Arrow onto the `[+]` row, then paste multi-line content via the bracketed
     // sequence a real terminal emits. >2 lines collapses to a placeholder; the

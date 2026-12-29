@@ -305,6 +305,21 @@ where
     expect_screen_settled_view(sess, pred, budget, context, screen_contents)
 }
 
+/// Wait until the question with this text takes keys. One that opened by itself
+/// leaves them to the input line at first and shows "…" as its last row.
+pub fn expect_question(sess: &PtySession, question: &str, budget: Duration) {
+    expect_screen(
+        sess,
+        |screen| {
+            screen.contains(question)
+                && (screen.contains("navigate") || screen.contains('\u{1f50d}'))
+                && !screen.lines().any(|line| line.trim() == "…")
+        },
+        budget,
+        "the question takes keys",
+    );
+}
+
 /// Wait for stable physical rows with the same deadline and settling contract.
 pub fn expect_screen_rows_settled<F>(
     sess: &PtySession,

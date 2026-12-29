@@ -1080,6 +1080,7 @@ fn task_updates_do_not_take_keyboard_ownership_from_questions() {
         },
     );
     screen(&session, "1 terminal");
+    common::expect_question(&session, "Select the second answer", env.timeout());
     let before = common::turn_status_marker(&session);
     session.send("\x1b[B").unwrap();
     expect_stable_region(

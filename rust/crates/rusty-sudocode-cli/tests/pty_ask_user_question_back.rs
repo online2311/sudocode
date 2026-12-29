@@ -402,6 +402,7 @@ fn expect_area(env: &TestEnv, sess: &PtySession, text: &str) -> String {
 }
 
 fn expect_question(env: &TestEnv, sess: &PtySession, prompt: &str) -> String {
+    common::expect_question(sess, prompt, env.timeout());
     let screen = common::expect_screen(
         sess,
         |screen| common::input_and_footer_of(screen).is_some_and(|area| area.contains(prompt)),

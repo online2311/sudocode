@@ -483,6 +483,7 @@ fn a_call_reaches_the_turn_that_waits_for_an_approval() {
     wait_for(&place.0.join("posted"));
     assert_eq!(inputs(&team.env, CALL).len(), 0);
 
+    common::expect_question(&team.cli, "Allow once", Duration::from_secs(20));
     team.cli.send("1").unwrap();
     common::expect_turn_complete_after(&team.cli, &before, Duration::from_secs(20), "the turn");
     let found = result_of(&team.env, "look");

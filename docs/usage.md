@@ -590,8 +590,28 @@ under [Background tasks](#background-tasks-in-the-repl).
 Press **Left** with an empty input to open **Subagents**. **Left/Right** cycles
 between background terminals, subagents, peers and scheduled jobs in the existing
 inline task browser. With text in the editor, Left still moves the cursor.
-Questions and approvals keep keyboard ownership; navigation never submits input
-or cancels the current turn.
+Navigation never submits input or cancels the current turn.
+
+A key belongs to whatever had the last one, until you press no key for half a
+second. So a question or an approval that opens while you type leaves the keys
+to your message, and takes them once the input is empty and you paused. To
+answer first, press **Shift+Left** or **Alt+Q**; your unfinished message returns
+after the answer. Enter does nothing within half a second of the previous key if
+that key was for something else, such as the question before this one. That does
+not hold for a question that you go back to, nor for menus and panels that you
+open yourself.
+
+Once a question has the keys:
+
+- Its options take the arrow keys, Enter and digits. A digit selects at once, so
+  a message that starts with one would answer. You can paste such a message.
+- Other text starts a message, except where the question takes text: a question
+  that you answer in your own words, and a list with more than nine options,
+  which uses it as a filter.
+- **Esc** and **Ctrl+C** cancel the question and a running turn. While your
+  message still has the keys, they stop only the turn, and Ctrl+C clears the
+  message; a subagent's request stays open. If a sent message still waits for the
+  turn, the first Esc delivers it instead.
 
 Subagent rows and the footer show **Waiting on you** from outstanding engine
 requests. Details identify the requesting child and include a bounded preview;

@@ -57,6 +57,8 @@ fn permission_prompt_allow_runs_the_tool() {
         std::thread::sleep(Duration::from_millis(200));
     }
 
+    common::expect_question(&sess, "Allow this tool call?", long);
+
     // Quick-select "1" (Allow once); the command then runs and its output surfaces.
     sess.send("1").expect("allow once");
     common::expect_turn_complete_after(&sess, &marker, long, "allowed command completes");
