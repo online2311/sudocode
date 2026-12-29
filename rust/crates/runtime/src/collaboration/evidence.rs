@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{peer::Remote, Binding, Run};
+use super::{peer::Remote, Binding, Member, Run};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Artifacts {
@@ -96,7 +96,8 @@ impl Binding {
                 Artifacts::capture(fs, revision, paths.collect(), None)
             })
             .map_err(|error| neutralize_untrusted_markup(&error))?;
-        match baseline.outdated_with(&now, |head| now.moved_from(head, fs)) {
+        let moved = |head: Option<&String>| now.moved_from(head, fs);
+        match baseline.outdated_with(&now, now.revision, moved) {
             Some(reason) => Err(reason),
             None => Ok(baseline.rewritten_until(&now)),
         }
@@ -107,15 +108,23 @@ impl Binding {
 /// each check. Git answers before the run is locked.
 pub(super) struct Observed {
     pub(super) artifacts: Artifacts,
+    /// The revision when the look began, or `None` if a worker was at work then.
+    begun: Option<u64>,
+    /// See [`Run::assigned`].
+    assigned: u64,
     moves: BTreeMap<Option<String>, Option<String>>,
 }
 
 impl Observed {
     pub(super) fn new(binding: &Binding, fs: &dyn FsBackend) -> Result<Self, String> {
+        let begun = binding.update(|run| {
+            let mut workers = run.members.values().filter(|m| m.role == "worker");
+            Ok((!workers.any(Member::at_work)).then_some(run.revision))
+        })?;
         let artifacts = binding.artifacts(fs)?;
-        let heads: Vec<_> = binding.update(|run| {
+        let (assigned, heads): (_, Vec<_>) = binding.update(|run| {
             let checked = run.members.values().filter_map(|m| m.artifacts.as_ref());
-            Ok(checked.map(|a| a.head.clone()).collect())
+            Ok((run.assigned(), checked.map(|a| a.head.clone()).collect()))
         })?;
         let mut moves = BTreeMap::new();
         for head in heads {
@@ -123,7 +132,12 @@ impl Observed {
                 .entry(head)
                 .or_insert_with_key(|head| artifacts.moved_from(head.as_ref(), fs));
         }
-        Ok(Self { artifacts, moves })
+        Ok(Self {
+            artifacts,
+            begun,
+            assigned,
+            moves,
+        })
     }
 
     /// The same as the check of `checked` saw it, for a look that reads no files.
@@ -152,15 +166,24 @@ impl Observed {
         }
         let judged = run.members.values().filter_map(|m| m.artifacts.as_ref());
         let moves = judged.map(|a| (a.head.clone(), None)).collect();
-        Self { artifacts, moves }
+        Self {
+            artifacts,
+            begun: Some(run.revision),
+            assigned: run.assigned(),
+            moves,
+        }
     }
 
-    /// Work that began since then can have ended, so this does not show it.
-    pub(super) fn check_revision(&self, revision: u64) -> Result<(), String> {
-        if self.artifacts.revision == revision {
+    /// Work that was going on during the look can have ended, so nothing else
+    /// shows it.
+    pub(super) fn check_begun(&self, revision: u64) -> Result<(), String> {
+        if self.begun == Some(revision) {
             return Ok(());
         }
-        Err("Unverified work. A worker started while finish read the files. Recheck, then finish again.".into())
+        Err(
+            "Unverified work. A worker was at work while finish read the files. Call finish again."
+                .into(),
+        )
     }
 
     pub(super) fn head_move(&self, earlier: &Artifacts) -> Option<String> {
@@ -177,7 +200,7 @@ impl Observed {
     }
 
     pub(super) fn outdates(&self, checked: &Artifacts) -> Option<String> {
-        checked.outdated_with(&self.artifacts, |_| self.head_move(checked))
+        checked.outdated_with(&self.artifacts, self.assigned, |_| self.head_move(checked))
     }
 
     pub(super) fn scoped_outdates(
@@ -275,7 +298,7 @@ impl Run {
     /// What workers of this run really worked on.
     fn reworked(&self) -> Reworked {
         let mut reworked = Reworked::default();
-        let ran = |m: &&super::Member| m.role == "worker" && m.ran();
+        let ran = |m: &&Member| m.role == "worker" && m.ran();
         for member in self.members.values().filter(ran) {
             let files = member.files.iter().chain(&member.written);
             reworked
@@ -453,16 +476,21 @@ impl Artifacts {
         })
     }
 
-    /// Why a verdict on this snapshot does not cover `now`, if it does not.
+    /// Why a verdict on this snapshot does not cover `now`, if it does not. The
+    /// latest new work began at the revision `assigned`.
     /// Committing the checked files keeps it. Moving to a commit that changes
     /// anything else does not, because the check ran against other code.
     pub(super) fn outdated_with(
         &self,
         now: &Self,
+        assigned: u64,
         moved_from: impl FnOnce(Option<&String>) -> Option<String>,
     ) -> Option<String> {
-        if self.revision != now.revision {
-            return Some("work was assigned after the check".into());
+        if self.revision < assigned {
+            return Some(
+                "work was assigned after the check, or a worker that went on could change files"
+                    .into(),
+            );
         }
         let paths = self.files.keys().chain(now.files.keys());
         if let Some(path) = paths

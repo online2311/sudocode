@@ -69,7 +69,7 @@ fn retry_only_resolves_the_named_check() {
         &mut cli,
         "blocked",
         &json!({"action":"finish"}),
-        "failed verifier evidence",
+        "reported no failure",
     );
     add(&env, &mut cli, "second", "verifier", &verify, "retry2");
     cli.send("/teamwork status\r").unwrap();

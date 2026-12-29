@@ -727,6 +727,92 @@ fn peer_event(
     store.receive_assignment(&envelope, mailbox).unwrap()
 }
 
+/// Only the user's stop makes the end of the members no news. If the peer ends the
+/// run, the coordinator still has to learn of its members.
+#[test]
+fn a_run_that_its_peer_ended_was_not_stopped_by_the_user() {
+    for by_peer in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        config_home::use_own_config_home();
+        init_workspace_flags(dir.path(), BTreeMap::from([("teamwork".to_owned(), true)]));
+        let session = Session::new()
+            .with_persistence_path(dir.path().join("session.jsonl"))
+            .with_workspace_root(dir.path().to_path_buf());
+        let store = session.task_store().unwrap();
+        let lead = runtime::mailbox::Mailbox::workspace_local(dir.path(), "lead".into());
+        let task = "[skip-interview] --peer author Write report.txt";
+        store.collaborate(Mode::Teamwork, task).unwrap();
+        assert!(store.send_assignment(&lead).unwrap());
+        let turn = TaskTurn::begin(store.clone(), None).unwrap().0;
+        let binding = turn.collaboration.unwrap();
+        assert!(!binding.is_stopped());
+
+        if by_peer {
+            let author = runtime::mailbox::Mailbox::workspace_local(dir.path(), "author".into());
+            let mut sent = author.read_conversation("lead").unwrap().pop().unwrap();
+            let mut body: serde_json::Value = serde_json::from_str(&sent.body).unwrap();
+            let event = "0b1f7a52-3c1e-4d0a-9f55-000000000031";
+            body["event"] = json!("cancelled");
+            body["event_id"] = json!(event);
+            sent.body = body.to_string();
+            sent.send_id = Some(event.into());
+            (sent.from, sent.to) = (sent.to, sent.from);
+            store.receive_assignment(&sent, &lead).unwrap();
+        } else {
+            store.collaborate(Mode::Teamwork, "stop").unwrap();
+        }
+        let status = store.collaborate(Mode::Teamwork, "status").unwrap().message;
+        assert!(status.contains("/teamwork Stopped"), "{status}");
+        assert_eq!(binding.is_stopped(), !by_peer);
+        let reminder = TaskTurn::begin(store, None).unwrap().1.unwrap_or_default();
+        let told = reminder.contains("The user stopped the run with /teamwork stop.");
+        assert_eq!(told, !by_peer, "{reminder}");
+    }
+}
+
+/// `finish` accepted the work before the user ended the assignment.
+#[test]
+fn a_stop_after_finish_does_not_call_the_work_unverified() {
+    let dir = tempfile::tempdir().unwrap();
+    let _scope = runtime::WorkspaceRootScope::enter(dir.path());
+    config_home::use_own_config_home();
+    init_workspace_flags(dir.path(), BTreeMap::from([("teamwork".to_owned(), true)]));
+    let session = Session::new()
+        .with_persistence_path(dir.path().join("session.jsonl"))
+        .with_workspace_root(dir.path().to_path_buf());
+    let store = session.task_store().unwrap();
+    let mailbox = runtime::mailbox::Mailbox::workspace_local(dir.path(), "author".into());
+    peer_event(&store, &mailbox, "assign", 1, "Write report.txt");
+    store.collaborate(Mode::Teamwork, "accept").unwrap();
+    assert!(store.send_assignment(&mailbox).unwrap());
+    let turn = TaskTurn::begin(store.clone(), None).unwrap().0;
+    let binding = turn.collaboration.unwrap();
+    std::fs::write(dir.path().join("report.txt"), "report").unwrap();
+    done(
+        &binding,
+        &start(&binding, "writer", "worker", &["report.txt"]),
+        None,
+    );
+    for role in ["reviewer", "verifier"] {
+        let pid = start(&binding, role, role, &[]);
+        let artifacts = binding.artifacts(&StdFsBackend).unwrap();
+        binding.record_artifacts(&pid, artifacts).unwrap();
+        done(&binding, &pid, Some("ok"));
+    }
+    binding.manage("finish", &json!({}), &StdFsBackend).unwrap();
+    // The stop can come twice, as long as the peer has not got it.
+    for _ in 0..2 {
+        store.collaborate(Mode::Teamwork, "stop").unwrap();
+    }
+    let reminder = TaskTurn::begin(store, None).unwrap().1.unwrap();
+    assert!(reminder.contains("The user stopped the run"), "{reminder}");
+    assert!(
+        reminder.contains("its work was verified before"),
+        "{reminder}"
+    );
+    assert!(!reminder.contains("not verified"), "{reminder}");
+}
+
 /// Ask the worker `to`. `pid` is the member that asks, or the coordinator if it
 /// is empty. Returns the number of the event.
 fn ask(binding: &Binding, pid: &str, to: &str, text: &str) -> u64 {
@@ -2074,7 +2160,7 @@ fn a_stall_is_reported_once_per_state() {
     assert_eq!(reason().as_deref(), Some(missing));
     let check = start(&binding, "check", "verifier", &[]);
     done(&binding, &check, None);
-    let failed = "Check check found problems or gave no evidence. The next step is for coordinator: add the check check again with a revised brief.";
+    let failed = "Check check gave no evidence. The next step is for coordinator: add the check check again with a revised brief.";
     assert_eq!(reason().as_deref(), Some(failed));
     store.collaborate(Mode::Swarm, "stop").unwrap();
     assert_eq!(reason(), None);
@@ -2307,6 +2393,11 @@ impl Work {
 
     fn report_findings(&self, name: &str, files: &[&str]) {
         done(&self.binding, &self.check(name, "reviewer", files), None);
+    }
+
+    /// A verifier reports a failure.
+    fn fail(&self, name: &str, files: &[&str]) {
+        done(&self.binding, &self.check(name, "verifier", files), None);
     }
 
     /// Start a worker the way its launch does.
@@ -2761,11 +2852,7 @@ fn a_failed_verifier_stays_until_what_it_judged_changes() {
     ] {
         for files in [&["a.rs"][..], &[]] {
             let work = Work::delivered(mode, &["a.rs", "c.rs"]);
-            done(
-                &work.binding,
-                &work.check("critic", "verifier", files),
-                None,
-            );
+            work.fail("critic", files);
             if lost {
                 // Nobody works on it.
                 give_back(&work.binding, "on-a", "pid-lost", "a.rs").unwrap();
@@ -2804,7 +2891,7 @@ fn a_failed_verifier_stays_until_what_it_judged_changes() {
 fn a_retry_that_passes_ends_what_a_verifier_found() {
     for revised in [false, true] {
         let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
-        done(&work.binding, &work.check("critic", "verifier", &[]), None);
+        work.fail("critic", &[]);
         if revised {
             work.correct("a.rs", "first");
         }
@@ -2829,6 +2916,44 @@ fn a_retry_that_passes_ends_what_a_verifier_found() {
         done(&work.binding, "pid-passes", Some("ok"));
         work.finish().unwrap();
     }
+}
+
+/// A check without evidence says nothing about the work, so it neither reports a
+/// problem nor takes back one that is still open.
+#[test]
+fn a_silent_retry_does_not_hide_a_reported_problem() {
+    let work = Work::delivered(Mode::Swarm, &["a.rs"]);
+    let silent = |pid: &str| {
+        work.judge(pid);
+        let done = work
+            .binding
+            .member_reported(pid, Some(pid.into()), None, true, "");
+        done.unwrap();
+    };
+    let retry = |pid: &str, brief: &str| {
+        repeat(&work.binding, "check", "verifier", pid, brief, &[]).unwrap();
+    };
+    silent(&start(&work.binding, "check", "verifier", &[]));
+    let refused = work.finish().unwrap_err();
+    let nothing = "Verifier check gave no evidence, but reported no failure";
+    assert!(refused.contains(nothing), "{refused}");
+
+    retry("pid-fails", "Run it again");
+    work.judge("pid-fails");
+    done(&work.binding, "pid-fails", None);
+    let open = "Verifier check has open findings on all deliverables";
+    let refused = work.finish().unwrap_err();
+    assert!(refused.contains(open), "{refused}");
+    retry("pid-silent", "Run it once more");
+    silent("pid-silent");
+    let refused = work.finish().unwrap_err();
+    assert!(refused.contains(open), "{refused}");
+    assert!(work.stall().starts_with("Check check found problems."));
+
+    retry("pid-passes", "Run it at last");
+    work.judge("pid-passes");
+    done(&work.binding, "pid-passes", Some("ok"));
+    work.finish().unwrap();
 }
 
 /// The coordinator adds an approved check again while a worker corrects the work.
@@ -3188,7 +3313,7 @@ fn a_running_check_without_open_findings_is_retired() {
 fn a_run_that_stands_still_after_findings_names_the_way_on() {
     let work = Work::delivered(Mode::Swarm, &["a.rs"]);
     work.report_findings("critic", &["a.rs"]);
-    let expected = "Check critic found problems or gave no evidence. The next step is for coordinator: return the work to its worker, then add the check critic again.";
+    let expected = "Check critic found problems. The next step is for coordinator: return the work to its worker, then add the check critic again.";
     assert_eq!(work.stall(), expected);
     work.correct("a.rs", "second");
     let pid = "critic-2";

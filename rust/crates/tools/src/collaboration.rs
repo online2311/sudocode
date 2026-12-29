@@ -12,6 +12,7 @@ use runtime::{
     },
     fs_backend::FsBackend,
     shell_check::{bare_command, check_alone, expects_failure, hidden_failure},
+    tool_concurrency::builtin_is_concurrency_safe,
     PermissionMode, Session, SubagentUpdate, ToolDispatchContext, ToolError, ToolFailureKind,
 };
 use serde_json::{json, Value};
@@ -142,7 +143,7 @@ impl Assignment {
         input: &Value,
         fs: &dyn FsBackend,
     ) -> Result<Option<Started>, ToolError> {
-        match tool {
+        let started = match tool {
             "write_file" | "edit_file" => {
                 let (path, redirected) = effective_write_path(tool, input, &self.binding, fs)?;
                 // Read before the claim. Content that a parallel call writes
@@ -156,12 +157,12 @@ impl Assignment {
                     .binding
                     .record_write(&self.pid, &path)
                     .map_err(ToolError::policy_denied)?;
-                Ok(Some(Started::Write {
+                Some(Started::Write {
                     path,
                     redirected,
                     added,
                     before,
-                }))
+                })
             }
             "bash" | "PowerShell" => {
                 let command = field(input, "command").map_err(ToolError::invalid_input)?;
@@ -199,10 +200,16 @@ impl Assignment {
                     failure_kind: None,
                     refusal: None,
                 });
-                Ok(Some(Started::Check(checks.len() - 1)))
+                Some(Started::Check(checks.len() - 1))
             }
-            _ => Ok(None),
+            _ => None,
+        };
+        if self.role == "worker" && !only_reads(tool, input) {
+            self.binding
+                .record_work()
+                .map_err(ToolError::policy_denied)?;
         }
+        Ok(started)
     }
 
     /// Record what the tool did, from its complete result.
@@ -315,6 +322,13 @@ impl Assignment {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// Whether this call leaves all files as they are, also after it returned. A tool
+/// that is not known can change them.
+fn only_reads(tool: &str, input: &Value) -> bool {
+    !matches!(tool, "agent_spawn" | "pid_fork")
+        && builtin_is_concurrency_safe(tool, &input.to_string())
 }
 
 /// A request that the run did not accept. The model can correct its arguments.
@@ -1124,6 +1138,7 @@ fn settle(
             evidence,
             lead: first,
             note,
+            silent,
         }) => {
             // What it left in the background is not in its text yet.
             let tasks = job.subagent.as_ref().and_then(|s| s.tasks.as_ref());
@@ -1131,7 +1146,7 @@ fn settle(
             let text = outcome.as_deref().ok().filter(|_| !unfinished);
             let checkpoint = Some(a.pid.clone());
             let text = text.unwrap_or_default();
-            match binding.member_reported(&a.pid, checkpoint, evidence, text) {
+            match binding.member_reported(&a.pid, checkpoint, evidence, silent, text) {
                 Ok(missed) => {
                     *lead = first;
                     let notes = note.into_iter().chain(missed).collect();
@@ -1158,6 +1173,8 @@ struct Judged {
     lead: Option<String>,
     /// Why a check gave no evidence.
     note: Option<String>,
+    /// The verifier did not report a failure itself.
+    silent: bool,
 }
 
 fn evidence(
@@ -1217,6 +1234,7 @@ fn evidence(
         evidence,
         lead: (!facts.is_empty()).then(|| facts.join(" ")),
         note,
+        silent: a.role == "verifier" && !verifier_rejected(reply),
     })
 }
 
@@ -1306,7 +1324,10 @@ fn verifier_rejected(reply: &str) -> bool {
     }
     let Some(first) = reply
         .lines()
-        .map(|line| line.trim().trim_start_matches(['*', '`']).trim_start())
+        .map(|line| {
+            line.trim_start_matches(['#', '*', '`', ' ', '\t'])
+                .trim_end()
+        })
         .find(|line| !line.is_empty())
     else {
         return false;
@@ -1317,7 +1338,9 @@ fn verifier_rejected(reply: &str) -> bool {
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric())
     };
-    starts_word("failed") || starts_word("verification failed")
+    ["fail", "failed", "verification failed"]
+        .into_iter()
+        .any(starts_word)
 }
 
 /// Whether the latest foreground run of this command proves it.

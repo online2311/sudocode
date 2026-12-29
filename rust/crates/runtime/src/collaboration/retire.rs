@@ -7,7 +7,7 @@ impl Run {
     /// without one answers neither.
     pub(super) fn unanswered(&self, name: &str) -> bool {
         let open = |attempt: &Member| {
-            attempt.revision == self.revision
+            self.is_current(attempt)
                 && attempt.evidence.is_none()
                 && matches!(attempt.status.as_str(), "failed" | "delivered")
         };

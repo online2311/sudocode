@@ -218,7 +218,7 @@ impl Binding {
             let mut member = member.clone();
             let worker = member.role == "worker";
             if worker {
-                run.revision += 1;
+                run.wake_worker();
             }
             let pause = member.pause.clone();
             member.start(pid, run.revision);

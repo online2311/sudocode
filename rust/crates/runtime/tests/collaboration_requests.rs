@@ -236,7 +236,7 @@ impl Team {
     fn report(&self, pid: &str, text: &str) -> Vec<String> {
         let ended = self
             .binding
-            .member_reported(pid, Some(pid.into()), None, text);
+            .member_reported(pid, Some(pid.into()), None, false, text);
         ended.unwrap()
     }
 
@@ -868,25 +868,36 @@ impl FsBackend for Meanwhile {
 /// The verifier never saw what this worker wrote, and neither did `finish`.
 #[test]
 fn work_that_ends_while_finish_reads_the_files_is_not_verified() {
-    let team = Team::new(Mode::Swarm);
-    std::fs::write(team.dir.path().join("work.rs"), "first").unwrap();
-    team.idle("work", &["work.rs"]);
-    team.verify("check");
-    let file = team.dir.path().join("work.rs");
-    let refused = team.finish_while(move |binding, _| {
-        run_again(binding, "work", "work-2");
-        std::fs::write(file, "second").unwrap();
-        let done = binding.member_done("work-2", Some("work-2".into()), None);
-        done.unwrap();
-    });
-    let refused = refused.unwrap_err();
-    assert!(
-        refused.contains("started while finish read the files"),
-        "{refused}"
-    );
-    assert!(team.finish().is_err());
-    team.verify("check-2");
-    team.finish().unwrap();
+    for started_before in [false, true] {
+        let team = Team::new(Mode::Swarm);
+        std::fs::write(team.dir.path().join("work.rs"), "first").unwrap();
+        team.idle("work", &["work.rs"]);
+        team.verify("check");
+        if started_before {
+            run_again(&team.binding, "work", "work-2");
+        }
+        let file = team.dir.path().join("work.rs");
+        let refused = team.finish_while(move |binding, _| {
+            if !started_before {
+                run_again(binding, "work", "work-2");
+            }
+            std::fs::write(file, "second").unwrap();
+            let done = binding.member_done("work-2", Some("work-2".into()), None);
+            done.unwrap();
+        });
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.contains("at work while finish read the files"),
+            "{refused}"
+        );
+        let refused = team.finish().unwrap_err();
+        assert!(
+            refused.contains(r#"no longer holds: "work.rs" changed"#),
+            "{refused}"
+        );
+        team.verify("check-2");
+        team.finish().unwrap();
+    }
 }
 
 /// What is saved before the end of the run counts, although `finish` began first.
@@ -3872,7 +3883,8 @@ fn a_forgotten_answer_is_taken_from_the_final_text_once() {
             "{notes:?}"
         );
         // The end and the answer are one change.
-        let again = binding.member_reported("helper-2", Some("helper-2".into()), None, "9090");
+        let again =
+            binding.member_reported("helper-2", Some("helper-2".into()), None, false, "9090");
         assert_eq!(again.unwrap_err(), "Stale member generation");
 
         let team = team.restart();

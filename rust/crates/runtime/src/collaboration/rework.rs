@@ -138,7 +138,7 @@ impl Run {
             .iter()
             .filter(|(_, m)| {
                 m.role != "worker"
-                    && m.revision == self.revision
+                    && self.is_current(m)
                     && m.evidence.is_none()
                     && matches!(
                         m.status.as_str(),

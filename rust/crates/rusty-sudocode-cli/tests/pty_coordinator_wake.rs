@@ -1528,6 +1528,29 @@ fn a_client_with_durable_notices_gets_the_call_and_the_result() {
     run.host.close();
 }
 
+/// It waits for the end of every member that it knows of, also after a stop.
+#[test]
+fn a_client_with_durable_notices_gets_the_end_of_a_stopped_member() {
+    let capabilities = json!({"_meta": {"sudocode": {
+        "subagentEvents": {"version": 1}, "subagentCompletions": {"version": 1}
+    }}});
+    let mut run = Prompting::start("coordinator-wake-stop", &capabilities);
+    let pid = saved_run(&run.env)["members"]["caller"]["agent_id"].clone();
+    run.prompt("/swarm stop");
+    let completed = run.host.incoming_request("_sudocode/subagent/completed");
+    let params = &completed["params"];
+    assert_eq!(params["agentId"], pid, "{completed}");
+    assert_ne!(params["status"], "completed", "{completed}");
+    let stored = json!({"completionId": params["completionId"], "disposition": "stored"});
+    run.host.respond(&completed, &stored);
+
+    run.prompt(&run.env.prompt("after the stop", "single_turn_text"));
+    let told = inputs(&run.env, "after the stop").remove(0);
+    let stop = "The user stopped the run with /swarm stop.";
+    assert!(told.contains(stop), "{told}");
+    run.host.close();
+}
+
 /// The answer starts a turn, but the client has not used the input queue. So it
 /// still starts every other turn itself.
 #[test]

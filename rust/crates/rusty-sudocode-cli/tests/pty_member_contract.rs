@@ -71,7 +71,7 @@ fn members_receive_the_approved_task() {
     // Another command does not stand in for the required one.
     let other = team.runs("true");
     team.add("other", "verifier", &other, "completed");
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     let results = team.env.captured_message_bodies().join("");
     assert!(results.contains("`test -f a.txt` did not run by itself"));
     // Models often move to the workspace first, where every call starts.
@@ -125,7 +125,7 @@ fn a_check_that_hides_its_exit_code_is_no_evidence() {
     let report = "PARITY_SCENARIO:single_turn_text report";
     team.add("builder", "worker", report, "completed");
     team.check("", "false; echo exit=$?");
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     let bodies = team.env.captured_message_bodies();
     for part in [
         "can hide a failure: a later command",
@@ -259,7 +259,7 @@ fn a_required_check_can_start_with_cd_and_stand_beside_others() {
     team.add("review", "reviewer", APPROVE, "completed");
     let failing = team.runs("false");
     team.add("verify", "verifier", &failing, "completed");
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     let results = team.env.captured_message_bodies().join("");
     let advice = "return it to its worker, then add this check again under the same name";
     assert!(results.contains(advice), "{results}");
@@ -284,7 +284,7 @@ fn returned_work_is_checked_under_a_new_name() {
     ]));
     team.add("builder", "worker", &write, "completed");
     team.check("", "test -f b.txt");
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     let correction = team.env.tool_batch_prompt(&json!([
         {"id": "r", "name": "read_file", "input": {"path": "a.txt"}},
         {"id": "w", "name": "write_file", "input": {"path": "a.txt", "content": "b"}}
@@ -294,7 +294,7 @@ fn returned_work_is_checked_under_a_new_name() {
         (
             "-unchanged",
             "PARITY_SCENARIO:single_turn_text report",
-            "failed verifier evidence",
+            "reported no failure",
         ),
         ("-again", correction.as_str(), "/teamwork Verified"),
     ] {
@@ -325,7 +325,7 @@ fn a_verifier_can_check_a_server_that_it_started() {
         check("run", "test -d ."),
     ]));
     team.add("first", "verifier", &failed, "completed");
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     let results = team.env.captured_message_bodies().join("");
     assert!(results.contains("failed in the background"), "{results}");
     team.call(
@@ -397,7 +397,7 @@ fn a_verifier_that_reports_failure_gives_no_evidence() {
         .map(|body| body.to_string())
         .collect();
     assert!(
-        joined.contains("Missing or failed verifier evidence"),
+        joined.contains("Verifier verify has open findings on all deliverables. Return the work"),
         "{joined}"
     );
     assert!(
@@ -490,11 +490,7 @@ fn unapproved_powershell_check_is_no_evidence() {
             json!({"action": "add", "name": "verify", "role": "verifier", "brief": ps_check}),
             "Sub-agent verifier verify: completed",
         ),
-        (
-            "c3",
-            json!({"action": "finish"}),
-            "failed verifier evidence",
-        ),
+        ("c3", json!({"action": "finish"}), "reported no failure"),
     ] {
         let prompt = env.tool_batch_prompt(&json!([{"id": id, "name": "swarm", "input": input}]));
         cli.send(&format!("{prompt}\r")).unwrap();

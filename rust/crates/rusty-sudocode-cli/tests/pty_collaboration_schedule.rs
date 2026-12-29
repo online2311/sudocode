@@ -341,6 +341,38 @@ fn a_stop_before_the_agent_is_known_ends_the_start() {
     }
 }
 
+/// Its members end because of the stop, which is no news that needs a turn.
+#[test]
+fn a_stop_starts_no_turn_and_the_next_one_learns_of_it() {
+    for tool in ["teamwork", "swarm"] {
+        let env = TestEnv::new_mock(&format!("schedule-stop-{tool}"));
+        let root = env.workspace_root().to_path_buf();
+        let mut team = Team::start(env, tool, START);
+        let _release = ReleaseOnDrop(root.clone());
+        let work = team.env.tool_batch_prompt(&json!([hold("work")]));
+        add(&mut team, "worker", &work, &json!({}));
+        wait_for(&root.join("at-work"));
+        team.turn(SETTLE);
+        let before = team.env.captured_message_bodies().len();
+
+        team.cli.send(&format!("/{tool} stop\r")).unwrap();
+        team.expect(&format!("/{tool} Stopped"), "stop");
+        wait_for_jobs(&team);
+        team.turn(SETTLE);
+        let after = team.env.captured_message_bodies().split_off(before);
+        assert_eq!(after.len(), 1, "{after:#?}");
+        assert!(!after[0].contains("<status>killed"), "{}", after[0]);
+        let told = format!("The user stopped the run with /{tool} stop.");
+        assert!(after[0].contains(&told), "{}", after[0]);
+        assert!(
+            after[0].contains("its work is not verified"),
+            "{}",
+            after[0]
+        );
+        exit(team.cli);
+    }
+}
+
 #[test]
 fn a_crash_before_the_agent_is_known_interrupts_the_member() {
     let (team, _release) = reviewer_behind_a_worker("schedule-crash-early", "swarm");
@@ -484,8 +516,7 @@ fn a_woken_teamwork_worker_gets_the_current_task() {
     state["collaboration"]["members"]["builder"]["work"]["new"] = json!(true);
     std::fs::write(&path, state.to_string()).unwrap();
 
-    let cli = team::spawn(&env, &["--resume", "latest"]);
-    let mut team = Team::attach(env, cli, "teamwork");
+    let mut team = Team::resume(env, "latest", "teamwork");
     team.turn("/teamwork approve 2");
     wait_until("the builder continues", &team, || {
         let builder = team.member("builder");

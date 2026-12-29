@@ -10,7 +10,7 @@ impl Run {
         match member.status.as_str() {
             _ if member.role == "worker" => None,
             "failed" | "environment_blocked" | PAUSED => Some(false),
-            "delivered" => Some(member.revision == self.revision),
+            "delivered" => Some(self.is_current(member)),
             _ => None,
         }
     }

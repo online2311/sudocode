@@ -401,7 +401,7 @@ fn a_final_text_is_passed_on_in_the_save_that_ends_the_run() {
     };
     binding.enqueue(&member).unwrap();
     binding.activate_queued("helper", "helper").unwrap();
-    let done = |pid: &str, text| binding.member_reported(pid, Some(pid.into()), None, text);
+    let done = |pid: &str, text| binding.member_reported(pid, Some(pid.into()), None, false, text);
     done("helper", "").unwrap();
     let input = json!({"action": "request", "to": "helper", "text": "Which port?"});
     request(&binding, &input);

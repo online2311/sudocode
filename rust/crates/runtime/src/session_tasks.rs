@@ -1089,6 +1089,8 @@ pub struct TaskTurn {
     ended: Arc<AtomicBool>,
     /// Loading the session stopped its run, and the user has to know.
     pub(crate) stopped_run: bool,
+    /// The run of which this turn tells the model that the user stopped it.
+    stop_told: Option<Uuid>,
 }
 
 impl TaskTurn {
@@ -1129,6 +1131,8 @@ impl TaskTurn {
             .filter(|run| run.running_in(store.workspace()));
         let root = store.fs.host_workspace_root();
         let workspace = root.as_deref().and_then(Mark::capture);
+        let run = state.collaboration.as_ref();
+        let stop = run.and_then(crate::collaboration::Run::stop_notice);
         let turn = Self {
             collaboration: collaboration.map(|run| run.bind(store.clone())),
             store,
@@ -1139,6 +1143,7 @@ impl TaskTurn {
             workspace: workspace.clone(),
             active: state.tasks.ready(),
             ended: Arc::default(),
+            stop_told: stop.as_ref().map(|(id, _)| *id),
             stopped_run: state
                 .collaboration
                 .as_ref()
@@ -1170,7 +1175,8 @@ impl TaskTurn {
             (None, Some(now)) if state.workspace_cleared => Some(now.entered_notice()),
             _ => None,
         };
-        let reminders: Vec<_> = moved.into_iter().chain(context).collect();
+        let stop = stop.map(|(_, text)| format!("<system-reminder>\n{text}\n</system-reminder>"));
+        let reminders: Vec<_> = moved.into_iter().chain(stop).chain(context).collect();
         Ok((turn, (!reminders.is_empty()).then(|| reminders.join("\n"))))
     }
 
@@ -1429,6 +1435,10 @@ impl TaskTurn {
         if let Some(summary) = summary.filter(|summary| !summary.cancelled) {
             if let Err(error) = self.record_workspace(summary) {
                 tracing::warn!(%error, "could not record the workspace commit");
+            }
+            let told = self.stop_told.map(|run| self.store.stop_told(run));
+            if let Some(Err(error)) = told {
+                tracing::warn!(%error, "the model learns again that the run was stopped");
             }
         }
         let bound = *self.bound.lock().map_err(|_| "Task turn poisoned")?;

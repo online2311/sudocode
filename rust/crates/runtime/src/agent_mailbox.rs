@@ -174,7 +174,7 @@ pub struct MailboxEnvelope {
     clippy::trivially_copy_pass_by_ref,
     reason = "Serde's skip_serializing_if callback borrows the field."
 )]
-fn is_zero(v: &u64) -> bool {
+pub(crate) fn is_zero(v: &u64) -> bool {
     *v == 0
 }
 

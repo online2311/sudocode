@@ -14,6 +14,8 @@ pub struct Team {
     pub cli: PtySession,
     pub tool: &'static str,
     calls: usize,
+    /// No turn has ended since the session was opened again.
+    resumed: bool,
 }
 
 pub fn spawn(env: &TestEnv, args: &[&str]) -> PtySession {
@@ -76,6 +78,7 @@ impl Team {
             cli,
             tool,
             calls: 0,
+            resumed: false,
         };
         let lead = if tool == "teamwork" {
             "/teamwork [skip-interview]"
@@ -94,24 +97,45 @@ impl Team {
             cli,
             tool,
             calls: 0,
+            resumed: false,
+        }
+    }
+
+    /// Open a saved session again.
+    pub fn resume(env: TestEnv, session: &str, tool: &'static str) -> Self {
+        let cli = spawn(&env, &["--resume", session]);
+        Self {
+            resumed: true,
+            ..Self::attach(env, cli, tool)
         }
     }
 
     /// Kill the process, as a crash would, and open the session again.
     pub fn killed_and_resumed(self) -> Self {
-        let Self { env, cli, .. } = self;
+        let Self {
+            env,
+            cli,
+            tool,
+            calls,
+            ..
+        } = self;
         drop(cli);
         Self {
-            cli: spawn(&env, &["--resume", "latest"]),
-            env,
-            ..self
+            calls,
+            ..Self::resume(env, "latest", tool)
         }
     }
 
     /// Send a line that starts a turn, and wait for its end.
     pub fn turn(&mut self, line: &str) {
-        // Resumed history can still be painting, and it ends as a turn does.
-        common::run_turn(&mut self.cli, line, TIMEOUT, line);
+        if std::mem::take(&mut self.resumed) {
+            // The history can still be painting, and it ends as a turn does.
+            common::run_turn(&mut self.cli, line, TIMEOUT, line);
+            return;
+        }
+        let before = common::turn_status_marker(&self.cli);
+        self.cli.send(&format!("{line}\r")).unwrap();
+        common::expect_turn_complete_after(&self.cli, &before, TIMEOUT, line);
     }
 
     pub fn expect(&mut self, expected: &str, context: &str) {

@@ -6161,11 +6161,16 @@ fn run_spawned_agent_job(job: AgentJob) {
         }
     }
     let _ = persist_agent_outcome(&job.manifest, outcome, &job.abort_signal, job.fs.as_ref());
+    // A client that records completions waits for every one that it knows of.
+    let in_queue = tasks.and_then(runtime::background_tasks::BackgroundTasks::result_waits)
+        == Some(runtime::collaboration::ResultWaits::InQueue);
+    let run = job.collaboration.as_ref().filter(|_| in_queue);
+    let stopped = run.is_some_and(|run| run.binding.is_stopped());
     if let Some(link) = &job.subagent {
         link.emit_end(
             &job.manifest,
             job.abort_signal.is_aborted(),
-            !merged,
+            !merged && !stopped,
             job.fs.as_ref(),
         );
     }

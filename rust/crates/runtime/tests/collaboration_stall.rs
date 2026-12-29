@@ -222,6 +222,17 @@ impl Team {
         done.unwrap();
     }
 
+    /// Add a verifier, which gives no evidence and reports no problem.
+    fn silent(&self, pid: &str) {
+        self.binding.enqueue(&member(pid, "verifier", &[])).unwrap();
+        self.binding.activate_queued(pid, pid).unwrap();
+        let artifacts = self.binding.artifacts(self.fs.as_ref()).unwrap();
+        self.binding.record_artifacts(pid, artifacts).unwrap();
+        let binding = &self.binding;
+        let done = binding.member_reported(pid, Some(pid.into()), None, true, "");
+        done.unwrap();
+    }
+
     /// Add a check, which judges `files`, or everything without any.
     fn check(&self, name: &str, role: &str, files: &[&str], passes: bool) {
         self.binding.enqueue(&member(name, role, files)).unwrap();
@@ -336,7 +347,9 @@ impl Team {
             let pid = format!("{name}-{run}");
             self.wake(&name, &pid);
             let checkpoint = Some(pid.clone());
-            let ended = self.binding.member_reported(&pid, checkpoint, None, text);
+            let ended = self
+                .binding
+                .member_reported(&pid, checkpoint, None, false, text);
             ended.unwrap();
         }
         panic!("members call each other for ever");
@@ -571,8 +584,37 @@ const CASES: &[Case] = &[
             run.start("check", "verifier");
             run.done("check");
         },
-        reason: "Check check found problems or gave no evidence. The next step is for coordinator: add the check check again with a revised brief.",
+        reason: "Check check gave no evidence. The next step is for coordinator: add the check check again with a revised brief.",
         act: |run| run.repeat("check", "Do it again", "check-2"),
+    },
+    Case {
+        name: "work that a check gave no evidence for and that comes back",
+        reach: |run| {
+            run.deliver("a");
+            run.silent("first");
+            run.correct("a");
+            run.check("second", "verifier", &[], true);
+            run.give_back("a", "a-3");
+            run.write("a.rs", "first");
+            run.done("a-3");
+            run.repeat("second", "Do it", "second-2");
+            run.judge("second-2", true);
+        },
+        reason: "The work is again as when check first gave no evidence. The next step is for coordinator: add the check first again.",
+        act: |run| run.repeat("first", "Do it", "first-2"),
+    },
+    Case {
+        name: "a check that found problems behind one that gave no evidence",
+        reach: |run| {
+            run.deliver("a");
+            run.silent("check");
+            run.check("critic", "reviewer", &["a.rs"], false);
+        },
+        reason: "Check critic found problems. The next step is for coordinator: return the work to its worker, then add the check critic again.",
+        act: |run| {
+            run.correct("a");
+            run.repeat("critic", "Do it", "critic-2");
+        },
     },
     Case {
         name: "a review of some of the files",
@@ -743,7 +785,7 @@ const CASES: &[Case] = &[
             run.exhaust("check");
             run.judge("critic", false);
         },
-        reason: "Check critic found problems or gave no evidence. The next step is for coordinator: return the work to its worker, then add the check critic again.",
+        reason: "Check critic found problems. The next step is for coordinator: return the work to its worker, then add the check critic again.",
         act: |run| {
             run.correct("a");
             run.repeat("critic", "Do it", "critic-2");
@@ -780,7 +822,7 @@ const CASES: &[Case] = &[
             run.check("critic", "reviewer", &["a.rs"], false);
             run.kill("a");
         },
-        reason: "Check critic found problems or gave no evidence. The next step is for coordinator: add a worker to correct it, then add the check critic again.",
+        reason: "Check critic found problems. The next step is for coordinator: add a worker to correct it, then add the check critic again.",
         act: |run| {
             run.binding.enqueue(&member("b", "worker", &["a.rs"])).unwrap();
             run.binding.activate_queued("b", "b").unwrap();
@@ -817,7 +859,7 @@ const CASES: &[Case] = &[
             run.write("a.rs", "first");
             run.check("critic", "reviewer", &["a.rs"], false);
         },
-        reason: "Check critic found problems or gave no evidence. The next step is for coordinator: kill a member that is not needed any more, such as w10, whose files then need no approval, then add a worker to correct it, then add the check critic again.",
+        reason: "Check critic found problems. The next step is for coordinator: kill a member that is not needed any more, such as w10, whose files then need no approval, then add a worker to correct it, then add the check critic again.",
         act: |run| {
             run.kill("w10");
             run.binding.enqueue(&member("b", "worker", &["a.rs"])).unwrap();

@@ -28,6 +28,7 @@ mod requests;
 mod retire;
 mod rework;
 mod stall;
+mod stopped;
 mod takeover;
 mod undecided;
 mod wake;
@@ -497,7 +498,12 @@ pub struct Run {
     peer: Option<String>,
     remote: Option<peer::Remote>,
     title: String,
+    /// Counts the starts of workers and the revisions of the task.
     revision: u64,
+    /// How many of the latest revisions only woke or continued a worker that has
+    /// changed nothing since. They outdate no evidence by themselves.
+    #[serde(default, skip_serializing_if = "crate::agent_mailbox::is_zero")]
+    woken: u64,
     members: BTreeMap<String, Member>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prior_checks: Vec<(String, Member)>,
@@ -531,6 +537,9 @@ pub struct Run {
     /// The user does not know yet that this version stopped the run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stop_unreported: bool,
+    /// The user stopped this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_stop: Option<stopped::UserStop>,
     /// Earlier versions kept the texts of the board here.
     #[serde(default, rename = "posts", skip_serializing)]
     old_posts: Option<serde::de::IgnoredAny>,
@@ -635,6 +644,7 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
         remote: None,
         title: title(&text),
         revision: 0,
+        woken: 0,
         members: BTreeMap::new(),
         prior_checks: Vec::new(),
         rework: rework::Rework::default(),
@@ -648,6 +658,7 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
         requests: requests::Requests::default(),
         unreadable: None,
         stop_unreported: false,
+        user_stop: None,
         old_posts: None,
     })
 }
@@ -865,7 +876,7 @@ impl Run {
         self.specs.push(next);
         self.request = request;
         self.phase = Phase::Interview;
-        self.revision += 1;
+        self.assign_work();
         // Verdicts judged the earlier spec, and a member that never ran still
         // has a brief written for it.
         self.members.retain(|_, m| {
@@ -910,6 +921,30 @@ impl Run {
         self.members.values().any(Member::at_work)
     }
 
+    /// A worker gets new work, which no earlier check has seen.
+    fn assign_work(&mut self) {
+        self.revision += 1;
+        self.woken = 0;
+    }
+
+    /// A worker goes on with what it had. That alone changes nothing, and `finish`
+    /// compares the deliverables with those that a check saw.
+    fn wake_worker(&mut self) {
+        self.revision += 1;
+        self.woken += 1;
+    }
+
+    /// The revision of the latest new work.
+    fn assigned(&self) -> u64 {
+        self.revision.saturating_sub(self.woken)
+    }
+
+    /// Whether the result of this check is about the present work. Its evidence
+    /// counts for as long as the deliverables are as it saw them.
+    fn is_current(&self, check: &Member) -> bool {
+        check.revision >= self.assigned()
+    }
+
     fn command(&mut self, args: &str, mut start: bool, peer_action: bool) -> Result<Reply, String> {
         let mut cancel = Vec::new();
         let mut request = None;
@@ -946,7 +981,7 @@ impl Run {
                         .as_ref()
                         .is_some_and(|r| r.pending() || r.awaiting_reply()) =>
             {
-                self.phase = Phase::Stopped;
+                self.stop_by_user();
                 for member in self.members.values_mut() {
                     cancel.extend(member.all_agent_ids());
                     match member.status.as_str() {
@@ -1368,10 +1403,8 @@ impl Run {
                 let checked = m.artifacts.as_ref()?;
                 let reason = if role == "reviewer" && !m.files.is_empty() {
                     observed.scoped_outdates(checked, &m.files, covered_by_other)?
-                } else if m.revision == self.revision {
-                    observed.outdates(checked)?
                 } else {
-                    return None;
+                    observed.outdates(checked)?
                 };
                 Some((name, m, reason))
             })?;
@@ -1395,7 +1428,6 @@ impl Run {
             return Err(format!("Unverified work. {paused}"));
         }
         self.check_requests()?;
-        observed.check_revision(self.revision)?;
         if let Err(held) = self.check_holds("verifier", &std::iter::empty()) {
             return Err(format!("Unverified work. {held}"));
         }
@@ -1406,6 +1438,7 @@ impl Run {
         };
         let delivered = Member::delivered;
         self.check_settled()?;
+        observed.check_begun(self.revision)?;
         self.check_reviews(observed)?;
         self.check_findings("verifier", observed)?;
         let verifiers: Vec<&Member> = self
@@ -1415,9 +1448,7 @@ impl Run {
             .collect();
         // Findings count by the content that they judged, as above.
         let has_current_verifier_failure = verifiers.iter().any(|m| {
-            m.revision == self.revision
-                && m.findings.is_none()
-                && (!delivered(m) || m.evidence.is_none())
+            self.is_current(m) && m.findings.is_none() && (!delivered(m) || m.evidence.is_none())
         });
         let has_assembly_verifier = verifiers
             .iter()
@@ -1540,9 +1571,10 @@ impl Run {
                 // Only a review of named files outlives the revision it saw.
                 let scoped = m.role == "reviewer" && !m.files.is_empty();
                 let result = match &m.evidence {
-                    Some(evidence) if scoped || m.revision == self.revision => evidence,
-                    None if m.revision == self.revision => "missing or failed",
-                    None if m.has_findings() => "open findings",
+                    Some(evidence) if scoped || self.is_current(m) => evidence,
+                    None if self.is_current(m) => "missing or failed",
+                    None if m.has_findings() && m.found_problems() => "open findings",
+                    None if m.has_findings() => "missing or failed",
                     _ => "outdated",
                 };
                 let _ = write!(s, " · evidence {result}");
@@ -1623,6 +1655,9 @@ impl Binding {
     }
 
     fn check_running(&self, run: &Run) -> Result<(), String> {
+        if let Some((_, notice)) = run.stop_notice() {
+            return Err(notice);
+        }
         if run.specs.len() != self.spec_revision || run.phase != Phase::Running {
             return Err(ENDED.into());
         }
@@ -1736,7 +1771,7 @@ impl Binding {
             let member = run.members.get(name).ok_or("Unknown member")?;
             run.can_start(name, member)?;
             if member.role == "worker" {
-                run.revision += 1;
+                run.assign_work();
             }
             let revision = run.revision;
             if let Some(member) = run.members.get_mut(name) {
@@ -1837,7 +1872,7 @@ impl Binding {
         let paused = self.update(|run| {
             run.check_return(name, scope)?;
             run.invalidate_checks_for_scope(name, scope);
-            run.revision += 1;
+            run.assign_work();
             let revision = run.revision;
             let member = run.members.get_mut(name).ok_or("Unknown member")?;
             let paused = member.paused();
@@ -1870,6 +1905,15 @@ impl Binding {
         Ok(())
     }
 
+    /// A worker is about to do what can change any file. No earlier check has seen
+    /// that, although the worker only went on.
+    pub fn record_work(&self) -> Result<(), String> {
+        self.update(|run| {
+            run.woken = 0;
+            Ok(())
+        })
+    }
+
     /// Wake a waiting worker. Returns the checkpoint to continue from.
     pub fn reserve(&self, name: &str, pid: &str) -> Result<Option<String>, String> {
         self.update(|run| {
@@ -1886,7 +1930,7 @@ impl Binding {
                 return Err("Member wake budget exhausted".into());
             }
             run.admits(&member.role, &member.paths())?;
-            run.revision += 1;
+            run.wake_worker();
             // Results can fill a run beyond the limit for new work. A member that
             // is woken then may be the only one that can close a request. That
             // saves only a few fields, and the number of wakes is limited.
@@ -1930,17 +1974,19 @@ impl Binding {
         checkpoint: Option<String>,
         evidence: Option<String>,
     ) -> Result<(), String> {
-        self.member_reported(pid, checkpoint, evidence, "")
+        self.member_reported(pid, checkpoint, evidence, false, "")
             .map(drop)
     }
 
     /// The same with its final text, which can be an answer that it forgot to
-    /// send. Returns what the coordinator has to know about that.
+    /// send. Returns what the coordinator has to know about that. A check is `silent`
+    /// if it gave no evidence, but reported no problem either.
     pub fn member_reported(
         &self,
         pid: &str,
         checkpoint: Option<String>,
         evidence: Option<String>,
+        silent: bool,
         text: &str,
     ) -> Result<Vec<String>, String> {
         // Nobody can read past a damaged event, so do not write behind one.
@@ -1988,7 +2034,7 @@ impl Binding {
             if role != "worker" && completed {
                 let files = m.files.clone();
                 run.count_check(&role, &files, !failed);
-                run.judge(&name);
+                run.judge(&name, silent);
             }
             let mut notes = Vec::new();
             if role == "worker" && completed {

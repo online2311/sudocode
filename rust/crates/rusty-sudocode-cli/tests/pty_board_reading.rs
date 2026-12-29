@@ -426,8 +426,7 @@ fn the_status_shows_the_room_that_is_left_and_a_full_run_refuses_a_post() {
         retired["brief"] = json!("x".repeat(2 * 1024 * 1024 / 4 * 3));
         run["members"]["retired"] = retired;
     });
-    let cli = team::spawn(&env, &["--resume", "latest"]);
-    let mut team = Team::attach(env, cli, "swarm");
+    let mut team = Team::resume(env, "latest", "swarm");
     // A debug build reads the full state slowly.
     let slow = Duration::from_secs(60);
     team.cli.set_default_timeout(slow);
@@ -464,8 +463,7 @@ fn the_status_shows_the_room_that_is_left_and_a_full_run_refuses_a_post() {
 fn the_user_learns_once_that_an_old_swarm_was_stopped() {
     let team = Team::start(TestEnv::new_mock("board-old"), "swarm", START);
     let env = saved_by_earlier_version(team);
-    let cli = team::spawn(&env, &["--resume", "latest"]);
-    let mut team = Team::attach(env, cli, "swarm");
+    let mut team = Team::resume(env, "latest", "swarm");
     let notices = |team: &Team| {
         let screen = team.cli.render(common::screen_contents);
         screen.matches("/swarm · stopped · ").count()

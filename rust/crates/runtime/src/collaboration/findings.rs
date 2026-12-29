@@ -35,6 +35,9 @@ pub(super) struct Findings {
     revision: u64,
     #[serde(default)]
     ended: bool,
+    /// The check gave no evidence, but reported no problem either.
+    #[serde(default)]
+    silent: bool,
     /// For each worker that started since then, the files that these findings did
     /// not see, as they were before it worked on them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -108,6 +111,12 @@ impl Member {
     /// Whether this check has findings that nobody has resolved yet.
     pub(super) fn has_findings(&self) -> bool {
         self.status != "killed" && self.findings.as_ref().is_some_and(|f| !f.ended)
+    }
+
+    /// Whether this check said that something is wrong with the work. A verifier
+    /// can also have findings because it gave no evidence.
+    pub(super) fn found_problems(&self) -> bool {
+        self.findings.as_ref().is_some_and(|f| !f.silent)
     }
 
     /// The findings of a reviewer of all deliverables that nobody has resolved yet.
@@ -230,8 +239,9 @@ impl Binding {
 }
 
 impl Run {
-    /// Record what the check `name` that just finished means for findings.
-    pub(super) fn judge(&mut self, name: &str) {
+    /// Record what the check `name` that just finished means for findings. One that
+    /// was `silent` does not take back the problem that it reported before.
+    pub(super) fn judge(&mut self, name: &str, silent: bool) {
         let revision = self.revision;
         let deliveries: Vec<_> = self
             .members
@@ -247,6 +257,7 @@ impl Run {
             review.findings = None;
         } else if let Some(checked) = &checked {
             let judged = checked.digests().iter();
+            let silent = silent && !(review.has_findings() && review.found_problems());
             review.findings = Some(Findings {
                 judged: judged
                     .filter(|(file, _)| review.covers(file))
@@ -254,6 +265,7 @@ impl Run {
                     .collect(),
                 revision,
                 ended: false,
+                silent,
                 before: BTreeMap::new(),
             });
         }
@@ -320,6 +332,17 @@ impl Run {
         if open.is_empty() {
             return Ok(());
         }
+        let otherwise = match self.mode {
+            Mode::Teamwork => String::new(),
+            Mode::Swarm => format!(", or kill that {role}"),
+        };
+        if !open.iter().any(|(_, m)| m.found_problems()) {
+            let names: Vec<_> = open.iter().map(|(name, _)| name.as_str()).collect();
+            return Err(format!(
+                "Verifier {} gave no evidence, but reported no failure. Add it again under its name with a revised brief{otherwise}. Its result says what was missing. Return the work to its worker only if that shows a problem in the work.",
+                names.join(", ")
+            ));
+        }
         // The run needs a review of everything, and a repeat keeps its files.
         let partial = !verifies && open.iter().any(|(_, m)| !m.files.is_empty());
         let recheck = if self.mode == Mode::Teamwork && partial {
@@ -330,28 +353,21 @@ impl Run {
         let open: Vec<_> = open
             .into_iter()
             .map(|(name, m)| {
+                if !m.found_problems() {
+                    return format!("Verifier {name} gave no evidence.");
+                }
                 let files = m.checked_files();
                 format!("{} {name} has open findings on {files}.", m.title())
             })
             .collect();
-        let otherwise = match self.mode {
-            Mode::Teamwork => String::new(),
-            Mode::Swarm => format!(", or kill that {role}"),
-        };
         // A command can fail for a reason that no digest shows.
         let doubt = if verifies {
             "do not hold or depend on anything but the declared files"
         } else {
             "do not hold or concern files that no member declared"
         };
-        // A verifier without evidence did not always find a problem.
-        let missing = if verifies {
-            "Missing or failed verifier evidence. "
-        } else {
-            ""
-        };
         Err(format!(
-            "{missing}{} Return the work to its worker, then {recheck} If the findings {doubt}, add the same {role} again with a revised brief{otherwise}.",
+            "{} Return the work to its worker, then {recheck} If the findings {doubt}, add the same {role} again with a revised brief{otherwise}.",
             open.join(" ")
         ))
     }
@@ -452,7 +468,7 @@ impl Run {
     /// `finish` compares their content.
     pub(super) fn reviewed_all(&self, reviewer: &Member) -> bool {
         if reviewer.files.is_empty() {
-            return reviewer.revision == self.revision;
+            return self.is_current(reviewer);
         }
         let peer = self.remote.as_ref().filter(|remote| remote.confirmed());
         let mut delivered = peer.into_iter().flat_map(super::peer::Remote::files);

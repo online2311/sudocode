@@ -118,9 +118,17 @@ fn session_of(root: &Path, agent: &Value) -> runtime::Session {
 }
 
 fn request_with(team: &Team, text: &str) -> String {
-    let bodies = team.env.captured_message_bodies();
-    let found = bodies.into_iter().find(|body| body.contains(text));
-    found.unwrap_or_else(|| panic!("no request contains {text}"))
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        // The turn of a member's result can end before the one that a test started.
+        let bodies = team.env.captured_message_bodies();
+        if let Some(found) = bodies.into_iter().find(|body| body.contains(text)) {
+            return found;
+        }
+        let waits = std::time::Instant::now() < deadline;
+        assert!(waits, "no request contains {text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn count(text: &str, part: &str) -> usize {
@@ -384,6 +392,94 @@ fn a_member_named_during_a_check_waits_without_a_failed_launch() {
     team.expect("Sub-agent worker idle: completed", "the called member");
     assert_eq!(outcomes(&root), ["completed"; 3]);
     exit(team.cli);
+}
+
+/// A worker delivered `built.txt`, and then a check passed whose post names the
+/// worker by accident. The worker makes `calls` when that starts it.
+fn woken_by_a_check(name: &str, calls: &Value) -> (Team, ReleaseOnDrop) {
+    let env = TestEnv::new_mock(name);
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "swarm", START);
+    let release = ReleaseOnDrop(root.clone());
+    let builder = Script::new(
+        &team.env,
+        "builder",
+        &json!([bash("printf first > built.txt")]),
+    );
+    let brief = builder.brief(&team.env);
+    team.call(
+        &json!({"action": "add", "name": "builder", "files": ["built.txt"], "brief": brief}),
+        "Sub-agent worker builder: completed",
+    );
+    builder.set(calls);
+
+    let wait = "touch checking; until [ -e release ]; do sleep 0.05; done; test -f built.txt";
+    std::fs::write(root.join("check.sh"), wait).unwrap();
+    let calls = json!([
+        post("The format is credited to @builder"),
+        bash("sh check.sh")
+    ]);
+    let brief = Script::new(&team.env, "check", &calls).brief(&team.env);
+    team.submit(&json!({"action": "add", "name": "check", "role": "verifier", "brief": brief}));
+    wait_for(&root.join("checking"));
+    // Otherwise the mock adds the check again after the work of the worker.
+    team.turn(SETTLE);
+    std::fs::write(root.join("release"), "").unwrap();
+    team.expect("Sub-agent verifier check: completed", "the check");
+    wait_generation(&team, "builder", 2, "waiting");
+    team.expect("Sub-agent worker builder: completed", "the called worker");
+    (team, release)
+}
+
+#[test]
+fn a_check_still_counts_after_it_woke_a_worker_that_changes_nothing() {
+    let (mut team, _release) = woken_by_a_check("wake-idle", &json!([bash("cat built.txt")]));
+    team.turn(&team.env.tool_batch_prompt(&json!([
+        {"id": "status", "name": "swarm", "input": {"action": "status"}}
+    ])));
+    request_with(&team, "evidence `sh check.sh`");
+    team.finish("/swarm Verified");
+    assert_eq!(team.member("check")["generation"], 1);
+    exit(team.cli);
+}
+
+/// The run does not know what a command changes, or when one in the background does.
+#[test]
+fn a_woken_worker_that_can_change_files_outdates_the_check() {
+    let add = json!({"path": "added.txt", "content": "new"});
+    let later = "until [ -e go ]; do sleep 0.05; done; printf later > built.txt; touch changed";
+    let later = json!({"command": later, "run_in_background": true});
+    let went_on = "The result of verifier check no longer holds: work was assigned after the check, or a worker that went on could change files.";
+    for (name, call, refusal) in [
+        ("undeclared", bash("printf second > config.json"), went_on),
+        ("changes", bash("printf second > built.txt"), went_on),
+        (
+            "background",
+            json!({"id": "later", "name": "bash", "input": later}),
+            went_on,
+        ),
+        (
+            "adds",
+            json!({"id": "write", "name": "write_file", "input": add}),
+            "Missing or failed verifier evidence",
+        ),
+    ] {
+        let (mut team, _release) = woken_by_a_check(&format!("wake-{name}"), &json!([call]));
+        team.turn(&team.env.tool_batch_prompt(&json!([
+            {"id": "finish", "name": "swarm", "input": {"action": "finish"}}
+        ])));
+        request_with(&team, refusal);
+        assert_eq!(team.run()["phase"], "Running", "{name}");
+        if name == "background" {
+            std::fs::write(team.env.workspace_root().join("go"), "").unwrap();
+            wait_for(&team.env.workspace_root().join("changed"));
+        }
+
+        let check = team.runs("test -f built.txt");
+        team.add("check", "verifier", &check, "completed");
+        team.finish("/swarm Verified");
+        exit(team.cli);
+    }
 }
 
 /// Such a client accepts a member only from an admitted turn.

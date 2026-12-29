@@ -657,6 +657,65 @@ fn a_check_starts_over_after_the_work() {
     assert!(run.get("prior_checks").is_none(), "{run:#}");
 }
 
+/// A check from before the work cannot have seen it, although the worker only
+/// continues after the user had control.
+#[test]
+fn continued_work_still_needs_a_check() {
+    let place = swarm();
+    place.write("a.txt", "a");
+    let one = place.start("one", "worker", &["a.txt"]);
+    place.done(&one, None);
+    place.approve("check", "verifier");
+    let two = place.start("two", "worker", &[]);
+    place.take(&two);
+    let continued = place.binding.continue_member("two", "pid-two-2");
+    continued.unwrap();
+    place.done("pid-two-2", None);
+    let refused = place.finish().unwrap_err();
+    let reason = "check no longer holds: work was assigned after the check";
+    assert!(refused.contains(reason), "{refused}");
+    place.approve("check-2", "verifier");
+    place.finish().unwrap();
+}
+
+/// A worker that was only woken has the same files after a restart too.
+#[test]
+fn a_check_counts_after_a_wake_and_a_restart() {
+    let mut place = swarm();
+    place.write("a.txt", "a");
+    let one = place.start("one", "worker", &["a.txt"]);
+    place.done(&one, None);
+    place.approve("check", "verifier");
+    let call = ToolDispatchContext {
+        tool_use_id: Some("call".into()),
+        ..ToolDispatchContext::default()
+    };
+    let post = json!({"text": "@one look"});
+    let posted = place
+        .binding
+        .board(None, "swarm_post_message", &post, &call);
+    posted.unwrap();
+    place.binding.reserve("one", "pid-one-2").unwrap();
+    let refused = place.finish().unwrap_err();
+    assert!(
+        refused.contains("one (worker) is still working"),
+        "{refused}"
+    );
+    place.binding.unread_page("pid-one-2").unwrap();
+    place.done("pid-one-2", None);
+
+    place.restart();
+    place.store.collaborate(Mode::Swarm, "resume").unwrap();
+    place.binding = bind(&place.store);
+    let status = place.store.collaborate(Mode::Swarm, "status").unwrap();
+    assert!(status.message.contains("evidence ok"), "{}", status.message);
+    // So the same call twice does not repeat the check.
+    let same = place.binding.assignment("check").unwrap();
+    let refused = place.binding.recheck(&same).unwrap_err();
+    assert_eq!(refused, "Member name already reserved");
+    place.finish().unwrap();
+}
+
 #[test]
 fn a_start_that_never_ran_leaves_the_member_paused() {
     let place = swarm();

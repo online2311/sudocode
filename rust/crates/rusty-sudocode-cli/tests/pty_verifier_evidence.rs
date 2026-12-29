@@ -175,7 +175,7 @@ fn a_masked_check_stays_without_evidence_when_in_doubt() {
         assert!(told.contains(NOTE), "{commands:?}: {told}");
         assert!(told.contains(LOST), "{commands:?}: {told}");
     }
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     exit(team.cli);
 }
 
@@ -248,7 +248,7 @@ fn a_check_keeps_what_its_result_depends_on() {
     assert_eq!(evidence, Value::Null, "{told}");
     assert!(told.contains("Nothing can settle that"), "{told}");
     assert!(!told.contains(".venv/bin"), "{told}");
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     exit(team.cli);
 }
 
@@ -354,7 +354,7 @@ fn a_check_without_evidence_names_the_refused_command() {
         assert!(note.contains("ask the user to allow them"), "{note}");
         assert_eq!(note.contains(FORM), other == Some(FORM), "{note}");
     }
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     // Beside tests, a failure and a refusal are both facts for the user.
     let (evidence, told) = verify_asking(&mut team, &[TEMP, TESTS, BAD]);
     let refused = refusals(false);
@@ -443,7 +443,7 @@ fn an_expected_failure_does_not_stand_for_work_that_fails() {
         assert_eq!(told.contains(&form), fails, "{commands:?}: {told}");
         assert_eq!(told.contains(LOST), !untested, "{commands:?}: {told}");
     }
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     exit(team.cli);
 }
 
@@ -515,7 +515,7 @@ fn only_tests_count_beside_a_refused_command() {
         assert!(note.contains("also run the tests"), "{note}");
         assert!(note.contains(&refusals(false)), "{note}");
     }
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     exit(team.cli);
 }
 
@@ -540,7 +540,7 @@ fn only_tests_count_beside_an_expected_failure() {
         let named = python(&format!("expected to fail: `{missing}`"));
         assert!(note.contains(&named), "{note}");
     }
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     // Without a command of either kind, a check stays as it was.
     let (evidence, told) = verify(&mut team, &["git diff --stat"]);
     assert_eq!(evidence, "`git diff --stat`", "{told}");
@@ -574,7 +574,7 @@ fn a_masked_command_that_has_to_fail_can_still_be_settled() {
             assert!(!told.contains("If it has to fail, run only"), "{told}");
         }
     }
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     for masked in [
         "python3 store.py bad; echo \"exit=$?\"",
         "python3 store.py bad || echo 'failed as expected'",
@@ -692,13 +692,18 @@ fn a_failed_probe_does_not_stand_for_tests() {
         assert!(last_note(&told).contains("that keeps its tests"), "{told}");
     }
     // The verifier says that the work is at fault.
-    let says = r#" REVIEW_SAYS:["VERIFICATION_FAILED: the total is wrong"]"#;
-    let before = submit(&mut team, &[BAD, TESTS], says);
-    let (evidence, told) = judged(&mut team, before);
-    assert_eq!(evidence, Value::Null, "{told}");
-    let note = last_note(&told);
-    assert!(note.contains("the verifier reported a failure"), "{note}");
-    team.finish("failed verifier evidence");
+    for (reply, commands) in [
+        ("VERIFICATION_FAILED: the total is wrong", &[BAD, TESTS][..]),
+        ("## FAIL: the total is wrong", &[TESTS]),
+    ] {
+        let says = format!(" REVIEW_SAYS:{}", json!([reply]));
+        let before = submit(&mut team, commands, &says);
+        let (evidence, told) = judged(&mut team, before);
+        assert_eq!(evidence, Value::Null, "{told}");
+        let note = last_note(&told);
+        assert!(note.contains("the verifier reported a failure"), "{note}");
+    }
+    team.finish("open findings");
     exit(team.cli);
 }
 
@@ -726,7 +731,7 @@ fn tests_under_other_names_take_the_evidence() {
         assert!(told.contains(LOST), "{failed}: {told}");
         assert!(!told.contains("If it has to fail"), "{failed}: {told}");
     }
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     // It ends with 127, but not because `npm` is missing.
     submit(&mut team, &[TESTS, "./bin/npm test"], "");
     team.wait_for_status("verify", "environment_blocked");
@@ -751,7 +756,7 @@ fn a_command_that_only_names_tests_proves_nothing() {
         assert_eq!(evidence, Value::Null, "{shows}: {told}");
         assert!(last_note(&told).contains(UNTESTED), "{shows}: {told}");
     }
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     for tests in ["./bin/make -j4 test", "./bin/pytest -n 4 -c setup.cfg"] {
         let (evidence, told) = verify(&mut team, &[tests, BAD]);
         let shown = format!("`{tests}` · {ACCEPTS} `{BAD}`.");
@@ -874,7 +879,8 @@ fn a_required_check_in_another_form_takes_the_evidence() {
     assert!(evidence.is_string(), "{told}");
     // To look at its output again takes nothing away, but does not replace it.
     let look = "stat flag | head -3";
-    let (evidence, told) = verify(&mut team, &["touch flag", required, look]);
+    // Calls that only read run at the same time.
+    let (evidence, told) = verify(&mut team, &["touch flag", required, "touch flag", look]);
     let shown = format!("{HIDES} `{look}`");
     assert!(evidence.as_str().unwrap().contains(&shown), "{told}");
     assert!(!told.contains(NOTE), "{told}");

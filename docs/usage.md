@@ -1337,8 +1337,9 @@ the coordinator's result and the status list these other commands, up to 8 of ea
 - `Refused, so not run`: commands that you or a rule refused, and who did.
 
 There is still no evidence if the verifier's reply has `VERIFICATION_FAILED` anywhere in
-it, or if a required check in any form fails, or if another command that may run tests
-fails or hides its exit code. scode decides that by the words of a command:
+it or begins with `fail`, `failed` or `verification failed` in any case. The same holds if
+a required check in any form fails, or if another command that may run tests fails or
+hides its exit code. scode decides that by the words of a command:
 
 - `test` or the name of a test tool in any word, or `spec` as a part of one, means that it
   may run tests, for example in `python3 tests/run_all.py`, but also in `contest`. So do
@@ -1578,6 +1579,9 @@ or that cannot start, does not end them. A command can also fail for a reason th
 no deliverable, such as an undeclared file or a service. Then no change ends the
 findings, and the coordinator adds the same verifier again with a revised brief. They
 end when it passes. A verifier that only lacks its environment gives no verdict.
+`finish` and the status speak of findings or problems only if the verifier reported a
+failure. Otherwise they say that it gave no evidence, and the next step is to add it
+again instead of returning the work.
 
 Rework has a limit. A round is a check that failed, changed work, and a check that
 failed again. Here a check is a review or a verification, and several failed
@@ -1610,7 +1614,11 @@ check. After the check only the content counts. A member that
 joins meanwhile with other files does not end it. But the verifier and reviewers
 without a file list judge all deliverables, so before `finish` they must run again
 in full, not only for the new files. If a file or the commit changes
-afterwards, `finish` says what changed and the coordinator repeats the check.
+afterwards, `finish` says what changed and the coordinator repeats the check. New or
+returned work always needs a new check. A worker that only goes on because of a call or
+a request needs none if it only reads and posts. As soon as it uses a tool that scode
+does not know to only read, such as a file tool, its to-do list, most shell commands or
+an agent of its own, the work needs a new check, whether or not anything changed.
 Committing only the checked files keeps the verdict. A review of named files
 covers only those files, not the commit. The run does not notice
 uncommitted changes to files that no member declared or edited with a file tool.
@@ -1887,7 +1895,10 @@ changed. It does not appear
 while the run has no members, after a cancelled or failed turn, or once the rework
 limit stopped the run. Use
 `/teamwork resume` or `/swarm resume` to continue. `/teamwork stop` and
-`/swarm stop` end the run and request cancellation of working members.
+`/swarm stop` end the run and request cancellation of working members. Their end starts
+no turn, but a client that records completions still gets them. The next turn tells the
+coordinator that you stopped the run and whether its work was verified, unless you
+start a new run first.
 
 If there are several reasons, the line names the first of these:
 
@@ -1899,7 +1910,7 @@ If there are several reasons, the line names the first of these:
 5. An open request, with who has to act on it. This includes one that was read and not
    answered, and members that wait for each other.
 6. A worker that is paused because its model has no quota left. Only you can change that.
-7. A check that found problems or gave no evidence.
+7. A check that found problems, or if there is none, one that gave no evidence.
 8. A check that is paused because its model has no quota left.
 9. What else is missing until the run can finish, for example a worker, a review or a
    check.

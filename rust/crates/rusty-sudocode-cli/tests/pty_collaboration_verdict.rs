@@ -126,6 +126,44 @@ fn a_reviewer_without_a_verdict_is_asked_once_in_its_session() {
     exit(team.cli);
 }
 
+/// The work goes back to its worker only if the verifier says that it is wrong, and
+/// a retry without evidence does not take that back.
+#[test]
+fn a_verifier_without_evidence_did_not_find_a_problem() {
+    let mut team = start("verdict-no-evidence");
+    team.add("reviewer-all", "reviewer", APPROVE, "completed");
+    let broken = team.runs("exit 3");
+    let failure = says(&["VERIFICATION_FAILED: it counts hyphens as words."]);
+    let found = "Check verify found problems. The next step is for coordinator: return the work to its worker, then add the check verify again";
+    let open =
+        "Verifier verify has open findings on all deliverables. Return the work to its worker";
+    for (brief, status, refusal) in [
+        (
+            broken.clone(),
+            "Check verify gave no evidence. The next step is for coordinator: add the check verify again",
+            "Verifier verify gave no evidence, but reported no failure. Add it again under its name",
+        ),
+        (failure, found, open),
+        (broken, found, open),
+    ] {
+        team.add("verify", "verifier", &brief, "completed");
+        for (action, expected) in [("status", status), ("finish", refusal)] {
+            team.turn(&team.env.tool_batch_prompt(&json!([
+                {"id": action, "name": "teamwork", "input": {"action": action}}
+            ])));
+            let last = team.env.captured_message_bodies().pop().unwrap();
+            let last: Value = serde_json::from_str(&last).unwrap();
+            // The earlier messages have the results of the earlier attempts.
+            let result = last["messages"].as_array().unwrap().last().unwrap();
+            assert!(
+                result.to_string().contains(expected),
+                "{expected}: {result:#}"
+            );
+        }
+    }
+    exit(team.cli);
+}
+
 #[test]
 fn a_check_without_a_verdict_counts_for_nothing_and_is_added_again() {
     let mut team = start("verdict-missing");

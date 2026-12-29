@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use team::{exit, saved_run, spawn, wait_for, Team, APPROVE};
+use team::{exit, saved_run, wait_for, Team, APPROVE};
 
 const PAUSED: &str = "The worker builder is paused and keeps its files: the user took control of the tools, and it continues by itself after their return.";
 const FINISHED: &str = r#""phase":"finished""#;
@@ -320,8 +320,7 @@ fn a_new_process_asks_the_coordinator() {
         ..
     } = Interrupted::new("member-takeover-crash", &json!({}));
     drop(host);
-    let cli = spawn(&env, &["--resume", "latest"]);
-    let mut team = Team::attach(env, cli, "swarm");
+    let mut team = Team::resume(env, "latest", "swarm");
     team.cli.resize(50, 400).unwrap();
     team.cli.send("/swarm status\r").unwrap();
     team.expect(

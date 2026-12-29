@@ -201,8 +201,7 @@ fn a_worker_cannot_write_a_run_saved_elsewhere() {
     std::fs::create_dir(root.join("kept")).unwrap();
     std::fs::rename(transcript, root.join("kept/old.jsonl")).unwrap();
 
-    let cli = spawn(&env, &["--resume", "kept/old.jsonl"]);
-    let mut team = Team::attach(env, cli, "swarm");
+    let mut team = Team::resume(env, "kept/old.jsonl", "swarm");
     team.turn("/swarm PARITY_SCENARIO:single_turn_text start");
     assert!(root.join("kept/old.tasks.json").exists());
     let edit = |id: &str, path: &str, old: &str| {
@@ -267,8 +266,7 @@ fn a_worker_cannot_mark_the_source_of_a_backup_as_deleted() {
     let backup = "kept/old.jsonl.before-clear-1.bak";
     std::fs::rename(transcript, root.join(backup)).unwrap();
 
-    let cli = spawn(&env, &["--resume", backup]);
-    let mut team = Team::attach(env, cli, "swarm");
+    let mut team = Team::resume(env, backup, "swarm");
     team.turn("/swarm PARITY_SCENARIO:single_turn_text start");
     let mark = "kept/old.completions.json";
     let brief = team.env.tool_batch_prompt(&json!([

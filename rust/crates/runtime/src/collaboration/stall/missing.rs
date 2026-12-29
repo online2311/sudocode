@@ -16,7 +16,7 @@ type Need = (String, String);
 
 /// Why `finish` still refuses work that a verifier approved.
 enum Lack<'a> {
-    /// What this check found problems in is there again.
+    /// What this check did not approve is there again.
     Rejected(&'a String),
     /// These files need a review, or without any, all of them together.
     Review(Vec<&'a String>),
@@ -39,6 +39,11 @@ impl Run {
         } else {
             format!("kill {name}, and add its work under a new name if it is still needed")
         }
+    }
+
+    fn check_again(&self, name: &str, room: &Room<'_>) -> String {
+        self.repeat(name, room)
+            .unwrap_or_else(|| self.go_without(name, room))
     }
 
     /// Have the work corrected that the check `name` judged, and judged again.
@@ -111,7 +116,7 @@ impl Run {
                 let left = run.deliverables();
                 let mut lost = files.keys().filter(|file| !left.contains_key(*file));
                 let unseen = lost.any(|file| !self.saw(file, m));
-                let valid = m.evidence.is_some() && m.revision == self.revision;
+                let valid = m.evidence.is_some() && self.is_current(m);
                 // The step after this can be to add the check with findings again.
                 let needed = valid || m.findings.is_some();
                 takes.push(((needed, unseen, m.role == "worker"), name));
@@ -122,16 +127,24 @@ impl Run {
         Some((name, unseen))
     }
 
-    /// Whether a check approved `file` since `worker` delivered it.
+    /// Whether a check approved `file` as the latest work of `worker` left it.
     fn saw(&self, file: &str, worker: &Member) -> bool {
         self.members.values().any(|m| {
             let seen = m.artifacts.as_ref().and_then(|seen| seen.digest_of(file));
             m.delivered()
                 && m.evidence.is_some()
                 && m.covers(file)
-                && Some(m.revision) >= worker.delivered_revision
+                && (self.is_current(m) || Some(m.revision) >= worker.delivered_revision)
                 && seen.is_some()
         })
+    }
+
+    /// The first check for which `test` holds. One that found problems goes before
+    /// one that only gave no evidence.
+    fn worst(&self, test: &dyn Fn(&Member) -> bool) -> Option<(&String, &Member)> {
+        let mut checks: Vec<_> = self.members.iter().filter(|(_, m)| test(m)).collect();
+        checks.sort_by_key(|(_, m)| !m.found_problems());
+        checks.into_iter().next()
     }
 
     /// The first thing that is missing in a run in which no member is stuck.
@@ -139,15 +152,13 @@ impl Run {
         let find = |test: &dyn Fn(&Member) -> bool| self.members.iter().find(|(_, m)| test(m));
         let check = |m: &Member| m.role != "worker" && m.delivered();
         let silent = |m: &Member| m.evidence.is_none() && !m.findings_ended();
-        if let Some((name, m)) = find(&|m| check(m) && m.revision == self.revision && silent(m)) {
-            let step = if m.has_findings() {
-                self.correct_work(name, room)
-            } else {
-                let again = self.repeat(name, room);
-                again.unwrap_or_else(|| self.go_without(name, room))
-            };
-            let why = format!("Check {name} found problems or gave no evidence.");
-            return (why, step);
+        if let Some((name, m)) = self.worst(&|m| check(m) && self.is_current(m) && silent(m)) {
+            if m.found_problems() {
+                let why = format!("Check {name} found problems.");
+                return (why, self.correct_work(name, room));
+            }
+            let why = format!("Check {name} gave no evidence.");
+            return (why, self.check_again(name, room));
         }
         if let Some((why, Some(step))) = self.paused(room, |m| m.role != "worker") {
             return (why, step);
@@ -163,11 +174,15 @@ impl Run {
             return (why.into(), self.add("worker", "add a worker", room));
         }
         // The work went on since, but nobody has looked whether it is right now.
-        if let Some((name, _)) = find(&|m| check(m) && m.has_findings()) {
-            let again = self.repeat(name, room);
+        if let Some((name, m)) = self.worst(&|m| check(m) && m.has_findings()) {
+            let result = if m.found_problems() {
+                "found problems"
+            } else {
+                "gave no evidence"
+            };
             return (
-                format!("Check {name} found problems and has not approved the work since."),
-                again.unwrap_or_else(|| self.go_without(name, room)),
+                format!("Check {name} {result} and has not approved the work since."),
+                self.check_again(name, room),
             );
         }
         let approved = |m: &Member| m.role == "reviewer" && check(m) && m.evidence.is_some();
@@ -185,6 +200,10 @@ impl Run {
         let lacks = verified.iter().map(|(_, seen)| self.lacks(seen));
         let first = lacks.collect::<Option<Vec<_>>>();
         match first.and_then(|lacks| lacks.into_iter().next()) {
+            Some(Lack::Rejected(name)) if !self.members[name].found_problems() => (
+                format!("The work is again as when check {name} gave no evidence."),
+                self.check_again(name, room),
+            ),
             Some(Lack::Rejected(name)) => (
                 format!("What check {name} found problems in is there again."),
                 self.correct_work(name, room),
@@ -228,7 +247,6 @@ impl Run {
         let present = approved.filter_map(|m| {
             let seen = m.artifacts.as_ref()?;
             let observed = Observed::as_checked(seen, self);
-            observed.check_revision(self.revision).ok()?;
             observed.outdates(seen).is_none().then_some((m, observed))
         });
         present.collect()
@@ -243,10 +261,8 @@ impl Run {
             return None;
         }
         let reviewed = self.approvals("reviewer");
-        let mut members = self.members.iter();
-        let rejected = members.find(|(_, m)| {
-            m.found_in(observed) && reviewed.iter().all(|(_, seen)| m.found_in(seen))
-        });
+        let rejected = self
+            .worst(&|m| m.found_in(observed) && reviewed.iter().all(|(_, seen)| m.found_in(seen)));
         if let Some((name, _)) = rejected {
             return Some(Lack::Rejected(name));
         }
