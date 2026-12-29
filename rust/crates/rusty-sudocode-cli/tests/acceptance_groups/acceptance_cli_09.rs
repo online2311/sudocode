@@ -74,6 +74,9 @@ mod pty_memory_provenance_staleness;
 #[path = "../pty_peer_teamwork.rs"]
 mod pty_peer_teamwork;
 
+#[path = "../pty_refused_calls.rs"]
+mod pty_refused_calls;
+
 #[path = "../pty_run_stats.rs"]
 mod pty_run_stats;
 

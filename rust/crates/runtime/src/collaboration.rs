@@ -45,7 +45,7 @@ pub(crate) use reader::{first_post, is_page, CUT_PAGE};
 pub(crate) use record::directory as records;
 pub use requests::{Handoff, Waiver, WaiverQuestion};
 pub(crate) use stall::reporting;
-pub use stall::Stalled;
+pub use stall::{one_line, Stalled};
 pub(crate) use wake::remember;
 pub use wake::{EarlierWork, Waiting};
 

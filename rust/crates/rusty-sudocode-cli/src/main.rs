@@ -3402,6 +3402,7 @@ fn run_repl_iocraft_dispatch(
     let notices = repl_output.clone();
     let mut prompts = SessionPrompts::new(
         repl_ui_cmd.clone(),
+        repl_output.clone(),
         pending_question_answer.clone(),
         commands.clone(),
     );

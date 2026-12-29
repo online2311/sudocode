@@ -39,7 +39,8 @@ pub(super) type Reason = (String, Option<String>);
 
 /// Reasons can quote commands and errors, so keep them short, on one line and with
 /// nothing hidden.
-pub(super) fn one_line(text: &str) -> String {
+#[must_use]
+pub fn one_line(text: &str) -> String {
     shorten(text, 240)
 }
 

@@ -613,6 +613,14 @@ Once a question has the keys:
   message; a subagent's request stays open. If a sent message still waits for the
   turn, the first Esc delivers it instead.
 
+If you deny the call of a subagent or a team member, or leave its approval with
+**Esc** or **Ctrl+C**, the call does not run. A line such as
+`Not approved · builder · command cargo publish` stays in the transcript, and the
+agent is told that you did not approve the call and must not try it again.
+
+You are not asked about a call that a team or the role of an agent rules out, such
+as a command of the coordinator. The agent is told why.
+
 Subagent rows and the footer show **Waiting on you** from outstanding engine
 requests. Details identify the requesting child and include a bounded preview;
 the actual approval/question panel retains the complete request. Queued requests

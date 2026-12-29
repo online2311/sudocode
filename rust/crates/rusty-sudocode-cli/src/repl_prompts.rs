@@ -2,9 +2,12 @@
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
+use crate::cli::format::describe_tool_progress;
 use crate::cli::interactions::{answers_for_field, permission_question, question_field};
+use crate::render::{DIM, RESET};
 use crate::repl_ui;
 use engine_core::{EngineCommand, EngineEvent};
+use runtime::collaboration::one_line;
 use runtime::{PermissionPrompter, QuestionPrompter};
 
 pub(crate) type PendingQuestionAnswer =
@@ -51,6 +54,7 @@ fn relay_prompt_reply<T: Send + 'static>(
 struct IocraftQuestionPrompter {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     ui: repl_ui::UiCommandSender,
+    output: repl_ui::OutputSender,
     pending_answer: PendingQuestionAnswer,
     request: engine_core::RequestId,
     agent: Option<String>,
@@ -59,11 +63,13 @@ struct IocraftQuestionPrompter {
 impl IocraftQuestionPrompter {
     fn new(
         ui: repl_ui::UiCommandSender,
+        output: repl_ui::OutputSender,
         pending_answer: PendingQuestionAnswer,
         request: engine_core::RequestId,
     ) -> Self {
         Self {
             ui,
+            output,
             pending_answer,
             request,
             agent: None,
@@ -169,15 +175,34 @@ impl runtime::PermissionPrompter for IocraftQuestionPrompter {
         _shown: Option<runtime::PromptShown>,
     ) -> runtime::PromptReply<runtime::PermissionPromptDecision> {
         let question = permission_question(request);
+        // The turn shows what became of its own calls, but not of those of an agent.
+        let notice = self.agent.as_ref().map(|agent| {
+            let call = describe_tool_progress(&request.tool_name, &request.input);
+            one_line(&format!("Not approved · {agent} · {call}"))
+        });
+        let output = self.output.clone();
+        let withdrawn = self.cancelled.clone();
         let reply = runtime::QuestionPrompter::begin_question(self, &question, None);
         Box::pin(async move {
             match reply.await {
                 Ok(answers) if answers.first().is_some_and(|a| a.value == "allow") => {
                     runtime::PermissionPromptDecision::Allow
                 }
-                _ => runtime::PermissionPromptDecision::Deny {
-                    reason: "tool permission denied or cancelled".into(),
-                },
+                _ => {
+                    let reason = if let Some(notice) = notice {
+                        // The engine also withdraws a request, such as that of
+                        // an agent that ended. Then the user refused nothing.
+                        if !withdrawn.load(std::sync::atomic::Ordering::SeqCst) {
+                            output.println(&format!("{DIM}{notice}{RESET}"));
+                        }
+                        runtime::AGENT_CALL_NOT_APPROVED
+                    } else {
+                        "The user did not approve this call, so it did not run."
+                    };
+                    runtime::PermissionPromptDecision::Deny {
+                        reason: reason.into(),
+                    }
+                }
             }
         })
     }
@@ -191,6 +216,7 @@ struct ActivePrompt {
 
 pub(crate) struct SessionPrompts {
     ui: repl_ui::UiCommandSender,
+    output: repl_ui::OutputSender,
     pending: PendingQuestionAnswer,
     commands: mpsc::Sender<EngineCommand>,
     attention: Arc<engine_events::AttentionState>,
@@ -200,11 +226,13 @@ pub(crate) struct SessionPrompts {
 impl SessionPrompts {
     pub(crate) fn new(
         ui: repl_ui::UiCommandSender,
+        output: repl_ui::OutputSender,
         pending: PendingQuestionAnswer,
         commands: mpsc::Sender<EngineCommand>,
     ) -> Self {
         Self {
             ui,
+            output,
             pending,
             commands,
             attention: Arc::default(),
@@ -240,7 +268,12 @@ impl SessionPrompts {
             _ => return false,
         };
         self.clear();
-        let mut prompter = IocraftQuestionPrompter::new(self.ui.clone(), self.pending.clone(), id);
+        let mut prompter = IocraftQuestionPrompter::new(
+            self.ui.clone(),
+            self.output.clone(),
+            self.pending.clone(),
+            id,
+        );
         // Provenance comes from the request owner, never from generated text.
         prompter.agent = self
             .attention

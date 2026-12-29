@@ -201,6 +201,52 @@ impl Observed {
 pub(crate) type Deliverables = BTreeMap<String, bool>;
 
 impl Run {
+    /// Whether a write to this path adds a claim, or why the member may not write it.
+    fn adds_write(&self, pid: &str, path: &str) -> Result<bool, String> {
+        if self.members.values().any(|m| {
+            m.agent_id != pid && m.at_work() && m.paths().any(|p| super::paths_overlap(p, path))
+        }) {
+            return Err("Another active worker owns this artifact".into());
+        }
+        // The coordinator chose the scope of a returned worker, so another
+        // failed worker cannot keep it from that work.
+        let returned = self
+            .members
+            .values()
+            .any(|m| m.agent_id == pid && m.return_scope.is_some());
+        let holder = self
+            .members
+            .iter()
+            .find(|(_, m)| m.holding() && m.paths().any(|held| super::paths_overlap(held, path)));
+        if let Some((name, m)) = holder.filter(|_| !returned) {
+            let state = if m.paused() { "is paused" } else { "failed" };
+            return Err(format!(
+                "Worker {name} {state} and holds this artifact until the coordinator returns or kills {name}"
+            ));
+        }
+        let member = self
+            .members
+            .values()
+            .find(|m| m.agent_id == pid && m.status == "working" && m.role == "worker")
+            .ok_or("Only an active worker may claim a write")?;
+        let key = super::path_key(path);
+        if let Some(scope) = &member.return_scope {
+            if !scope
+                .iter()
+                .any(|allowed| super::path_within(allowed, path))
+            {
+                return Err(format!("Write outside targeted return scope: {path}"));
+            }
+        }
+        if member.written.iter().any(|p| super::path_key(p) == key) {
+            return Ok(false);
+        }
+        if member.written.len() >= 64 {
+            return Err("Too many artifacts for one assignment".into());
+        }
+        Ok(true)
+    }
+
     /// A declared file must exist. A path that file tools only targeted may have
     /// been renamed or deleted since, or never created by a failed edit. A killed
     /// member's edits remain in the workspace, so they stay under review. A member
@@ -540,52 +586,20 @@ impl Binding {
         })
     }
 
+    /// Whether a member may claim a path now, without claiming it.
+    pub fn check_write(&self, pid: &str, path: &str) -> Result<(), String> {
+        self.update(|run| run.adds_write(pid, path).map(drop))
+    }
+
     /// Claim a path before a file tool runs.
     /// Returns whether this call added the claim.
     pub fn record_write(&self, pid: &str, path: &str) -> Result<bool, String> {
         self.update(|run| {
-            if run.members.values().any(|m| {
-                m.agent_id != pid && m.at_work() && m.paths().any(|p| super::paths_overlap(p, path))
-            }) {
-                return Err("Another active worker owns this artifact".into());
+            let added = run.adds_write(pid, path)?;
+            if let Some(member) = run.members.values_mut().find(|m| m.agent_id == pid) {
+                member.written.extend(added.then(|| path.to_owned()));
             }
-            // The coordinator chose the scope of a returned worker, so another
-            // failed worker cannot keep it from that work.
-            let returned = run
-                .members
-                .values()
-                .any(|m| m.agent_id == pid && m.return_scope.is_some());
-            let holder = run.members.iter().find(|(_, m)| {
-                m.holding() && m.paths().any(|held| super::paths_overlap(held, path))
-            });
-            if let Some((name, m)) = holder.filter(|_| !returned) {
-                let state = if m.paused() { "is paused" } else { "failed" };
-                return Err(format!(
-                    "Worker {name} {state} and holds this artifact until the coordinator returns or kills {name}"
-                ));
-            }
-            let member = run
-                .members
-                .values_mut()
-                .find(|m| m.agent_id == pid && m.status == "working" && m.role == "worker")
-                .ok_or("Only an active worker may claim a write")?;
-            let key = super::path_key(path);
-            if let Some(scope) = &member.return_scope {
-                if !scope
-                    .iter()
-                    .any(|allowed| super::path_within(allowed, path))
-                {
-                    return Err(format!("Write outside targeted return scope: {path}"));
-                }
-            }
-            if member.written.iter().any(|p| super::path_key(p) == key) {
-                return Ok(false);
-            }
-            if member.written.len() >= 64 {
-                return Err("Too many artifacts for one assignment".into());
-            }
-            member.written.push(path.to_owned());
-            Ok(true)
+            Ok(added)
         })
     }
 }

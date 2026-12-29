@@ -338,6 +338,14 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                     }
                 }
                 if call.phase == Phase::Prepared {
+                    let context = self.context.as_ref().expect("context before first call");
+                    if let Err(error) = self.executor.check_call(&call.name, &call.input, context) {
+                        let text =
+                            merge_hook_feedback(call.pre_hook.messages(), error.to_string(), false);
+                        let output = ToolOutput::text(text).with_failure_kind(Some(error.kind()));
+                        self.complete(index, output, true, None);
+                        continue;
+                    }
                     self.authorize(index, prompter);
                 } else if call.phase == Phase::Authorized {
                     if let Some(approval) = &self.approval {

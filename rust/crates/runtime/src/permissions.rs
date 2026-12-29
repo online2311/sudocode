@@ -87,6 +87,10 @@ pub struct PermissionRequest {
     pub reason: Option<String>,
 }
 
+/// What an agent learns if the user did not approve its call. Its session can go
+/// on without the user, so it must not wait for another answer.
+pub const AGENT_CALL_NOT_APPROVED: &str = "The user did not approve this call, so it did not run. Do not try it again. Do something else, or report in your result what you could not do.";
+
 /// User-facing decision returned by a [`PermissionPrompter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionPromptDecision {
@@ -399,7 +403,7 @@ impl PermissionPrompter for PermissionPromptSink {
                     PermissionPromptDecision::Allow
                 }
                 InteractionReply::Permission { reason, .. } => PermissionPromptDecision::Deny {
-                    reason: reason.unwrap_or_else(|| "permission denied".into()),
+                    reason: reason.unwrap_or_else(|| AGENT_CALL_NOT_APPROVED.into()),
                 },
                 InteractionReply::Cancelled { reason } => PermissionPromptDecision::Deny { reason },
                 InteractionReply::Answers { .. } => PermissionPromptDecision::Deny {

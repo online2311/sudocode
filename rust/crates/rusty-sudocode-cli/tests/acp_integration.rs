@@ -7629,6 +7629,80 @@ async fn collaboration_admission_is_bound_to_one_session() {
     workspace.cleanup();
 }
 
+/// The client has to approve each call here. It is not asked about a file that no
+/// member may write, and its approval does not outlast the claim of another worker.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_that_a_member_may_not_make_asks_nobody() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("collaboration-refused-write");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let mut client = spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &[],
+        &[("SUDOCODE_EXPERIMENT_SWARM", "1")],
+    );
+    scenario_initialize(&mut client).await;
+    let sid = scenario_session_new(&mut client, &workspace.root).await;
+    let start = format!("/swarm {SCENARIO_PREFIX}single_turn_text");
+    run_slash_command(&mut client, &sid, &start).await;
+
+    let batch = |name: &str, calls: Value| {
+        let path = workspace.root.join(name);
+        fs::write(&path, calls.to_string()).unwrap();
+        let calls = json!({"calls_path": path});
+        format!("{SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{calls}")
+    };
+    let add = |name: &str, calls: Value, files: Value| {
+        let brief = batch(&format!("{name}.json"), calls);
+        let input = json!({"action": "add", "name": name, "brief": brief, "files": files});
+        let call = json!([{"id": name, "name": "swarm", "input": input}]);
+        let text = batch(&format!("add-{name}.json"), call);
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
+    };
+    let write = |id: &str, path: &str| json!({"id": id, "name": "write_file", "input": {"path": path, "content": "x"}});
+    let asks = |m: &Value| is_server_request(m, "session/request_permission");
+
+    set_permission_mode(&mut client, &sid, "prompt").await;
+    let writes = json!([write("guard", ".git/config"), write("late", "late.txt")]);
+    let prompt = add("builder", writes, json!([]));
+    client.send_request_no_wait("session/prompt", prompt).await;
+    let (_, coordinator) = client.recv_until(RECV_TIMEOUT, asks).await.unwrap();
+    allow_permission(&mut client, &coordinator["id"]).await;
+    let (_, late) = client.recv_until(RECV_TIMEOUT, asks).await.unwrap();
+    assert!(late["params"].to_string().contains("late.txt"), "{late}");
+
+    set_permission_mode(&mut client, &sid, "allow").await;
+    let wait = "touch ready; until [ -e go ]; do sleep 0.05; done";
+    let wait = json!([{"id": "wait", "name": "bash", "input": {"command": wait}}]);
+    let prompt = add("owner", wait, json!(["late.txt"]));
+    client.send_request("session/prompt", prompt).await;
+    let deadline = std::time::Instant::now() + RECV_TIMEOUT;
+    while !workspace.root.join("ready").exists() {
+        assert!(std::time::Instant::now() < deadline, "the other worker");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    allow_permission(&mut client, &late["id"]).await;
+    let told = loop {
+        let requests = server.captured_requests().await;
+        let told = requests.into_iter().find(|r| {
+            r.raw_body
+                .contains("Another active worker owns this artifact")
+        });
+        if let Some(told) = told {
+            break told.raw_body;
+        }
+        assert!(std::time::Instant::now() < deadline, "the refusal");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(told.contains("is Git's own data"), "{told}");
+    assert!(!workspace.root.join("late.txt").exists());
+    fs::write(workspace.root.join("go"), "").unwrap();
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
 /// The run of an earlier version cannot go on. The client learns it once.
 #[cfg(unix)]
 #[tokio::test]

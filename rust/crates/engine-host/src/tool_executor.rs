@@ -340,6 +340,25 @@ impl ToolExecutor for CliToolExecutor {
         runtime::tool_concurrency::builtin_is_concurrency_safe(&name, input)
     }
 
+    fn check_call(
+        &self,
+        tool_name: &str,
+        _input: &str,
+        ctx: &runtime::ToolDispatchContext,
+    ) -> Result<(), ToolError> {
+        // The team's coordinator cannot use the interview's handoff tool.
+        let team = ctx
+            .task_turn
+            .as_ref()
+            .and_then(|turn| turn.collaboration.as_ref())
+            .filter(|_| !(ctx.interview && tool_name == FINISH));
+        team.map_or(Ok(()), |binding| {
+            binding
+                .authorize(&tools::canonicalize_tool_name(tool_name))
+                .map_err(ToolError::policy_denied)
+        })
+    }
+
     async fn execute(&self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         self.execute_with_context(tool_name, input, &runtime::ToolDispatchContext::default())
             .await
@@ -362,17 +381,7 @@ impl ToolExecutor for CliToolExecutor {
         input: &str,
         ctx: &runtime::ToolDispatchContext,
     ) -> Result<ToolOutput, ToolError> {
-        // The team's coordinator cannot use the interview's handoff tool.
-        if let Some(binding) = ctx
-            .task_turn
-            .as_ref()
-            .and_then(|turn| turn.collaboration.as_ref())
-            .filter(|_| !(ctx.interview && tool_name == FINISH))
-        {
-            binding
-                .authorize(&tools::canonicalize_tool_name(tool_name))
-                .map_err(ToolError::policy_denied)?;
-        }
+        self.check_call(tool_name, input, ctx)?;
         let operation = ctx
             .background_tasks
             .as_ref()

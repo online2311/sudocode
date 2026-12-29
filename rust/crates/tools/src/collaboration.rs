@@ -93,6 +93,26 @@ pub(super) struct Assignment {
 }
 
 impl Assignment {
+    /// Refuse a call that this member may not make, without claiming anything.
+    pub(super) fn check_call(
+        &self,
+        tool: &str,
+        input: &str,
+        fs: &dyn FsBackend,
+    ) -> Result<(), ToolError> {
+        let refused = ToolError::policy_denied;
+        self.binding.actor(&self.pid).map_err(refused)?;
+        if !matches!(tool, "write_file" | "edit_file") {
+            return Ok(());
+        }
+        // The call itself reports arguments that are no JSON.
+        let Ok(input) = serde_json::from_str(input) else {
+            return Ok(());
+        };
+        let (path, _) = effective_write_path(tool, &input, &self.binding, fs)?;
+        self.binding.check_write(&self.pid, &path).map_err(refused)
+    }
+
     /// Claim a write or list a check before the tool runs. A check that never
     /// reports an exit code stays failed.
     pub(super) fn begin(

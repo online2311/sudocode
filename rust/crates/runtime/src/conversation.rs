@@ -1054,6 +1054,19 @@ pub trait ToolExecutor: Send {
         true
     }
 
+    /// Refuse a call that this agent may not make at all, whatever the user says,
+    /// such as one that its role or its team rules out. The scheduler checks this
+    /// before it asks the user. An executor with such rules calls this again when it
+    /// runs the call, because the state that decides can change in between.
+    fn check_call(
+        &self,
+        _tool_name: &str,
+        _input: &str,
+        _ctx: &ToolDispatchContext,
+    ) -> Result<(), ToolError> {
+        Ok(())
+    }
+
     /// The mailbox actually installed in this executor. A direct A2A call
     /// requires this binding instead of resolving an unscoped disk default.
     fn external_a2a_binding(&self) -> Option<crate::external_a2a::MailboxBinding> {

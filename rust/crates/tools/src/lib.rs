@@ -8495,6 +8495,27 @@ impl SubagentToolExecutor {
 }
 
 impl ToolExecutor for SubagentToolExecutor {
+    fn check_call(
+        &self,
+        tool_name: &str,
+        input: &str,
+        _ctx: &ToolDispatchContext,
+    ) -> Result<(), ToolError> {
+        let canonical = canonicalize_tool_name(tool_name);
+        if !self.allowed_tools.contains(tool_name) && !self.allowed_tools.contains(&canonical) {
+            return Err(ToolError::policy_denied(format!(
+                "tool `{tool_name}` is not enabled for this sub-agent"
+            )));
+        }
+        match &self.collaboration {
+            // The run keeps a late answer of an agent that it replaced.
+            Some(member) if tool_name != "handoff" => {
+                member.check_call(&canonical, input, self.fs.as_ref())
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn execute(&self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         self.execute_with_context(tool_name, input, &ToolDispatchContext::default())
             .await
@@ -8512,26 +8533,13 @@ impl ToolExecutor for SubagentToolExecutor {
             .map(runtime::background_tasks::BackgroundTasks::begin_operation)
             .transpose()
             .map_err(ToolError::new)?;
-        if !self.allowed_tools.contains(tool_name)
-            && !self
-                .allowed_tools
-                .contains(&canonicalize_tool_name(tool_name))
-        {
-            return Err(ToolError::policy_denied(format!(
-                "tool `{tool_name}` is not enabled for this sub-agent"
-            )));
-        }
+        self.check_call(tool_name, input, ctx)?;
         let mut value: Value =
             serde_json::from_str(input).map_err(|error| self.broken_input(tool_name, &error))?;
         if let Some(member) = &self.collaboration {
-            // The run keeps a late answer of an agent that it replaced.
             if tool_name == "handoff" {
                 return member.handoff(&value, ctx, &self.fs);
             }
-            member
-                .binding
-                .actor(&member.pid)
-                .map_err(ToolError::policy_denied)?;
             if is_collaboration_tool(tool_name) {
                 return member.board(tool_name, &value, ctx, &self.fs);
             }
