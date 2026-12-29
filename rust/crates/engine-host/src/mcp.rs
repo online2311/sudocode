@@ -579,23 +579,6 @@ pub(crate) fn mcp_runtime_tool_definition(tool: &runtime::ManagedMcpTool) -> Run
 pub(crate) fn mcp_wrapper_tool_definitions() -> Vec<RuntimeToolDefinition> {
     vec![
         RuntimeToolDefinition {
-            name: "MCPTool".to_string(),
-            description: Some(
-                "Call a configured MCP tool by its qualified name and JSON arguments.".to_string(),
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "qualifiedName": { "type": "string" },
-                    "arguments": {}
-                },
-                "required": ["qualifiedName"],
-                "additionalProperties": false
-            }),
-            is_concurrency_safe: false,
-            required_permission: PermissionMode::DangerFullAccess,
-        },
-        RuntimeToolDefinition {
             name: "ListMcpResourcesTool".to_string(),
             description: Some(
                 "List MCP resources from one configured server or from every connected server."

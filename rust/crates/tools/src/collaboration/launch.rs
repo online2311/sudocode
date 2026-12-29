@@ -46,6 +46,7 @@ impl Route {
                 subagent_sink: ctx.subagent_sink.clone(),
                 background_tasks: ctx.background_tasks.clone(),
                 permission_sink: ctx.permission_sink.clone(),
+                parent_permission_rules: Arc::clone(&ctx.parent_permission_rules),
                 ..ToolDispatchContext::default()
             },
             runtime: tokio::runtime::Handle::try_current()

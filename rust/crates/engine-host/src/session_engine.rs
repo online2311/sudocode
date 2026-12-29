@@ -261,7 +261,8 @@ impl SessionEngine {
             });
         let permission_mode = Arc::new(std::sync::Mutex::new(permission_mode));
         let background_tasks = runtime::background_tasks::BackgroundTasks::default();
-        background_tasks.bind_permission_mode(Arc::clone(&permission_mode));
+        let rules = session.runtime.permission_policy().agent_rules();
+        background_tasks.bind_permissions(Arc::clone(&permission_mode), rules);
         Ok(Self {
             interaction_journal: std::sync::Mutex::default(),
             collaboration_store: std::sync::Mutex::new(collaboration_store),
@@ -643,6 +644,8 @@ impl SessionEngine {
             self.background_tasks
                 .enter_session(&runtime.session().session_id);
         }
+        self.background_tasks
+            .set_permission_rules(runtime.permission_policy().agent_rules());
         session.runtime = runtime;
         session.handle = handle;
         *self

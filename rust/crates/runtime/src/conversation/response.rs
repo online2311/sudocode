@@ -39,6 +39,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             external_a2a: None,
             file_views: Some(self.file_views.clone()),
             parent_permission_mode: Some(self.permission_policy.active_mode()),
+            parent_permission_rules: Arc::new(self.permission_policy.agent_rules()),
             permission_sink: prompter
                 .as_deref()
                 .and_then(PermissionPrompter::delegation_sink),

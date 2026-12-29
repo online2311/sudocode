@@ -2019,7 +2019,10 @@ fn members_start_outside_a_turn_only_with_a_known_and_ordered_mode() {
     assert_eq!(child.permission_mode(), None);
     assert!(child.outside_turn().is_err());
     let mode = Arc::new(Mutex::new(DangerFullAccess));
-    tasks.bind_permission_mode(Arc::clone(&mode));
+    tasks.bind_permissions(
+        Arc::clone(&mode),
+        runtime::RuntimePermissionRuleConfig::default(),
+    );
     assert_eq!(child.permission_mode(), Some(DangerFullAccess));
     *mode.lock().unwrap() = ReadOnly;
     assert_eq!(child.permission_mode(), Some(ReadOnly));

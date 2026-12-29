@@ -293,10 +293,10 @@ use runtime::{
     ConversationRuntime, FsBackend, GrepSearchInput, HookAbortSignal, LaneCommitProvenance,
     LaneEvent, LaneEventBlocker, LaneEventName, LaneEventStatus, LaneFailureClass,
     McpDegradedReport, MessageRole, ModelSwitch, PermissionMode, PermissionPolicy,
-    PromptCacheEvent, ProviderFallbackConfig, RuntimeError, RuntimeObserver, Session, StdFsBackend,
-    SubagentIdentity, SubagentLifecycle, SubagentPhase, SubagentScope, SubagentSink,
-    SubagentUpdate, SwitchReason, SystemPrompt, ToolDispatchContext, ToolError, ToolExecutor,
-    WorkspaceRootHandoff, FORK_BOILERPLATE_TAG,
+    PromptCacheEvent, ProviderFallbackConfig, RuntimeError, RuntimeObserver,
+    RuntimePermissionRuleConfig, Session, StdFsBackend, SubagentIdentity, SubagentLifecycle,
+    SubagentPhase, SubagentScope, SubagentSink, SubagentUpdate, SwitchReason, SystemPrompt,
+    ToolDispatchContext, ToolError, ToolExecutor, WorkspaceRootHandoff, FORK_BOILERPLATE_TAG,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -4618,6 +4618,8 @@ struct AgentJob {
     /// it; when the parent mode is unknown (no dispatch context, e.g. a test
     /// harness), this defaults to the conservative [`PermissionMode::WorkspaceWrite`].
     permission_mode: PermissionMode,
+    /// See [`ToolDispatchContext::parent_permission_rules`].
+    permission_rules: Arc<RuntimePermissionRuleConfig>,
     permission_sink: Option<runtime::PermissionPromptSink>,
 }
 
@@ -5710,6 +5712,16 @@ fn prepare_agent_job(
     Ok(prepared)
 }
 
+/// The rules of the session now. The user can have changed them since the turn began
+/// that starts this agent.
+fn rules_for_agent(ctx: Option<&ToolDispatchContext>) -> Arc<RuntimePermissionRuleConfig> {
+    let tasks = ctx.and_then(|c| c.background_tasks.as_ref());
+    tasks
+        .and_then(runtime::background_tasks::BackgroundTasks::permission_rules)
+        .or_else(|| ctx.map(|c| Arc::clone(&c.parent_permission_rules)))
+        .unwrap_or_default()
+}
+
 /// Prepare a job that the session does not know yet.
 fn prepare_unregistered_agent_job(
     mut input: AgentInput,
@@ -5853,6 +5865,7 @@ fn prepare_unregistered_agent_job(
         workspace: WorkspaceRootHandoff::capture(),
         subagent,
         permission_mode,
+        permission_rules: rules_for_agent(ctx),
         permission_sink: subagent_permission_sink(ctx, manifest.identity(background)),
     };
     Ok(PreparedAgent { manifest, job })
@@ -6538,7 +6551,7 @@ fn run_agent_summarizer(job: &AgentJob, final_text: &str) -> Result<String, Stri
     )
     .sharing_routes(Arc::clone(&job.routes))
     .on_model_switch(model_switch_reporter(job));
-    let permission_policy = agent_permission_policy(job.permission_mode);
+    let permission_policy = agent_permission_policy(job.permission_mode, &job.permission_rules);
     let tool_executor = SubagentToolExecutor::new(empty_tools);
     let mut system_prompt = SystemPrompt::default();
     system_prompt.append_dynamic_section(String::from(
@@ -6725,7 +6738,7 @@ fn build_agent_runtime(
     )
     .sharing_routes(Arc::clone(&job.routes))
     .on_model_switch(model_switch_reporter(job));
-    let permission_policy = agent_permission_policy(job.permission_mode);
+    let permission_policy = agent_permission_policy(job.permission_mode, &job.permission_rules);
     // ConversationRuntime authorizes every child call against the inherited
     // policy before dispatch, including the parent's one-call approval. A
     // second mode-only check here would discard that approval and deny shell
@@ -6895,12 +6908,14 @@ fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
         .unwrap_or_else(runtime::agent_types::general_purpose_tools)
 }
 
-fn agent_permission_policy(mode: PermissionMode) -> PermissionPolicy {
-    mvp_tool_specs()
-        .into_iter()
-        .fold(PermissionPolicy::new(mode), |policy, spec| {
-            policy.with_tool_requirement(spec.name, spec.required_permission)
-        })
+fn agent_permission_policy(
+    mode: PermissionMode,
+    rules: &RuntimePermissionRuleConfig,
+) -> PermissionPolicy {
+    let policy = PermissionPolicy::new(mode).with_permission_rules(rules);
+    mvp_tool_specs().into_iter().fold(policy, |policy, spec| {
+        policy.with_tool_requirement(spec.name, spec.required_permission)
+    })
 }
 
 fn write_agent_manifest(manifest: &AgentOutput, fs: &dyn FsBackend) -> Result<(), String> {
@@ -13119,7 +13134,10 @@ mod tests {
                 input_path: path.display().to_string(),
             },
             SubagentToolExecutor::new(BTreeSet::from([String::from("read_file")])),
-            agent_permission_policy(PermissionMode::WorkspaceWrite),
+            agent_permission_policy(
+                PermissionMode::WorkspaceWrite,
+                &runtime::RuntimePermissionRuleConfig::default(),
+            ),
             SystemPrompt::default(),
         );
 

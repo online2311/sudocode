@@ -983,6 +983,9 @@ pub struct ToolDispatchContext {
     /// inside a parent tool loop (test harnesses, direct executor calls); the
     /// spawn path then falls back to a conservative default.
     pub parent_permission_mode: Option<crate::permissions::PermissionMode>,
+    /// The deny and ask rules of the parent session, which bind every agent it
+    /// starts. The session read them, so no agent can change them in the files.
+    pub parent_permission_rules: Arc<crate::config::RuntimePermissionRuleConfig>,
     /// The parent's approval route. Workers keep their inherited policy and
     /// send only approval requests through this shared input queue.
     pub permission_sink: Option<crate::permissions::PermissionPromptSink>,
@@ -3312,6 +3315,11 @@ where
 
     pub fn api_client_mut(&mut self) -> &mut C {
         &mut self.api_client
+    }
+
+    #[must_use]
+    pub fn permission_policy(&self) -> &PermissionPolicy {
+        &self.permission_policy
     }
 
     pub fn permission_policy_mut(&mut self) -> &mut PermissionPolicy {

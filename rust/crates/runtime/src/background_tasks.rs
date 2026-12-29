@@ -3,7 +3,7 @@
 //! One registry, cancellation contract and bounded output view for shells and
 //! child agents. Producers publish changes; renderers never scan task stores.
 
-use crate::{HookAbortSignal, PermissionMode};
+use crate::{HookAbortSignal, PermissionMode, RuntimePermissionRuleConfig};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Condvar, Mutex},
@@ -161,6 +161,8 @@ struct Registry {
     /// The session's own setting, not a copy. The user can change it while
     /// children run.
     permission_mode: Option<Arc<Mutex<PermissionMode>>>,
+    /// See [`BackgroundTasks::set_permission_rules`].
+    permission_rules: Option<Arc<RuntimePermissionRuleConfig>>,
 }
 
 impl Registry {
@@ -489,13 +491,34 @@ impl BackgroundTasks {
         (registry.pause_epoch, registry.paused)
     }
 
-    /// Share the session's permission setting with work that starts outside a
-    /// turn.
-    pub fn bind_permission_mode(&self, mode: Arc<Mutex<PermissionMode>>) {
+    /// Share the session's permission setting and its rules for agents with work that
+    /// starts outside a turn.
+    pub fn bind_permissions(
+        &self,
+        mode: Arc<Mutex<PermissionMode>>,
+        rules: RuntimePermissionRuleConfig,
+    ) {
         self.registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .permission_mode = Some(mode);
+        self.set_permission_rules(rules);
+    }
+
+    /// The session read its settings again.
+    pub fn set_permission_rules(&self, rules: RuntimePermissionRuleConfig) {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permission_rules = Some(Arc::new(rules));
+    }
+
+    /// The deny and ask rules of the session now, or `None` if no session bound any.
+    #[must_use]
+    pub fn permission_rules(&self) -> Option<Arc<RuntimePermissionRuleConfig>> {
+        let registry = self.registry.lock();
+        let registry = registry.unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.permission_rules.clone()
     }
 
     /// The session's permission mode now, or `None` if no session bound one.

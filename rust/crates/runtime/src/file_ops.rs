@@ -794,6 +794,12 @@ fn is_absolute_path(p: &str) -> bool {
     p.starts_with('/') || Path::new(p).is_absolute()
 }
 
+/// Whether a search for this pattern looks only below its base directory.
+pub(crate) fn stays_below_its_base(pattern: &str) -> bool {
+    let below = |pattern: String| !is_absolute_path(&pattern) && !pattern.contains("..");
+    expand_braces(pattern).into_iter().all(below)
+}
+
 /// Collect the files `grep_search` scans under `base`, walking the backend.
 /// Unlike `glob_search` this does NOT prune heavy directories — grep over an
 /// explicit path searches everything the caller pointed at (parity with the

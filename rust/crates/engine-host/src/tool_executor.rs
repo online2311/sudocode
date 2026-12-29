@@ -21,14 +21,6 @@ pub(crate) struct ToolSearchRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct McpToolRequest {
-    #[serde(rename = "qualifiedName")]
-    pub(crate) qualified_name: Option<String>,
-    pub(crate) tool: Option<String>,
-    pub(crate) arguments: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
 pub(crate) struct ListMcpResourcesRequest {
     pub(crate) server: Option<String>,
 }
@@ -177,28 +169,14 @@ fn execute_runtime_tool_with_state(
             "runtime tool `{tool_name}` is unavailable without configured MCP servers"
         )));
     };
-    let routed = if tool_name == "MCPTool" {
-        let input: McpToolRequest = serde_json::from_value(value.clone())
-            .map_err(|e| ToolError::invalid_input(e.to_string()))?;
-        Some((
-            input.qualified_name.or(input.tool).ok_or_else(|| {
-                ToolError::invalid_input("missing required field `qualifiedName`")
-            })?,
-            input.arguments,
-        ))
-    } else if !matches!(
+    if !matches!(
         tool_name,
         "ListMcpResourcesTool" | "ReadMcpResourceTool" | "ListMcpPromptsTool" | "GetMcpPromptTool"
     ) {
-        Some((tool_name.to_string(), Some(value.clone())))
-    } else {
-        None
-    };
-    if let Some((name, arguments)) = routed {
         let prepared = mcp_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prepare_shared_call(&name, arguments)?;
+            .prepare_shared_call(tool_name, Some(value.clone()))?;
         if let Some((handle, mut call)) = prepared {
             let result = handle.block_on(async {
                 if let Some(abort) = abort {
@@ -218,7 +196,7 @@ fn execute_runtime_tool_with_state(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .finish_shared_call(call, &result)?;
             return RuntimeMcpState::format_tool_response(
-                &name,
+                tool_name,
                 result.map_err(|error| crate::mcp::classify_mcp_error(&error))?,
             );
         }
@@ -228,15 +206,6 @@ fn execute_runtime_tool_with_state(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     match tool_name {
-        "MCPTool" => {
-            let input: McpToolRequest = serde_json::from_value(value).map_err(|error| {
-                ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
-            })?;
-            let qualified_name = input.qualified_name.or(input.tool).ok_or_else(|| {
-                ToolError::invalid_input("missing required field `qualifiedName`")
-            })?;
-            mcp_state.call_tool(&qualified_name, input.arguments)
-        }
         "ListMcpResourcesTool" => {
             let input: ListMcpResourcesRequest =
                 serde_json::from_value(value).map_err(|error| {
@@ -319,23 +288,9 @@ impl ToolExecutor for CliToolExecutor {
         }
         let name = tools::canonicalize_tool_name(name);
         if self.tool_registry.has_runtime_tool(&name) {
-            let target = if name == "MCPTool" {
-                serde_json::from_str::<serde_json::Value>(input)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("qualifiedName")
-                            .or_else(|| v.get("tool"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned)
-                    })
-            } else {
-                Some(name)
-            };
             // Discovery captured transport capability once. Classification
             // never waits on a reconnecting server's manager lock.
-            return target.is_some_and(|target| {
-                self.tool_registry.runtime_tool_is_concurrency_safe(&target)
-            });
+            return self.tool_registry.runtime_tool_is_concurrency_safe(&name);
         }
         runtime::tool_concurrency::builtin_is_concurrency_safe(&name, input)
     }

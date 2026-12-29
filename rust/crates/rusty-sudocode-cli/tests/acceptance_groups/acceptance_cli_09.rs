@@ -5,6 +5,9 @@
     reason = "Original test modules keep their own helper namespaces."
 )]
 
+#[path = "../pty_agent_rules.rs"]
+mod pty_agent_rules;
+
 #[path = "../pty_approval_keys.rs"]
 mod pty_approval_keys;
 

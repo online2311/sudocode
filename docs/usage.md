@@ -1367,7 +1367,8 @@ in it, and the member is told why:
 Outside Windows, a path of a member must use `/` between folders. One with `\` is
 refused, because it would be a second name for the same file.
 
-This does not limit shell commands. They follow the permission mode of the session.
+This does not limit shell commands. They follow the permission mode of the session and
+your [permission rules](#permission-rules).
 
 The coordinator can add members before their turn comes. A member stays `queued`
 until the members in its `depends_on` list finish and no active member owns the
@@ -2111,6 +2112,48 @@ See [`authentication.md`](./authentication.md).
 ## Permissions and sandbox
 
 See [`permissions-and-sandbox.md`](./permissions-and-sandbox.md).
+
+### Permission rules
+
+`permissions` in the settings can name calls that need special treatment, in every
+permission mode:
+
+```json
+{
+  "permissions": {
+    "deny": ["Bash(git push:*)", "write_file(notes.txt)"],
+    "ask": ["WebFetch"],
+    "allow": ["Bash(cargo test:*)"]
+  }
+}
+```
+
+A rule names a tool, under its own name or as `Bash`, `Read`, `Write`, `Edit`, `Glob`,
+`Grep`, `Agent` or `SendMessage`. Text in parentheses limits it to one command, path, URL
+or message, and `:*` at the end to everything that begins with that text. `deny` refuses
+the call, `ask` asks you each time, and `allow` runs it although the permission mode would
+not. `allow` for a path covers a search there only if its pattern does not lead out of it.
+
+The text has to match as it is written in the call, so a rule for `git push` does not catch
+`cd app && git push`, and one for `notes.txt` does not catch `./notes.txt`. `Monitor` and
+`PowerShell` run commands too and need rules of their own.
+
+If several settings files have the same list, the one of the project replaces the one of
+the user, and `settings.local.json` replaces both.
+
+The `deny` and `ask` rules of the session also bind every agent it starts: sub-agents and
+those they start, forks, and the members of a team, also when another member wakes them
+or when they continue an earlier session. The question names the agent, and your approval
+holds for that one call. If nobody can answer, as with `-p` or an ACP client without
+permission requests, the call is refused and the agent learns why. A call that the role
+of a member rules out is refused without a question.
+
+A session reads the rules when it starts and again when it is rebuilt, for example by
+`/model`. Agents that start after that follow the new rules. One that already runs keeps
+the rules it started with.
+
+`allow` rules hold only for the session itself. An agent needs your approval, or gets a
+refusal, wherever its own permission mode does not cover a call.
 
 ## Inspecting context usage
 
