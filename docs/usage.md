@@ -1320,8 +1320,8 @@ A command that has to fail, such as a test of an error exit, counts in a form th
 only then: `command; test $? -eq 2` with its exact exit code, or `! command`. Only text
 can follow, for example `&& echo ok`. A command that failed without this form leaves the
 check without evidence, whatever the verifier says about it. The `check_note` in its
-result names the form for the next check. No form counts for a command that runs tests:
-they have to pass. The verifier alone decides what has to fail, so
+result says so and can name the form for the next check. No form counts for a command
+that runs tests: they have to pass. The verifier alone decides what has to fail, so
 the coordinator's result and the evidence in the status list these commands after
 `Expected to fail`.
 

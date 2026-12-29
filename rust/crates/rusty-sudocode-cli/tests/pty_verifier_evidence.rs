@@ -85,6 +85,8 @@ fn submit(team: &mut Team, commands: &[&str]) -> usize {
     before
 }
 
+const LOST: &str = "This command failed. As long as its last foreground run fails";
+
 /// How often a request has `text`. Each also holds what the earlier ones had.
 fn mentions(bodies: &[String], text: &str) -> usize {
     let counts = bodies.iter().map(|body| body.matches(text).count());
@@ -326,6 +328,7 @@ fn a_refused_command_does_not_void_a_check_that_others_prove() {
     let result = format!("Refused, so not run: {}.", refusals(true));
     let expected = format!("`{}` · {result}", python(TESTS));
     assert_eq!(evidence, json!(expected), "{told}");
+    assert!(!told.contains(LOST), "{told}");
     team.turn(START);
     let told = team.env.captured_message_bodies().join("");
     assert!(told.contains(&result), "{told}");
@@ -402,6 +405,11 @@ fn an_expected_failure_does_not_stand_for_work_that_fails() {
             "python3 -m unittest test_broken; test $? -eq 1",
             TESTS,
         ],
+        // The command itself is wrong.
+        &[
+            "python3 -c \"import test_broken; test_broken.missing\"",
+            TESTS,
+        ],
         // It failed in another way, or did not run.
         &["python3 store.py bad; test $? -eq 1", TESTS],
         &["! python3 store.py", TESTS],
@@ -432,7 +440,15 @@ fn an_expected_failure_does_not_stand_for_work_that_fails() {
         assert_eq!(note.contains(FAILS), can_fail, "{note}");
         let alone = note.contains(UNTESTED);
         assert_eq!(alone, !commands.contains(&TESTS), "{commands:?}: {note}");
-        // The verifier learns the form from the result of the command that failed.
+        // The verifier learns from the result that its check is lost, also if the
+        // command only names a test file, and which form to use.
+        let lost = told.contains(LOST);
+        assert_eq!(lost, note.contains(" failed"), "{commands:?}: {told}");
+        assert_eq!(
+            told.contains("If the command has to fail"),
+            failed,
+            "{told}"
+        );
         let form = python(&format!("the next check: `{proven}`"));
         assert_eq!(told.contains(&form), failed, "{commands:?}: {told}");
     }

@@ -1,6 +1,6 @@
 //! What a verifier has to know about a command at once, because one that proves nothing
 //! takes the evidence from its whole check.
-use super::{Assignment, Check, Started};
+use super::{is_executed_check, Assignment, Check, Started};
 use runtime::{collaboration::quote_commands, shell_check::expects_failure};
 use serde_json::{json, Value};
 
@@ -140,17 +140,16 @@ impl Check {
 
     /// What a failed command means. The verifier could say of every failure that it was
     /// expected, also if a test found a defect, so this check stays without evidence.
-    fn failure(&self) -> Option<String> {
+    fn failure(&self, has_to_pass: bool) -> String {
         // Another code means that it could not run or was stopped.
-        let code = self.exit_code.filter(|code| (1..=125).contains(code))?;
-        if expects_failure(&self.command) {
-            return None;
-        }
-        let form = failing(&self.command, code)
-            .unwrap_or_else(|| "`command; test $? -eq 2`, with its exact exit code".to_owned());
-        Some(format!(
-            "This command failed. As long as its last run fails, your whole check gives no evidence, whatever you reply. If it has to fail, name it in your reply with the form that proves this in the next check: {form}. Use that form at once for every other command that has to fail."
-        ))
+        let code = self.exit_code.filter(|code| (1..=125).contains(code));
+        let code = code.filter(|_| !has_to_pass && !expects_failure(&self.command));
+        let expected = code.map_or_else(String::new, |code| {
+            let form = failing(&self.command, code)
+                .unwrap_or_else(|| "`command; test $? -eq 2`, with its exact exit code".to_owned());
+            format!(" If the command has to fail, name it in your reply with the form that proves this in the next check: {form}. Use that form at once for every other command that has to fail.")
+        });
+        format!("This command failed. As long as its last foreground run fails, your whole check gives no evidence, and no other command makes up for that. Still run the other checks. If the work is at fault, begin your reply with VERIFICATION_FAILED, also if this command passes later. Otherwise, say what is wrong with the command or its environment.{expected}")
     }
 }
 
@@ -175,14 +174,14 @@ impl Assignment {
         };
         let checks = self.checks();
         let check = &checks[*at];
-        if self.role != "verifier" || check.background.is_some() {
+        if self.role != "verifier" || check.background.is_some() || !is_executed_check(check) {
             return None;
         }
         if !check.passed() {
             // Nobody expects these to fail.
             let has_to_pass =
                 self.required_checks.contains(&check.command) || may_run_tests(&check.command);
-            return check.failure().filter(|_| !has_to_pass);
+            return Some(check.failure(has_to_pass));
         }
         let reason = check.hidden?;
         let mut alone = check.alone.as_deref();
