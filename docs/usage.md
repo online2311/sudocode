@@ -1628,7 +1628,7 @@ A reviewer is optional. If there is one, its findings block the finish until the
 corrected work is approved or the coordinator retires that reviewer. Every
 deliverable then needs a valid review, also if the reviewer checked only some
 files. Unlike in Teamwork, several reviewers can share the files. `finish` names the
-files without a review.
+files without a review. A successful `finish` also lists the unread mentions.
 
 ### Questions between members
 
@@ -1666,7 +1666,8 @@ Its first run, a return, a post, a wait or a call on the board, another use of `
 also if it was refused, a command in the background, even if it ended first, a message
 from another session and control by you all count as something else. So does a question of
 its own that was still open when the run began, and a text that was cut off or that the
-worker wrote because it reached its step limit. Only commands that were started with
+worker wrote because it reached its step limit. Looking with the actions `members`,
+`pending` or `history` of `handoff` does not count. Only commands that were started with
 `run_in_background` are recognised, not what the shell puts in the background with `&`.
 
 A worker that waits for the answer to a question that it asked after this request came is
@@ -1778,6 +1779,7 @@ same `resume` command. Those members become `failed` with the reason
 files first, since an edit may be incomplete and a command that they started may
 still be running. It then returns an interrupted worker, and adds an interrupted check
 again under its name. `resume` is refused while the earlier process may still be alive.
+Until the run is resumed, new messages are refused and the saved ones stay.
 
 Start a new assignment after stopping. Existing file edits remain in place.
 

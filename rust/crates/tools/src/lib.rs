@@ -2514,6 +2514,10 @@ fn run_pid_kill(input: TaskIdInput, fs: &dyn FsBackend) -> Result<String, String
         .map_err(|e| format!("read agent manifest {}: {e}", path.display()))?;
     let mut manifest: AgentOutput =
         serde_json::from_str(&text).map_err(|e| format!("parse agent manifest: {e}"))?;
+    // An agent that has ended keeps its status, so its result stays readable.
+    if is_terminal_agent_status(&manifest.status) {
+        return to_pretty_json(json!({"pid": manifest.agent_id, "status": manifest.status}));
+    }
     manifest.status = "stopped".to_string();
     if let Ok(serialized) = serde_json::to_string_pretty(&manifest) {
         let _ = fs.write(&path.to_string_lossy(), serialized.as_bytes());

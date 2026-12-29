@@ -7,7 +7,7 @@ use common::TestEnv;
 use serde_json::json;
 use team::{exit, spawn, wait_for, Team, APPROVE};
 
-const GUIDANCE: &str = "The process of the members marked interrupted ended.";
+const GUIDANCE: &str = "The process of the members marked interrupted ended. Their files may be incomplete and commands they started may still be running. Inspect both before you continue.";
 
 struct ReleaseOnDrop(std::path::PathBuf);
 

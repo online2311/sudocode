@@ -460,6 +460,51 @@ fn a_call_reaches_the_turn_that_is_running() {
     exit(team.cli);
 }
 
+#[test]
+fn a_call_reaches_the_turn_that_waits_for_an_approval() {
+    let env = TestEnv::new_mock("coordinator-wake-approval");
+    let config = env.workspace_root().join(".nexus/sudocode");
+    std::fs::create_dir_all(&config).unwrap();
+    let settings = json!({"permissions": {"ask": ["glob_search"]}});
+    std::fs::write(config.join("settings.json"), settings.to_string()).unwrap();
+    let calls = [post("@coordinator which one?"), block("posted", "end")];
+    let (mut team, place) = start_in(env, &calls);
+    let line = team.env.tool_batch_prompt(&json!([look_call()]));
+    let before = common::turn_status_marker(&team.cli);
+    team.cli.send(&format!("{line}\r")).unwrap();
+    common::expect_screen(
+        &team.cli,
+        |screen| screen.contains("Approve glob_search?") && screen.contains("Allow once"),
+        Duration::from_secs(20),
+        "the approval",
+    );
+    release(&place, "post");
+    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    wait_for(&place.0.join("posted"));
+    assert_eq!(inputs(&team.env, CALL).len(), 0);
+
+    team.cli.send("1").unwrap();
+    common::expect_turn_complete_after(&team.cli, &before, Duration::from_secs(20), "the turn");
+    let found = result_of(&team.env, "look");
+    assert!(found.contains("numFiles"), "{found}");
+    // Otherwise the mock looks again in the turn of the result.
+    team.turn(START);
+    release(&place, "end");
+    wait_for_input(&team, RESULT);
+    // The two later requests are those of the user and of the result, so no
+    // turn started for the call.
+    let bodies = team.env.captured_message_bodies();
+    let told: Vec<_> = bodies.iter().filter(|body| body.contains(CALL)).collect();
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert_eq!(told[2].matches(CALL).count(), 1, "{told:?}");
+    // It follows the result of the approved tool.
+    let body: Value = serde_json::from_str(told[0]).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let before = &messages[messages.len() - 2]["content"][0];
+    assert_eq!(before["tool_use_id"], "look", "{before}");
+    exit(team.cli);
+}
+
 /// The turn that got the call reads the last result by itself, so no other
 /// result continues the run.
 #[test]

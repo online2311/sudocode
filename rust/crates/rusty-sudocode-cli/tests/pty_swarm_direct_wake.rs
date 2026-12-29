@@ -189,6 +189,58 @@ fn a_woken_member_gets_the_current_mode_of_the_session() {
     }
 }
 
+/// The idle member, its caller and the session each have another model.
+#[test]
+fn a_woken_member_uses_the_model_and_effort_of_its_caller() {
+    const CALLER: &str = "claude-opus-4-8";
+    const LATER: &str = "claude-opus-4-5";
+    let env = TestEnv::new_mock("direct-wake-model");
+    let root = env.workspace_root().to_path_buf();
+    let path = env.config_home().join("sudocode.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for model in [CALLER, LATER] {
+        config["models"][model] = json!({
+            "alias": model, "name": model, "input": ["text"],
+            "providers": {"api-key": {"provider": "anthropic", "model": model}}
+        });
+    }
+    std::fs::write(path, config.to_string()).unwrap();
+    let mut team = Team::start(env, "swarm", START);
+    let _release = ReleaseOnDrop(root.clone());
+    let idle = Script::new(&team.env, "idle", &json!([bash("true")]));
+    let brief = idle.brief(&team.env);
+    team.add("idle", "worker", &brief, "completed");
+    let select = |team: &mut Team, model: &str, effort: &str| {
+        team.cli.send(&format!("/model {model}\r")).unwrap();
+        team.expect("Model updated", model);
+        team.cli.send(&format!("/effort {effort}\r")).unwrap();
+        team.expect(&format!("Effective: {effort}"), effort);
+    };
+    select(&mut team, CALLER, "low");
+    let calls = json!([block("working", "go"), post("@idle go on")]);
+    let brief = Script::new(&team.env, "poster", &calls).brief(&team.env);
+    add(&mut team, "poster", &brief);
+    wait_for(&root.join("working"));
+
+    idle.set(&json!([bash("touch woken")]));
+    select(&mut team, LATER, "high");
+    std::fs::write(root.join("go"), "").unwrap();
+    wait_generation(&team, "idle", 2, "waiting");
+    team.turn(SETTLE);
+    let used = |body: &str| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        (
+            body["model"].as_str().unwrap().to_owned(),
+            body["output_config"]["effort"].as_str().map(str::to_owned),
+        )
+    };
+    let woken = request_with(&team, r#""tool_use_id":"touch woken""#);
+    assert_eq!(used(&woken), (CALLER.into(), Some("low".into())));
+    let session = request_with(&team, SETTLE);
+    assert_eq!(used(&session), (LATER.into(), Some("high".into())));
+    exit(team.cli);
+}
+
 /// Its poster still has full access, but the user has lowered the session.
 #[test]
 fn a_woken_member_asks_the_user_through_the_session() {
