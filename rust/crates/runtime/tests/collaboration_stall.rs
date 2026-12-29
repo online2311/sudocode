@@ -1318,7 +1318,7 @@ impl Walk {
                 m["lost_launches"],
                 m["artifacts"]["files"].as_object().map(|files| {
                     let checked = serde_json::from_value(m["artifacts"].clone()).unwrap();
-                    let outdated = self.team.binding.outdated_check(&checked, fs);
+                    let outdated = self.team.binding.compare_check(&checked, fs).err();
                     (files.keys().collect::<Vec<_>>(), outdated)
                 }),
             ])

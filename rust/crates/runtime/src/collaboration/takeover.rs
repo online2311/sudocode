@@ -6,10 +6,10 @@ use super::{
     wake::GENERATIONS,
     Binding, Member, Pause, Run,
 };
-use crate::agent_mailbox::neutralize_untrusted_markup;
+use crate::agent_mailbox::{neutralize_untrusted_markup, untrusted_json};
 use crate::fs_backend::FsBackend;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Write as _};
 
@@ -238,15 +238,17 @@ impl Binding {
             member.ok_or("Stale member generation")?.changes = changes.clone();
             Ok(changes)
         })?;
+        let names =
+            |paths: &[String]| -> Value { paths.iter().map(|path| untrusted_json(path)).collect() };
         let mut text = "The user took control of the tools while you worked, which stopped you, and returned it now.".to_owned();
         if by_user.is_empty() && unknown.is_empty() {
             text.push_str(" None of your files changed meanwhile.");
         }
         if !by_user.is_empty() {
-            let _ = write!(text, " These of your files changed meanwhile: {}. Keep what the user changed unless your task requires otherwise.", json!(by_user));
+            let _ = write!(text, " These of your files changed meanwhile: {}. Keep what the user changed unless your task requires otherwise.", names(&by_user));
         }
         if !unknown.is_empty() {
-            let _ = write!(text, " These could not be compared: {}.", json!(unknown));
+            let _ = write!(text, " These could not be compared: {}.", names(&unknown));
         }
         text.push_str(" A command that you ran when you were stopped may have written something, so check the present state before you continue.");
         if let Some(scope) = &member.return_scope {

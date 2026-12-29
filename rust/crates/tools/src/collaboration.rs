@@ -895,6 +895,8 @@ pub(super) fn append_note(text: String, note: Option<&str>) -> String {
 /// How the end of an agent is reported.
 pub(super) struct Completed {
     pub(super) outcome: Result<String, AgentFailure>,
+    /// What stands before the result, because a notice cuts the end of a long one.
+    pub(super) lead: Option<String>,
     pub(super) note: Option<String>,
     /// The coordinator needs no turn for it.
     pub(super) merged: bool,
@@ -905,13 +907,15 @@ pub(super) fn complete(job: &AgentJob, outcome: Result<String, AgentFailure>) ->
         let outcome = outcome.map_err(|failure| failure.message.into());
         return Completed {
             outcome,
+            lead: None,
             note: None,
             merged: false,
         };
     };
     let tasks = job.subagent.as_ref().and_then(|s| s.tasks.as_ref());
     let waits = tasks.and_then(BackgroundTasks::result_waits);
-    let (outcome, mut notes) = settle(job, a, outcome, waits);
+    let mut lead = None;
+    let (outcome, mut notes) = settle(job, a, outcome, waits, &mut lead);
     let saved = outcome.is_ok() && !job.abort_signal.is_aborted();
     let pids = a
         .binding
@@ -958,17 +962,20 @@ pub(super) fn complete(job: &AgentJob, outcome: Result<String, AgentFailure>) ->
     };
     Completed {
         outcome,
+        lead,
         note,
         merged,
     }
 }
 
-/// Record how the member's work ended, and where its result `waits`.
+/// Record how the member's work ended, and where its result `waits`. `lead` gets
+/// what the coordinator has to see before the result.
 fn settle(
     job: &AgentJob,
     a: &Assignment,
     outcome: Result<String, AgentFailure>,
     waits: Option<ResultWaits>,
+    lead: &mut Option<String>,
 ) -> (Result<String, AgentFailure>, Vec<String>) {
     // A stop that comes after this finds a member that ended by itself.
     let aborted = job.abort_signal.is_aborted();
@@ -1011,7 +1018,7 @@ fn settle(
         );
     }
     match evidence(job, a, outcome.as_deref().unwrap_or_default()) {
-        Ok(evidence) => {
+        Ok((evidence, rewritten)) => {
             let note = (evidence.is_none() && a.role == "verifier")
                 .then(|| missing_evidence(a, outcome.as_deref().unwrap_or_default()));
             // What it left in the background is not in its text yet.
@@ -1022,6 +1029,7 @@ fn settle(
             let text = text.unwrap_or_default();
             match binding.member_reported(&a.pid, checkpoint, evidence, text) {
                 Ok(missed) => {
+                    *lead = rewritten;
                     let notes = note.into_iter().chain(missed).collect();
                     (outcome.map_err(Into::into), notes)
                 }
@@ -1037,8 +1045,13 @@ fn settle(
     }
 }
 
-/// What proves the member's verdict, or `None` for work and failed checks.
-fn evidence(job: &AgentJob, a: &Assignment, reply: &str) -> Result<Option<String>, String> {
+/// What proves the member's verdict, or `None` for work and failed checks, and what
+/// the coordinator has to know about files that were rewritten during the check.
+fn evidence(
+    job: &AgentJob,
+    a: &Assignment,
+    reply: &str,
+) -> Result<(Option<String>, Option<String>), String> {
     let fs = job.fs.as_ref();
     let store = agent_store_dir(fs)?;
     let session = Session::load_from_path_with(fs, agent_session_path(&store, &a.pid, fs))
@@ -1048,15 +1061,18 @@ fn evidence(job: &AgentJob, a: &Assignment, reply: &str) -> Result<Option<String
         "verifier" => verifier_evidence(a, &session, reply),
         _ => None,
     };
-    if let Some(baseline) = &a.baseline {
-        if let Some(reason) = a.binding.outdated_check(baseline, fs) {
-            return Err(format!(
-                "The workspace changed during verification: {reason}. Review the changes, then add this check again under its name."
-            ));
-        }
-        a.binding.record_artifacts(&a.pid, baseline.clone())?;
-    }
-    Ok(evidence)
+    let Some(baseline) = &a.baseline else {
+        return Ok((evidence, None));
+    };
+    let rewritten = a.binding.compare_check(baseline, fs).map_err(|reason| {
+        format!("The workspace changed during verification: {reason}. Review the changes, then add this check again under its name.")
+    })?;
+    a.binding.record_artifacts(&a.pid, baseline.clone())?;
+    let evidence = evidence.map(|evidence| match &rewritten {
+        Some(note) => format!("{evidence} · {note}"),
+        None => evidence,
+    });
+    Ok((evidence, rewritten))
 }
 
 fn is_executed_check(check: &Check) -> bool {

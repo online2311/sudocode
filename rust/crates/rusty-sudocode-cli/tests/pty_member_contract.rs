@@ -167,8 +167,12 @@ fn a_reviewer_receives_the_changes_it_judges() {
     sh(
         env.workspace_root(),
         "printf 'OLD_LINE\\n' > a.txt; printf 'x\\n' > notes.txt; git init -q; git add a.txt notes.txt
+         printf 'tool-batch-*\\nconfig-home\\n.nexus\\n' > .git/info/exclude; printf 'UNTRACKED_TEXT\\n' > conftest.py
          git -c user.name=t -c user.email=t@example.org -c commit.gpgsign=false commit -qm base
-         printf 'MY_PRIVATE_NOTE\\n' > notes.txt",
+         printf 'MY_PRIVATE_NOTE\\n' > notes.txt
+         mkdir -p .sandbox-home/.npm .sandbox-tmp .sudocode
+         for n in $(seq 30); do touch .sandbox-home/.npm/$n .sandbox-tmp/$n .sudocode/$n.plan.md; done
+         touch .sudocode/project.md .sandbox-home/.profile",
     );
     let mut team = Team::start(
         env,
@@ -194,9 +198,14 @@ fn a_reviewer_receives_the_changes_it_judges() {
         "notes.txt",
         "not run commands",
         "no diff here, so read them: [\\\"new.txt\\\"]",
+        // Not the files that Sudo Code itself keeps in the workspace.
+        "which can be older than this task (3): [\\\".sandbox-home/.profile\\\",\\\".sudocode/project.md\\\",\\\"conftest.py\\\"]",
+        "Files that Git ignores are not in this list.",
+        ".sandbox-home and .sandbox-tmp, which can influence the checks too",
     ] {
         assert!(reviewer.contains(part), "{part}: {reviewer}");
     }
+    assert!(!reviewer.contains("UNTRACKED_TEXT"), "{reviewer}");
     // Other work can be the user's own.
     assert!(!reviewer.contains("MY_PRIVATE_NOTE"), "{reviewer}");
     // Every tool of a member is loaded, so a search only names ones it lacks.

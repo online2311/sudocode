@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// The home and temporary directory of sandboxed commands, in the workspace.
+pub(crate) const SANDBOX_HOME: &str = ".sandbox-home";
+pub(crate) const SANDBOX_TMP: &str = ".sandbox-tmp";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum FilesystemIsolationMode {
@@ -236,8 +240,8 @@ pub fn build_linux_sandbox_command(
     args.push("-lc".to_string());
     args.push(command.to_string());
 
-    let sandbox_home = cwd.join(".sandbox-home");
-    let sandbox_tmp = cwd.join(".sandbox-tmp");
+    let sandbox_home = cwd.join(SANDBOX_HOME);
+    let sandbox_tmp = cwd.join(SANDBOX_TMP);
     let mut env = vec![
         ("HOME".to_string(), sandbox_home.display().to_string()),
         ("TMPDIR".to_string(), sandbox_tmp.display().to_string()),

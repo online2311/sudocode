@@ -304,6 +304,13 @@ pub fn neutralize_untrusted_markup(body: &str) -> String {
         .into_owned()
 }
 
+/// `text` as JSON that is safe in a prompt. JSON writes a line break inside a tag
+/// as `\n`, where [`neutralize_untrusted_markup`] no longer finds the tag, so this
+/// replaces it before.
+pub(crate) fn untrusted_json(text: &str) -> serde_json::Value {
+    neutralize_untrusted_markup(text).into()
+}
+
 /// Default `DT_STREAM` capacity for mailbox streams (matches
 /// `a2a::mailbox_stamping_policy::MAILBOX_STREAM_CAPACITY`).
 pub const DEFAULT_STREAM_CAPACITY: u64 = 65_536;

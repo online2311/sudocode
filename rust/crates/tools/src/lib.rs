@@ -6121,7 +6121,11 @@ fn run_spawned_agent_job(job: AgentJob) {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         completed.outcome.map(|final_text| {
             let parent_text = summarize_agent_result_for_parent(&job, final_text);
-            collaboration::append_note(parent_text, completed.note.as_deref())
+            let text = match completed.lead {
+                Some(lead) => format!("{lead}\n\n{parent_text}"),
+                None => parent_text,
+            };
+            collaboration::append_note(text, completed.note.as_deref())
         })
     }))
     .unwrap_or_else(|_| Err(String::from("sub-agent thread panicked").into()));
@@ -9047,7 +9051,7 @@ fn agent_store_dir(fs: &dyn FsBackend) -> Result<std::path::PathBuf, String> {
         return Ok(std::path::PathBuf::from(root));
     }
     let cwd = current_workspace_root().map_err(|error| error.to_string())?;
-    Ok(cwd.join(".sudocode-agents"))
+    Ok(cwd.join(runtime::fs_backend::SUB_AGENTS_DIR))
 }
 
 fn agent_session_path(

@@ -64,7 +64,7 @@ struct StoreInner {
 ///
 /// One name for both hosts; only the directory differs, which is the whole
 /// difference between a CLI session and a co-hosted one.
-const TODO_FILE: &str = ".sudocode-todos.json";
+pub(crate) const TODO_FILE: &str = ".sudocode-todos.json";
 
 /// Where the list is persisted, and the filesystem that path is spelled for.
 ///

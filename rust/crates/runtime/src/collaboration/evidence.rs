@@ -2,9 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-use crate::agent_mailbox::neutralize_untrusted_markup;
+use crate::agent_mailbox::{neutralize_untrusted_markup, untrusted_json};
 use crate::fs_backend::FsBackend;
-use crate::workspace_mark::{changes, short, Mark};
+use crate::workspace_mark::{changes, first_names, short, Mark};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -19,6 +19,30 @@ pub struct Artifacts {
     /// The commit that everything else in the workspace was based on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     head: Option<String>,
+    /// The stamps of the files that exist. A check compares them only with those
+    /// at its own end, so nobody saves them.
+    #[serde(skip)]
+    stamps: BTreeMap<String, Stamp>,
+}
+
+/// When a file was last changed. A write that restores the content shows here only.
+type Stamp = (i64, i64);
+
+fn stamp(file: &Path) -> Option<Stamp> {
+    let metadata = std::fs::symlink_metadata(file).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // Unlike the modification time, no program sets this one back.
+        Some((metadata.ctime(), metadata.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let time = metadata.modified().ok()?;
+        let time = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let seconds = i64::try_from(time.as_secs()).ok()?;
+        Some((seconds, time.subsec_nanos().into()))
+    }
 }
 
 impl Binding {
@@ -55,20 +79,26 @@ impl Binding {
             .map_err(|error| neutralize_untrusted_markup(&error))
     }
 
-    /// Why a check that began with `baseline` cannot count, if it cannot. Only
-    /// what it judged matters. `finish` asks for a check of any other file that
-    /// became a deliverable meanwhile.
-    pub fn outdated_check(&self, baseline: &Artifacts, fs: &dyn FsBackend) -> Option<String> {
+    /// Compare the files at the end of a check with `baseline` from its start. An
+    /// error says why the check cannot count. Otherwise the result is what to say
+    /// about files that were rewritten in between, which does not end the check.
+    /// Only what it judged matters. `finish` asks for a check of any other file
+    /// that became a deliverable meanwhile.
+    pub fn compare_check(
+        &self,
+        baseline: &Artifacts,
+        fs: &dyn FsBackend,
+    ) -> Result<Option<String>, String> {
         let now = self
             .update(|run| Ok(run.revision))
             .and_then(|revision| {
                 let paths = baseline.files.keys().map(|path| (path.clone(), true));
                 Artifacts::capture(fs, revision, paths.collect(), None)
             })
-            .map_err(|error| neutralize_untrusted_markup(&error));
-        match now {
-            Ok(now) => baseline.outdated_with(&now, |head| now.moved_from(head, fs)),
-            Err(error) => Some(error),
+            .map_err(|error| neutralize_untrusted_markup(&error))?;
+        match baseline.outdated_with(&now, |head| now.moved_from(head, fs)) {
+            Some(reason) => Err(reason),
+            None => Ok(baseline.rewritten_until(&now)),
         }
     }
 }
@@ -160,7 +190,7 @@ impl Observed {
             let now = self.artifacts.digest_of(file);
             checked.digest_of(file) != now && !covered(file, now)
         }) {
-            let path = neutralize_untrusted_markup(&json!(path).to_string());
+            let path = untrusted_json(path);
             return Some(format!("{path} changed"));
         }
         self.head_move(checked)
@@ -258,14 +288,17 @@ pub(super) fn digest(
         let Component::Normal(part) = component else {
             return Err(format!(
                 "Expected a workspace-relative artifact: {}",
-                json!(path)
+                untrusted_json(path)
             ));
         };
         if let Some(host_dir) = &mut host_full {
             host_dir.push(part);
             if std::fs::symlink_metadata(&*host_dir).is_ok_and(|meta| meta.file_type().is_symlink())
             {
-                return Err(format!("Artifact crosses a symbolic link: {}", json!(path)));
+                return Err(format!(
+                    "Artifact crosses a symbolic link: {}",
+                    untrusted_json(path)
+                ));
             }
         }
         full = fs.join_path(&full, part.to_str().ok_or("Invalid artifact name")?);
@@ -280,10 +313,13 @@ pub(super) fn digest(
             {
                 return Ok(None);
             }
-            Err(e) => return Err(format!("Cannot check {}: {e}", json!(path))),
+            Err(e) => return Err(format!("Cannot check {}: {e}", untrusted_json(path))),
         };
         if metadata.is_symlink {
-            return Err(format!("Artifact crosses a symbolic link: {}", json!(path)));
+            return Err(format!(
+                "Artifact crosses a symbolic link: {}",
+                untrusted_json(path)
+            ));
         }
     }
     let metadata = fs.stat(&full).map_err(|e| e.to_string())?;
@@ -293,14 +329,14 @@ pub(super) fn digest(
     if !metadata.is_file || metadata.len > *budget {
         return Err(format!(
             "Expected a regular file within the 64 MiB verification budget: {}",
-            json!(path)
+            untrusted_json(path)
         ));
     }
     let data = fs.read(&full).map_err(|e| e.to_string())?;
     if data.len() as u64 != metadata.len {
         return Err(format!(
             "Artifact changed during verification: {}",
-            json!(path)
+            untrusted_json(path)
         ));
     }
     *budget -= metadata.len;
@@ -321,7 +357,10 @@ impl Artifacts {
         let host_root = fs.host_workspace_root();
         let mut budget = DIGEST_BUDGET;
         let mut files = BTreeMap::new();
+        let mut stamps = BTreeMap::new();
         for (path, may_be_absent) in paths {
+            // Before the content, so that no later write can hide between them.
+            let stamp = host_root.as_ref().and_then(|root| stamp(&root.join(&path)));
             let digest = digest(
                 fs,
                 &root,
@@ -335,8 +374,9 @@ impl Artifacts {
                     .and_then(|expected| expected.get(&path))
                     .is_some_and(|value| value != digest)
                 {
-                    return Err(format!("Peer artifact mismatch: {}", json!(path)));
+                    return Err(format!("Peer artifact mismatch: {}", untrusted_json(&path)));
                 }
+                stamps.extend(stamp.map(|stamp| (path.clone(), stamp)));
             }
             files.insert(path, digest);
         }
@@ -348,6 +388,22 @@ impl Artifacts {
             revision,
             files,
             head,
+            stamps,
+        })
+    }
+
+    /// Installers, generators and builds rewrite files as they were. But another
+    /// content can also have been there meanwhile, so somebody has to know.
+    fn rewritten_until(&self, now: &Self) -> Option<String> {
+        let files = self.files.iter().filter(|(path, digest)| {
+            digest.is_some() && self.stamps.get(*path) != now.stamps.get(*path)
+        });
+        let files: Vec<_> = files.map(|(path, _)| path).collect();
+        (!files.is_empty()).then(|| {
+            format!(
+                "Files rewritten with the same content during this check {}. A command of a check or a background command of a worker can do that. If no check explains it, repeat this check with a revised brief.",
+                first_names(&files, 3)
+            )
         })
     }
 
@@ -368,7 +424,7 @@ impl Artifacts {
             .find(|path| self.files.get(*path) != now.files.get(*path))
         {
             // A peer can choose this name.
-            let path = neutralize_untrusted_markup(&json!(path).to_string());
+            let path = untrusted_json(path);
             return Some(format!("{path} changed"));
         }
         moved_from(self.head.as_ref())

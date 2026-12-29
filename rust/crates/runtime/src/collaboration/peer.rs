@@ -391,7 +391,9 @@ impl TaskStore {
                 }
                 return Ok(None);
             };
-            run.receive_response(payload, verified).map(Some)
+            let message = run.receive_response(payload, verified)?;
+            // The status has texts and file names of the peer.
+            Ok(Some(exact::reveal(&message)))
         })?;
         if let Some(message) = reply {
             return Ok(message);

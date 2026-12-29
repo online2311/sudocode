@@ -12,7 +12,7 @@ use crate::hooks::HookAbortSignal;
 use crate::lane_events::{LaneEvent, ShipMergeMethod, ShipProvenance};
 use crate::sandbox::{
     build_linux_sandbox_command, resolve_sandbox_status_for_request, FilesystemIsolationMode,
-    SandboxConfig, SandboxStatus,
+    SandboxConfig, SandboxStatus, SANDBOX_HOME, SANDBOX_TMP,
 };
 use crate::workspace_root::current_workspace_root;
 use crate::ConfigLoader;
@@ -1326,8 +1326,8 @@ fn prepare_command(
     let mut prepared = Command::new(posix_shell());
     prepared.arg("-lc").arg(command).current_dir(cwd);
     if sandbox_status.filesystem_active {
-        prepared.env("HOME", cwd.join(".sandbox-home"));
-        prepared.env("TMPDIR", cwd.join(".sandbox-tmp"));
+        prepared.env("HOME", cwd.join(SANDBOX_HOME));
+        prepared.env("TMPDIR", cwd.join(SANDBOX_TMP));
     }
     prepared
 }
@@ -1352,8 +1352,8 @@ fn prepare_tokio_command(
             let mut cmd = TokioCommand::new(posix_shell());
             cmd.arg("-lc").arg(command);
             if sandbox_status.filesystem_active {
-                cmd.env("HOME", cwd.join(".sandbox-home"));
-                cmd.env("TMPDIR", cwd.join(".sandbox-tmp"));
+                cmd.env("HOME", cwd.join(SANDBOX_HOME));
+                cmd.env("TMPDIR", cwd.join(SANDBOX_TMP));
             }
             cmd
         };
@@ -1364,8 +1364,8 @@ fn prepare_tokio_command(
 }
 
 fn prepare_sandbox_dirs(cwd: &std::path::Path) {
-    let _ = std::fs::create_dir_all(cwd.join(".sandbox-home"));
-    let _ = std::fs::create_dir_all(cwd.join(".sandbox-tmp"));
+    let _ = std::fs::create_dir_all(cwd.join(SANDBOX_HOME));
+    let _ = std::fs::create_dir_all(cwd.join(SANDBOX_TMP));
 }
 
 /// The shell that shell commands and background commands run under: `sh`

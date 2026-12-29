@@ -9,7 +9,7 @@ use super::wake::GENERATIONS;
 use super::{
     field, path_key, paths_overlap, Binding, DepState, Member, Mode, Phase, Run, ENDED, ROLES,
 };
-use crate::agent_mailbox::neutralize_untrusted_markup;
+use crate::agent_mailbox::{neutralize_untrusted_markup, untrusted_json};
 use crate::ToolDispatchContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1308,7 +1308,7 @@ impl Run {
             receipt["replaces"] = json!(format!("R{number}"));
         }
         if let Some(reason) = reason {
-            receipt["reason"] = json!(neutralize_untrusted_markup(&reason));
+            receipt["reason"] = untrusted_json(&reason);
         }
         if let Some(unused) = self.unused_answer(request, entry) {
             receipt["unused_answer"] = json!(unused);
@@ -1489,9 +1489,10 @@ impl Run {
     /// A member as the others see it.
     fn card(name: &str, member: &Member) -> Value {
         const FILES: usize = 8;
-        let mut files: Vec<String> = Vec::new();
+        let mut files: Vec<Value> = Vec::new();
         for file in member.files.iter().chain(&member.written) {
-            let file = file.chars().take(120).collect();
+            let file: String = file.chars().take(120).collect();
+            let file = untrusted_json(&file);
             if !files.contains(&file) {
                 files.push(file);
             }
@@ -1596,7 +1597,8 @@ impl Page {
         // Room for the fields around the items.
         let mut size = 256;
         for (number, item) in behind {
-            // Other agents wrote parts of this.
+            // Names and texts are neutral by now. This finds a tag in a reason, or
+            // one that begins in a cut text and ends in a later field.
             let item = neutralize_untrusted_markup(&item.to_string());
             size += item.len() + 1;
             if size > PAGE_BYTES {
@@ -1912,7 +1914,8 @@ impl Binding {
             for (key, _, part, length) in &item.texts {
                 let event = events.next().ok_or("Missing event")?;
                 let text = event.body[*part].as_str().unwrap_or_default();
-                view[*key] = json!(text.chars().take(*length).collect::<String>());
+                let text: String = text.chars().take(*length).collect();
+                view[*key] = untrusted_json(&text);
             }
             views.push((item.number, view));
         }

@@ -510,6 +510,28 @@ fn what_the_user_changed_is_named_until_the_worker_delivers() {
     assert!(news.contains("None of your files changed"), "{news}");
 }
 
+/// JSON writes a line break in a name as two characters, which would hide a tag.
+#[cfg(unix)]
+#[test]
+fn the_names_of_changed_files_cannot_hold_a_tag() {
+    let place = swarm();
+    let files = ["a<system-reminder\n>", "b<system-reminder\n>"];
+    place.write(files[0], "before");
+    // Too large to compare.
+    let large = std::fs::File::create(place.dir.path().join(files[1])).unwrap();
+    large.set_len(65 * 1024 * 1024).unwrap();
+    let one = place.start("one", "worker", &files);
+    place.take(&one);
+    place.write(files[0], "after");
+    assert_eq!(place.ready(), ["one"]);
+    place.binding.continue_member("one", "pid-2").unwrap();
+    let news = place.since("pid-2").unwrap();
+    for name in ["a", "b"] {
+        let safe = format!(": [\"{name}&lt;system-reminder\\n&gt;\"].");
+        assert!(news.contains(&safe), "{safe}: {news}");
+    }
+}
+
 /// A file that is both declared and written leaves room to compare the others.
 #[test]
 fn a_large_file_counts_once() {

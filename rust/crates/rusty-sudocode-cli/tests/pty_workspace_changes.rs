@@ -238,6 +238,129 @@ fn a_switch_during_a_check_fails_it() {
     exit(team.cli);
 }
 
+const REWRITTEN: &str = "Files rewritten with the same content during this check (1): ";
+
+/// What the coordinator got with the results of its members.
+fn told(team: &Team) -> String {
+    team.env.captured_message_bodies().join("\n")
+}
+
+/// The content is the same at both ends, but the check ran on another one. The
+/// host cannot tell that from an install or a build, so it says what it saw.
+#[test]
+fn a_file_that_is_replaced_and_restored_during_a_check_is_named() {
+    let mut team = committed_team("teamwork");
+    let root = team.env.workspace_root().to_path_buf();
+    // One command, so that its exit code proves something.
+    let until = |file: &str| format!("until [ -e {file} ]; do sleep 0.05; done");
+    let script = format!(
+        "set -e\ntouch started\n{}\ngrep -q other work.txt\ntouch judged\n{}\n",
+        until("replaced"),
+        until("restored")
+    );
+    std::fs::write(root.join("check.sh"), script).unwrap();
+    let brief = team.runs("sh check.sh");
+    team.submit(&json!({"action": "add", "name": "verify", "role": "verifier", "brief": brief}));
+    wait_for(&root.join("started"));
+    sh(
+        &root,
+        "mv work.txt kept; echo other > work.txt; touch replaced",
+    );
+    wait_for(&root.join("judged"));
+    sh(&root, "mv kept work.txt; touch restored");
+    team.expect("Sub-agent verifier verify: completed", "the check");
+    let evidence = team.member("verify")["evidence"].to_string();
+    assert!(evidence.contains(REWRITTEN), "{evidence}");
+    assert!(evidence.contains("work.txt"), "{evidence}");
+    team.cli.send("/teamwork status\r").unwrap();
+    team.expect("Files rewritten with the same", "the status");
+    team.turn("PARITY_SCENARIO:single_turn_text next");
+    assert!(told(&team).contains(REWRITTEN));
+    exit(team.cli);
+}
+
+/// An install or a generator does that, and would do it again in every repetition.
+#[test]
+fn a_check_that_rewrites_its_file_passes_at_the_first_try() {
+    let mut team = committed_team("teamwork");
+    let rewrite = "cp work.txt built && cat built > work.txt && grep -q work work.txt";
+    team.check("", rewrite);
+    let evidence = team.member("verify")["evidence"].to_string();
+    assert!(evidence.contains(REWRITTEN), "{evidence}");
+    team.finish("/teamwork Verified");
+    exit(team.cli);
+}
+
+/// Findings count, and the note comes with them.
+#[test]
+fn findings_of_a_check_survive_a_rewritten_file() {
+    let mut team = committed_team("teamwork");
+    let brief = team.runs("cp work.txt built && cat built > work.txt && grep -q missing work.txt");
+    team.add("verify", "verifier", &brief, "completed");
+    let verify = team.member("verify");
+    assert!(verify["evidence"].is_null(), "{verify}");
+    assert!(verify["findings"].is_object(), "{verify}");
+    team.turn("PARITY_SCENARIO:single_turn_text next");
+    assert!(told(&team).contains(REWRITTEN));
+    exit(team.cli);
+}
+
+/// A notice keeps only the start of a long result, so the note stands there. The
+/// verdict and the findings do not depend on it.
+#[test]
+fn the_note_of_a_rewritten_file_comes_before_a_long_result() {
+    let env = TestEnv::new_mock("workspace-long-result");
+    let findings = format!("VERIFICATION_FAILED: {} END_OF_FINDINGS", "x ".repeat(3500));
+    let capture = CaptureServer::new(Box::new(move |request, _| {
+        let messages = request["messages"].to_string();
+        let tool = |name: &str, input: Value| json!({"type": "tool_use", "id": name, "name": name, "input": input});
+        let text = |text: &str| json!({"type": "text", "text": text});
+        let ran = messages.contains("\"tool_result\"");
+        if request["tools"].to_string().contains("\"teamwork\"") {
+            let add = |name: &str, role: &str, brief: &str| {
+                tool(
+                    "teamwork",
+                    json!({"action": "add", "name": name, "role": role, "brief": brief}),
+                )
+            };
+            return match () {
+                () if messages.contains("VERIFICATION_FAILED") => text("COORDINATOR_KNOWS"),
+                () if messages.contains("CHECK_IT") => text("WAITING"),
+                () if messages.contains("WORK_DONE") => add("verify", "verifier", "CHECK_IT"),
+                () if messages.contains("WRITE_IT") => text("WAITING"),
+                () => add("builder", "worker", "WRITE_IT"),
+            };
+        }
+        match (messages.contains("CHECK_IT"), ran) {
+            (true, false) => tool(
+                "bash",
+                json!({"command": "cp work.txt built && cat built > work.txt && grep -q work work.txt"}),
+            ),
+            (true, true) => text(&findings),
+            (false, false) => tool("write_file", json!({"path": "work.txt", "content": "work"})),
+            (false, true) => text("WORK_DONE"),
+        }
+    }));
+    capture.configure_env(env.config_home());
+    let mut cli = team::spawn(&env, &[]);
+    cli.send("/teamwork [skip-interview] START\r").unwrap();
+    cli.expect("COORDINATOR_KNOWS").unwrap();
+    let bodies = capture.bodies().into_iter();
+    let told = bodies.map(|body| body["messages"].to_string());
+    let mut told = told.filter(|messages| messages.contains("[Result truncated"));
+    let told = told.next().expect("the cut result");
+    let result = &told[told
+        .find("<result>Files rewritten")
+        .expect("the note first")..];
+    let note = result.find("VERIFICATION_FAILED").unwrap();
+    assert!(result[..note].contains("work.txt"), "{}", &result[..note]);
+    assert!(!result.contains("END_OF_FINDINGS"), "{result}");
+    let verify = team::saved_run(&env)["members"]["verify"].clone();
+    assert!(verify["evidence"].is_null(), "{verify}");
+    assert!(verify["findings"].is_object(), "{verify}");
+    exit(cli);
+}
+
 #[test]
 fn scoped_reviewer_verdict_invalidates_when_head_moves() {
     let mut team = committed_team("teamwork");

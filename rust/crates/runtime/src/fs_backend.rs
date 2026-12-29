@@ -174,6 +174,9 @@ pub enum ManagedRoot {
     Todos,
 }
 
+/// Where a standalone session keeps its sub-agents, in its workspace.
+pub const SUB_AGENTS_DIR: &str = ".sudocode-agents";
+
 /// Names of the per-agent subtrees sudocode creates under the agents base.
 ///
 /// The BASES belong to nexus-vfs, which owns the VFS namespace

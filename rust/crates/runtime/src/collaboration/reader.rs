@@ -1,6 +1,6 @@
 //! The board as its participants read it, in pages that fit a tool result.
 use super::record::{Call, EventRef, Record};
-use super::{field, Binding, Mode, Phase, Run, TaskStore};
+use super::{exact, field, Binding, Mode, Phase, Run, TaskStore};
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::background_tasks::Event;
 use crate::conversation::OFFLOAD_THRESHOLD_DEFAULT;
@@ -282,9 +282,9 @@ impl Run {
             record: self.record.clone(),
             posts: posts[since..next].to_vec(),
             end: if next < posts.len() {
-                format!("\nNext: /swarm board {next} {limit}")
+                format!("\n\nNext: /swarm board {next} {limit}")
             } else {
-                format!("\nBoard end #{next}")
+                format!("\n\nBoard end #{next}")
             },
         })
     }
@@ -310,9 +310,22 @@ impl TaskStore {
     pub(super) fn board_page(&self, view: &BoardView) -> Result<String, String> {
         let mut page = String::new();
         for (post, text) in self.texts(&view.record, &view.posts)? {
-            // A member wrote this text. It must not control the terminal.
-            let text = text.replace(|ch: char| ch.is_control() && !matches!(ch, '\n' | '\t'), "");
-            let _ = write!(page, "\n#{} {} {text}", post.seq, post.actor);
+            // A member wrote this text. It must not control the terminal, hide
+            // anything or look like another post, so only the head of a post
+            // starts at the margin. As a list item, its wrapped rows do not. A
+            // tab is wider on the terminal than where its rows are measured.
+            let text = text.replace("\r\n", "\n").replace('\t', "    ");
+            let text = exact::reveal(&text);
+            let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
+            let _ = write!(page, "\n- #{} {} {first}", post.seq, post.actor);
+            if !rest.is_empty() {
+                page.push('\n');
+                // Two more spaces make it a block of the item in Markdown.
+                for line in exact::code_block(rest).lines() {
+                    let indent = if line.is_empty() { "" } else { "  " };
+                    let _ = write!(page, "\n{indent}{line}");
+                }
+            }
         }
         page.push_str(&view.end);
         Ok(page)

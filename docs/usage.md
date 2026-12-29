@@ -1266,8 +1266,15 @@ Every member receives the approved task beside the coordinator's brief, and
 follows the task where the two conflict. Reviewers and verifiers also get the
 list of files to check. A reviewer can read files but not run commands, so it also
 gets the uncommitted diff of those files, the names of those without one, such as
-new files, and the names of other changed files. Swarm members get the original
-request the same way.
+new files, and the names of other changed files. It also gets the names of new files
+that Git does not track, because such a file can change how the checks run. This list
+leaves out only the files that this reviewer checks, not those that other members
+declared. Both lists give the number of files and name the first 20. Files that Git
+ignores and those that Sudo Code itself writes, such as sessions and plans, are not
+listed. The home and temporary directory of the sandboxed shell, `.sandbox-home` and
+`.sandbox-tmp`, can influence the checks but are not listed in full: only files
+directly in the home are, such as `.sandbox-home/.profile`. If Git cannot list the
+changes, the reviewer is told so. Swarm members get the original request the same way.
 
 The coordinator can add members before their turn comes. A member stays `queued`
 until the members in its `depends_on` list finish and no active member owns the
@@ -1451,7 +1458,17 @@ the reason and the open checks. Only you can continue, with `/teamwork resume` o
 `/swarm resume`. This starts the count again.
 
 A verdict covers the files and the Git commit that the check started with. If one of
-these files or the commit changes during the check, the check fails. A member that
+these files or the commit is different at the end of the check, the check fails. A
+file that was rewritten during the check but has the same content at its end does not
+end it, because installers, generators and builds do that. The evidence in the status
+and the result that the coordinator gets then name such files. A command of a check
+can have rewritten them, or a background command of a worker, which can still run
+during a check. If no check explains it, the coordinator can repeat the check. The run
+recognizes a rewrite by the change time of the file, or on Windows by its modification
+time, so changed permissions or a new hard link count too. It cannot do this on a
+virtual file system. It also does not notice a folder that is moved away and back, a
+file that exists only in between, or a commit that is left and restored during the
+check. After the check only the content counts. A member that
 joins meanwhile with other files does not end it. But the verifier and reviewers
 without a file list judge all deliverables, so before `finish` they must run again
 in full, not only for the new files. If a file or the commit changes
@@ -1459,6 +1476,7 @@ afterwards, `finish` says what changed and the coordinator repeats the check.
 Committing only the checked files keeps the verdict. A review of named files
 covers only those files, not the commit. The run does not notice
 uncommitted changes to files that no member declared or edited with a file tool.
+A reviewer is told of such files as described above.
 Outside Git, or if Git refuses to read the repository, only the files count.
 This also applies to Swarm.
 
@@ -1510,7 +1528,9 @@ immediately. Give workers separate files to limit conflicting edits. The
 coordinator can post follow-ups for named members with `@name` on a shared
 board. Use `/swarm board` to see up to 50 recent posts in sequence order.
 Use `/swarm board 0 10` for the first ten posts, then follow the displayed
-next command. Reading history leaves member cursors unchanged.
+next command. Reading history leaves member cursors unchanged. Each post starts with
+`- #` and its number at the margin. The further lines of a post are indented, and
+hidden characters are written out, such as `\u{200b}`.
 
 Members can also call each other with `@name` or `@all`. When a member starts or
 continues, it gets a short list of the other members with their roles and files.

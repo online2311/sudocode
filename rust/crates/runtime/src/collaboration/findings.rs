@@ -1,10 +1,9 @@
 //! Findings of a check stay open for the content that they judged. An approval
 //! of the same content does not outweigh them, whichever came first.
 use super::{path_key, Artifacts, Binding, Member, Mode, Observed, Run};
-use crate::agent_mailbox::neutralize_untrusted_markup;
+use crate::agent_mailbox::untrusted_json;
 use crate::fs_backend::FsBackend;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -87,7 +86,7 @@ pub(super) const SHOWN: usize = 8;
 
 /// File names for a refusal. A peer can choose them.
 pub(super) fn quote_files<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
-    let files: Vec<_> = files.into_iter().map(|file| json!(file)).collect();
+    let files: Vec<_> = files.into_iter().map(|file| untrusted_json(file)).collect();
     let mut text = files
         .iter()
         .take(SHOWN)
@@ -97,7 +96,7 @@ pub(super) fn quote_files<'a>(files: impl IntoIterator<Item = &'a String>) -> St
     if files.len() > SHOWN {
         let _ = write!(text, " and {} more", files.len() - SHOWN);
     }
-    neutralize_untrusted_markup(&text)
+    text
 }
 
 impl Member {

@@ -1852,7 +1852,12 @@ fn run_resume(
                         println!("{message}");
                     }
                 } else if let Some(message) = message {
-                    println!("{message}");
+                    // Posts and tasks of others must not reach the margin.
+                    if matches!(command, SlashCommand::Collaboration { .. }) {
+                        println!("{}", render::wrap_indented(&message));
+                    } else {
+                        println!("{message}");
+                    }
                 }
             }
             Err(error) => {
