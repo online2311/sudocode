@@ -1,12 +1,14 @@
 //! Collaboration uses the normal background job and permission path.
 use super::{
-    agent_session_path, agent_store_dir, from_value, AgentFailure, AgentJob, SubagentLink, ToolSpec,
+    agent_session_path, agent_store_dir, from_value, AgentFailure, AgentJob, AgentReply,
+    SubagentLink, ToolSpec,
 };
 use launch::{start_member, start_ready, Launch, Returned, Starter};
 use runtime::{
     background_tasks::BackgroundTasks,
     collaboration::{
         artifact_path, field, quote_commands, Binding, Mode, NewMember, Pause, ResultWaits,
+        Undecided,
     },
     fs_backend::FsBackend,
     shell_check::{bare_command, hidden_failure},
@@ -21,6 +23,8 @@ mod guard;
 mod handoff;
 mod launch;
 mod takeover;
+mod verdict;
+pub(crate) use verdict::{judge, Verdict};
 
 impl Check {
     fn proves(&self) -> bool {
@@ -942,7 +946,10 @@ pub(super) struct Completed {
     pub(super) merged: bool,
 }
 
-pub(super) fn complete(job: &AgentJob, outcome: Result<String, AgentFailure>) -> Completed {
+pub(super) fn complete(job: &AgentJob, outcome: Result<AgentReply, AgentFailure>) -> Completed {
+    let verdict = outcome.as_ref();
+    let verdict = verdict.map_or(Err(Undecided::Silent), |reply| reply.verdict);
+    let outcome = outcome.map(|reply| reply.text);
     let Some(a) = &job.collaboration else {
         let outcome = outcome.map_err(|failure| failure.message.into());
         return Completed {
@@ -955,7 +962,7 @@ pub(super) fn complete(job: &AgentJob, outcome: Result<String, AgentFailure>) ->
     let tasks = job.subagent.as_ref().and_then(|s| s.tasks.as_ref());
     let waits = tasks.and_then(BackgroundTasks::result_waits);
     let mut lead = None;
-    let (outcome, mut notes) = settle(job, a, outcome, waits, &mut lead);
+    let (outcome, mut notes) = settle(job, a, outcome, verdict, waits, &mut lead);
     let saved = outcome.is_ok() && !job.abort_signal.is_aborted();
     let pids = a
         .binding
@@ -1008,12 +1015,13 @@ pub(super) fn complete(job: &AgentJob, outcome: Result<String, AgentFailure>) ->
     }
 }
 
-/// Record how the member's work ended, and where its result `waits`. `lead` gets
-/// what the coordinator has to see before the result.
+/// Record how the member's work ended, and where its result `waits`. A reviewer
+/// needs a `verdict`. `lead` gets what the coordinator has to see before the result.
 fn settle(
     job: &AgentJob,
     a: &Assignment,
     outcome: Result<String, AgentFailure>,
+    verdict: Result<Verdict, Undecided>,
     waits: Option<ResultWaits>,
     lead: &mut Option<String>,
 ) -> (Result<String, AgentFailure>, Vec<String>) {
@@ -1057,7 +1065,19 @@ fn settle(
             vec![format!("Check stopped by its environment: {detail}. Repair it, then add the same check again. If the work itself is at fault, kill the check and return the work.")],
         );
     }
-    match evidence(job, a, outcome.as_deref().unwrap_or_default()) {
+    if let (Err(why), "reviewer") = (verdict, a.role.as_str()) {
+        return match binding.member_undecided(&a.pid, why) {
+            Ok(()) => {
+                let mut notes = vec![verdict::missing(why)];
+                if matches!(binding.rework_limit(), Ok(None)) {
+                    notes.push(verdict::AGAIN.into());
+                }
+                (outcome.map_err(Into::into), notes)
+            }
+            Err(error) => (Err(error.into()), Vec::new()),
+        };
+    }
+    match evidence(job, a, outcome.as_deref().unwrap_or_default(), verdict) {
         Ok((evidence, rewritten)) => {
             let note = (evidence.is_none() && a.role == "verifier")
                 .then(|| missing_evidence(a, outcome.as_deref().unwrap_or_default()));
@@ -1091,13 +1111,14 @@ fn evidence(
     job: &AgentJob,
     a: &Assignment,
     reply: &str,
+    verdict: Result<Verdict, Undecided>,
 ) -> Result<(Option<String>, Option<String>), String> {
     let fs = job.fs.as_ref();
     let store = agent_store_dir(fs)?;
     let session = Session::load_from_path_with(fs, agent_session_path(&store, &a.pid, fs))
         .map_err(|e| e.to_string())?;
     let evidence = match a.role.as_str() {
-        "reviewer" => (reply.trim() == "APPROVED").then(|| a.pid.clone()),
+        "reviewer" => (verdict == Ok(Verdict::Approved)).then(|| a.pid.clone()),
         "verifier" => verifier_evidence(a, &session, reply),
         _ => None,
     };

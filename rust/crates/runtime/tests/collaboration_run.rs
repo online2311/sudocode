@@ -1,7 +1,7 @@
 //! State of a collaboration run that no terminal journey can hold still.
 use std::collections::BTreeMap;
 
-use runtime::collaboration::{Binding, Handoff, Mode, NewMember, Pause, ResultWaits};
+use runtime::collaboration::{Binding, Handoff, Mode, NewMember, Pause, ResultWaits, Undecided};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::StdFsBackend;
 use runtime::session_tasks::{TaskStore, TaskTurn};
@@ -2968,6 +2968,146 @@ fn a_verifier_without_its_environment_gives_no_verdict() {
     work.approve("review", "reviewer", &[]);
     work.approve("verify", "verifier", &[]);
     work.finish().unwrap();
+}
+
+/// Behind three failed rounds it would otherwise be the fourth one.
+#[test]
+fn a_review_without_a_verdict_is_no_result() {
+    for (mode, found) in [
+        (Mode::Teamwork, false),
+        (Mode::Teamwork, true),
+        (Mode::Swarm, true),
+    ] {
+        let work = Work::delivered(mode, &["a.rs"]);
+        let binding = &work.binding;
+        if found {
+            work.report_findings("critic", &[]);
+            for number in 1..=3 {
+                work.correct("a.rs", &format!("change {number}"));
+                let (brief, pid) = (format!("Look again {number}"), format!("pid-{number}"));
+                work.retry("critic", &brief, &pid, &[]).unwrap();
+                done(binding, &pid, None);
+            }
+            work.correct("a.rs", "change 4");
+            work.retry("critic", "Do it", "pid-critic", &[]).unwrap();
+        } else {
+            work.check("critic", "reviewer", &[]);
+        }
+        binding
+            .member_undecided("pid-critic", Undecided::Silent)
+            .unwrap();
+        assert!(
+            binding
+                .member_undecided("pid-critic", Undecided::Silent)
+                .is_err(),
+            "it ended"
+        );
+        assert_eq!(binding.rework_limit().unwrap(), None);
+        let critic = binding.describe("critic").unwrap();
+        assert_eq!(critic["status"], "failed");
+        assert_eq!(critic["reason"], "it gave no verdict");
+        // Open findings reach the next attempt, whatever came after them.
+        let last = binding.earlier_work("critic").unwrap().checkpoint;
+        let expected = if found { "pid-3" } else { "pid-critic" };
+        assert_eq!(last.as_deref(), Some(expected));
+        assert!(!work.finish().unwrap_err().contains("Rework limit"));
+        let step = "failed: it gave no verdict. The next step is for coordinator: add the check critic again.";
+        assert!(work.stall().ends_with(step));
+        // It holds no files.
+        let builder = start(binding, "more", "worker", &["b.rs"]);
+        work.write("b.rs", "first");
+        done(binding, &builder, None);
+
+        if found {
+            assert!(saved_run(&work.dir)["members"]["critic"]["findings"].is_object());
+        }
+        // The same brief is enough.
+        work.retry("critic", "Do it", "pid-last", &[]).unwrap();
+        done(binding, "pid-last", Some("ok"));
+        work.approve("verify", "verifier", &[]);
+        work.finish().unwrap();
+    }
+}
+
+/// Nobody knows whether the work is right, so changing it and asking again could go on
+/// for ever.
+#[test]
+fn two_checks_in_a_row_without_a_verdict_stop_the_run() {
+    let undecided = |work: &Work, name: &str, files: &[&str]| {
+        let pid = work.check(name, "reviewer", files);
+        work.binding
+            .member_undecided(&pid, Undecided::Silent)
+            .unwrap();
+    };
+    for revised in [false, true] {
+        let mut work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+        let binding = &work.binding;
+        undecided(&work, "first", &[]);
+        // This one has other files, and an attempt that breaks off is no verdict.
+        undecided(&work, "part", &["a.rs"]);
+        for name in ["spent", "spent-again"] {
+            let pid = work.check(name, "reviewer", &[]);
+            binding.member_undecided(&pid, Undecided::NoQuota).unwrap();
+        }
+        let broken = work.check("broken", "reviewer", &[]);
+        binding.member_done(&broken, None, None).unwrap();
+        assert_eq!(binding.rework_limit().unwrap(), None);
+        // Neither a new name nor changed work begins the count again.
+        work.correct("a.rs", "second");
+        undecided(&work, "second", &[]);
+        for refused in [
+            binding.rework_limit().unwrap().unwrap(),
+            work.retry("second", "Do it", "pid-more", &[]).unwrap_err(),
+            give_back(binding, "on-a", "pid-more", "a.rs").unwrap_err(),
+            work.finish().unwrap_err(),
+        ] {
+            for part in [
+                "the same reviewer check gave no verdict twice in a row",
+                "second",
+                "Only the user can continue, with /teamwork resume",
+            ] {
+                assert!(refused.contains(part), "{part}: {refused}");
+            }
+        }
+        let run = |args: &str| work.store.collaborate(Mode::Teamwork, args).unwrap();
+        if revised {
+            run(r#"spec {"constraints": "keep it short"}"#);
+            run("approve 2");
+            let turn = TaskTurn::begin(work.store.clone(), None).unwrap().0;
+            work.binding = turn.collaboration.unwrap();
+        } else {
+            run("resume");
+        }
+        let binding = &work.binding;
+        assert_eq!(binding.rework_limit().unwrap(), None);
+
+        // The count began again, and any verdict ends it.
+        undecided(&work, "third", &[]);
+        work.report_findings("fourth", &[]);
+        undecided(&work, "fifth", &[]);
+        assert_eq!(binding.rework_limit().unwrap(), None);
+        work.approve("sixth", "reviewer", &[]);
+        undecided(&work, "seventh", &[]);
+        assert_eq!(binding.rework_limit().unwrap(), None);
+        undecided(&work, "eighth", &[]);
+        assert!(binding.rework_limit().unwrap().is_some());
+    }
+}
+
+/// An attempt that breaks off counts for nothing, but each one costs tokens.
+#[test]
+fn checks_that_break_off_are_repeated_only_so_often() {
+    let work = Work::delivered(Mode::Teamwork, &["a.rs"]);
+    let binding = &work.binding;
+    work.check("critic", "reviewer", &[]);
+    binding.member_done("pid-critic", None, None).unwrap();
+    for number in 0..64 {
+        let pid = format!("pid-{number}");
+        work.retry("critic", "Do it", &pid, &[]).unwrap();
+        binding.member_done(&pid, None, None).unwrap();
+    }
+    let refused = work.retry("critic", "Do it", "pid-more", &[]).unwrap_err();
+    assert!(refused.contains("has repeated 64 checks"), "{refused}");
 }
 
 /// Do exactly what the refusal says, and nothing more.

@@ -973,7 +973,8 @@ fn fails_after_tools(request: &MessageRequest) -> bool {
 
 /// The error response that this model gives now. A prompt names a file that maps
 /// model names to `{status, body}`, so a test can change it between requests.
-/// `<model> <API key>` names the model on one account only.
+/// `<model> <API key>` names the model on one account only, and `verdict` any model
+/// that is asked for the verdict of a review.
 fn scripted_model_error(
     request: &MessageRequest,
     headers: &HashMap<String, String>,
@@ -995,7 +996,8 @@ fn scripted_model_error(
     let on_account = |key| errors.get(format!("{model} {key}"));
     let error = errors
         .get(model)
-        .or_else(|| headers.get("x-api-key").and_then(on_account))?;
+        .or_else(|| headers.get("x-api-key").and_then(on_account))
+        .or_else(|| errors.get("verdict").filter(|_| asks_verdict(request)))?;
     let status = error["status"].as_str().expect("scripted error status");
     let body = error["body"].to_string();
     // A provider can also fail after it accepted the request.
@@ -2027,7 +2029,65 @@ fn grill_me_response(request: &MessageRequest, scenario: Scenario) -> MessageRes
     )
 }
 
+/// Asks a reviewer for the verdict that its reply lacks.
+const VERDICT_QUESTION: &str = "Your reply does not end with a verdict";
+
+fn asks_verdict(request: &MessageRequest) -> bool {
+    let mut last = request.messages.last().into_iter();
+    last.any(|message| {
+        message.content.iter().any(|block| {
+            matches!(block, InputContentBlock::Text { text } if text.contains(VERDICT_QUESTION))
+        })
+    })
+}
+
+/// The answer to that question. The brief can name it behind the reply, as in
+/// `REVIEW_SAYS:["reply","answer"]`. Any other reviewer did not approve. With
+/// `READS_FOR_VERDICT:"path"` the reviewer first wants to read that file.
+fn verdict_answer(request: &MessageRequest) -> Option<String> {
+    const READ: &str = "toolu_read_for_verdict";
+    let mut last = request.messages.last()?.content.iter();
+    let has_read = last.any(|block| {
+        matches!(block, InputContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == READ)
+    });
+    if !has_read && !asks_verdict(request) {
+        return None;
+    }
+    let path = brief_value(request, "READS_FOR_VERDICT:");
+    if let Some(path) = path.filter(|_| !has_read) {
+        let input = json!({"path": path}).to_string();
+        return Some(tool_use_sse(READ, "read_file", &[&input]));
+    }
+    let mut says = review_says(request).into_iter();
+    let answer = says.nth(1).unwrap_or_else(|| "CHANGES_REQUESTED".into());
+    Some(final_text_sse(&answer))
+}
+
+/// What the brief makes a reviewer say.
+fn review_says(request: &MessageRequest) -> Vec<String> {
+    let says = brief_value(request, "REVIEW_SAYS:");
+    says.map_or_else(Vec::new, |says| {
+        serde_json::from_value(says).expect("REVIEW_SAYS texts")
+    })
+}
+
+/// The JSON behind `marker` in a brief.
+fn brief_value(request: &MessageRequest, marker: &str) -> Option<Value> {
+    let mut blocks = request.messages.iter().flat_map(|message| &message.content);
+    blocks.find_map(|block| {
+        let InputContentBlock::Text { text } = block else {
+            return None;
+        };
+        let (_, value) = text.split_once(marker)?;
+        let mut value = serde_json::Deserializer::from_str(value).into_iter();
+        Some(value.next()?.expect(marker))
+    })
+}
+
 fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
+    if let Some(answer) = verdict_answer(request) {
+        return answer;
+    }
     let render: fn(&MessageRequest, Scenario) -> String = match scenario {
         Scenario::PlanExecutionRoundtrip
         | Scenario::QuestionMarkdownMany
@@ -2539,11 +2599,16 @@ fn stream_single_turn_text(request: &MessageRequest, _scenario: Scenario) -> Str
     if request.messages.last().is_some_and(|message| message.content.iter().any(|block| matches!(block, InputContentBlock::Text { text } if text.contains("REVIEW_VERDICT_APPROVED")))) {
         return final_text_sse("APPROVED");
     }
+    if let Some(reply) = review_says(request).first() {
+        return final_text_sse(reply);
+    }
     final_text_sse("The answer is 4")
 }
 
-fn stream_cut_off_text(_request: &MessageRequest, _scenario: Scenario) -> String {
-    final_text_sse("The color is not").replace(r#""end_turn""#, r#""max_tokens""#)
+fn stream_cut_off_text(request: &MessageRequest, _scenario: Scenario) -> String {
+    let says = review_says(request);
+    let text = says.first().map_or("The color is not", String::as_str);
+    final_text_sse(text).replace(r#""end_turn""#, r#""max_tokens""#)
 }
 
 fn stream_multi_turn_context(request: &MessageRequest, _scenario: Scenario) -> String {

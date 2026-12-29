@@ -780,7 +780,12 @@ impl CliToolExecutor {
                 Outcome::Skipped(identity),
             ),
             (Some(Ok(answers)), None)
-                if can_skip_rest && answers.iter().any(|answer| skips_rest(&answer.value)) =>
+                if can_skip_rest
+                    && answers.iter().any(|answer| {
+                        // An option with these words is an answer to this question.
+                        let mut options = field.options.iter();
+                        skips_rest(&answer.value) && options.all(|o| o.value != answer.value)
+                    }) =>
             {
                 (
                     serde_json::json!({"status":"skipped","id":field.id,"answers":[],"next":NO_MORE_QUESTIONS}).to_string(),

@@ -336,7 +336,7 @@ fn a_stop_before_the_agent_is_known_ends_the_start() {
         assert_ne!(review["status"], "working", "{review:#}");
         assert!(review["evidence"].is_null(), "{review:#}");
         // Only its own requests have the instructions for a reviewer.
-        assert!(!requests(&team).contains("Reply exactly APPROVED"));
+        assert!(!requests(&team).contains("a line that is only APPROVED"));
         exit(team.cli);
     }
 }

@@ -1187,8 +1187,9 @@ another prompt does not count. Set `SUDOCODE_GRILL_ME_TIMEOUT_SECONDS` to a valu
 from 1 through 86400 to change the limit. Earlier answers stay in the
 conversation. The interview stops after three malformed requests without an
 answered or skipped question between them. These are malformed questions, a
-question together with other calls, and refused handoffs. The agent is told which
-field to correct and sees a valid example. An option without a `value` gets its
+question together with other calls, and refused handoffs. The agent is told what is
+wrong and sees a valid example. The error names the field if its value is missing or
+not allowed, but not if it has the wrong type. An option without a `value` gets its
 label as the value. Calls to tools that the interview does not offer are refused
 and counted apart: three responses with such a call, also with reads between
 them, stop the interview too. Refusing a permission
@@ -1476,6 +1477,23 @@ its verdict on the present work needs a changed brief, so that the same call twi
 does not repeat it. A mention or `@all` never starts a check. A run can repeat 64
 checks. Beyond that the coordinator adds checks with new names.
 
+A reviewer ends its reply with a line that is only `APPROVED` or only
+`CHANGES_REQUESTED`. Markup around the word and a full stop behind it do not matter,
+and `Changes requested` counts as well, in upper or lower case. Only the last line of
+the reply counts, and only if no other line is the opposite verdict. Other wordings,
+such as `Verdict: APPROVED`, are no verdict, and neither is a quoted line or an
+approval that is marked as code. If the reply does not
+end with a clear verdict, scode asks the reviewer for it once, in the same session,
+and the first or last line of the answer decides. The reviewer cannot use tools for
+that. A review that reached the step limit or was cut off is not finished, so it is
+not asked and has no verdict, whatever it says.
+
+Without a verdict the check is `failed`, and the status says why. That is neither an
+approval nor a finding, and it counts against no worker. Its earlier findings stay
+open. The run cannot finish until the coordinator has added the same check again, for
+which the same brief is enough. It can also retire the check, in Teamwork only after
+the work changed and without open findings.
+
 Findings of a reviewer stay open for the content that it judged. An approval of the
 same content by another reviewer does not outweigh them, whichever came first.
 They end when the same check is repeated and passes. After the work changed, they
@@ -1510,11 +1528,15 @@ checks of the same work are one round. The run stops when the same check failed 
 4 rounds in a row, or after 32 rounds in total. Checks with the same role and file
 list are the same check. When it passes, its count starts again, unless another
 check with that role and file list failed on the same work. A check that could
-not run or was interrupted does not count. After the stop, running members finish,
-but nothing new starts and the run cannot become `Verified`. File changes stay. The
-coordinator reports the open findings as unverified, and `/teamwork status` names
-the reason and the open checks. Only you can continue, with `/teamwork resume` or
-`/swarm resume`, or by approving a revised Teamwork task. This starts the count again.
+not run, was interrupted or gave no verdict is not part of a round. But the run also
+stops when the same check ends without a verdict twice in a row, with or without
+changed work in between. A reviewer whose model has no quota left when scode asks
+for the verdict is not counted for that, and its reply is kept. After the stop,
+running members finish, but nothing new starts and the run cannot become `Verified`.
+File changes stay. The coordinator reports the open findings as unverified, and
+`/teamwork status` names the reason and the open checks. Only you can continue, with
+`/teamwork resume` or `/swarm resume`, or by approving a revised Teamwork task. This
+starts the count again.
 
 A verdict covers the files and the Git commit that the check started with. If one of
 these files or the commit is different at the end of the check, the check fails. A

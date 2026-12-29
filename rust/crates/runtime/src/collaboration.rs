@@ -29,6 +29,7 @@ mod retire;
 mod rework;
 mod stall;
 mod takeover;
+mod undecided;
 mod wake;
 mod workspace;
 pub use call::{Called, ResultWaits};
@@ -46,6 +47,7 @@ pub(crate) use record::directory as records;
 pub use requests::{Handoff, Waiver, WaiverQuestion};
 pub(crate) use stall::reporting;
 pub use stall::{one_line, Stalled};
+pub use undecided::Undecided;
 pub(crate) use wake::remember;
 pub use wake::{EarlierWork, Waiting};
 

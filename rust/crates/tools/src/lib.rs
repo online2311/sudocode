@@ -278,6 +278,7 @@ use api::{
     StreamEvent as ApiStreamEvent, SudoCodeConfig, ToolChoice, ToolDefinition,
 };
 use plugins::{PluginLoadOutcome, PluginManager, PluginTool};
+use runtime::collaboration::Undecided;
 use runtime::{
     agent_mailbox::{kinds as mailbox_kinds, MailboxEnvelope},
     check_freshness, current_workspace_root, dedupe_superseded_commit_events, edit_file,
@@ -6195,12 +6196,19 @@ fn subagent_max_multi_turns() -> usize {
 }
 
 fn run_agent_job_returning_text(job: &AgentJob) -> Result<String, String> {
-    let final_text = run_agent_job_unsummarized(job).map_err(|failure| failure.message)?;
-    Ok(summarize_agent_result_for_parent(job, final_text))
+    let reply = run_agent_job_unsummarized(job).map_err(|failure| failure.message)?;
+    Ok(summarize_agent_result_for_parent(job, reply.text))
 }
 
 /// The terminal status of an agent whose work is paused, not failed.
 const PAUSED_AGENT_STATUS: &str = "paused";
+
+/// The result of an agent.
+struct AgentReply {
+    text: String,
+    /// What a reviewer decided, or why it has no verdict.
+    verdict: Result<collaboration::Verdict, Undecided>,
+}
 
 /// Why an agent ended without a result.
 struct AgentFailure {
@@ -6221,7 +6229,7 @@ impl From<String> for AgentFailure {
     }
 }
 
-fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, AgentFailure> {
+fn run_agent_job_unsummarized(job: &AgentJob) -> Result<AgentReply, AgentFailure> {
     let mailbox = Arc::new(
         runtime::mailbox::Mailbox::workspace(Arc::clone(&job.fs), job.manifest.agent_id.clone())
             .map_err(|error| error.to_string())?,
@@ -6242,43 +6250,63 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, AgentFailure> {
     let mut permission_sink = job.permission_sink.clone();
     let mut quota = None;
     let mut had_turn = false;
-    let final_text = run_multi_turn_loop(
+    let unfinished = std::cell::Cell::new(None);
+    let mut run_turn = |prompt: String, with_tools: bool| {
+        if !with_tools {
+            // The request still offers them, so that the cached prompt stays valid.
+            conv_runtime.tool_executor_mut().allowed_tools.clear();
+        }
+        let observer = forwarder
+            .as_mut()
+            .map(|forwarder| forwarder as &mut (dyn RuntimeObserver + Send));
+        let summary = run_single_turn(
+            &mut conv_runtime,
+            prompt,
+            observer,
+            permission_sink.as_mut(),
+        )
+        .map_err(|error| {
+            quota = error.exhausted_quota().cloned();
+            error.to_string()
+        })?;
+        let (turn_tokens, turn_tool_uses) = telemetry_from_turn(&summary);
+        cumulative_telemetry.total_tokens = cumulative_telemetry
+            .total_tokens
+            .saturating_add(turn_tokens);
+        cumulative_telemetry.tool_uses = cumulative_telemetry
+            .tool_uses
+            .saturating_add(turn_tool_uses);
+        // At the step limit it reports what it has, and it had no tool to answer.
+        let at_limit = u32::try_from(summary.iterations).unwrap_or(u32::MAX) > job.step_budget;
+        // A later turn is for messages from outside of the run.
+        let later = std::mem::replace(&mut had_turn, true);
+        if at_limit {
+            unfinished.set(Some(Undecided::StepLimit));
+        } else if conv_runtime.api_client().cut_off {
+            unfinished.set(Some(Undecided::CutOff));
+        }
+        let unclear = later || unfinished.get().is_some();
+        if let Some(member) = job.collaboration.as_ref().filter(|_| unclear) {
+            member.binding.keep_report(&member.pid)?;
+        }
+        Ok(final_assistant_text(&summary))
+    };
+    let mut final_text = run_multi_turn_loop(
         &mailbox,
         &job.abort_signal,
         job.prompt.clone(),
         subagent_max_multi_turns(),
-        |prompt| {
-            let observer = forwarder
-                .as_mut()
-                .map(|forwarder| forwarder as &mut (dyn RuntimeObserver + Send));
-            let summary = run_single_turn(
-                &mut conv_runtime,
-                prompt,
-                observer,
-                permission_sink.as_mut(),
-            )
-            .map_err(|error| {
-                quota = error.exhausted_quota().cloned();
-                error.to_string()
-            })?;
-            let (turn_tokens, turn_tool_uses) = telemetry_from_turn(&summary);
-            cumulative_telemetry.total_tokens = cumulative_telemetry
-                .total_tokens
-                .saturating_add(turn_tokens);
-            cumulative_telemetry.tool_uses = cumulative_telemetry
-                .tool_uses
-                .saturating_add(turn_tool_uses);
-            // At the step limit it reports what it has, and it had no tool to answer.
-            let at_limit = u32::try_from(summary.iterations).unwrap_or(u32::MAX) > job.step_budget;
-            // A later turn is for messages from outside of the run.
-            let later = std::mem::replace(&mut had_turn, true);
-            let unclear = at_limit || later || conv_runtime.api_client().cut_off;
-            if let Some(member) = job.collaboration.as_ref().filter(|_| unclear) {
-                member.binding.keep_report(&member.pid)?;
-            }
-            Ok(final_assistant_text(&summary))
-        },
+        |prompt| run_turn(prompt, true),
     );
+    let mut verdict = Err(Undecided::Silent);
+    if let Ok(text) = &mut final_text {
+        verdict =
+            collaboration::judge(job, text, &unfinished, |question| run_turn(question, false));
+        // Only the question can have failed then.
+        if quota.is_some() {
+            verdict = Err(Undecided::NoQuota);
+        }
+    }
 
     if let Err(error) =
         persist_agent_session(&job.manifest, conv_runtime.session(), job.fs.as_ref())
@@ -6293,7 +6321,7 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, AgentFailure> {
         }
         eprintln!("sudocode: failed to persist agent session: {error}");
     }
-    let final_text = final_text.map_err(|message| AgentFailure {
+    let text = final_text.map_err(|message| AgentFailure {
         quota,
         ..message.into()
     })?;
@@ -6306,7 +6334,7 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<String, AgentFailure> {
     if let Err(err) = record_agent_telemetry(&job.manifest, cumulative_telemetry, job.fs.as_ref()) {
         eprintln!("sudocode: failed to record agent telemetry on manifest: {err}");
     }
-    Ok(final_text)
+    Ok(AgentReply { text, verdict })
 }
 
 fn summarize_agent_result_for_parent(job: &AgentJob, final_text: String) -> String {

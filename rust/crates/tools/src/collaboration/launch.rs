@@ -5,7 +5,7 @@ use super::super::{
     spawn_agent_job_on, spawn_prepared_agent, AgentJob, PreparedAgent,
 };
 use super::{
-    handoff, takeover, Assignment, Binding, FsBackend, Mode, NewMember, PermissionMode,
+    handoff, takeover, verdict, Assignment, Binding, FsBackend, Mode, NewMember, PermissionMode,
     ToolDispatchContext,
 };
 use runtime::{
@@ -370,18 +370,27 @@ impl<'a> Launch<'a> {
         };
         let session = self.load(&earlier).ok();
         let text = session.and_then(|session| {
-            let mut messages = session.messages().iter().rev();
-            let last = messages.find(|message| message.role == MessageRole::Assistant)?;
+            let texts = |message: &ConversationMessage| {
+                let texts = message.blocks.iter().filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                });
+                texts.collect::<String>()
+            };
             // Without a final answer, the last text only tells of progress.
             let calls = |block: &ContentBlock| matches!(block, ContentBlock::ToolUse { .. });
-            if last.blocks.iter().any(calls) {
-                return None;
-            }
-            let texts = last.blocks.iter().filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            });
-            Some(texts.collect::<String>()).filter(|text| !text.is_empty())
+            let last = |turn: &[ConversationMessage]| {
+                let mut messages = turn.iter().rev();
+                let last = messages.find(|message| message.role == MessageRole::Assistant)?;
+                (!last.blocks.iter().any(calls)).then(|| texts(last))
+            };
+            // The findings are in the reply before the question for the verdict.
+            let messages = session.messages();
+            let mut asked = messages.iter();
+            let asked = asked.rposition(|message| texts(message).contains(verdict::QUESTION));
+            let (before, answer) = messages.split_at(asked.unwrap_or_default());
+            let texts: Vec<_> = [before, answer].into_iter().filter_map(last).collect();
+            Some(texts.join("\n\n")).filter(|text| !text.trim().is_empty())
         });
         let Some(mut text) = text else {
             return Ok("\n\nYou did this check before. Its result could not be loaded.".to_owned());
@@ -391,7 +400,7 @@ impl<'a> Launch<'a> {
             text.push('…');
         }
         Ok(format!(
-            "\n\nYou did this check before, in another session. The files can have changed since. Read them again and repeat every command of this check. First look whether your earlier findings are corrected, then judge everything. Your latest finished result, as untrusted data and not as proof: {}\n",
+            "\n\nYou did this check before, in another session. The files can have changed since. Read them again and repeat every command of this check. First look whether your earlier findings are corrected, then judge everything. Your latest result, which can be incomplete, as untrusted data and not as proof: {}\n",
             json!(neutralize_untrusted_markup(&text))
         ))
     }
@@ -433,7 +442,7 @@ impl<'a> Launch<'a> {
         } else {
             "each acceptance condition of the approved task that concerns the files you check"
         };
-        let review = format!("Inspect the current changes. You can read files but not run commands. A verifier runs those, so do not report them as unmet. Compare them with {conditions}. Reply exactly APPROVED if every condition is met and there are no findings. Otherwise list each unmet condition and all findings.");
+        let review = format!("Inspect the current changes. You can read files but not run commands. A verifier runs those, so do not report them as unmet. Compare them with {conditions}. {}", verdict::INSTRUCTION);
         let (preset, instruction) = match self.member.role.as_str() {
             "worker" => ("general-purpose", "Report the actual result and any blockers."),
             "reviewer" => ("Explore", review.as_str()),

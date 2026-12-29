@@ -3,6 +3,7 @@ use super::{path_key, pause::PAUSED, Phase, Run};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 /// Rounds in a row that one check may fail, and rounds that a run may take.
 const MAX_STREAK: u32 = 4;
@@ -19,6 +20,9 @@ pub(super) struct Rework {
     /// The work that closed the latest round.
     closed: Option<u64>,
     streaks: Vec<Streak>,
+    /// The checks whose latest attempt ended without a verdict, by [`check_key`].
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    undecided: BTreeSet<String>,
     /// Why nothing new starts until the user resumes the run or approves a
     /// revised task.
     stopped: Option<String>,
@@ -70,6 +74,7 @@ impl Run {
         let work = self.work();
         let check = check_key(role, files);
         let rework = &mut self.rework;
+        rework.undecided.remove(&check);
         let over = |streak: &Streak| streak.passed.is_some_and(|passed| passed != work);
         rework.streaks.retain(|streak| !over(streak));
         if passed {
@@ -111,6 +116,16 @@ impl Run {
             return;
         };
         rework.stopped.get_or_insert(reason);
+    }
+
+    /// Count a check that ended without a verdict. It is no round, because nobody
+    /// knows whether the work is right, but twice in a row would go on for ever.
+    pub(super) fn count_undecided(&mut self, role: &str, files: &[String]) {
+        let rework = &mut self.rework;
+        if !rework.undecided.insert(check_key(role, files)) {
+            let reason = format!("the same {role} check gave no verdict twice in a row");
+            rework.stopped.get_or_insert(reason);
+        }
     }
 
     /// Why nothing new may start, once the rework limit is reached. Only a running

@@ -324,6 +324,44 @@ fn skipped_questions_are_left_to_the_team() {
     exit(team.cli);
 }
 
+/// An option without a value gets its label as the value.
+#[test]
+fn an_option_that_reads_like_the_skip_is_an_answer() {
+    const ROWS: &str = "What should happen to a broken row?";
+    let options = json!([
+        {"label": "Stop", "recommended": true, "description": "Nothing gets lost."},
+        {"label": "Skip the rest"}
+    ]);
+    let question =
+        json!({"id": "rows", "prompt": ROWS, "kind": "single_select", "options": options});
+    let env = TestEnv::new_mock("interview-skip-option");
+    let server = model(
+        &env,
+        vec![
+            tool("AskUserQuestion", &json!({"questions": [question]})),
+            ask("format", FORMAT),
+            draft("Export the data", "The file opens."),
+        ],
+    );
+    let mut team = start(env);
+    let turn = common::turn_status_marker(&team.cli);
+    team.cli.send("/teamwork Export the data\r").unwrap();
+    panel(&team.cli, ROWS);
+    team.cli.send("2").unwrap();
+    panel(&team.cli, FORMAT);
+    team.cli.send("2").unwrap();
+    common::expect_turn_complete_after(&team.cli, &turn, TIMEOUT, "draft");
+    let answers = results(&interviews(&server)[2]);
+    for (answer, chosen) in answers.iter().zip(["Skip the rest", "csv"]) {
+        let content = answer["content"].to_string();
+        assert!(content.contains(chosen), "{content}");
+        assert!(!content.contains("skipped"), "{content}");
+    }
+    let context = spec(&team.run(), 1, "context");
+    assert!(!context.contains(&format!("- {ROWS}")), "{context}");
+    exit(team.cli);
+}
+
 #[test]
 fn nothing_can_be_written_or_started_before_approval() {
     const REQUEST: &str = "Create a marker";
