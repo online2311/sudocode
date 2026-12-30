@@ -999,7 +999,7 @@ impl ConfigLoader {
             all_warnings.extend(validation.warnings);
             validate_optional_hooks_config(&parsed.object, &entry.path)?;
             merge_mcp_servers(&mut mcp_servers, entry.source, &parsed.object, &entry.path)?;
-            deep_merge_objects(&mut merged, &parsed.object);
+            merge_settings(&mut merged, &parsed.object);
             loaded_entries.push(entry);
         }
 
@@ -2752,6 +2752,42 @@ fn optional_string_map(
     }
 }
 
+/// The lists of `permissions` that add up over the settings files.
+const ADDED_RULES: [&str; 2] = ["deny", "ask"];
+
+/// Put one settings file over the earlier ones. A later file replaces what an earlier
+/// one says, except for the deny and ask rules: those add up, so that the settings of
+/// a project cannot lift a rule of the user.
+fn merge_settings(merged: &mut BTreeMap<String, JsonValue>, file: &BTreeMap<String, JsonValue>) {
+    let earlier = ADDED_RULES.map(|list| match rule_list(merged, list) {
+        Some(JsonValue::Array(rules)) => std::mem::take(rules),
+        _ => Vec::new(),
+    });
+    deep_merge_objects(merged, file);
+    for (list, mut rules) in ADDED_RULES.into_iter().zip(earlier) {
+        // Every file was checked: `permissions` is an object and its lists are arrays.
+        let Some(JsonValue::Array(later)) = rule_list(merged, list) else {
+            continue;
+        };
+        for rule in std::mem::take(later) {
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        *later = rules;
+    }
+}
+
+fn rule_list<'a>(
+    settings: &'a mut BTreeMap<String, JsonValue>,
+    list: &str,
+) -> Option<&'a mut JsonValue> {
+    match settings.get_mut("permissions")? {
+        JsonValue::Object(permissions) => permissions.get_mut(list),
+        _ => None,
+    }
+}
+
 fn deep_merge_objects(
     target: &mut BTreeMap<String, JsonValue>,
     source: &BTreeMap<String, JsonValue>,
@@ -3121,14 +3157,14 @@ mod tests {
         .expect("write project compat config");
         fs::write(
             cwd.join(".nexus").join("sudocode").join("settings.json"),
-            r#"{"env":{"C":"3"},"hooks":{"PostToolUse":["project"],"PostToolUseFailure":["project-failure"]},"permissions":{"ask":["Edit"]},"mcpServers":{"project":{"command":"uvx","args":["project"]}}}"#,
+            r#"{"env":{"C":"3"},"hooks":{"PostToolUse":["project"],"PostToolUseFailure":["project-failure"]},"permissions":{"ask":["Edit"],"deny":["Bash(git push:*)"]},"mcpServers":{"project":{"command":"uvx","args":["project"]}}}"#,
         )
         .expect("write project settings");
         fs::write(
             cwd.join(".nexus")
                 .join("sudocode")
                 .join("settings.local.json"),
-            r#"{"model":"opus","permissionMode":"acceptEdits"}"#,
+            r#"{"model":"opus","permissionMode":"acceptEdits","permissions":{"ask":["WebFetch","Edit"],"allow":["Write"]}}"#,
         )
         .expect("write local settings");
 
@@ -3172,12 +3208,16 @@ mod tests {
             loaded.hooks().post_tool_use_failure(),
             &["project-failure".to_string()]
         );
-        assert_eq!(loaded.permission_rules().allow(), &["Read".to_string()]);
+        // A later file replaces the allow list, and adds to the deny and ask lists.
+        assert_eq!(loaded.permission_rules().allow(), &["Write".to_string()]);
         assert_eq!(
             loaded.permission_rules().deny(),
-            &["Bash(rm -rf)".to_string()]
+            &["Bash(rm -rf)".to_string(), "Bash(git push:*)".to_string()]
         );
-        assert_eq!(loaded.permission_rules().ask(), &["Edit".to_string()]);
+        assert_eq!(
+            loaded.permission_rules().ask(),
+            &["Edit".to_string(), "WebFetch".to_string()]
+        );
         assert!(loaded.mcp().get("home").is_some());
         assert!(loaded.mcp().get("project").is_some());
 

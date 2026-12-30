@@ -111,6 +111,35 @@ fn a_deny_rule_binds_agents_forks_and_their_agents_with_full_access() {
     exit(team.cli);
 }
 
+/// The settings of a project add rules; they cannot lift one of the user.
+#[test]
+fn the_deny_rules_of_the_user_and_of_the_project_both_hold() {
+    let rules = json!({"deny": ["bash(touch denied-user:*)"]});
+    let env = env("agent-rules-files", &rules);
+    let project = env.workspace_root().join(".nexus/sudocode");
+    std::fs::create_dir_all(&project).unwrap();
+    let own = json!({"permissions": {"deny": ["bash(touch denied-project:*)"]}});
+    std::fs::write(project.join("settings.json"), own.to_string()).unwrap();
+    let mut team = session(env);
+    let make = |who: &str| {
+        let denied = |by: &str| touch(&format!("denied-{by}-{who}"));
+        json!([denied("user"), denied("project"), touch(who)])
+    };
+    let plain = agent(&team.env, "agent_spawn", "plain-agent", &make("agent"));
+    let mut calls = make("session");
+    calls.as_array_mut().unwrap().push(plain);
+    let line = team.env.tool_batch_prompt(&calls);
+    team.turn(&line);
+    for who in ["session", "agent"] {
+        for by in ["user", "project"] {
+            let rule = format!("bash(touch denied-{by}:*)");
+            assert_denied(&team.env, &format!("denied-{by}-{who}"), &rule);
+        }
+        assert!(exists(&team.env, who), "{who}");
+    }
+    exit(team.cli);
+}
+
 /// The user names a tool in one way and a model calls it in another.
 #[test]
 fn a_rule_matches_a_tool_under_every_name() {

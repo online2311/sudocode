@@ -2208,8 +2208,10 @@ The text has to match as it is written in the call, so a rule for `git push` doe
 `cd app && git push`, and one for `notes.txt` does not catch `./notes.txt`. `Monitor` and
 `PowerShell` run commands too and need rules of their own.
 
-If several settings files have the same list, the one of the project replaces the one of
-the user, and `settings.local.json` replaces both.
+The `deny` and `ask` lists of all settings files hold together: the settings of a project
+and `settings.local.json` add rules to those of the user and cannot lift one. For `allow`,
+the list of the project replaces the one of the user, and `settings.local.json` replaces
+both.
 
 The `deny` and `ask` rules of the session also bind every agent it starts: sub-agents and
 those they start, forks, and the members of a team, also when another member wakes them
