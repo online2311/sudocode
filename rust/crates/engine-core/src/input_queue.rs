@@ -461,8 +461,13 @@ impl<R> TurnInputCoordinator<R> {
         returned
     }
 
+    /// The engine refused this steered input, so it waits for the next turn.
+    /// The refusal can arrive after the end of the turn, when the input has
+    /// already started the next one: that turn keeps it.
     pub fn defer(&mut self, id: u64) -> bool {
-        self.initial.remove(&id);
+        if self.initial.contains(&id) {
+            return false;
+        }
         if let Some(input) = self.steering.remove(&id) {
             self.queue.push_back(input);
             true

@@ -16,6 +16,8 @@ pub struct Team {
     calls: usize,
     /// No turn has ended since the session was opened again.
     resumed: bool,
+    /// A turn has ended in this terminal, so its result line shows while none runs.
+    ended: bool,
 }
 
 pub fn spawn(env: &TestEnv, args: &[&str]) -> PtySession {
@@ -79,6 +81,7 @@ impl Team {
             tool,
             calls: 0,
             resumed: false,
+            ended: false,
         };
         let lead = if tool == "teamwork" {
             "/teamwork [skip-interview]"
@@ -98,6 +101,7 @@ impl Team {
             tool,
             calls: 0,
             resumed: false,
+            ended: false,
         }
     }
 
@@ -131,11 +135,19 @@ impl Team {
         if std::mem::take(&mut self.resumed) {
             // The history can still be painting, and it ends as a turn does.
             common::run_turn(&mut self.cli, line, TIMEOUT, line);
+            self.ended = true;
             return;
+        }
+        if self.ended {
+            // The result of a member can have started a turn. Its end is not the
+            // end of this one, so wait for it: no result line shows while it runs.
+            let idle = |screen: &str| !common::turn_status_identity(screen).is_empty();
+            common::expect_screen(&self.cli, idle, TIMEOUT, "the turn before did not end");
         }
         let before = common::turn_status_marker(&self.cli);
         self.cli.send(&format!("{line}\r")).unwrap();
         common::expect_turn_complete_after(&self.cli, &before, TIMEOUT, line);
+        self.ended = true;
     }
 
     pub fn expect(&mut self, expected: &str, context: &str) {

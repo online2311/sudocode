@@ -23,7 +23,11 @@ fn answer(team: &mut Team, id: &str, tool: &str, input: &Value) -> Value {
         .filter_map(|message| message["content"].as_array())
         .flatten();
     let result = blocks.find(|block| block["tool_use_id"] == id);
-    let text = result.unwrap()["content"][0]["text"].as_str().unwrap();
+    let result = result.unwrap_or_else(|| {
+        let screen = team.cli.render(common::screen_contents);
+        panic!("no result of {id} in the last request\n{screen}")
+    });
+    let text = result["content"][0]["text"].as_str().unwrap();
     serde_json::from_str(text).unwrap_or_else(|error| panic!("{id}: {error}: {text}"))
 }
 
