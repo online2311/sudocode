@@ -79,6 +79,11 @@ const EMPTY_POST_TOOL_DELIVERABLE_REMINDER: &str = "\
 The previous model response was empty after a tool completed. The user requested a file deliverable, but the current turn has not produced a matching final file yet. Continue the same task now: create or execute whatever is needed to produce the requested file, then verify it exists before ending the turn.
 </system-reminder>";
 
+const UNANSWERED_USER_REMINDER: &str = "\
+<system-reminder>
+This turn ends now, and the user has got no answer to their last message. Answer it in a few sentences, without another tool call. If it asked nothing, say where the work stands.
+</system-reminder>";
+
 const STREAM_INTERRUPTED_REMINDER: &str = "\
 <system-reminder>
 Your previous response was cut off by a connection error before it finished. Continue from where it stopped. Do not repeat what you already wrote.
@@ -926,6 +931,8 @@ pub struct ToolDispatchContext {
     pub task_draft: Option<crate::interview::TaskDraft>,
     /// Same SID binding for Goal, `WritePlan` and `TodoWrite`.
     pub task_turn: Option<crate::session_tasks::TaskTurn>,
+    /// Where `TodoWrite` keeps the list of a sub-agent: in its session alone.
+    pub own_todos: Option<crate::todo_store::TodoStore>,
     /// In a sub-agent, the turn whose goal its work counts toward. It grants no
     /// access to that goal.
     pub goal_turn: Option<crate::session_tasks::TaskTurn>,

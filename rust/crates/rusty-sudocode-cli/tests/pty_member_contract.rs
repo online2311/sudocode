@@ -99,6 +99,33 @@ fn a_condition_in_words_does_not_block_the_finish() {
     exit(team.cli);
 }
 
+/// The todo list of a member is its own. It was written to the file of the project,
+/// where it stayed and showed as the list of the user after a restart.
+#[test]
+fn the_todo_list_of_a_member_stays_in_its_session() {
+    const DOING: &str = "Verifying wrap.py";
+    let env = TestEnv::new_mock("member-contract-todos");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    let todos = json!([
+        {"content": "Verify wrap.py", "status": "in_progress", "activeForm": DOING},
+        {"content": "Report", "status": "pending", "activeForm": "Reporting"}
+    ]);
+    let list = json!([{"id": "todo", "name": "TodoWrite", "input": {"todos": todos}}]);
+    let list = team.env.tool_batch_prompt(&list);
+    team.add("builder", "worker", &list, "completed");
+    // The member got its list back as the result of the call.
+    let told = team.env.captured_message_bodies().join("");
+    assert!(told.contains(DOING), "{told}");
+
+    let mut team = team.killed_and_resumed();
+    team.turn("PARITY_SCENARIO:single_turn_text again");
+    let screen = team.cli.render(common::screen_contents);
+    assert!(!screen.contains(DOING), "{screen}");
+    assert!(!root.join(".sudocode-todos.json").exists());
+    exit(team.cli);
+}
+
 #[test]
 fn a_swarm_member_receives_the_request() {
     let env = TestEnv::new_mock("member-contract-swarm");

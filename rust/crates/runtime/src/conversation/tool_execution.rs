@@ -187,6 +187,11 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         Ok(())
     }
 
+    /// No model step follows that could see what the latest call did.
+    pub(super) fn refuse_latest(&mut self, reason: &str) {
+        self.complete(self.calls.len() - 1, denied(reason.into()), true, None);
+    }
+
     /// Called once, after the provider closes the stream and before admission.
     pub(super) fn check_interview(&mut self, policy: &crate::interview::Interview) {
         use crate::interview::Outcome;

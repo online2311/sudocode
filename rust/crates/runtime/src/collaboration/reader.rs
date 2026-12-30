@@ -177,6 +177,11 @@ impl Run {
             .map(|post| (post.seq, post.actor.as_str()))
     }
 
+    pub(super) fn post_calls_coordinator(&self, seq: u64) -> bool {
+        let mut posts = self.post_index.iter();
+        posts.any(|post| post.seq == seq && post.calls(COORDINATOR))
+    }
+
     /// The posts that the coordinator has not read, with their senders.
     pub(super) fn unread_posts(&self) -> impl Iterator<Item = (u64, &str)> {
         let read = self.read_position(COORDINATOR);

@@ -234,6 +234,29 @@ fn any_post_calls_a_coordinator_that_waits_for_it() {
     assert!(!place.reports("one"));
 }
 
+/// One call can then bring a post that calls it and one that does not.
+#[test]
+fn a_call_names_the_posts_that_call_apart_from_the_others() {
+    let place = Place::new(&["one", "two"]);
+    let any = json!({"mentions_only": false});
+    let parked = place
+        .binding
+        .board(None, "swarm_wait", &any, &place.context("wait"));
+    assert_eq!(parked.unwrap(), r#"{"parked":true,"since":0}"#);
+    place.post("one", "It works.");
+    place.post("two", "@coordinator which one?");
+    let called = place.take();
+    assert_eq!(called.posts, [1, 2]);
+    assert_eq!(
+        called.display,
+        "Call for the coordinator: #1 from @one, #2 from @two"
+    );
+    assert_eq!(
+        called.prompt,
+        "Board posts that call you: #2 from @two. New board posts: #1 from @one. Read the board with swarm_read_board. Then decide. If you have already dealt with this, end your turn."
+    );
+}
+
 #[test]
 fn a_request_calls_the_coordinator_until_it_is_settled() {
     let place = Place::new(&["one", "two"]);

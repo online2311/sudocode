@@ -27,7 +27,7 @@ mod model;
 mod refused;
 mod takeover;
 mod verdict;
-use checks::may_run_tests;
+use checks::{may_run_tests, only_tests};
 use refused::Refused;
 pub(crate) use verdict::{judge, Verdict};
 
@@ -205,7 +205,7 @@ impl Assignment {
             }
             _ => None,
         };
-        if self.role == "worker" && !only_reads(tool, input) {
+        if self.role == "worker" && !only_reads(tool, input) && !only_tests(tool, input) {
             self.binding
                 .record_work()
                 .map_err(ToolError::policy_denied)?;

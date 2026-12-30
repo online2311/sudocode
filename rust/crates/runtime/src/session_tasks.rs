@@ -666,6 +666,9 @@ impl Session {
     /// Explicit operator overrides and pre-session lists remain readable.
     #[must_use]
     pub fn current_todos(&self) -> Vec<Todo> {
+        if let Some(own) = self.own_todos() {
+            return own.list();
+        }
         if let Some(path) = self.persistence_path().filter(|_| !todo_override()) {
             let fs = self.fs_handle();
             let path = storage_path(path);
@@ -1166,7 +1169,7 @@ impl TaskTurn {
             message.push_str("\nRespect new user direction. Keep TodoWrite concise for multi-step work, skip it for a simple step. Verify the outcome before update_goal complete. After file changes it requires checks, the exact commands that passed on the final files, or unverified with a reason if no command can check the result. Propose corrections with update_goal proposed and wait for the user's decision.\n</system-reminder>");
             message
         });
-        let context = context.or_else(|| collaboration.map(crate::collaboration::Run::reminder));
+        let context = context.or_else(|| collaboration.map(|run| turn.store.reminder_of(run)));
         let moved = match (state.workspace.as_ref(), workspace.as_ref()) {
             (Some(before), Some(now)) if before != now => {
                 root.as_deref().map(|root| before.notice(now, root))

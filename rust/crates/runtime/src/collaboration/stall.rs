@@ -1,6 +1,7 @@
 //! Tell the user once why nobody works on a run that is not finished.
 use super::{
-    exact, peer, reader::COORDINATOR, requests::Room, Binding, Member, Mode, Phase, Run, TaskStore,
+    exact, is_control, peer, reader::COORDINATOR, requests::Room, Binding, Member, Mode, Phase,
+    Run, TaskStore,
 };
 use crate::agent_mailbox::neutralize_untrusted_markup;
 use crate::background_tasks::BackgroundTasks;
@@ -291,24 +292,87 @@ pub(crate) fn reporting<'a>(
 
 pub(super) const LEFT: &str = "The process that ran the active members ended.";
 
+impl Run {
+    /// What the views show for a member that was working when its process ended. Its
+    /// saved status changes only when the user resumes the run. One that the user had
+    /// paused goes on to show that.
+    pub(super) fn left_status(&self, member: &Member) -> Option<&'static str> {
+        let ended = self.left && member.status == "working";
+        ended.then_some("ended with its process")
+    }
+
+    /// Tell the coordinator that no member works, in a session that only shows the run.
+    pub(super) fn left_hint(&self) -> String {
+        if !self.left {
+            return String::new();
+        }
+        format!(" {}", left_members(self.mode))
+    }
+}
+
+/// What a coordinator has to know about the members after the process that ran them ended.
+pub(super) fn left_members(mode: Mode) -> String {
+    let (slash, tool) = (mode.slash(), mode.tool());
+    format!("The process that ran the {slash} run ended, and its members that were at work ended with it. None of them works any more, and none will report, so do not wait for them and do not call them working. Only the user can continue the run without them, with {slash} resume, or end it with {slash} stop. Tell the user that, and do not call {tool} or the board before.")
+}
+
 impl TaskStore {
-    /// Tell a person who opens this session that its run was interrupted. It stays
-    /// true until the run is resumed or stopped.
+    /// Makes this session the one that commands `run`, for a command that changes it.
+    /// Members at work in a process that ended are interrupted, and only by `resume`.
+    pub(super) fn take_command(&self, run: &mut Run, args: &str) -> Result<(), String> {
+        let terminal_cleanup = matches!(args, "stop" | "abandon");
+        if is_control(args) && !terminal_cleanup {
+            return Ok(());
+        }
+        let owner = self.collaboration_owner()?;
+        if let Some(previous) = &run.owner {
+            self.check_collaboration_owner(previous, terminal_cleanup)?;
+            if previous != &owner && !terminal_cleanup && run.left_members() {
+                if args != "resume" && run.phase == Phase::Running {
+                    let slash = run.mode.slash();
+                    return Err(format!(
+                        "{LEFT} Use {slash} resume to continue without them, or {slash} stop."
+                    ));
+                }
+                run.interrupt();
+            }
+        }
+        run.continue_in(owner);
+        Ok(())
+    }
+
+    /// Whether the process that ran the members at work in `run` ended, so that they
+    /// ended with it. It stays true until the run is resumed or stopped.
+    pub(super) fn left_by_process(&self, run: &Run) -> Result<bool, String> {
+        let left = run.phase == Phase::Running && run.left_members();
+        let Some(owner) = run.owner.as_ref().filter(|_| left) else {
+            return Ok(false);
+        };
+        Ok(*owner != self.collaboration_owner()?
+            && self.check_collaboration_owner(owner, false).is_ok())
+    }
+
+    /// Tell a person who opens this session that its run was interrupted.
     pub fn collaboration_interrupted(&self) -> Result<Option<Stalled>, String> {
         let run = self.collaboration()?;
         let Some(run) = run.filter(|run| run.running_in(self.workspace())) else {
             return Ok(None);
         };
-        let Some(owner) = run.owner.as_ref().filter(|_| run.left_members()) else {
-            return Ok(None);
-        };
-        let ended = *owner != self.collaboration_owner()?
-            && self.check_collaboration_owner(owner, false).is_ok();
-        Ok(ended.then(|| Stalled {
+        Ok(self.left_by_process(&run)?.then(|| Stalled {
             mode: run.mode,
             reason: LEFT.into(),
             can_resume: true,
         }))
+    }
+
+    /// The reminder for the coordinator of `run`, as this session sees the run.
+    pub(crate) fn reminder_of(&self, run: &Run) -> String {
+        if self.left_by_process(run).unwrap_or(false) {
+            let mut shown = run.clone();
+            shown.left = true;
+            return shown.reminder();
+        }
+        run.reminder()
     }
 
     /// Why loading the session stopped its run, unless the user already knows.

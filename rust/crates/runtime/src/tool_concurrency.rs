@@ -34,6 +34,11 @@ pub fn builtin_is_concurrency_safe(name: &str, input: &str) -> bool {
 /// syntax are serial; classification never evaluates a shell expression.
 #[must_use]
 pub fn bash_is_read_only(command: &str) -> bool {
+    bash_only_reads_or(command, |_| false)
+}
+
+/// The same for a call whose other commands `known` accepts by their literal words.
+pub fn bash_only_reads_or(command: &str, known: impl Fn(&[String]) -> bool) -> bool {
     if command.is_empty() || command.len() > 64 * 1024 {
         return false;
     }
@@ -60,7 +65,8 @@ pub fn bash_is_read_only(command: &str) -> bool {
     // a different repository's command configuration as known read-only input.
     let has_cd = commands.iter().any(|args| args[0] == "cd");
     let has_git = commands.iter().any(|args| args[0] == "git");
-    !(has_cd && has_git) && commands.iter().all(|args| command_is_read_only(args))
+    let mut commands = commands.iter();
+    !(has_cd && has_git) && commands.all(|args| command_is_read_only(args) || known(args))
 }
 
 fn collect_commands(node: Node<'_>, source: &str, commands: &mut Vec<Vec<String>>) -> bool {

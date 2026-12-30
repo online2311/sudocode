@@ -9,7 +9,9 @@ impl Run {
     pub(super) fn retries(&self, member: &Member) -> Option<bool> {
         match member.status.as_str() {
             _ if member.role == "worker" => None,
-            "failed" | "environment_blocked" | PAUSED => Some(false),
+            // A retired check can be needed again, as one that was stopped to
+            // return the work is after the correction.
+            "failed" | "environment_blocked" | "killed" | PAUSED => Some(false),
             "delivered" => Some(self.is_current(member)),
             _ => None,
         }
@@ -30,6 +32,10 @@ impl Run {
         }
         if self.prior_checks.len() >= 64 {
             return Err("This run has repeated 64 checks. Add a check with a new name.".into());
+        }
+        // A retired check gave up its place.
+        if member.status == "killed" {
+            self.check_places(&member.role)?;
         }
         Ok(())
     }
@@ -71,7 +77,11 @@ impl Binding {
                 generation: previous.generation,
                 failed_launches: previous.failed_launches,
                 checkpoint: previous.checkpoint.clone(),
-                findings: previous.findings.clone(),
+                // What a retired check found was given up with it.
+                findings: previous
+                    .findings
+                    .clone()
+                    .filter(|_| previous.status != "killed"),
                 unread_results: previous.unread_results.clone(),
                 queued_results: previous.queued_results.clone(),
                 ..Member::new(spec, run.revision, run.board_head())

@@ -2075,7 +2075,7 @@ fn execute_tool_with_enforcer(
             tip.validate().map_err(ToolError::invalid_input)?;
             Ok(json!({"tip": tip}).to_string())
         }
-        "TodoWrite" => return run_todo_write(tool_input(input)?, fs, task_turn),
+        "TodoWrite" => return run_todo_write(tool_input(input)?, fs, ctx),
         // The pid.* family — agent process control.
         "pid_kill" => call.kill_pid(tool_input(&normalize_pid_input(input))?),
         "pid_status" => call.pid_status(),
@@ -2144,9 +2144,12 @@ fn maybe_enforce_permission_check_with_mode(
 fn run_todo_write(
     input: TodoWriteInput,
     fs: &Arc<dyn FsBackend>,
-    turn: Option<&runtime::session_tasks::TaskTurn>,
+    ctx: Option<&ToolDispatchContext>,
 ) -> Result<String, ToolError> {
     use runtime::todo_store::TodoStatus;
+
+    let turn = ctx.and_then(|ctx| ctx.task_turn.as_ref());
+    let own = ctx.and_then(|ctx| ctx.own_todos.as_ref());
 
     if input.todos.is_none() && input.decisions.is_none() {
         return Err(ToolError::invalid_input(
@@ -2172,7 +2175,11 @@ fn run_todo_write(
                 let _ = runtime::verification_watcher::record_completion_by_id(&todo.content);
             }
         }
-        let _ = TodoStore::open(fs).set(todos);
+        // The list of a sub-agent stays in its session. The file of the workspace is
+        // the list of the session that the user sees.
+        let _ = own
+            .map_or_else(|| TodoStore::open(fs), Clone::clone)
+            .set(todos);
         (
             None,
             runtime::verification_watcher::should_nudge_and_consume(),
@@ -6717,7 +6724,8 @@ fn build_agent_runtime(
     // may live in a store that has no path on the host filesystem.
     let mut session = Session::new()
         .with_messages(job.inherited_messages.clone())
-        .with_fs_backend(Arc::clone(&job.fs));
+        .with_fs_backend(Arc::clone(&job.fs))
+        .with_own_todos();
     if let Some(id) = job
         .collaboration
         .as_ref()

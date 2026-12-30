@@ -187,12 +187,17 @@ impl Binding {
             return Ok(None);
         }
         let (mut posts, mut from, mut requests) = (Vec::new(), Vec::new(), Vec::new());
+        // It can wait for any post, so some of these may not call it.
+        let (mut calling, mut others) = (Vec::new(), Vec::new());
         // Whether a post calls was decided when it was written. Its sender knows
         // the answer, also if the coordinator has read on since.
         for (seq, actor) in run.unread_posts() {
             if events.contains(&Event::Post(seq)) {
                 posts.push(seq);
                 from.push(post_of((seq, actor)));
+                let calls = run.post_calls_coordinator(seq);
+                let kind = if calls { &mut calling } else { &mut others };
+                kind.push(post_of((seq, actor)));
             }
         }
         let mut id = format!("called:{}", self.id);
@@ -218,11 +223,17 @@ impl Binding {
         }
         let mut prompt = String::new();
         let from = (!from.is_empty()).then(|| first(&from));
-        if let Some(from) = &from {
-            let _ = write!(
-                prompt,
-                "Board posts that call you: {from}. Read the board with swarm_read_board. "
-            );
+        let kinds = [
+            ("Board posts that call you", &calling),
+            ("New board posts", &others),
+        ];
+        for (kind, posts) in kinds {
+            if !posts.is_empty() {
+                let _ = write!(prompt, "{kind}: {}. ", first(posts));
+            }
+        }
+        if from.is_some() {
+            prompt.push_str("Read the board with swarm_read_board. ");
         }
         if !requests.is_empty() {
             let _ = write!(

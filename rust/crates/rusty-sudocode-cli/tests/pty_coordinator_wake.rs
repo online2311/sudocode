@@ -63,24 +63,25 @@ fn post(text: &str) -> Value {
     json!({"id": "post", "name": "swarm_post_message", "input": {"text": text}})
 }
 
-/// The text of the last message in each request that contains `text` there. A
-/// turn has as many of them as inputs, because its later requests end with the
-/// results of tools.
+/// What each request adds for the model to answer, if `text` is in it: the texts of
+/// the messages behind its last reply. A turn has as many of them as inputs, because
+/// its later requests end with the results of tools. A result that arrives while the
+/// turn starts is a message of its own behind the input.
 fn inputs(env: &TestEnv, text: &str) -> Vec<String> {
-    let last = |body: &String| {
+    let added = |body: &String| {
         let body: Value = serde_json::from_str(body).unwrap();
-        let last = body["messages"].as_array().unwrap().last().unwrap();
-        last["content"].as_array().map_or_else(
-            || last["content"].as_str().unwrap_or_default().to_owned(),
-            |blocks| {
-                let texts = blocks.iter().filter_map(|block| block["text"].as_str());
-                texts.collect::<Vec<_>>().join("\n")
-            },
-        )
+        let messages = body["messages"].as_array().unwrap();
+        let replied = messages.iter().rposition(|m| m["role"] == "assistant");
+        let added = &messages[replied.map_or(0, |at| at + 1)..];
+        let texts = added.iter().flat_map(|message| match &message["content"] {
+            Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+            content => Vec::from_iter(content.as_str()),
+        });
+        texts.collect::<Vec<_>>().join("\n")
     };
     let bodies = env.captured_message_bodies();
-    let mut found: Vec<_> = bodies.iter().map(last).collect();
-    found.retain(|last| last.contains(text));
+    let mut found: Vec<_> = bodies.iter().map(added).collect();
+    found.retain(|added| added.contains(text));
     found
 }
 
@@ -257,7 +258,8 @@ fn a_coordinator_that_waits_for_any_post_gets_the_next_one() {
     let script = json!([{"id": "read", "name": "swarm_read_board", "input": {}}]);
     std::fs::write(place.0.join("script.json"), script.to_string()).unwrap();
     release(&place, "ask");
-    let told = wait_for_input(&team, "Board posts that call you: #2 from @caller.");
+    // It gets this one because it waits for any, not because the post calls it.
+    let told = wait_for_input(&team, "New board posts: #2 from @caller.");
     assert!(told.contains("swarm_read_board"), "{told}");
     until("the reading", || {
         let bodies = team.env.captured_message_bodies().concat();
@@ -273,8 +275,225 @@ fn a_coordinator_that_waits_for_any_post_gets_the_next_one() {
         assert_eq!(receipt.contains("wakes"), wakes, "{id}: {receipt}");
     }
     wait_for_input(&team, RESULT);
-    assert_eq!(inputs(&team.env, "Board posts that call you").len(), 1);
+    assert_eq!(inputs(&team.env, "New board posts").len(), 1);
+    assert_eq!(inputs(&team.env, "Board posts that call you").len(), 0);
     exit(team.cli);
+}
+
+/// The input of the one more step of a turn that would leave the user without an answer.
+const UNANSWERED: &str = "the user has got no answer";
+const ANSWER: &str = "Concurrency batch done.";
+
+fn wait_call(id: &str) -> Value {
+    json!({"id": id, "name": "swarm_wait", "input": {}})
+}
+
+/// A wait of the coordinator ends its turn, also if the user asked it something.
+#[test]
+fn a_question_gets_an_answer_from_a_coordinator_that_waits() {
+    let env = TestEnv::new_mock("coordinator-wake-question");
+    let requests = |env: &TestEnv| env.captured_message_bodies().len();
+    // The user sees that the run starts.
+    let begin = env.tool_batch_prompt(&json!([wait_call("begin")]));
+    let mut team = Team::start(env, "swarm", &begin);
+    assert_eq!(requests(&team.env), 1);
+    team.turn("/swarm resume");
+    assert_eq!(inputs(&team.env, UNANSWERED).len(), 0);
+
+    let before = requests(&team.env);
+    lead(&mut team, "asked", "swarm_wait", &json!({}));
+    assert_eq!(requests(&team.env), before + 2);
+    assert_eq!(inputs(&team.env, UNANSWERED).len(), 1);
+    assert_eq!(team.shows(ANSWER), 1);
+
+    // A tool that it calls instead does not run, and the turn ends all the same.
+    // A repeated ID makes the mock send the second call in the next response.
+    let before = requests(&team.env);
+    let touch = json!({"command": "touch too-late"});
+    let late = json!({"id": "late", "name": "bash", "input": touch});
+    team.turn(
+        &team
+            .env
+            .tool_batch_prompt(&json!([wait_call("late"), late])),
+    );
+    assert_eq!(requests(&team.env), before + 2);
+    assert!(!team.env.workspace_root().join("too-late").exists());
+
+    // What it says beside the wait is an answer.
+    let before = requests(&team.env);
+    let mut says = wait_call("says");
+    says["stream_prelude"] = json!("Half of it is done.");
+    team.turn(&team.env.tool_batch_prompt(&json!([says])));
+    assert_eq!(team.shows("Half of it is done."), 1);
+    assert_eq!(requests(&team.env), before + 1);
+
+    // Nobody asked something in a turn that starts by itself.
+    let place = ReleaseOnDrop(team.env.workspace_root().to_path_buf());
+    let calls = json!([block("ready", "post"), post("@coordinator look")]);
+    add(&mut team, "caller", &calls);
+    wait_for(&place.0.join("ready"));
+    lead(&mut team, "again", "swarm_wait", &json!({}));
+    assert_eq!(inputs(&team.env, UNANSWERED).len(), 3);
+    let script = json!([
+        {"id": "read", "name": "swarm_read_board", "input": {}},
+        {"id": "woken", "name": "glob_search", "input": {"pattern": "*.none"}},
+        wait_call("parked")
+    ]);
+    std::fs::write(place.0.join("script.json"), script.to_string()).unwrap();
+    release(&place, "post");
+    team.expect(STALLED, "the end of the run's work");
+    assert_ne!(inputs(&team.env, CALL), Vec::<String>::new());
+    assert_eq!(inputs(&team.env, UNANSWERED).len(), 3);
+    exit(team.cli);
+}
+
+/// The turn started by itself, and then the user wrote into it.
+#[test]
+fn a_question_in_a_turn_that_a_member_started_gets_an_answer() {
+    let env = TestEnv::new_mock("coordinator-wake-steered");
+    look(&env);
+    // Its result would go on with the turn like an answer.
+    let calls = [post("@coordinator look"), block("posted", "end")];
+    let (mut team, place) = start_in(env, &calls);
+    lead(&mut team, "begin", "swarm_wait", &json!({}));
+    let before = inputs(&team.env, UNANSWERED).len();
+    // The second call holds the turn that the post starts. The wait of the user's
+    // message has nothing to read after the first, so it ends the turn.
+    let read = json!({"id": "read", "name": "swarm_read_board", "input": {}});
+    let held = json!([read, look_call()]);
+    std::fs::write(place.0.join("script.json"), held.to_string()).unwrap();
+    release(&place, "post");
+    wait_for_input(&team, CALL);
+    wait_for(&place.0.join("busy"));
+    let question = team.env.tool_batch_prompt(&json!([wait_call("steered")]));
+    team.cli.send(&format!("{question}\r")).unwrap();
+    common::expect_screen(
+        &team.cli,
+        |screen| screen.contains("steering: "),
+        Duration::from_secs(20),
+        "the message of the user in the turn",
+    );
+    release(&place, "end-lead");
+    until("the answer", || {
+        inputs(&team.env, UNANSWERED).len() == before + 1
+    });
+    release(&place, "end");
+    team.expect(STALLED, "the end of the run's work");
+    exit(team.cli);
+}
+
+/// The turn started by itself and emitted text before the user wrote into it.
+#[test]
+fn a_question_after_earlier_text_in_a_member_turn_gets_an_answer() {
+    let env = TestEnv::new_mock("coordinator-wake-steered-prelude");
+    look(&env);
+    let calls = [post("@coordinator look"), block("posted", "end")];
+    let (mut team, place) = start_in(env, &calls);
+    lead(&mut team, "begin", "swarm_wait", &json!({}));
+    let before = inputs(&team.env, UNANSWERED).len();
+    let mut read = json!({"id": "read", "name": "swarm_read_board", "input": {}});
+    read["stream_prelude"] = json!("Looking at the board.");
+    let held = json!([read, look_call()]);
+    std::fs::write(place.0.join("script.json"), held.to_string()).unwrap();
+    release(&place, "post");
+    wait_for_input(&team, CALL);
+    wait_for(&place.0.join("busy"));
+    let question = team.env.tool_batch_prompt(&json!([wait_call("steered")]));
+    team.cli.send(&format!("{question}\r")).unwrap();
+    common::expect_screen(
+        &team.cli,
+        |screen| screen.contains("steering: "),
+        Duration::from_secs(20),
+        "the message of the user in the turn",
+    );
+    release(&place, "end-lead");
+    until("the answer", || {
+        inputs(&team.env, UNANSWERED).len() == before + 1
+    });
+    assert!(team
+        .env
+        .captured_message_bodies()
+        .concat()
+        .contains("Looking at the board."));
+    release(&place, "end");
+    team.expect(STALLED, "the end of the run's work");
+    exit(team.cli);
+}
+
+/// A second mid-turn question after the first was answered still gets an answer.
+#[test]
+fn a_second_question_in_the_same_turn_gets_an_answer() {
+    let env = TestEnv::new_mock("coordinator-wake-steered-twice");
+    look(&env);
+    let hooks = [
+        "[ \"$HOOK_TOOL_NAME\" != glob_search ] || { touch busy; until [ -e end-lead ]; do sleep 0.05; done; }",
+        "[ \"$HOOK_TOOL_NAME\" != grep_search ] || { touch busy2; until [ -e end-again ]; do sleep 0.05; done; }",
+    ];
+    let settings = json!({"hooks": {"PreToolUse": hooks}});
+    std::fs::write(
+        env.workspace_root().join(".nexus/sudocode/settings.json"),
+        settings.to_string(),
+    )
+    .unwrap();
+    let calls = [post("@coordinator look"), block("posted", "end")];
+    let (mut team, place) = start_in(env, &calls);
+    lead(&mut team, "begin", "swarm_wait", &json!({}));
+    let before = inputs(&team.env, UNANSWERED).len();
+    let mut read = json!({"id": "read", "name": "swarm_read_board", "input": {}});
+    read["stream_prelude"] = json!("Looking at the board.");
+    let held = json!([read, look_call()]);
+    std::fs::write(place.0.join("script.json"), held.to_string()).unwrap();
+    release(&place, "post");
+    wait_for_input(&team, CALL);
+    wait_for(&place.0.join("busy"));
+    let mut first = json!({"id": "hold2", "name": "grep_search", "input": {"pattern": "none"}});
+    first["stream_prelude"] = json!("First answer.");
+    let first_question = team.env.tool_batch_prompt(&json!([first]));
+    team.cli.send(&format!("{first_question}\r")).unwrap();
+    common::expect_screen(
+        &team.cli,
+        |screen| screen.contains("steering: "),
+        Duration::from_secs(20),
+        "the first user question in the turn",
+    );
+    release(&place, "end-lead");
+    wait_for(&place.0.join("busy2"));
+    let second_question = team.env.tool_batch_prompt(&json!([wait_call("steered-2")]));
+    team.cli.send(&format!("{second_question}\r")).unwrap();
+    common::expect_screen(
+        &team.cli,
+        |screen| screen.contains("steering: "),
+        Duration::from_secs(20),
+        "the second user question in the turn",
+    );
+    release(&place, "end-again");
+    until("the answer to the second question", || {
+        inputs(&team.env, UNANSWERED).len() == before + 1
+    });
+    assert!(team
+        .env
+        .captured_message_bodies()
+        .concat()
+        .contains("First answer."));
+    release(&place, "end");
+    team.expect(STALLED, "the end of the run's work");
+    exit(team.cli);
+}
+
+#[test]
+fn a_question_of_a_client_gets_an_answer_too() {
+    let mut run = Hosted::start("coordinator-wake-client-question");
+    let batch = |id: &str| run.env.tool_batch_prompt(&json!([wait_call(id)]));
+    let (queued, direct) = (batch("queued"), batch("direct"));
+    run.host.submit("queued", &queued, "queue");
+    run.host.idle();
+    assert_eq!(inputs(&run.env, UNANSWERED).len(), 1);
+    let prompt =
+        json!({"sessionId": run.host.session, "prompt": [{"type": "text", "text": direct}]});
+    let response = run.host.request("session/prompt", &prompt);
+    assert_eq!(response["stopReason"], "end_turn", "{response}");
+    assert_eq!(inputs(&run.env, UNANSWERED).len(), 2);
+    run.host.close();
 }
 
 /// A tool of the coordinator runs, so both wait. Nobody is at work after the

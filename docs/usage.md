@@ -953,6 +953,9 @@ remains visible, and failures or unrecognized results retain their detailed
 tool cards. The saved session and model still receive the complete result.
 Terminal rendering without a live todo panel retains the full checklist card;
 structured output retains the complete tool result.
+The list of a sub-agent, such as a member of a `/teamwork` or `/swarm` run, stays in
+the session of that agent. It is not written to `.sudocode-todos.json` in the project
+and never shows as the list of your session.
 
 The choice controls stay visible while the document is read in native history
 or the pager. If the terminal is too small to show those controls
@@ -1302,6 +1305,11 @@ The verifier learns that at once. The result of such a command, for example
 `pytest | tail` or `pytest; echo $?`, has a `check_note` that says why and how to run the
 check by itself. If that passes later in the same check, the first command counts for
 nothing. The two are the same check only if they run the same commands in the same order.
+If the check is several runs of a test tool that only `&&` joins, as in
+`pytest tests/unit && cargo test`, it also counts for nothing once each of them passed by
+itself later in the same check, in any order. With any other command in it, as in
+`cd app && pytest`, `python3 app.py && pytest` or `npm run build && npm test`, only the
+whole check settles it, because that command can prepare what the next one needs.
 Commands that only show text, such as `echo`, `cat`, `tail` or `ls` without a file, do
 not matter for that. A file that a command writes does, so `pytest > log` and `pytest`
 differ.
@@ -1395,7 +1403,12 @@ until the members in its `depends_on` list finish and no active member owns the
 same files. A finished worker that got new work since has to finish that first. A
 check that reports problems has also finished. Reviews and checks also wait for
 active work to end. Then several reviewers and one verifier can run at the same
-time. A second verifier waits, and no worker starts while a check runs. Once the
+time. A second verifier waits, and no worker starts while a check runs. Work cannot
+go back to its worker during that time either. If it has to change anyway, the result
+of a running check is worth nothing: the refusal names the running checks, and the
+coordinator can stop one with `kill`, return the work, and add that check again under
+its name once the work is corrected. Any retired check can be added again under its
+name, and then runs as a new attempt. scode stops no check by itself. Once the
 result of a member is saved, every member that can run now starts, also while the
 coordinator does something else. If the coordinator calls `finish` before all members
 are settled, the reply names each of them with what holds it up, such as `verify (verifier) is
@@ -1637,9 +1650,16 @@ without a file list judge all deliverables, so before `finish` they must run aga
 in full, not only for the new files. If a file or the commit changes
 afterwards, `finish` says what changed and the coordinator repeats the check. New or
 returned work always needs a new check. A worker that only goes on because of a call or
-a request needs none if it only reads and posts. As soon as it uses a tool that scode
-does not know to only read, such as a file tool, its to-do list, most shell commands or
-an agent of its own, the work needs a new check, whether or not anything changed.
+a request needs none if it only reads, posts and runs tests again, as in
+`ls -la && python3 -m unittest test_store 2>&1 | tail -3`. That holds only for a tool that
+runs tests itself, such as `pytest`, `python3 -m unittest`, `cargo test`, `go test`,
+`jest` or `node --test`, and only with options that choose tests or how they are shown. As
+soon as the worker uses anything else, such as a file tool, its to-do list, an agent of its
+own or another shell command, the work needs a new check, whether or not anything changed.
+That includes tests that run in the background, write their output to a file or update
+snapshots (`jest -u`), and everything whose commands the project decides: `npm test`,
+`make test`, `tox`, `gradle test`, and scripts such as `python3 tests/run_all.py`,
+`npm run test:unit` or a tool in a folder of the project (`tests/bin/pytest`).
 Committing only the checked files keeps the verdict. A review of named files
 covers only those files, not the commit. The run does not notice
 uncommitted changes to files that no member declared or edited with a file tool.
@@ -1735,6 +1755,9 @@ limit.
 Other posts of members start no turn, unless the coordinator waits for any post with
 `swarm_wait(mentions_only=false)`. Then every post of a member is such a call, until the
 coordinator has read a new post or waits again without this.
+
+A coordinator that waits ends its turn. If you asked it something and it said nothing in
+that turn, it is told once to answer you first. It can run no tool in that answer.
 
 If the caller delivers its result before the coordinator has read the post or taken up
 the request, and others are still at work, that starts no second turn. The coordinator
@@ -1946,7 +1969,11 @@ its turn. The coordinator gets it at the start of its next turn, except for memb
 that this turn starts. The line starts no turn by itself.
 
 If `scode` was killed while members were working, reopen the session. In the
-terminal, one line tells you that the run was interrupted. Use the same `resume`
+terminal, one line tells you that the run was interrupted. The members that were at
+work ended with the process. Until you resume the run, `/teamwork status` shows each of
+them as `ended with its process` and not as `working`, and the coordinator is told the
+same with every turn and with every call that is refused, so that it does not wait for
+them. A member whose tools you had taken over still shows as `paused`. Use the same `resume`
 command. Those members become `failed` with the reason
 `interrupted`, and nothing runs again by itself. The coordinator inspects their
 files first, since an edit may be incomplete and a command that they started may

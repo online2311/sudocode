@@ -7,6 +7,7 @@ use common::TestEnv;
 use serde_json::{json, Value};
 use team::{exit, spawn, wait_for, Team, APPROVE};
 
+const ENDED: &str = "builder (worker) ended with its process";
 const GUIDANCE: &str = "The process of the members marked interrupted ended. Their files may be incomplete and commands they started may still be running. Inspect both before you continue.";
 
 struct ReleaseOnDrop(std::path::PathBuf);
@@ -75,20 +76,29 @@ fn continues_after_a_crash(tool: &'static str) {
     // The user learns it without asking.
     team.expect_stall("The process that ran the active members ended.");
     team.cli.send(&format!("/{tool} status\r")).unwrap();
+    // The status does not call a member working that ended with its process.
+    let shown = |screen: &str| screen.contains(ENDED);
+    common::expect_screen(&team.cli, shown, std::time::Duration::from_secs(20), ENDED);
     team.expect(
         &format!(
             "The process that ran the active members ended. Use /{tool} resume to continue without them, or /{tool} stop."
         ),
         "retired owner status notice",
     );
-    // A coordinator that goes on without the user learns what the user has to do.
+    // Only a resume changes what is saved.
+    assert_eq!(team.member("builder")["status"], "working");
+    // A coordinator that goes on without the user learns that the members ended, and
+    // what the user has to do.
     let kill = json!({"action": "kill", "name": "builder"});
     let early = json!([{"id": "early", "name": tool, "input": kill}]);
     let early = team.env.tool_batch_prompt(&early);
     team.turn(&early);
-    let told = team.env.captured_message_bodies().join("");
-    let refused = format!("Only the user can change that, with /{tool} resume");
-    assert!(told.contains(&refused), "{told}");
+    let told = team.env.captured_message_bodies().pop().unwrap();
+    let refused = format!("The process that ran the /{tool} run ended, and its members that were at work ended with it. None of them works any more, and none will report, so do not wait for them and do not call them working. Only the user can continue the run without them, with /{tool} resume, or end it with /{tool} stop.");
+    // Once as the answer to the call, and once in what the coordinator gets with the turn.
+    assert_eq!(told.matches(&refused).count(), 2, "{told}");
+    let (_, status) = told.rsplit_once("builder (worker) ").unwrap();
+    assert!(status.starts_with("ended with its process"), "{status}");
     for answer in &answers(&mut team, &questions("dead", dead.as_str().unwrap()))[..2] {
         assert!(answer.contains("does not run in this process"), "{answer}");
         assert!(answer.contains(&format!("/{tool} resume")), "{answer}");

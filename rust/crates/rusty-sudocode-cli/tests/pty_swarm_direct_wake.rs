@@ -3,6 +3,8 @@
 #[path = "support/acp_pty.rs"]
 mod acp_pty;
 mod common;
+#[path = "common/python.rs"]
+mod python;
 #[path = "support/team.rs"]
 mod team;
 
@@ -415,6 +417,8 @@ fn woken_by_a_check(name: &str, calls: &Value) -> (Team, ReleaseOnDrop) {
 
     let wait = "touch checking; until [ -e release ]; do sleep 0.05; done; test -f built.txt";
     std::fs::write(root.join("check.sh"), wait).unwrap();
+    let test = "import unittest\nclass T(unittest.TestCase):\n    def test_built(self):\n        open('built.txt').close()\n";
+    std::fs::write(root.join("test_built.py"), test).unwrap();
     let calls = json!([
         post("The format is credited to @builder"),
         bash("sh check.sh")
@@ -433,7 +437,18 @@ fn woken_by_a_check(name: &str, calls: &Value) -> (Team, ReleaseOnDrop) {
 
 #[test]
 fn a_check_still_counts_after_it_woke_a_worker_that_changes_nothing() {
-    let (mut team, _release) = woken_by_a_check("wake-idle", &json!([bash("cat built.txt")]));
+    let python = python::resolve_python();
+    let calls = json!([
+        bash("cat built.txt"),
+        // A check does the same without harm to its own evidence.
+        bash(&format!(
+            "ls -la *.txt && {python} -m unittest test_built 2>&1 | tail -3"
+        )),
+        bash(&format!("{python} -m unittest -v test_built")),
+    ]);
+    let (mut team, _release) = woken_by_a_check("wake-idle", &calls);
+    let output = request_with(&team, "test_built");
+    assert!(output.contains("Ran 1 test"), "{output}");
     team.turn(&team.env.tool_batch_prompt(&json!([
         {"id": "status", "name": "swarm", "input": {"action": "status"}}
     ])));
@@ -449,10 +464,25 @@ fn a_woken_worker_that_can_change_files_outdates_the_check() {
     let add = json!({"path": "added.txt", "content": "new"});
     let later = "until [ -e go ]; do sleep 0.05; done; printf later > built.txt; touch changed";
     let later = json!({"command": later, "run_in_background": true});
+    let python = python::resolve_python();
     let went_on = "The result of verifier check no longer holds: work was assigned after the check, or a worker that went on could change files.";
     for (name, call, refusal) in [
         ("undeclared", bash("printf second > config.json"), went_on),
         ("changes", bash("printf second > built.txt"), went_on),
+        (
+            "log",
+            bash(&format!("{python} -m unittest test_built > log.txt 2>&1")),
+            went_on,
+        ),
+        ("snapshots", bash("ls && jest -u"), went_on),
+        // What these run is up to the project.
+        ("task", bash("npm test"), went_on),
+        ("target", bash("make test"), went_on),
+        ("script", bash(&format!("{python} test_built.py")), went_on),
+        // The words of a test tool are only data for these.
+        ("option", bash("node test_built.js --test"), went_on),
+        ("module", bash(&format!("{python} -m run pytest")), went_on),
+        ("folder", bash("tests/bin/pytest"), went_on),
         (
             "background",
             json!({"id": "later", "name": "bash", "input": later}),

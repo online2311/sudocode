@@ -51,6 +51,12 @@ pub struct TodoStore {
     inner: Arc<Mutex<StoreInner>>,
 }
 
+impl std::fmt::Debug for TodoStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TodoStore").finish_non_exhaustive()
+    }
+}
+
 #[derive(Default)]
 struct StoreInner {
     todos: Vec<Todo>,

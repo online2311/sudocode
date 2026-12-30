@@ -53,6 +53,15 @@ fn requests(team: &Team) -> String {
     team.env.captured_message_bodies().join("")
 }
 
+/// Wait until the model was told `text`.
+fn expect_told(team: &Team, text: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !requests(team).contains(text) {
+        assert!(std::time::Instant::now() < deadline, "{}", requests(team));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Reviews of single files show problems early, but nobody judged the whole.
 #[test]
 fn a_teamwork_run_needs_one_review_of_all_deliverables() {
@@ -142,6 +151,93 @@ fn swarm_findings_block_finish_until_approval_or_kill() {
         team.finish("/swarm Verified");
         exit(team.cli);
     }
+}
+
+/// The work goes back anyway, so a check that still runs judges what will not stay.
+#[test]
+fn a_running_check_is_stopped_to_return_the_work_and_added_again() {
+    for tool in ["teamwork", "swarm"] {
+        let env = TestEnv::new_mock("rework-stop-check");
+        let root = env.workspace_root().to_path_buf();
+        std::fs::write(root.join("a.txt"), "first").unwrap();
+        let gate = root.join("gate");
+        let _release = ReleaseOnDrop(gate.clone());
+        let mut team = Team::start(env, tool, START);
+        team.add("builder", "worker", TEXT, "completed");
+        let hangs = gated_read(&team, "a.txt", &gate);
+        add(
+            &mut team,
+            "verify",
+            &json!({"role": "verifier", "brief": hangs}),
+        );
+        wait_for(&root.join("gate.ready"));
+        // It asks for changes while the verifier is still at work.
+        team.add("review", "reviewer", TEXT, "completed");
+        assert_eq!(team.member("verify")["status"], "working");
+
+        let correction = write(&team, "a.txt", "corrected");
+        let back = json!({"action": "return", "name": "builder", "reason": correction, "scope": ["a.txt"]});
+        team.call(&back, "Wait for the running checks to end: verify.");
+        let way = format!("the result of a running check is worth nothing: stop it with {tool}(action=kill, name=<check>), return the work, and add that check again under its name once the work is corrected.");
+        expect_told(&team, &way);
+        assert_eq!(team.member("builder")["generation"], 1);
+
+        team.submit(&json!({"action": "kill", "name": "verify"}));
+        team.wait_for_status("verify", "killed");
+        team.turn("PARITY_SCENARIO:single_turn_text settle");
+        assert!(team.member("verify")["stopping"].is_null());
+        give_back(&mut team, &correction);
+        team.add("review", "reviewer", APPROVE, "completed");
+        // The stopped attempt proved nothing.
+        team.finish("No verifier has approved the work yet.");
+
+        let stopped = team.member("verify")["agent_id"].clone();
+        let check = team.runs("grep -q corrected a.txt");
+        team.add("verify", "verifier", &check, "completed");
+        let run = team.run();
+        let verify = &run["members"]["verify"];
+        assert_ne!(verify["agent_id"], stopped, "{verify:#}");
+        assert!(verify["evidence"].is_string(), "{verify:#}");
+        // The review was repeated first.
+        assert_eq!(run["prior_checks"][1][0], "verify", "{run:#}");
+        assert_eq!(run["prior_checks"][1][1]["status"], "killed", "{run:#}");
+        team.finish(&format!("/{tool} Verified"));
+        exit(team.cli);
+    }
+}
+
+/// A check that was stopped gave up its place, so it comes back only into a free one.
+#[test]
+fn a_stopped_check_does_not_come_back_into_a_full_run() {
+    let env = TestEnv::new_mock("rework-check-place");
+    let root = env.workspace_root().to_path_buf();
+    std::fs::write(root.join("a.txt"), "first").unwrap();
+    let gate = root.join("gate");
+    let _release = ReleaseOnDrop(gate.clone());
+    let mut team = Team::start(env, "teamwork", START);
+    team.add("builder", "worker", TEXT, "completed");
+    let hangs = gated_read(&team, "a.txt", &gate);
+    add(
+        &mut team,
+        "verify",
+        &json!({"role": "verifier", "brief": hangs}),
+    );
+    wait_for(&root.join("gate.ready"));
+    team.submit(&json!({"action": "kill", "name": "verify"}));
+    team.wait_for_status("verify", "killed");
+    team.turn("PARITY_SCENARIO:single_turn_text settle");
+    for index in 1..=32 {
+        team.add(&format!("check{index}"), "verifier", TEXT, "completed");
+    }
+    let before = team.run();
+    let again = json!({"action": "add", "name": "verify", "role": "verifier", "brief": TEXT});
+    team.call(&again, "Teamwork verifier capacity reached");
+    team.turn("PARITY_SCENARIO:single_turn_text settle");
+    let after = team.run();
+    assert_eq!(after["members"]["verify"], before["members"]["verify"]);
+    assert_eq!(after["members"]["verify"]["status"], "killed");
+    assert_eq!(after["prior_checks"], before["prior_checks"]);
+    exit(team.cli);
 }
 
 /// Nobody knows which file such findings mean, so somebody has to change one.

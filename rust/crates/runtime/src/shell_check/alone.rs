@@ -62,6 +62,29 @@ pub fn check_alone(command: &str) -> Option<String> {
         .find(|command| hidden_failure(command).is_none() || expects_failure(command))
 }
 
+/// The commands of `command` if only `&&` joins them and the exit code of each proves
+/// it when it runs by itself. `None` for anything else: a single command, `;`, `||`,
+/// or a part that is no check, as `cd` or `export`. A part can still prepare the next
+/// one in a way that this does not know, as `pushd` does, so the caller decides which
+/// parts say the same when they run one after the other in shells of their own.
+#[must_use]
+pub fn joined_checks(command: &str) -> Option<Vec<&str>> {
+    let tree = parse(command)?;
+    let [list] = children(tree.root_node())[..] else {
+        return None;
+    };
+    let mut stages = Vec::new();
+    and_stages(list, &mut stages);
+    let part = |stage: &Node<'_>| {
+        let text = command[stage.byte_range()].trim();
+        // A list that is left whole has `||`.
+        let alone = stage.kind() != "list" && check_alone(text).as_deref() == Some(text);
+        alone.then_some(text)
+    };
+    let parts = stages.iter().map(part).collect::<Option<Vec<_>>>()?;
+    (parts.len() > 1).then_some(parts)
+}
+
 /// Whether this call passes only if one command in it fails: `! a`, or `a` and then
 /// `test $? -eq 2` with the exact code. Only text can follow. Such a call says nothing
 /// about work that fails, because `! a` also passes if `a` cannot even start. If `a`

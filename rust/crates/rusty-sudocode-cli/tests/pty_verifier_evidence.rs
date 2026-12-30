@@ -179,6 +179,68 @@ fn a_masked_check_stays_without_evidence_when_in_doubt() {
     exit(team.cli);
 }
 
+/// The brief asks for each command by itself, so that settles a call that joined runs
+/// of tests.
+#[test]
+fn the_commands_of_a_masked_call_count_when_each_passes_by_itself() {
+    let mut team = start("evidence-each");
+    let store = "python3 -m unittest test_store";
+    let loud = "python3 -m unittest -v test_store";
+    let broken = "python3 -m unittest test_broken";
+    let masked = format!("{store}; echo ---; {loud} 2>&1 | tail -4");
+    let masked = masked.as_str();
+    // In the other order.
+    let (evidence, told) = verify(&mut team, &[masked, loud, store]);
+    assert_eq!(
+        evidence,
+        json!(python(&format!("`{loud}`, `{store}`"))),
+        "{told}"
+    );
+    let advice = format!(
+        "by itself, exactly as `{store} && {loud}`, or each of its commands by itself: `{store}`, `{loud}`. Until that passes"
+    );
+    assert!(told.contains(&python(&advice)), "{told}");
+
+    let hides = format!("{store}; echo ---; {broken} 2>&1 | tail -4");
+    for commands in [
+        // One of them never ran by itself.
+        &[masked, store][..],
+        &[masked, loud],
+        // By itself, one fails.
+        &[hides.as_str(), store, broken],
+        // They ran before the call that joined them.
+        &[loud, store, masked],
+    ] {
+        let (evidence, told) = verify(&mut team, commands);
+        assert_eq!(evidence, Value::Null, "{commands:?}");
+        assert!(told.contains(LOST), "{commands:?}: {told}");
+    }
+    // With `||`, the second one runs only if the first one fails.
+    let either = format!("{store} || {loud}; echo \"EXIT=$?\"");
+    let (evidence, told) = verify(&mut team, &[either.as_str(), store, loud]);
+    assert_eq!(evidence, Value::Null, "{told}");
+    assert!(told.contains(LOST), "{told}");
+    assert!(!told.contains("each of its commands"), "{told}");
+    // Any other command can prepare the next one, so it is no check by itself. What
+    // `npm test` and a script with the name of a tool run is up to the project.
+    let run = "python3 store.py";
+    for prepares in [
+        "export MODE=x",
+        "pushd .",
+        run,
+        "npm test",
+        "python3 run unittest",
+    ] {
+        let prepared = format!("{prepares}; {store} 2>&1 | tail -4");
+        let (evidence, told) = verify(&mut team, &[prepared.as_str(), prepares, store]);
+        assert_eq!(evidence, Value::Null, "{prepares}: {told}");
+        let whole = format!("by itself, exactly as `{prepares} && {store}`. Until that passes");
+        assert!(told.contains(&python(&whole)), "{prepares}: {told}");
+    }
+    team.finish("reported no failure");
+    exit(team.cli);
+}
+
 /// Each check fails and hides that. Without the part that it depends on, it passes.
 #[test]
 fn a_check_keeps_what_its_result_depends_on() {
@@ -859,6 +921,30 @@ fn a_required_check_counts_beside_an_expected_failure() {
         assert_eq!(evidence, Value::Null, "{broken}: {told}");
         assert!(told.contains(LOST), "{broken}: {told}");
     }
+    exit(team.cli);
+}
+
+/// A required check counts only as it is written, so its commands are not offered one
+/// by one.
+#[test]
+fn the_commands_of_a_required_check_are_not_offered_by_themselves() {
+    let mut team = Team::start(TestEnv::new_mock("evidence-whole"), "teamwork", START);
+    let [store, loud] =
+        ["test_store", "-v test_store"].map(|it| python(&format!("python3 -m unittest {it}")));
+    let required = format!("{store} && {loud}");
+    let spec = json!({"how_to_verify": format!("Run `{required}`.")});
+    team.cli.send(&format!("/teamwork spec {spec}\r")).unwrap();
+    team.expect("Required checks . `", "the approval view");
+    let shown = format!("Required checks · `{required}`");
+    common::expect_screen(&team.cli, |_| team.shows(&shown) == 1, TIMEOUT, &shown);
+    team.turn("/teamwork approve 2");
+    deliver(&mut team, Vec::new());
+    let look = format!("{required} | head -3");
+    let (evidence, told) = verify(&mut team, &[&look, &store, &loud]);
+    assert_eq!(evidence, Value::Null, "{told}");
+    let whole = format!("by itself, exactly as `{required}`. Until that passes");
+    assert!(told.contains(&whole), "{told}");
+    assert!(!told.contains("each of its commands"), "{told}");
     exit(team.cli);
 }
 
