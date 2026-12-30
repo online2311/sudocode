@@ -119,6 +119,7 @@ fn member(name: &str, role: &str, files: &[&str]) -> NewMember {
         files: files.iter().map(ToString::to_string).collect(),
         depends_on: Vec::new(),
         required: true,
+        model: None,
     }
 }
 

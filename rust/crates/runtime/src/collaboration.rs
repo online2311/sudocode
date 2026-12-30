@@ -19,6 +19,7 @@ mod draft;
 mod evidence;
 pub(crate) mod exact;
 mod findings;
+mod model;
 mod pause;
 mod peer;
 mod reader;
@@ -40,6 +41,7 @@ pub use evidence::Artifacts;
 use evidence::Observed;
 pub use exact::name as shown_name;
 pub use goal::quote_commands;
+pub use model::chosen_model;
 pub use pause::Pause;
 pub use peer::{check_peer, PEER_KIND};
 pub use reader::PageSlot;
@@ -193,6 +195,12 @@ struct Member {
     /// What the user changed in its files since it last delivered.
     #[serde(default, skip_serializing_if = "takeover::Changes::is_empty")]
     changes: takeover::Changes,
+    /// The model that the user chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// Without a choice, the coordinator's model at its latest start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherited_model: Option<String>,
     /// The latest switch to another model in this generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_switch: Option<crate::ModelSwitch>,
@@ -222,6 +230,8 @@ pub struct NewMember {
     pub files: Vec<String>,
     pub depends_on: Vec<String>,
     pub required: bool,
+    /// The model that the user chose. `None` for the coordinator's.
+    pub model: Option<String>,
 }
 
 impl NewMember {
@@ -264,6 +274,8 @@ impl Member {
             findings: None,
             pause: None,
             changes: takeover::Changes::default(),
+            model: spec.model.clone(),
+            inherited_model: None,
             model_switch: None,
             unread_results: Vec::new(),
             queued_results: Vec::new(),
@@ -353,6 +365,7 @@ impl Member {
             files: self.files.clone(),
             depends_on: self.depends_on.clone(),
             required: self.required,
+            model: self.model.clone(),
         }
     }
 
@@ -374,6 +387,7 @@ impl Member {
         self.return_scope = None;
         self.reason = None;
         self.pause = None;
+        self.inherited_model = None;
         self.model_switch = None;
         self.work.take();
     }
@@ -509,6 +523,9 @@ pub struct Run {
     prior_checks: Vec<(String, Member)>,
     #[serde(default)]
     rework: rework::Rework,
+    /// Models without quota, until one answers again or the user resumes the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exhausted: Vec<crate::ModelRoute>,
     /// The state that the latest stall notice described.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stall_notice: Option<String>,
@@ -648,6 +665,7 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
         members: BTreeMap::new(),
         prior_checks: Vec::new(),
         rework: rework::Rework::default(),
+        exhausted: Vec::new(),
         stall_notice: None,
         ignored,
         corrections: Vec::new(),
@@ -1009,6 +1027,7 @@ impl Run {
             "approve" => return Err("No pending teamwork approval".into()),
             "resume" if self.phase == Phase::Running => {
                 self.rework.resume();
+                self.exhausted.clear();
                 start = true;
             }
             "resume" => {
@@ -1550,6 +1569,10 @@ impl Run {
             if m.stopping {
                 s.push_str(" · stopping");
             }
+            // The note about a switch names both models.
+            if m.model_switch.is_none() {
+                let _ = write!(s, " · model {}", m.present_model());
+            }
             // In another phase nobody can return or kill it.
             if self.phase == Phase::Running && m.holding() {
                 s.push_str(if m.comes_back() {
@@ -1627,7 +1650,7 @@ impl Run {
         };
         let quota = |m: &Member| m.paused() && !m.taken_over();
         let paused = if self.members.values().any(quota) {
-            format!(" A member paused for its quota would fail again until the user confirms that quota is available or chooses another model. Until then do not return or retry it. Report the pause to the user, or kill the member and give its work away. When the user sends {} resume, you get the task again as a new prompt. That counts as the confirmation. Then return a paused worker with every file it still has to change, and add a paused check again.", self.mode.slash())
+            format!(" A member paused for its quota would fail again until the user confirms that quota is available or names another model for it. Until then do not return or retry it. Report the pause to the user, or kill the member and give its work away. A worker gets the named model with action model before you return it, and a check when you add it again with that model. If the user gave the session another model, that only helps members without a chosen model of their own. When the user sends {} resume, you get the task again as a new prompt. That counts as the confirmation. Then return a paused worker with every file it still has to change, and add a paused check again.", self.mode.slash())
         } else {
             String::new()
         };
@@ -1812,7 +1835,7 @@ impl Binding {
     pub fn describe(&self, name: &str) -> Result<Value, String> {
         self.update(|run| {
             let member = run.members.get(name).ok_or("Unknown member")?;
-            let mut view = json!({"member":name,"status":run.shown_status(name, member)});
+            let mut view = json!({"member":name,"status":run.shown_status(name, member),"model":member.present_model()});
             if !member.agent_id.is_empty() {
                 view["agentId"] = json!(member.agent_id);
             }
@@ -2053,15 +2076,19 @@ impl Binding {
         name: &str,
         role: &str,
         brief: &str,
+        model: Option<&str>,
     ) -> Result<Option<String>, String> {
         self.update(|run| match run.members.get(name) {
             Some(member) if run.repeats(member, role, brief) => {
                 run.check_limit().map(|()| None)
             }
-            Some(member) if member.brief == brief && member.role == role => Ok(Some(
-                json!({"member":name,"status":run.shown_status(name, member),"existing_agent":member.agent_id})
-                    .to_string(),
-            )),
+            Some(member) if member.brief == brief && member.role == role => {
+                member.check_model(name, model)?;
+                Ok(Some(
+                    json!({"member":name,"status":run.shown_status(name, member),"model":member.present_model(),"existing_agent":member.agent_id})
+                        .to_string(),
+                ))
+            }
             Some(_) => Err("Member name already reserved".into()),
             None => Ok(None),
         })

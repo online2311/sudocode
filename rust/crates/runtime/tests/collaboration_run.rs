@@ -46,6 +46,7 @@ fn enqueue(binding: &Binding, name: &str, role: &str, files: &[&str]) {
             files: files.iter().map(ToString::to_string).collect(),
             depends_on: Vec::new(),
             required: true,
+            model: None,
         })
         .unwrap();
 }
@@ -112,6 +113,7 @@ fn repeat(
         files: files.to_vec(),
         depends_on: Vec::new(),
         required: true,
+        model: None,
     })?;
     binding.activate_queued(name, pid)
 }
@@ -209,6 +211,7 @@ fn a_paused_worker_keeps_its_files_and_unread_calls() {
             files: vec!["c.txt".into()],
             depends_on: vec!["first".into()],
             required: true,
+            model: None,
         })
         .unwrap();
     let post = json!({"text": "@first look"});
@@ -282,7 +285,7 @@ fn a_paused_check_is_no_failed_round() {
     let files = binding.check_files("check").unwrap().unwrap();
     assert_eq!(files, ["a.txt"]);
     // The same assignment runs again as soon as the coordinator asks for it.
-    let existing = binding.existing_assignment("check", "verifier", "Do it");
+    let existing = binding.existing_assignment("check", "verifier", "Do it", None);
     assert_eq!(existing.unwrap(), None);
     repeat(
         &binding,
@@ -514,6 +517,7 @@ fn the_rework_limit_stops_new_work_until_the_user_resumes() {
         files: Vec::new(),
         depends_on: Vec::new(),
         required: true,
+        model: None,
     };
     let finish = binding.manage("finish", &json!({}), &StdFsBackend);
     for refused in [
@@ -624,6 +628,7 @@ fn a_full_run_still_records_results() {
                 files: Vec::new(),
                 depends_on: Vec::new(),
                 required: true,
+                model: None,
             };
             binding.enqueue(&member).err()
         })
@@ -1971,6 +1976,7 @@ fn a_call_says_what_each_member_waits_for() {
             files: Vec::new(),
             depends_on: vec!["busy".into()],
             required: true,
+            model: None,
         })
         .unwrap();
     let poster = start(&binding, "poster", "worker", &["d.txt"]);
@@ -2966,10 +2972,10 @@ fn a_repeated_check_waits_in_the_queue_and_never_counts_as_done() {
         let shown = || binding.describe("critic").unwrap();
         work.approve("critic", "verifier", &[]);
         // The same call twice repeats nothing, but a revised brief does.
-        let same = binding.existing_assignment("critic", "verifier", "Do it");
+        let same = binding.existing_assignment("critic", "verifier", "Do it", None);
         assert!(same.unwrap().unwrap().contains("delivered"));
         assert!(binding.recheck(&critic()).is_err());
-        let look = binding.existing_assignment("critic", "verifier", "Look closer");
+        let look = binding.existing_assignment("critic", "verifier", "Look closer", None);
         assert_eq!(look.unwrap(), None);
         let evidence = || saved_run(&work.dir)["members"]["critic"]["evidence"].clone();
         assert_eq!(evidence(), "ok");
@@ -3033,6 +3039,7 @@ fn a_repeated_check_stays_required() {
         files: vec!["b.rs".into()],
         depends_on: vec!["critic".into()],
         required: true,
+        model: None,
     };
     binding.enqueue(&behind).unwrap();
     binding.member_done(&critic, None, None).unwrap();
@@ -3066,6 +3073,7 @@ fn a_queued_repeat_can_be_cancelled() {
         files: Vec::new(),
         depends_on: vec!["extra".into()],
         required: true,
+        model: None,
     };
     binding.enqueue(&critic).unwrap();
     binding.activate_queued("critic", "pid-critic").unwrap();
@@ -3497,6 +3505,7 @@ fn a_reviewer_of_all_listed_deliverables_is_enough_until_one_changes() {
             files: vec!["planned.rs".into()],
             depends_on: Vec::new(),
             required: false,
+            model: None,
         };
         work.binding.enqueue(&planned).unwrap();
         work.binding

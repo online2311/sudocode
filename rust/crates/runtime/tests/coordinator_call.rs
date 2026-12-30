@@ -72,6 +72,7 @@ impl Place {
             files: vec![file.into()],
             depends_on: Vec::new(),
             required: true,
+            model: None,
         };
         self.binding.enqueue(&member).unwrap();
         self.binding.activate_queued(name, name).unwrap();

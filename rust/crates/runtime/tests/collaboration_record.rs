@@ -398,6 +398,7 @@ fn a_final_text_is_passed_on_in_the_save_that_ends_the_run() {
         files: vec!["helper.rs".into()],
         depends_on: Vec::new(),
         required: true,
+        model: None,
     };
     binding.enqueue(&member).unwrap();
     binding.activate_queued("helper", "helper").unwrap();
@@ -441,6 +442,7 @@ fn a_page_does_not_take_a_round_that_comes_while_it_is_read() {
         files: vec!["helper.rs".into()],
         depends_on: Vec::new(),
         required: true,
+        model: None,
     };
     binding.enqueue(&member).unwrap();
     let ask = |text: &str| {
@@ -863,6 +865,7 @@ fn three_hundred_posts_and_what_is_unread_survive_restarts() {
         files: vec!["a.txt".into()],
         depends_on: Vec::new(),
         required: true,
+        model: None,
     };
     binding.enqueue(&owner).unwrap();
     binding.activate_queued("owner", "pid").unwrap();
@@ -1102,6 +1105,7 @@ fn a_post_beside_the_page_of_a_wait_still_calls_the_coordinator() {
         files: vec!["helper.rs".into()],
         depends_on: Vec::new(),
         required: true,
+        model: None,
     };
     binding.enqueue(&member).unwrap();
     binding.activate_queued("helper", "helper").unwrap();

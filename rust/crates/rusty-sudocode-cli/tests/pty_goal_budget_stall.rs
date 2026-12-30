@@ -368,12 +368,7 @@ fn interview_plan_transition_resets_failure_counter() {
     common::expect_input_line_cleared(&cli, timeout, "ready");
     let before = common::turn_status_marker(&cli);
     cli.send("/grill-me Plan the sync module\r").unwrap();
-    common::expect_screen(
-        &cli,
-        |screen| screen.contains("Interview summary"),
-        timeout,
-        "Interview summary",
-    );
+    common::expect_question(&cli, "How should we proceed?", timeout);
     // Select option 2 to transition into Phase::Plan.
     cli.send("2").unwrap();
     cli.expect("PLAN_PHASE_SURVIVED").unwrap_or_else(|e| {

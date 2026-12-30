@@ -1087,6 +1087,8 @@ fn a_member_cannot_hide_the_task_in_the_terminal() {
     let drafted = draft_with_context("Check the export", TRICKY, "");
     let _server = hiding_member(&env, vec![drafted]);
     let mut team = start(env);
+    // Wide enough for the reason of the member on one line.
+    team.cli.resize(50, 200).unwrap();
     team.turn("/teamwork [skip-interview] Check the import");
     team.wait_for_status("-", "environment_blocked");
     team.cli

@@ -73,7 +73,8 @@ impl Interrupted {
         let mut host = Host::with_client_capabilities(&env, true, &swarm, capabilities);
         let add = env.tool_batch_prompt(&json!([{
             "id": "add", "name": "swarm", "input": {
-                "action": "add", "name": "builder", "brief": brief, "files": ["other.txt"]
+                "action": "add", "name": "builder", "brief": brief, "files": ["other.txt"],
+                "model": "claude-haiku"
             }
         }]));
         prompt(&mut host, "/swarm PARITY_SCENARIO:single_turn_text start");
@@ -132,6 +133,14 @@ impl Interrupted {
                 && body.contains(r#"changed meanwhile: [\"own.txt\"]"#)
         });
         assert!(told, "the worker did not learn what changed");
+        // It keeps the model that the user chose for it.
+        let bodies = self.env.captured_message_bodies().into_iter();
+        let bodies = bodies.map(|body| serde_json::from_str::<Value>(&body).unwrap());
+        let own = bodies.filter(|body| body["messages"][0].to_string().contains("calls_path"));
+        let models: Vec<_> = own.map(|body| body["model"].clone()).collect();
+        assert!(models.len() > 2, "{models:?}");
+        let chosen = |model: &Value| model == "claude-haiku-4-5-20251213";
+        assert!(models.iter().all(chosen), "{models:?}");
         self.host.close();
     }
 }

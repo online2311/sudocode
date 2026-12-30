@@ -195,6 +195,7 @@ impl Team {
             files: files.iter().map(ToString::to_string).collect(),
             depends_on: Vec::new(),
             required: true,
+            model: None,
         })
     }
 
@@ -211,6 +212,7 @@ impl Team {
             files: vec![format!("{name}.rs")],
             depends_on: vec![upstream.into()],
             required: true,
+            model: None,
         };
         self.binding.enqueue(&member)
     }
@@ -2515,6 +2517,7 @@ fn a_repeated_check_that_would_close_a_circle_is_refused() {
             files: Vec::new(),
             depends_on: Vec::new(),
             required: true,
+            model: None,
         };
         if approved {
             team.verify("check");
@@ -2571,6 +2574,7 @@ fn a_repeat_that_would_be_refused_is_not_advised() {
         files: vec!["part.rs".into()],
         depends_on: vec!["whole".into()],
         required: true,
+        model: None,
     };
     binding.enqueue(&look).unwrap();
     binding.activate_queued("look", "look").unwrap();
@@ -2636,6 +2640,7 @@ fn the_way_past_a_member_is_one_that_works() {
             files: vec!["other.rs".into()],
             depends_on: Vec::new(),
             required: true,
+            model: None,
         })
     };
     for mode in [Mode::Swarm, Mode::Teamwork] {
@@ -2803,6 +2808,7 @@ fn an_optional_dependency_that_is_blocked_holds_nobody() {
             files: vec!["optional.rs".into()],
             depends_on: vec!["broken".into(), "asker".into()],
             required: false,
+            model: None,
         })
         .unwrap();
     team.queue_behind("next", "optional");

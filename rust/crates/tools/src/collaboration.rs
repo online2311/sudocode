@@ -7,8 +7,8 @@ use launch::{start_member, start_ready, Launch, Returned, Starter};
 use runtime::{
     background_tasks::BackgroundTasks,
     collaboration::{
-        artifact_path, field, quote_commands, Binding, Mode, NewMember, Pause, ResultWaits,
-        Undecided,
+        artifact_path, chosen_model, field, quote_commands, Binding, Mode, NewMember, Pause,
+        ResultWaits, Undecided,
     },
     fs_backend::FsBackend,
     shell_check::{bare_command, check_alone, expects_failure, hidden_failure},
@@ -23,6 +23,7 @@ mod checks;
 mod guard;
 mod handoff;
 mod launch;
+mod model;
 mod refused;
 mod takeover;
 mod verdict;
@@ -615,11 +616,12 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "action":{"type":"string","enum":["add","wake","return","status","kill","title","finish"]},
+                    "action":{"type":"string","enum":["add","wake","model","return","status","kill","title","finish"]},
                     "name":{"type":"string"},
                     "role":{"type":"string","enum":["worker","reviewer","verifier"]},
                     "brief":{"type":"string"},
                     "files":{"type":"array","items":{"type":"string"},"description":files},
+                    "model":{"type":"string","description":"Only if the user asked for this model, otherwise omit it. A member without it uses yours. With add, the model of the member. A check that you add again keeps its own unless you give another one. With action model, the new one of a worker that has not started, has a result, failed or is paused for its quota. It applies from the next start, for the last two from their return, and the worker keeps its session. `inherit` stands for your model."},
                     "depends_on":{"type":"array","items":{"type":"string"},"description":"Members that must finish first."},
                     "required":{"type":"boolean","description":"Default true. If false, its failure does not block dependents, but return or kill it before checks can start."},
                     "reason":{"type":"string","description":"What a returned worker must correct."},
@@ -798,6 +800,7 @@ fn coordinate(
     match action {
         "add" => add(binding, input, ctx, fs),
         "wake" => wake(binding, field(input, "name")?, ctx, fs),
+        "model" => model::change(binding, input, ctx, fs),
         "return" => return_work(binding, input, ctx, fs),
         "kill" => kill(binding, input, ctx, fs),
         _ => binding.manage(action, input, fs.as_ref()),
@@ -912,6 +915,7 @@ fn add(
         files: parse_rel_paths(input, "files")?,
         depends_on: optional(input, "depends_on")?.unwrap_or_default(),
         required: optional(input, "required")?.unwrap_or(true),
+        model: model::asked(binding, input)?,
     };
     if input.get("files").is_none() {
         if let Some(files) = binding.check_files(&member.name)? {
@@ -919,10 +923,18 @@ fn add(
         }
     }
     let NewMember {
-        name, role, brief, ..
+        name,
+        role,
+        brief,
+        model,
+        ..
     } = &member;
-    if let Some(existing) = binding.existing_assignment(name, role, brief)? {
+    let model = model.as_deref();
+    if let Some(existing) = binding.existing_assignment(name, role, brief, model)? {
         return Ok(existing);
+    }
+    if let Some(model) = model {
+        model::check(binding, model, ctx, fs)?;
     }
     if binding.assignment(name).is_ok() {
         binding.recheck(&member)?;
@@ -963,6 +975,9 @@ fn return_work(
     let scope = parse_rel_paths(input, "scope")?;
     let interrupted = binding.check_return(name, reason, &scope)?;
     let member = binding.assignment(name)?;
+    if let Some(model) = &member.model {
+        model::available(model, ctx, fs)?;
+    }
     let title = format!("return {}", member.title());
     let earlier = binding.earlier_work(name)?;
     let changes = binding.changed_by_user(name, fs.as_ref())?;

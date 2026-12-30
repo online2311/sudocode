@@ -153,6 +153,8 @@ fn an_exhausted_quota_pauses_a_worker_until_it_is_returned() {
         "When the user sends /swarm resume",
         "That counts as the confirmation.",
         "with every file it still has to change",
+        "A worker gets the named model with action model before you return it",
+        "that only helps members without a chosen model of their own",
     ] {
         assert!(reminder.contains(part), "{part}: {reminder}");
     }

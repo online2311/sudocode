@@ -5,12 +5,12 @@ use super::super::{
     spawn_agent_job_on, spawn_prepared_agent, AgentJob, PreparedAgent,
 };
 use super::{
-    handoff, takeover, verdict, Assignment, Binding, FsBackend, Mode, NewMember, PermissionMode,
-    ToolDispatchContext,
+    handoff, model, takeover, verdict, Assignment, Binding, FsBackend, Mode, NewMember,
+    PermissionMode, ToolDispatchContext,
 };
 use runtime::{
     agent_mailbox::neutralize_untrusted_markup, shell_check::bare_command, ContentBlock,
-    ConversationMessage, MessageRole, ProviderFallbackConfig, Session, WorkspaceRootHandoff,
+    ConversationMessage, MessageRole, Session, WorkspaceRootHandoff,
 };
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -450,14 +450,22 @@ impl<'a> Launch<'a> {
             "verifier" => ("Verification", "Run the required foreground checks or, without them, the tests of the project, and report failures. Run each check by itself, because its exit code is the evidence. Do not add `| tail` or `; echo $?`, which hide it. Without tests, every command has to pass by itself. The user sees each command that fails, so explain it. Run a command that has to fail as `command; test $? -eq 2` with its exact exit code, or in a test that asserts the error. If verification fails or no command can verify the task, begin your reply with VERIFICATION_FAILED and explain why. Never modify the implementation."),
             _ => return Err("Expected a worker, reviewer or verifier role".into()),
         };
+        // Read after the claim, from which on nobody can change it.
+        let chosen = self.binding.assignment(&self.member.name)?.model;
+        if let Some(model) = &chosen {
+            model::available(model, self.ctx, self.fs)?;
+        }
         let args = from_value(&json!({
             "description": self.title,
             "name": self.member.name,
             "prompt": format!("{brief}\n{instruction}"),
             "subagent_type": preset,
+            "model": chosen,
             "run_in_background": true
         }))?;
-        let agent = prepare_unregistered_agent_job(args, pid.to_owned(), Some(self.ctx), self.fs)?;
+        let mut agent =
+            prepare_unregistered_agent_job(args, pid.to_owned(), Some(self.ctx), self.fs)?;
+        model::assign(self.binding, &mut agent.job, chosen.is_some())?;
         Ok((agent, saved))
     }
 
@@ -529,10 +537,6 @@ impl<'a> Launch<'a> {
                 json!(required_checks)
             );
         }
-        // The primary model of the fallback settings would replace the model that
-        // this member was given.
-        let fallbacks = job.fallback_config.fallbacks().to_vec();
-        job.fallback_config = ProviderFallbackConfig::new(None, fallbacks);
         job.collaboration = Some(Assignment {
             required_checks,
             baseline,

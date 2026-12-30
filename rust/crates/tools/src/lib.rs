@@ -292,7 +292,7 @@ use runtime::{
     BashCommandOutput, BranchFreshness, ConfigLoader, ContentBlock, ConversationMessage,
     ConversationRuntime, FsBackend, GrepSearchInput, HookAbortSignal, LaneCommitProvenance,
     LaneEvent, LaneEventBlocker, LaneEventName, LaneEventStatus, LaneFailureClass,
-    McpDegradedReport, MessageRole, ModelSwitch, PermissionMode, PermissionPolicy,
+    McpDegradedReport, MessageRole, ModelRoute, ModelSwitch, PermissionMode, PermissionPolicy,
     PromptCacheEvent, ProviderFallbackConfig, RuntimeError, RuntimeObserver,
     RuntimePermissionRuleConfig, Session, StdFsBackend, SubagentIdentity, SubagentLifecycle,
     SubagentPhase, SubagentScope, SubagentSink, SubagentUpdate, SwitchReason, SystemPrompt,
@@ -7820,40 +7820,26 @@ struct ProviderEntry {
 }
 
 impl ProviderEntry {
-    fn route(&self) -> Route {
-        Route {
+    fn route(&self) -> ModelRoute {
+        ModelRoute {
             model: self.model.clone(),
             account: self.account.clone(),
         }
     }
 }
 
-/// One model on one account, which is what a quota belongs to. An account has
-/// one endpoint, and two wire formats of it draw on the same quota.
-#[derive(Clone, PartialEq, Eq)]
-struct Route {
-    model: String,
-    account: String,
-}
-
-impl Route {
-    /// The model, and the name of its account if `other` has the same model.
-    fn label(&self, other: &Self) -> String {
-        if self.model == other.model {
-            format!("{} ({})", self.model, self.account)
-        } else {
-            self.model.clone()
-        }
-    }
-}
+/// Gets a model and whether it has quota.
+type QuotaReporter = Box<dyn Fn(&ModelRoute, bool) + Send>;
 
 /// What one agent job learned about its models. All its clients share it.
 #[derive(Default)]
 struct JobRoutes {
     /// Models that ran out of quota.
-    exhausted: Vec<Route>,
+    exhausted: Vec<ModelRoute>,
+    /// Told of each of them at once, and of each model that answered.
+    on_quota: Option<QuotaReporter>,
     /// The model that the user knows to answer after the latest switch.
-    serving: Option<Route>,
+    serving: Option<ModelRoute>,
 }
 
 type SharedRoutes = Arc<Mutex<JobRoutes>>;
@@ -7939,7 +7925,7 @@ pub(crate) struct ProviderRuntimeClient {
     /// Models in the order they are asked. One without quota leaves the chain.
     chain: Vec<ProviderEntry>,
     /// The model that the user knows to answer.
-    serving: Option<Route>,
+    serving: Option<ModelRoute>,
     /// Set when `serving` has no quota left and no other model answered yet.
     serving_usage: Option<runtime::QuotaUsage>,
     routes: SharedRoutes,
@@ -7994,7 +7980,7 @@ impl ProviderRuntimeClient {
     }
 
     /// Tell the user that `to` answers instead of the model that did so far.
-    fn report_switch(&mut self, to: &Route, reason: SwitchReason) {
+    fn report_switch(&mut self, to: &ModelRoute, reason: SwitchReason) {
         lock_routes(&self.routes).serving = Some(to.clone());
         let Some(from) = self.serving.replace(to.clone()) else {
             return;
@@ -8013,7 +7999,12 @@ impl ProviderRuntimeClient {
     /// Returns where the chain continues, or `None` if no model is left.
     fn drop_exhausted(&mut self, index: usize, usage: &runtime::QuotaUsage) -> Option<usize> {
         let exhausted = self.chain[index].route();
-        lock_routes(&self.routes).exhausted.push(exhausted.clone());
+        let mut known = lock_routes(&self.routes);
+        known.exhausted.push(exhausted.clone());
+        if let Some(report) = &known.on_quota {
+            report(&exhausted, false);
+        }
+        drop(known);
         // A fallback that never answered is no news to the user.
         if self.serving.as_ref() == Some(&exhausted) {
             self.serving_usage = Some(usage.clone());
@@ -8089,6 +8080,21 @@ fn build_provider_entry_with_config(
         account,
         client,
     })
+}
+
+/// The model that an agent asks if it is given `model`, or why it cannot ask it.
+fn agent_model_route(
+    model: &str,
+    ctx: &ToolDispatchContext,
+    fs: &Arc<dyn FsBackend>,
+) -> Result<ModelRoute, String> {
+    let access = api::ModelAccess {
+        fs: Arc::clone(fs),
+        require_mount: ctx.parent_requires_model_mount,
+    };
+    let auth_mode = subagent_auth_mode(None)?;
+    build_provider_entry_with_config(model, &load_sudocode_config(), auth_mode, &access)
+        .map(|entry| entry.route())
 }
 
 /// Provider fallbacks and the subagent step budget, from one config load.
@@ -8324,6 +8330,9 @@ impl ProviderRuntimeClient {
                     let ended =
                         matches!(stop_reason.as_deref(), Some("end_turn" | "stop_sequence"));
                     self.cut_off = !ended;
+                    if let Some(report) = &lock_routes(&self.routes).on_quota {
+                        report(&entry.route(), true);
+                    }
                     let route = Some(entry.route());
                     if route != self.serving {
                         let mut skipped = self.chain[..index].iter().map(ProviderEntry::route);

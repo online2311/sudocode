@@ -66,6 +66,7 @@ fn read_result(status: &str, block: bool) {
         files: vec!["one.rs".into()],
         depends_on: Vec::new(),
         required: true,
+        model: None,
     };
     binding.enqueue(&member).unwrap();
     binding.activate_queued("one", "one").unwrap();

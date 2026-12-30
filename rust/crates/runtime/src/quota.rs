@@ -42,6 +42,26 @@ impl Display for ExhaustedQuota {
     }
 }
 
+/// One model on one account, which is what a quota belongs to. An account has
+/// one endpoint, and two wire formats of it draw on the same quota.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoute {
+    pub model: String,
+    pub account: String,
+}
+
+impl ModelRoute {
+    /// The model, and the name of its account if `other` has the same model.
+    #[must_use]
+    pub fn label(&self, other: &Self) -> String {
+        if self.model == other.model {
+            format!("{} ({})", self.model, self.account)
+        } else {
+            self.model.clone()
+        }
+    }
+}
+
 /// Another configured model answers an agent from now on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSwitch {

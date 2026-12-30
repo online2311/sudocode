@@ -119,6 +119,7 @@ fn finish_without_optional_workers(binding: &Binding) {
             files: files.iter().map(ToString::to_string).collect(),
             depends_on: depends_on.iter().map(ToString::to_string).collect(),
             required,
+            model: None,
         };
         binding.enqueue(&member).unwrap();
     };
@@ -183,6 +184,7 @@ fn a_delivery_does_not_hold_the_session_while_git_answers() {
             files: vec![format!("{name}.txt")],
             depends_on: Vec::new(),
             required,
+            model: None,
         };
         binding.enqueue(&member).unwrap();
     };

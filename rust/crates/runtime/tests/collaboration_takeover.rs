@@ -76,6 +76,7 @@ impl Place {
             files: files.iter().map(ToString::to_string).collect(),
             depends_on: Vec::new(),
             required: true,
+            model: None,
         };
         self.binding.enqueue(&member).unwrap();
     }
@@ -348,6 +349,7 @@ fn a_dependent_waits_for_the_interrupted_member() {
         files: vec!["b.txt".into()],
         depends_on: vec!["one".into()],
         required: true,
+        model: None,
     };
     place.binding.enqueue(&next).unwrap();
     place.take(&one);
@@ -381,6 +383,7 @@ fn an_interrupted_check_still_owes_its_answer() {
                 files: vec!["a.txt".into()],
                 depends_on: Vec::new(),
                 required: true,
+                model: None,
             };
             binding.recheck(&check).unwrap();
             binding.activate_queued("critic", pid).unwrap();

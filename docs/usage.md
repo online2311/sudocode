@@ -1431,6 +1431,24 @@ files and all checks wait until the coordinator returns or retires the failed
 worker. Workers with other files start as usual. `/teamwork status` shows which
 worker holds its files.
 
+A member uses the model of the coordinator turn that starts it. If the result or a call
+of another member starts it, that is the turn that began this chain, so a later change of
+the session's model applies only once a coordinator turn starts the member. The status
+lists the model of every member, or `inherited` for one that only gets its model with its
+next start.
+
+To choose another model for a member, say so, for example `let a reviewer with claude-opus
+check this`. You can also ask for another model for a worker that has not started yet,
+waits after its result, failed or is paused because its model has no quota left. It applies
+from its next start or return, and the worker keeps its session.
+
+A model that you chose stays until you choose again, also after a restart, a return, a
+new call or a repeated check. `providerFallbacks` never replaces it. If scode cannot use
+the model, or an earlier member of the run found its quota used up, the coordinator is
+told why, and no member is added or changed. The model counts as used up until it
+answers a member again, or until you confirm with `/teamwork resume` or `/swarm resume`
+that there is quota.
+
 If a provider reports that the quota of a model is used up, scode does not ask
 that model again. The member becomes `paused`. The status names the model and the
 used and remaining quota, or `unknown` for an amount that the provider did not
@@ -1439,7 +1457,10 @@ failure and does not count as rework, but the run cannot finish while a member i
 paused, whether or not the member is required. When quota is available again, or
 after you switch the session to another model, send `/teamwork resume` or
 `/swarm resume`. That confirms it to the coordinator, which then returns the
-worker or adds the same check again. It can also retire the member. Nothing else
+worker or adds the same check again. A switch of the session does not change a model
+that you chose for a member. To go on with another one, name it for this member. The
+coordinator then changes the model of the paused worker before it returns it, or adds
+the check again with it. The coordinator can also retire the member. Nothing else
 starts a member that is paused for its quota. Members that depend on a paused one,
 directly or through other queued members, say in the status that they wait for it.
 Ordinary rate limiting only delays a member.
@@ -1495,10 +1516,10 @@ cannot take over.
 Two aliases that differ only in their `api` format draw on one quota. scode treats
 them as one model and shows no switch between them.
 
-Members run on the session's model. A configured `providerFallbacks.primary` used
-to replace it and no longer does. `primary` is not a fallback either: no member
-moves to it unless `fallbacks` also lists it. It still replaces the model of
-ordinary sub-agents.
+A fallback only takes over from the model of the session. A member with a model that
+you chose has none, and pauses without quota. `providerFallbacks.primary` replaces the
+model of ordinary sub-agents, but not that of a member. No member moves to it unless
+`fallbacks` also lists it.
 
 scode reads used up quota only from the status and the error codes of a provider,
 never from the text of a message. Some providers give no separate signal, so their
