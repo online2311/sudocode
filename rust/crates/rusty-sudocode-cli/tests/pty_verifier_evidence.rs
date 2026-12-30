@@ -54,10 +54,12 @@ fn verify(team: &mut Team, commands: &[&str]) -> (Value, String) {
     judged(team, before)
 }
 
-/// The same, with a user who is asked about every command and refuses `mktemp`.
+/// The same, with a user who is asked about every command that can do more than look
+/// inside the workspace, and who refuses `mktemp`.
 fn verify_asking(team: &mut Team, commands: &[&str]) -> (Value, String) {
     let before = submit(team, commands, "");
-    for command in commands {
+    let looks = ["ls -la", "pwd"];
+    for command in commands.iter().filter(|command| !looks.contains(command)) {
         let shown = json!({"command": python(command)}).to_string();
         let asks = |screen: &str| {
             let last = screen.rfind("{\"command\":").map(|at| &screen[at..]);

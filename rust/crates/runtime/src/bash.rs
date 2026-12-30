@@ -572,11 +572,45 @@ fn execute_bash_in_session(
     }
 }
 
+/// A program that scode itself starts because of the text of a `bash` command, before
+/// the command runs. Each is Git, which runs the programs that the configuration of
+/// the repository names, and file tools write that configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnProgram {
+    /// Git compares the branch with `main` before the tests of the whole workspace.
+    BranchFreshness,
+    /// Git names the branch, the commit and the author of a push to `main`.
+    ShipProvenance,
+}
+
+/// The programs that scode starts for this command text. Every such start asks this
+/// and so does the judgment of a command that only looks (`bash_looks`), which then
+/// asks the user: the two cannot differ.
+#[must_use]
+pub fn own_programs(command: &str) -> Vec<OwnProgram> {
+    let words: Vec<_> = command.split_whitespace().collect();
+    let text = words.join(" ").to_ascii_lowercase();
+    let tests = [
+        "cargo test --workspace",
+        "cargo test --all",
+        "cargo nextest run --workspace",
+        "cargo nextest run --all",
+    ];
+    let pushes =
+        command.contains("git push") && (command.contains("main") || command.contains("master"));
+    let mut programs = Vec::new();
+    if tests.iter().any(|needle| text.contains(needle)) {
+        programs.push(OwnProgram::BranchFreshness);
+    }
+    if pushes {
+        programs.push(OwnProgram::ShipProvenance);
+    }
+    programs
+}
+
 /// Detect git push to main and emit ship provenance event
 fn detect_and_emit_ship_prepared(command: &str, cwd: &std::path::Path) {
-    let trimmed = command.trim();
-    // Simple detection: git push with main/master
-    if trimmed.contains("git push") && (trimmed.contains("main") || trimmed.contains("master")) {
+    if own_programs(command).contains(&OwnProgram::ShipProvenance) {
         // Emit ship.prepared event
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1315,21 +1349,124 @@ fn prepare_command(
         prepare_sandbox_dirs(cwd);
     }
 
-    if let Some(launcher) = build_linux_sandbox_command(command, cwd, sandbox_status) {
-        let mut prepared = Command::new(launcher.program);
-        prepared.args(launcher.args);
-        prepared.current_dir(cwd);
-        prepared.envs(launcher.env);
-        return prepared;
-    }
-
-    let mut prepared = Command::new(posix_shell());
-    prepared.arg("-lc").arg(command).current_dir(cwd);
-    if sandbox_status.filesystem_active {
-        prepared.env("HOME", cwd.join(SANDBOX_HOME));
-        prepared.env("TMPDIR", cwd.join(SANDBOX_TMP));
+    let mut prepared =
+        if let Some(launcher) = build_linux_sandbox_command(command, cwd, sandbox_status) {
+            let mut prepared = Command::new(launcher.program);
+            prepared.args(launcher.args).envs(launcher.env);
+            prepared
+        } else {
+            let mut prepared = Command::new(posix_shell());
+            prepared.arg("-lc").arg(command);
+            if sandbox_status.filesystem_active {
+                prepared.env("HOME", cwd.join(SANDBOX_HOME));
+                prepared.env("TMPDIR", cwd.join(SANDBOX_TMP));
+            }
+            prepared
+        };
+    prepared.current_dir(cwd);
+    if let Some(home) = home_of_a_look(command, cwd) {
+        prepared.env("HOME", home);
     }
     prepared
+}
+
+/// The home of a command that only looks, which runs without a question in
+/// `workspace-write`. A login shell and the scripts of the system read files of the home
+/// before the command: `.profile`, and on some systems `.i18n` or the programs in `bin`.
+/// The home that the sandbox sets lies in the workspace, and without the sandbox the
+/// home of the user can be the workspace, where tools write without a question. So such
+/// a command gets an empty home outside of it, in every permission mode.
+fn home_of_a_look(command: &str, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    crate::bash_looks::only_looks(command).then(|| empty_home(cwd))
+}
+
+pub(crate) fn has_outside_temp_dir(root: &std::path::Path) -> bool {
+    !outside_temp_candidates(root).is_empty()
+}
+
+fn is_outside_dir(dir: &std::path::Path, boundary: &std::path::Path) -> bool {
+    let Ok(boundary) = boundary.canonicalize() else {
+        return false;
+    };
+    let mut resolved = dir
+        .ancestors()
+        .filter_map(|above| above.canonicalize().ok());
+    let Some(nearest) = resolved.next() else {
+        return false;
+    };
+    !nearest.starts_with(&boundary) && !resolved.any(|above| above.starts_with(&boundary))
+}
+
+fn outside_temp_candidates(cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let workspace = current_workspace_root().ok();
+    let outside = |dir: &std::path::Path| {
+        is_outside_dir(dir, cwd)
+            && workspace
+                .as_deref()
+                .is_none_or(|root| is_outside_dir(dir, root))
+    };
+    let mut candidates = Vec::new();
+    let sys_temp = std::env::temp_dir();
+    if outside(&sys_temp) {
+        candidates.push(sys_temp);
+    }
+    #[cfg(unix)]
+    for dir in ["/tmp", "/var/tmp"] {
+        let path = std::path::PathBuf::from(dir);
+        if outside(&path) && !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    #[cfg(windows)]
+    for var in ["LOCALAPPDATA", "SystemRoot", "WINDIR"] {
+        if let Some(base) = std::env::var_os(var) {
+            let path = std::path::PathBuf::from(base).join("Temp");
+            if outside(&path) && !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates
+}
+
+/// A directory that this process made for itself and that holds nothing. One that
+/// something wrote to is left behind for a new one.
+fn empty_home(cwd: &std::path::Path) -> std::path::PathBuf {
+    static HOME: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+    let mut home = HOME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let workspace = current_workspace_root().ok();
+    let empty_and_outside = |dir: &std::path::PathBuf| {
+        std::fs::read_dir(dir).is_ok_and(|mut files| files.next().is_none())
+            && is_outside_dir(dir, cwd)
+            && workspace
+                .as_deref()
+                .is_none_or(|root| is_outside_dir(dir, root))
+    };
+    if !home.as_ref().is_some_and(empty_and_outside) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let name = format!(
+            "scode-home-{}-{}",
+            std::process::id(),
+            now.map_or(0, |now| now.as_nanos())
+        );
+        let mut created = None;
+        for base in outside_temp_candidates(cwd) {
+            let dir = base.join(&name);
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            // It fails for a name that is there already, so nobody prepares this directory.
+            if builder.create(&dir).is_ok() {
+                created = Some(dir);
+                break;
+            }
+        }
+        *home = created;
+    }
+    // Nothing can be created below a device.
+    home.clone().unwrap_or_else(|| "/dev/null".into())
 }
 
 fn prepare_tokio_command(
@@ -1359,6 +1496,9 @@ fn prepare_tokio_command(
         };
 
     prepared.current_dir(cwd);
+    if let Some(home) = home_of_a_look(command, cwd) {
+        prepared.env("HOME", home);
+    }
     prepared.stdin(Stdio::null());
     prepared
 }
@@ -1371,7 +1511,7 @@ fn prepare_sandbox_dirs(cwd: &std::path::Path) {
 /// The shell that shell commands and background commands run under: `sh`
 /// from `PATH`, or on Windows, the `sh.exe` of the Git installation on `PATH`
 /// when no `sh.exe` is (see [`git_for_windows_sh`]).
-fn posix_shell() -> std::ffi::OsString {
+pub(crate) fn posix_shell() -> std::ffi::OsString {
     if cfg!(windows) {
         if let Some(shell) = git_for_windows_sh(std::env::var_os("PATH").as_deref()) {
             return shell.into_os_string();

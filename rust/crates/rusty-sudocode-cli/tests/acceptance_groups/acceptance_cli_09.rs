@@ -11,6 +11,9 @@ mod pty_agent_rules;
 #[path = "../pty_approval_keys.rs"]
 mod pty_approval_keys;
 
+#[path = "../pty_bash_looks.rs"]
+mod pty_bash_looks;
+
 #[path = "../pty_board_reading.rs"]
 mod pty_board_reading;
 

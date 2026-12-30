@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 /// The home and temporary directory of sandboxed commands, in the workspace.
 pub(crate) const SANDBOX_HOME: &str = ".sandbox-home";
+/// The program that starts the shell in namespaces of its own on Linux.
+pub(crate) const LAUNCHER: &str = "unshare";
 pub(crate) const SANDBOX_TMP: &str = ".sandbox-tmp";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -259,7 +261,7 @@ pub fn build_linux_sandbox_command(
     }
 
     Some(LinuxSandboxCommand {
-        program: "unshare".to_string(),
+        program: LAUNCHER.to_string(),
         args,
         env,
     })
@@ -293,10 +295,10 @@ fn unshare_user_namespace_works() -> bool {
     use std::sync::OnceLock;
     static RESULT: OnceLock<bool> = OnceLock::new();
     *RESULT.get_or_init(|| {
-        if !command_exists("unshare") {
+        if !command_exists(LAUNCHER) {
             return false;
         }
-        std::process::Command::new("unshare")
+        std::process::Command::new(LAUNCHER)
             .args(["--user", "--map-root-user", "true"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

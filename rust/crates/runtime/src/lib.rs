@@ -11,6 +11,7 @@ pub mod agent_types;
 pub mod attention;
 pub mod background_tasks;
 mod bash;
+mod bash_looks;
 pub mod bash_validation;
 mod bootstrap;
 pub mod branch_lock;
@@ -125,9 +126,9 @@ pub mod zone_context;
 
 pub use bash::{
     clear_bash_progress_callback, execute_bash, execute_bash_with_abort,
-    execute_bash_with_progress, execute_bash_with_tasks, launch_background_command,
+    execute_bash_with_progress, execute_bash_with_tasks, launch_background_command, own_programs,
     set_bash_progress_callback, shell_command_in, shell_process_group, BashCommandInput,
-    BashCommandOutput, BashProgress, BashProgressCallback, ShellStatus,
+    BashCommandOutput, BashProgress, BashProgressCallback, OwnProgram, ShellStatus,
     DEFAULT_TOOL_SUBPROCESS_TIMEOUT_MS,
 };
 pub use bootstrap::{BootstrapPhase, BootstrapPlan};

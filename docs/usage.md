@@ -2235,6 +2235,12 @@ The text has to match as it is written in the call, so a rule for `git push` doe
 `cd app && git push`, and one for `notes.txt` does not catch `./notes.txt`. `Monitor` and
 `PowerShell` run commands too and need rules of their own.
 
+In `workspace-write`, a `bash` command that only looks at files inside the workspace runs
+without a question; see
+[Shell commands in `workspace-write`](./permissions-and-sandbox.md#shell-commands-in-workspace-write).
+A `deny` or `ask` rule for such a command still holds. A rule for a file tool, such as
+`Read(secret.txt)`, does not cover `cat secret.txt`.
+
 The `deny` and `ask` lists of all settings files hold together: the settings of a project
 and `settings.local.json` add rules to those of the user and cannot lift one. For `allow`,
 the list of the project replaces the one of the user, and `settings.local.json` replaces

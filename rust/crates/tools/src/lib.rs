@@ -3458,69 +3458,6 @@ pub fn monitor_task_from_tool_result(output: &str) -> Option<&str> {
         .map(|(task, _)| task)
 }
 
-fn classify_bash_permission(command: &str) -> PermissionMode {
-    // Read-only commands that are safe when targeting workspace paths
-    const READ_ONLY_COMMANDS: &[&str] = &[
-        "cat", "head", "tail", "less", "more", "ls", "ll", "dir", "find", "test", "[", "[[",
-        "grep", "rg", "awk", "sed", "file", "stat", "readlink", "wc", "sort", "uniq", "cut", "tr",
-        "pwd", "echo", "printf",
-    ];
-
-    // Get the base command (first word before any args or pipes)
-    let base_cmd = command.split_whitespace().next().unwrap_or("");
-    let base_cmd = base_cmd.split('|').next().unwrap_or("").trim();
-    let base_cmd = base_cmd.split(';').next().unwrap_or("").trim();
-    let base_cmd = base_cmd.split('>').next().unwrap_or("").trim();
-    let base_cmd = base_cmd.split('<').next().unwrap_or("").trim();
-
-    // Check if it's a read-only command
-    let cmd_name = base_cmd.split('/').next_back().unwrap_or(base_cmd);
-    let is_read_only = READ_ONLY_COMMANDS.contains(&cmd_name);
-
-    if !is_read_only {
-        return PermissionMode::DangerFullAccess;
-    }
-
-    // Check if any path argument is outside workspace
-    // Simple heuristic: check for absolute paths not starting with CWD
-    if has_dangerous_paths(command) {
-        return PermissionMode::DangerFullAccess;
-    }
-
-    PermissionMode::WorkspaceWrite
-}
-
-/// Check if command has dangerous paths (outside workspace).
-fn has_dangerous_paths(command: &str) -> bool {
-    // Look for absolute paths
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-
-    for token in tokens {
-        // Skip flags/options
-        if token.starts_with('-') {
-            continue;
-        }
-
-        // Check for absolute paths
-        if token.starts_with('/') || token.starts_with("~/") {
-            // Check if it's within CWD
-            let path = runtime::user_paths::expand_tilde(token);
-            if let Ok(cwd) = current_workspace_root() {
-                if !path.starts_with(&cwd) {
-                    return true; // Path outside workspace
-                }
-            }
-        }
-
-        // Check for parent directory traversal that escapes workspace
-        if token.contains("../..") || token.starts_with("../") && !token.starts_with("./") {
-            return true;
-        }
-    }
-
-    false
-}
-
 fn run_bash(
     input: BashCommandInput,
     abort_signal: Option<&HookAbortSignal>,
@@ -3539,7 +3476,7 @@ fn run_bash(
 }
 
 fn workspace_test_branch_preflight(command: &str) -> Option<BashCommandOutput> {
-    if !is_workspace_test_command(command) {
+    if !runtime::own_programs(command).contains(&runtime::OwnProgram::BranchFreshness) {
         return None;
     }
 
@@ -3572,26 +3509,6 @@ fn workspace_test_branch_preflight(command: &str) -> Option<BashCommandOutput> {
             &missing_fixes,
         )),
     }
-}
-
-fn is_workspace_test_command(command: &str) -> bool {
-    let normalized = normalize_shell_command(command);
-    [
-        "cargo test --workspace",
-        "cargo test --all",
-        "cargo nextest run --workspace",
-        "cargo nextest run --all",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
-}
-
-fn normalize_shell_command(command: &str) -> String {
-    command
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
 }
 
 fn resolve_main_ref(branch: &str) -> Option<String> {
@@ -14851,7 +14768,7 @@ printf 'pwsh:%s' "$1"
             .execute("bash", &json!({ "command": "rm -rf /" }))
             .expect_err("bash should be denied in read-only mode");
         assert!(
-            err.contains("current mode is 'read-only'"),
+            err.contains("current mode is read-only"),
             "should cite active mode: {err}"
         );
     }
@@ -15195,15 +15112,20 @@ impl ToolInvocation<'_> {
         maybe_enforce_permission_check_with_mode(self.enforcer, self.name, self.input, mode)
             .map_err(ToolError::policy_denied)
     }
+    /// The policy judges a shell command by its text, as it does before a question.
+    fn permit_command(&self) -> Result<(), ToolError> {
+        maybe_enforce_permission_check(self.enforcer, self.name, self.input)
+            .map_err(ToolError::policy_denied)
+    }
     fn run_bash(&self) -> Result<String, ToolError> {
         let input: BashCommandInput = tool_input(self.input)?;
-        self.permit(classify_bash_permission(&input.command))?;
+        self.permit_command()?;
         run_bash(input, self.abort_signal, self.background_tasks().as_ref())
     }
     fn run_monitor(&self) -> Result<String, ToolError> {
         let input: MonitorInput = tool_input(self.input)?;
-        // A watch runs arbitrary shell, so it is gated exactly like bash.
-        self.permit(classify_bash_permission(&input.command))?;
+        // A watch runs arbitrary shell and stays behind, so it needs full access.
+        self.permit_command()?;
         // Scoped to this tool call exactly like `bash`: the launcher calls
         // `prepare_terminal`, which REQUIRES the tool identity to register
         // the terminal in the completion journal. Without `for_tool` the

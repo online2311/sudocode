@@ -940,6 +940,24 @@ impl PermissionPolicy {
             || Self::find_restricting_rule(&self.ask_rules, name, input).is_some()
     }
 
+    /// The mode that this call needs. In `workspace-write`, a `bash` command that as a
+    /// whole only looks at files inside the workspace needs no more than that mode, so
+    /// it runs without a question. Deny rules, ask rules and hooks decide as for any
+    /// other call.
+    fn required_mode_of(&self, tool_name: &str, input: &str) -> PermissionMode {
+        let required = self.required_mode_for(tool_name);
+        let only_looks = self.active_mode == PermissionMode::WorkspaceWrite
+            && required == PermissionMode::DangerFullAccess
+            && canonicalize_tool_name(tool_name) == "bash"
+            && crate::workspace_root::current_workspace_root()
+                .is_ok_and(|root| crate::bash_looks::looks_inside(input, &root));
+        if only_looks {
+            PermissionMode::WorkspaceWrite
+        } else {
+            required
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn evaluate(
         &self,
@@ -957,7 +975,7 @@ impl PermissionPolicy {
         }
 
         let current_mode = self.active_mode();
-        let required_mode = self.required_mode_for(tool_name);
+        let required_mode = self.required_mode_of(tool_name, input);
         let ask_rule = Self::find_restricting_rule(&self.ask_rules, tool_name, input);
         let allow_rule =
             Self::find_allowing_rule(&self.allow_rules, tool_name, input).or_else(|| {
