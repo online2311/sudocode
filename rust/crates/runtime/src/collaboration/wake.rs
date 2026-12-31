@@ -133,6 +133,11 @@ impl Member {
         self.pending.is_some() || self.work.new
     }
 
+    /// Whether this member has delivered at least one settled result.
+    pub(super) const fn has_settled(&self) -> bool {
+        self.work.settled > 0
+    }
+
     /// Its result is saved, so it knows all that the present generation saw.
     pub(super) fn settle_work(&mut self) {
         self.work.taken = false;
@@ -264,8 +269,11 @@ impl Run {
         member.status = match &launches {
             Ok(()) if member.continues() => PAUSED,
             Err(_) if member.continues() => "failed",
-            // A check that waits would count as one that delivered.
-            _ if member.role == "worker" && member.checkpoint.is_some() => "waiting",
+            // A check that waits would count as one that delivered. A fresh fork
+            // has a checkpoint before its own first turn settles.
+            _ if member.role == "worker" && member.checkpoint.is_some() && member.has_settled() => {
+                "waiting"
+            }
             Ok(()) => "queued",
             Err(_) => "failed",
         }

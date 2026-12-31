@@ -65,8 +65,9 @@ impl Run {
             return None;
         };
         let member = self.members.get(name)?;
-        // The first run is for the assignment, a return for the correction.
-        let other = member.checkpoint.is_none()
+        // The first run (including a fresh fork before its first result settles)
+        // is for the assignment, a return for the correction.
+        let other = !member.has_settled()
             || member.pending.is_some()
             || member.return_scope.is_some()
             || member.pause.is_some()

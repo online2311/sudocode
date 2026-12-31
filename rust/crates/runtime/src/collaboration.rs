@@ -21,6 +21,7 @@ mod draft;
 mod evidence;
 pub(crate) mod exact;
 mod findings;
+mod lineage;
 mod model;
 mod pause;
 mod peer;
@@ -218,6 +219,12 @@ struct Member {
     /// Its agents whose results wait for a turn in the session `Run::owner`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     queued_results: Vec<String>,
+    /// Source worker name when this member was forked via `add(from=...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forked_from: Option<String>,
+    /// Earlier member replaced by this member via `add(succeeds=...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    succeeded: Option<String>,
 }
 
 const ENDED: &str = "Collaboration is stopped, superseded or awaiting approval";
@@ -288,6 +295,8 @@ impl Member {
             model_route: None,
             unread_results: Vec::new(),
             queued_results: Vec::new(),
+            forked_from: None,
+            succeeded: None,
         }
     }
 
@@ -1849,6 +1858,14 @@ impl Binding {
     }
 
     pub fn activate_queued(&self, name: &str, pid: &str) -> Result<(), String> {
+        self.activate_queued_checkpoint(name, pid).map(drop)
+    }
+
+    pub fn activate_queued_checkpoint(
+        &self,
+        name: &str,
+        pid: &str,
+    ) -> Result<Option<String>, String> {
         self.update(|run| {
             let member = run.members.get(name).ok_or("Unknown member")?;
             run.can_start(name, member)?;
@@ -1856,10 +1873,14 @@ impl Binding {
                 run.assign_work();
             }
             let revision = run.revision;
+            let mut checkpoint = None;
             if let Some(member) = run.members.get_mut(name) {
+                if member.role == "worker" {
+                    checkpoint.clone_from(&member.checkpoint);
+                }
                 member.start(pid, revision);
             }
-            Ok(())
+            Ok(checkpoint)
         })
     }
 
@@ -1874,7 +1895,7 @@ impl Binding {
         self.update(|run| {
             let unstarted = run.members.get(name).is_some_and(|m| {
                 m.status == "queued"
-                    || (m.generation == 1 && m.checkpoint.is_none() && m.status == "failed")
+                    || (m.generation == 1 && !m.has_settled() && m.status == "failed")
             });
             if unstarted {
                 if let Some(removed) = run.members.remove(name) {
@@ -2128,20 +2149,7 @@ impl Binding {
         brief: &str,
         model: Option<&str>,
     ) -> Result<Option<String>, String> {
-        self.update(|run| match run.members.get(name) {
-            Some(member) if run.repeats(member, role, brief) => {
-                run.check_limit().map(|()| None)
-            }
-            Some(member) if member.brief == brief && member.role == role => {
-                member.check_model(name, model)?;
-                Ok(Some(
-                    json!({"member":name,"status":run.shown_status(name, member),"model":member.present_model(),"existing_agent":member.agent_id})
-                        .to_string(),
-                ))
-            }
-            Some(_) => Err("Member name already reserved".into()),
-            None => Ok(None),
-        })
+        self.existing_assignment_with_lineage(name, role, brief, model, None, None)
     }
     /// The files of a check. It keeps them, so a repeat may leave them out.
     pub fn check_files(&self, name: &str) -> Result<Option<Vec<String>>, String> {

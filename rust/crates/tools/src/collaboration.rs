@@ -673,6 +673,8 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
                     "files":{"type":"array","items":{"type":"string"},"description":files},
                     "model":{"type":"string","description":"Only if the user asked for this model, otherwise omit it. A member without it uses yours. With add, the model of the member. A check that you add again keeps its own unless you give another one. With action model, the new one of a worker that has not started, has a result, failed or is paused for its quota. It applies from the next start, for the last two from their return, and the worker keeps its session. With return, switch the worker to this model and continue from its checkpoint. `inherit` stands for your model."},
                     "depends_on":{"type":"array","items":{"type":"string"},"description":"Members that must finish first."},
+                    "from":{"type":"string","description":"With add, fork a new worker from this worker's saved checkpoint, keeping a new read position and no carried requests. Worker to worker only, and not with succeeds."},
+                    "succeeds":{"type":"string","description":"With add, replace this inactive member of the same role, transferring its files, open requests, held writes, and downstream dependencies, and retiring it. Not with from."},
                     "required":{"type":"boolean","description":"Default true. If false, its failure does not block dependents, but return or kill it before checks can start."},
                     "reason":{"type":"string","description":"What a returned worker must correct."},
                     "scope":{"type":"array","items":{"type":"string"},"description":"Workspace-relative paths that a returned worker may modify."},
@@ -957,12 +959,28 @@ fn parse_rel_paths(input: &Value, key: &str) -> Result<Vec<String>, String> {
         .ok_or_else(|| format!("Expected up to 64 relative {key} paths"))
 }
 
+fn parse_member_ref(input: &Value, key: &str) -> Result<Option<String>, String> {
+    let Some(raw) = optional::<Option<String>>(input, key)?.flatten() else {
+        return Ok(None);
+    };
+    let name = raw.trim().trim_start_matches('@');
+    if name.is_empty() {
+        return Err(format!("Expected member name in `{key}`"));
+    }
+    Ok(Some(name.to_owned()))
+}
+
 fn add(
     binding: &Binding,
     input: &Value,
     ctx: &ToolDispatchContext,
     fs: &Arc<dyn FsBackend>,
 ) -> Result<String, String> {
+    let from = parse_member_ref(input, "from")?;
+    let succeeds = parse_member_ref(input, "succeeds")?;
+    if from.is_some() && succeeds.is_some() {
+        return Err("`from` and `succeeds` cannot be used together".into());
+    }
     let mut member = NewMember {
         name: field(input, "name")?.to_owned(),
         role: input["role"].as_str().unwrap_or("worker").to_owned(),
@@ -972,7 +990,7 @@ fn add(
         required: optional(input, "required")?.unwrap_or(true),
         model: model::asked(binding, input)?,
     };
-    if input.get("files").is_none() {
+    if input.get("files").is_none() && from.is_none() && succeeds.is_none() {
         if let Some(files) = binding.check_files(&member.name)? {
             member.files = files;
         }
@@ -985,26 +1003,44 @@ fn add(
         ..
     } = &member;
     let model = model.as_deref();
-    if let Some(existing) = binding.existing_assignment(name, role, brief, model)? {
+    if let Some(existing) = binding.existing_assignment_with_lineage(
+        name,
+        role,
+        brief,
+        model,
+        from.as_deref(),
+        succeeds.as_deref(),
+    )? {
         return Ok(existing);
     }
     let route = model
         .map(|model| model::check(binding, model, ctx, fs))
         .transpose()?;
-    if binding.assignment(name).is_ok() {
+    if from.is_none() && succeeds.is_none() && binding.assignment(name).is_ok() {
         binding.recheck(&member)?;
         if let Some(route) = &route {
             binding.set_model_route(name, Some(route))?;
         }
         return wake(binding, name, ctx, fs);
     }
-    binding.enqueue(&member)?;
+    if let Some(source) = &from {
+        binding.fork(&member, source)?;
+    } else if let Some(old) = &succeeds {
+        if model.is_none() {
+            let inherited = model::effective_route(None, ctx, fs)?;
+            binding.check_quota(&inherited)?;
+        }
+        binding.succeed(&member, old)?;
+    } else {
+        binding.enqueue(&member)?;
+    }
     if let Some(route) = &route {
         binding.set_model_route(name, Some(route))?;
     }
     let started = wake(binding, name, ctx, fs);
-    if started.is_err() {
+    if started.is_err() && succeeds.is_none() {
         // The coordinator sees this error, so it may add the name again.
+        // A successor has already retired the old member and absorbed its state.
         binding.withdraw(name)?;
     }
     started

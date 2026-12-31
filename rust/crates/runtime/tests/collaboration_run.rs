@@ -3916,3 +3916,412 @@ fn late_successful_response_does_not_clear_newly_recorded_exhaustion() {
     binding.check_quota(&route).unwrap();
     assert_eq!(binding.quota_usage(&route).unwrap(), Some(fresh_20));
 }
+
+fn spec(name: &str, role: &str, files: &[&str], depends_on: &[&str]) -> NewMember {
+    NewMember {
+        name: name.into(),
+        role: role.into(),
+        brief: format!("Brief for {name}"),
+        files: files.iter().map(ToString::to_string).collect(),
+        depends_on: depends_on.iter().map(ToString::to_string).collect(),
+        required: true,
+        model: None,
+    }
+}
+
+#[test]
+fn fork_requires_worker_with_checkpoint_and_refuses_restricted_channel_leak() {
+    let (dir, store, binding) = swarm();
+    // Cannot fork before source has a checkpoint.
+    enqueue(&binding, "w1", "worker", &["a.txt"]);
+    let err = binding
+        .fork(&spec("w2", "worker", &["b.txt"], &[]), "w1")
+        .unwrap_err();
+    assert!(err.contains("checkpoint"), "{err}");
+
+    // Reviewer cannot be forked, and cannot fork into a reviewer.
+    binding.activate_queued("w1", "pid-w1").unwrap();
+    binding
+        .member_done("pid-w1", Some("ckpt-w1".into()), None)
+        .unwrap();
+    enqueue(&binding, "rev", "reviewer", &["a.txt"]);
+    let err = binding
+        .fork(&spec("w_from_rev", "worker", &["c.txt"], &[]), "rev")
+        .unwrap_err();
+    assert!(err.contains("only workers"), "{err}");
+    let err = binding
+        .fork(&spec("rev_from_w1", "reviewer", &["c.txt"], &[]), "w1")
+        .unwrap_err();
+    assert!(err.contains("Only a worker"), "{err}");
+
+    // Board posts + open request on w1 before fork.
+    binding
+        .board(
+            None,
+            "swarm_post_message",
+            &json!({"text": "Pre-fork @w1"}),
+            &call("post-1"),
+        )
+        .unwrap();
+    enqueue(&binding, "ann", "worker", &["ann.txt"]);
+    binding.activate_queued("ann", "pid-ann").unwrap();
+    binding
+        .handoff(
+            Some("pid-ann"),
+            &json!({"action": "request", "to": "w1", "text": "Question for w1"}),
+            &call("req-w1"),
+        )
+        .unwrap();
+
+    // Clean fork copies checkpoint, advances read position to head, carries NO requests.
+    binding
+        .fork(&spec("w2", "worker", &["b.txt"], &[]), "w1")
+        .unwrap();
+    assert!(binding.is_fork_start("w2").unwrap());
+    let run = serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(dir.path().join("session.tasks.json")).unwrap(),
+    )
+    .unwrap()["collaboration"]
+        .clone();
+    assert_eq!(run["members"]["w2"]["checkpoint"], "ckpt-w1");
+    assert_eq!(
+        run["members"]["w2"]["read"],
+        run["post_index"].as_array().unwrap().len()
+    );
+    assert_eq!(run["members"]["w1"]["pending"], 1);
+    assert!(run["members"]["w2"]["pending"].is_null());
+
+    // Starting forked w2 yields source checkpoint on activate_queued_checkpoint, with no requests.
+    let ckpt = binding.activate_queued_checkpoint("w2", "pid-w2").unwrap();
+    assert_eq!(ckpt.as_deref(), Some("ckpt-w1"));
+    assert!(binding.requests_for("pid-w2").unwrap().is_none());
+    assert!(binding.is_fork_start("w2").unwrap());
+    binding
+        .member_done("pid-w2", Some("ckpt-w2".into()), None)
+        .unwrap();
+    assert!(!binding.is_fork_start("w2").unwrap());
+
+    // Restricted channel check refuses fork when source may read a restricted post.
+    binding
+        .board(
+            None,
+            "swarm_channel",
+            &json!({"action": "create", "name": "secret", "topic": "Private", "members": ["w1"]}),
+            &call("ch-create"),
+        )
+        .unwrap();
+    binding
+        .board(
+            None,
+            "swarm_post_message",
+            &json!({"text": "Secret detail", "channel": "secret"}),
+            &call("ch-post"),
+        )
+        .unwrap();
+    let err = binding
+        .fork(&spec("w3", "worker", &["d.txt"], &[]), "w1")
+        .unwrap_err();
+    assert!(
+        err.contains("restricted") && err.contains("Nothing was saved"),
+        "{err}"
+    );
+    assert!(
+        !status(&store).contains("w3 (worker)"),
+        "{}",
+        status(&store)
+    );
+}
+
+fn setup_succession_state(dir: &std::path::Path, binding: &Binding) {
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    std::fs::write(dir.join("legacy.txt"), "legacy").unwrap();
+    std::fs::write(dir.join("ann.txt"), "ann").unwrap();
+    std::fs::write(dir.join("helper.txt"), "helper").unwrap();
+    std::fs::write(dir.join("busy.txt"), "busy").unwrap();
+
+    enqueue(binding, "ann", "worker", &["ann.txt"]);
+    binding.activate_queued("ann", "pid-ann").unwrap();
+    enqueue(binding, "helper", "worker", &["helper.txt"]);
+    binding.activate_queued("helper", "pid-helper").unwrap();
+    enqueue(binding, "busy", "worker", &["busy.txt"]);
+    binding.activate_queued("busy", "pid-busy").unwrap();
+
+    enqueue(binding, "w1", "worker", &["a.txt"]);
+    binding.activate_queued("w1", "pid-w1").unwrap();
+    binding.record_write("pid-w1", "legacy.txt").unwrap();
+
+    // Downstream reviewer depends on w1.
+    binding
+        .enqueue(&spec("rev", "reviewer", &[], &["w1"]))
+        .unwrap();
+
+    // ann -> w1 (R1), w1 -> helper (R2).
+    binding
+        .handoff(
+            Some("pid-ann"),
+            &json!({"action": "request", "to": "w1", "text": "Review a.txt"}),
+            &call("r1-ask"),
+        )
+        .unwrap();
+    binding
+        .handoff(
+            Some("pid-w1"),
+            &json!({"action": "request", "to": "helper", "text": "Check helper"}),
+            &call("r2-ask"),
+        )
+        .unwrap();
+    binding
+        .handoff(
+            Some("pid-helper"),
+            &json!({"action": "reply", "request_id": "R2", "revision": 1, "text": "Helper ok"}),
+            &call("r2-reply"),
+        )
+        .unwrap();
+}
+
+fn verify_late_reply_and_resolution(store: &TaskStore, binding: &Binding) {
+    // Late reply from retired w1 on R1 round 1 stays in history as `late` and leaves round 2 untouched.
+    let late = match binding
+        .handoff(
+            Some("pid-w1"),
+            &json!({"action": "reply", "request_id": "R1", "revision": 1, "text": "Late from w1"}),
+            &call("w1-late"),
+        )
+        .unwrap()
+    {
+        Handoff::Saved { receipt, .. } => receipt,
+        Handoff::Page(_) => panic!("expected saved receipt"),
+    };
+    assert_eq!(late["delivery"], "late");
+    assert_eq!(late["current_revision"], 2);
+
+    // Old w1 cannot reply to round 2 or resolve R2.
+    let Err(err) = binding.handoff(
+        Some("pid-w1"),
+        &json!({"action": "reply", "request_id": "R1", "revision": 2, "text": "Hijack"}),
+        &call("w1-r2"),
+    ) else {
+        panic!("expected w1 round 2 reply to be refused");
+    };
+    assert!(err.contains("between ann and w2"), "{err}");
+
+    // History records both R1 round 1 late reply and R1 round 2 active round.
+    let history = match binding
+        .handoff(
+            None,
+            &json!({"action": "history", "request_id": "R1"}),
+            &call("hist"),
+        )
+        .unwrap()
+    {
+        Handoff::Page(p) => serde_json::from_str::<serde_json::Value>(&p).unwrap(),
+        Handoff::Saved { .. } => panic!("expected page"),
+    };
+    let events = history["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["actor"] == "w1" && e["late"].is_string()),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["revision"] == 2 && e["kind"] == "request"),
+        "{events:#?}"
+    );
+
+    // w2 replies to R1 round 2 and resolves R2; ann resolves R1.
+    binding
+        .handoff(
+            Some("pid-w2"),
+            &json!({"action": "reply", "request_id": "R1", "revision": 2, "text": "w2 answered"}),
+            &call("w2-r1"),
+        )
+        .unwrap();
+    binding
+        .handoff(
+            Some("pid-ann"),
+            &json!({"action": "resolve", "request_id": "R1", "revision": 2, "text": "ok"}),
+            &call("ann-res"),
+        )
+        .unwrap();
+    binding
+        .handoff(
+            Some("pid-w2"),
+            &json!({"action": "resolve", "request_id": "R2", "revision": 1, "text": "ok"}),
+            &call("w2-res"),
+        )
+        .unwrap();
+    assert!(!status(store).contains("Exception"), "{}", status(store));
+}
+
+#[test]
+fn succeed_atomically_transfers_files_written_held_requests_depends_on_and_retires_old() {
+    let (dir, store, binding) = swarm();
+    setup_succession_state(dir.path(), &binding);
+
+    // Cannot succeed while w1 is at work.
+    let err = binding
+        .succeed(&spec("w2", "worker", &[], &[]), "w1")
+        .unwrap_err();
+    assert!(err.contains("at work"), "{err}");
+
+    // Cannot succeed with a mismatched role.
+    binding.member_done("pid-w1", None, None).unwrap(); // w1 fails -> held + rev becomes blocked!
+    let err = binding
+        .succeed(&spec("w2_rev", "reviewer", &[], &[]), "w1")
+        .unwrap_err();
+    assert!(err.contains("Role must match"), "{err}");
+
+    // Cannot succeed if transferred/new files overlap another active non-old member.
+    let err = binding
+        .succeed(&spec("w2_conflict", "worker", &["busy.txt"], &[]), "w1")
+        .unwrap_err();
+    assert!(err.contains("conflict with busy"), "{err}");
+
+    // Atomic succession succeeds.
+    binding
+        .succeed(&spec("w2", "worker", &["extra.txt"], &[]), "w1")
+        .unwrap();
+
+    let run = serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(dir.path().join("session.tasks.json")).unwrap(),
+    )
+    .unwrap()["collaboration"]
+        .clone();
+    assert_eq!(run["members"]["w1"]["status"], "killed");
+    assert!(run["members"]["w1"]["pending"].is_null());
+    assert!(run["members"]["w1"]["held"].is_null());
+    assert_eq!(run["members"]["rev"]["depends_on"], json!(["w2"]));
+    assert_eq!(run["members"]["rev"]["status"], "queued");
+
+    let w2 = &run["members"]["w2"];
+    assert_eq!(w2["files"], json!(["a.txt", "extra.txt"]));
+    assert_eq!(w2["written"], json!(["legacy.txt"]));
+
+    // Activate w2: gets R1 (round 2, to=w2) and R2 (round 1, from=w2, state=replied).
+    binding.activate_queued("w2", "pid-w2").unwrap();
+    let pending = match binding
+        .handoff(Some("pid-w2"), &json!({"action": "pending"}), &call("p"))
+        .unwrap()
+    {
+        Handoff::Page(p) => serde_json::from_str::<serde_json::Value>(&p).unwrap(),
+        Handoff::Saved { .. } => panic!("expected page"),
+    };
+    let reqs = pending["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 2, "{pending:#}");
+    assert_eq!(reqs[0]["request_id"], "R1");
+    assert_eq!(reqs[0]["revision"], 2);
+    assert_eq!(reqs[0]["to"], "w2");
+    assert_eq!(reqs[1]["request_id"], "R2");
+    assert_eq!(reqs[1]["from"], "w2");
+    assert_eq!(reqs[1]["state"], "replied");
+
+    verify_late_reply_and_resolution(&store, &binding);
+}
+
+#[test]
+fn succeed_works_at_32_member_capacity_and_refuses_restricted_channel_leak() {
+    let (_dir, _store, binding) = swarm();
+    for i in 1..=32 {
+        enqueue(
+            &binding,
+            &format!("m{i}"),
+            "worker",
+            &[&format!("f{i}.txt")],
+        );
+    }
+    let err = binding
+        .enqueue(&spec("m33", "worker", &["f33.txt"], &[]))
+        .unwrap_err();
+    assert!(err.contains("capacity"), "{err}");
+
+    // Succession replaces m1 atomically at full 32-member capacity.
+    binding
+        .succeed(&spec("m1_next", "worker", &[], &[]), "m1")
+        .unwrap();
+
+    // Restricted channel check refuses succession if old knows restricted posts.
+    binding
+        .board(
+            None,
+            "swarm_channel",
+            &json!({"action": "create", "name": "secret", "topic": "Private", "members": ["m2"]}),
+            &call("ch-create"),
+        )
+        .unwrap();
+    binding
+        .board(
+            None,
+            "swarm_post_message",
+            &json!({"text": "Secret post", "channel": "secret"}),
+            &call("ch-post"),
+        )
+        .unwrap();
+    let err = binding
+        .succeed(&spec("m2_next", "worker", &[], &[]), "m2")
+        .unwrap_err();
+    assert!(
+        err.contains("restricted") && err.contains("Nothing was saved"),
+        "{err}"
+    );
+}
+
+#[test]
+fn succeed_rejects_downstream_depends_on_cycle() {
+    let (_dir, store, binding) = swarm();
+    enqueue(&binding, "w1", "worker", &["w1.txt"]);
+    binding.activate_queued("w1", "pid-w1").unwrap();
+    binding
+        .enqueue(&spec("d1", "worker", &["d1.txt"], &["w1"]))
+        .unwrap();
+    binding
+        .enqueue(&spec("d2", "reviewer", &[], &["d1"]))
+        .unwrap();
+    binding.member_done("pid-w1", None, None).unwrap();
+
+    // w2 depends on d2 (which transitively depends on w1): succeeding w1 would create w2 -> d2 -> d1 -> w2.
+    let err = binding
+        .succeed(&spec("w2", "worker", &[], &["d2"]), "w1")
+        .unwrap_err();
+    assert!(err.contains("cycle") || err.contains("depends on"), "{err}");
+    assert!(
+        !status(&store).contains("w2 (worker)"),
+        "{}",
+        status(&store)
+    );
+}
+
+#[test]
+fn succeed_rejects_double_succession_of_already_succeeded_member() {
+    let (dir, _store, binding) = swarm();
+    enqueue(&binding, "w1", "worker", &["a.txt"]);
+    binding.activate_queued("w1", "pid-w1").unwrap();
+    binding.record_write("pid-w1", "legacy.txt").unwrap();
+    binding.member_done("pid-w1", None, None).unwrap();
+
+    binding
+        .succeed(&spec("w2", "worker", &[], &[]), "w1")
+        .unwrap();
+
+    // A second succession targeting already-succeeded `w1` must fail cleanly without duplicating files.
+    let err = binding
+        .succeed(&spec("w3", "worker", &[], &[]), "w1")
+        .unwrap_err();
+    assert!(
+        err.contains("w2") && err.contains("Nothing was saved"),
+        "{err}"
+    );
+    let run = serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(dir.path().join("session.tasks.json")).unwrap(),
+    )
+    .unwrap()["collaboration"]
+        .clone();
+    assert!(run["members"]["w3"].is_null());
+
+    // Succeeding the active successor `w2` instead works once `w2` is inactive.
+    binding
+        .succeed(&spec("w3", "worker", &[], &[]), "w2")
+        .unwrap();
+}

@@ -2145,4 +2145,142 @@ impl Run {
         })
         .collect()
     }
+
+    /// Question event references for open requests currently addressed to `to`.
+    pub(super) fn question_refs_for_recipient(
+        &self,
+        to: &str,
+    ) -> Vec<(u64, String, EventRef, Vec<Attachment>)> {
+        self.requests
+            .open()
+            .filter(|request| request.to == to)
+            .filter_map(|request| {
+                let question = request.question(request.round).or_else(|| {
+                    request
+                        .entries
+                        .iter()
+                        .rev()
+                        .find(|e| e.kind == Kind::Request)
+                })?;
+                Some((
+                    request.number,
+                    question.actor.clone(),
+                    question.event.clone(),
+                    question.files.clone(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Reassign open requests involving `old` to `new` in the same state change.
+    /// Open requests where `old` is `to` advance a round via `former` (or begin a
+    /// replacement request after `ROUNDS`) so `old`'s past replies stay `late`.
+    /// Open requests where `old` is `from` transfer requester ownership to `new`.
+    pub(super) fn transfer_requests_for_successor(
+        &mut self,
+        old: &str,
+        new: &str,
+        questions: &[(u64, String, String, Vec<Attachment>)],
+    ) -> Result<(), String> {
+        let count = self.requests.list.len();
+        let mut added = Vec::new();
+        for index in 0..count {
+            if !self.requests.list[index].state.is_open() {
+                continue;
+            }
+            if self.requests.list[index].from == old {
+                new.clone_into(&mut self.requests.list[index].from);
+                self.requests.list[index].seen = None;
+            }
+            if self.requests.list[index].to != old {
+                continue;
+            }
+            let number = self.requests.list[index].number;
+            let (actor, text, files) = questions
+                .iter()
+                .find(|(num, _, _, _)| *num == number)
+                .map(|(_, actor, text, files)| (actor.clone(), text.clone(), files.clone()))
+                .ok_or_else(|| format!("Missing question event for request R{number}"))?;
+            let (target_index, round, replaces) = if self.requests.list[index].round >= ROUNDS {
+                let next_number = self.requests.list.len() + added.len() + 1;
+                let from = {
+                    let request = &mut self.requests.list[index];
+                    request.state = State::Superseded;
+                    request.reason = Some(format!("R{next_number} replaces it."));
+                    request.seen = None;
+                    request.reminded = None;
+                    request.from.clone()
+                };
+                added.push(Request {
+                    number: next_number as u64,
+                    from,
+                    to: new.to_owned(),
+                    former: Vec::new(),
+                    round: 1,
+                    replaces: Some(number),
+                    spec_revision: self.specs.len(),
+                    state: State::Submitted,
+                    seen: None,
+                    reminded: None,
+                    reason: None,
+                    entries: Vec::new(),
+                });
+                (count + added.len() - 1, 1, Some(number))
+            } else {
+                let request = &mut self.requests.list[index];
+                let former = std::mem::replace(&mut request.to, new.to_owned());
+                request.former.push((request.round, former));
+                request.round += 1;
+                request.spec_revision = self.specs.len();
+                request.state = State::Submitted;
+                request.seen = None;
+                request.reminded = None;
+                request.reason = None;
+                (index, request.round, None)
+            };
+
+            let req_id = format!("R{}", replaces.map_or(number, |_| target_index as u64 + 1));
+            let mut body = json!({
+                "request_id": req_id,
+                "revision": round,
+                "to": new,
+                "text": text,
+            });
+            if let Some(prev) = replaces {
+                body["replaces"] = json!(format!("R{prev}"));
+            }
+            if !files.is_empty() {
+                body["files"] = json!(files);
+            }
+            let call_id = format!("succeed:{old}:{new}:{req_id}:{round}");
+            let event = self.event(
+                &actor,
+                &Call::of_runtime(&call_id),
+                Kind::Request.name(),
+                body,
+            );
+            let event = self.record.append(event);
+            self.requests.seq += 1;
+            let entry = Entry {
+                seq: self.requests.seq,
+                round,
+                kind: Kind::Request,
+                actor: actor.clone(),
+                call: Call::of_runtime(&call_id).key(self.id, &actor),
+                content: short_digest(&json!([Kind::Request, new, (req_id, round), text, files])),
+                late: None,
+                passed_on: false,
+                files,
+                event,
+            };
+            if target_index < count {
+                self.requests.list[target_index].entries.push(entry);
+            } else {
+                added[target_index - count].entries.push(entry);
+            }
+        }
+        self.requests.list.extend(added);
+        self.call_for_requests(new);
+        Ok(())
+    }
 }

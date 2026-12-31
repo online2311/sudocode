@@ -74,6 +74,9 @@ mod pty_member_contract;
 #[path = "../pty_member_guard.rs"]
 mod pty_member_guard;
 
+#[path = "../pty_member_lineage.rs"]
+mod pty_member_lineage;
+
 #[path = "../pty_member_model.rs"]
 mod pty_member_model;
 
