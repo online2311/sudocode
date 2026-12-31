@@ -22,7 +22,7 @@ struct ReleaseOnDrop(PathBuf);
 
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        for name in ["go", "start", "kill", "end"] {
+        for name in ["go", "go_first", "start", "kill", "end"] {
             let _ = std::fs::write(self.0.join(name), "");
         }
     }
@@ -347,7 +347,10 @@ fn an_answer_does_not_reach_the_approval_after_the_one_it_was_for() {
     let set = |name: &str, calls: &Value| {
         std::fs::write(script(name), calls.to_string()).unwrap();
     };
-    set("first", &json!([bash("touch first.txt")]));
+    set(
+        "first",
+        &json!([gated("go_first", bash("touch first.txt"))]),
+    );
     set("second", &json!([gated("go", bash("touch second.txt"))]));
     let spawn = |name: &str, kind: &str| {
         let calls = json!({"calls_path": script(name)});
@@ -381,6 +384,7 @@ fn an_answer_does_not_reach_the_approval_after_the_one_it_was_for() {
         "killer",
         &json!([gated("start", bash("true")), gated("kill", kill)]),
     );
+    std::fs::write(root.join("go_first"), "").unwrap();
     std::fs::write(root.join("start"), "").unwrap();
 
     common::expect_question(&cli, ASKS, TIMEOUT);
