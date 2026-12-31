@@ -11,6 +11,28 @@ pub struct QuotaUsage {
     pub remaining: Option<String>,
 }
 
+impl QuotaUsage {
+    /// Whether the provider reported at least one quota amount.
+    #[must_use]
+    pub const fn is_known(&self) -> bool {
+        self.used.is_some() || self.remaining.is_some()
+    }
+
+    /// Numeric percentage parsed from `used` (for example, `"92.5%"` -> `92.5`).
+    #[must_use]
+    pub fn used_percent(&self) -> Option<f64> {
+        let raw = self.used.as_deref()?.trim();
+        let number = raw.strip_suffix('%').unwrap_or(raw).trim();
+        number.parse::<f64>().ok().filter(|n| n.is_finite())
+    }
+
+    /// Whether reported usage has reached the 90% warning threshold.
+    #[must_use]
+    pub fn warns(&self) -> bool {
+        self.used_percent().is_some_and(|pct| pct >= 90.0)
+    }
+}
+
 impl Display for QuotaUsage {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let amount = |value: &Option<String>| value.clone().unwrap_or_else(|| "unknown".into());
@@ -51,6 +73,12 @@ pub struct ModelRoute {
 }
 
 impl ModelRoute {
+    /// Canonical storage key per `(model, account)` route.
+    #[must_use]
+    pub fn quota_key(&self) -> String {
+        format!("{} ({})", self.model, self.account)
+    }
+
     /// The model, and the name of its account if `other` has the same model.
     #[must_use]
     pub fn label(&self, other: &Self) -> String {

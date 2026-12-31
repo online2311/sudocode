@@ -372,16 +372,31 @@ fn another_model_ends_the_failed_launches() {
 #[test]
 fn a_model_that_answers_again_needs_no_confirmation() {
     let mut team = start("member-model-renewed", "swarm");
-    let quota = Quota::used_up(team.env.workspace_root(), HAIKU.1);
+    let root = team.env.workspace_root().to_path_buf();
+    let quota = Quota(root.join("model-errors.json"));
+    quota.renew();
+    let wait_script = "touch helper-started; until [ -e helper-renewed ]; do sleep 0.05; done";
+    let helper_brief = quota.brief(&team.runs(wait_script));
+    team.submit(
+        &json!({"action": "add", "name": "helper", "brief": helper_brief, "model": HAIKU.0}),
+    );
+    wait_for(&root.join("helper-started"));
+
+    quota.refuse(&[HAIKU.1], "402 Payment Required", "billing_error");
     let brief = quota.brief(&format!("{REPORT} builder"));
     team.submit(&json!({"action": "add", "name": "builder", "brief": brief, "model": HAIKU.0}));
     team.expect("Sub-agent worker builder: paused", "end");
+
     let second = json!({"action": "add", "name": "second", "brief": REPORT, "model": HAIKU.0});
     team.call(&second, "is used up");
-    quota.renew();
     let back = json!({
         "action": "return", "name": "builder", "reason": "Go on", "scope": ["part.txt"]
     });
+    team.call(&back, "is used up");
+
+    quota.renew();
+    std::fs::write(root.join("helper-renewed"), "").unwrap();
+    team.expect("Sub-agent worker helper: completed", "helper finishes");
     team.call(&back, "Sub-agent return worker builder: completed");
     team.call(&second, "Sub-agent worker second: completed");
     exit(team.cli);

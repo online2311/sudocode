@@ -671,7 +671,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
                     "role":{"type":"string","enum":["worker","reviewer","verifier"]},
                     "brief":{"type":"string"},
                     "files":{"type":"array","items":{"type":"string"},"description":files},
-                    "model":{"type":"string","description":"Only if the user asked for this model, otherwise omit it. A member without it uses yours. With add, the model of the member. A check that you add again keeps its own unless you give another one. With action model, the new one of a worker that has not started, has a result, failed or is paused for its quota. It applies from the next start, for the last two from their return, and the worker keeps its session. `inherit` stands for your model."},
+                    "model":{"type":"string","description":"Only if the user asked for this model, otherwise omit it. A member without it uses yours. With add, the model of the member. A check that you add again keeps its own unless you give another one. With action model, the new one of a worker that has not started, has a result, failed or is paused for its quota. It applies from the next start, for the last two from their return, and the worker keeps its session. With return, switch the worker to this model and continue from its checkpoint. `inherit` stands for your model."},
                     "depends_on":{"type":"array","items":{"type":"string"},"description":"Members that must finish first."},
                     "required":{"type":"boolean","description":"Default true. If false, its failure does not block dependents, but return or kill it before checks can start."},
                     "reason":{"type":"string","description":"What a returned worker must correct."},
@@ -988,14 +988,20 @@ fn add(
     if let Some(existing) = binding.existing_assignment(name, role, brief, model)? {
         return Ok(existing);
     }
-    if let Some(model) = model {
-        model::check(binding, model, ctx, fs)?;
-    }
+    let route = model
+        .map(|model| model::check(binding, model, ctx, fs))
+        .transpose()?;
     if binding.assignment(name).is_ok() {
         binding.recheck(&member)?;
+        if let Some(route) = &route {
+            binding.set_model_route(name, Some(route))?;
+        }
         return wake(binding, name, ctx, fs);
     }
     binding.enqueue(&member)?;
+    if let Some(route) = &route {
+        binding.set_model_route(name, Some(route))?;
+    }
     let started = wake(binding, name, ctx, fs);
     if started.is_err() {
         // The coordinator sees this error, so it may add the name again.
@@ -1028,11 +1034,17 @@ fn return_work(
     let name = field(input, "name")?;
     let reason = field(input, "reason")?;
     let scope = parse_rel_paths(input, "scope")?;
+    let asked_model: Option<Option<String>> = optional::<Option<String>>(input, "model")?
+        .flatten()
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| chosen_model(&raw));
     let interrupted = binding.check_return(name, reason, &scope)?;
     let member = binding.assignment(name)?;
-    if let Some(model) = &member.model {
-        model::available(model, ctx, fs)?;
-    }
+    let target_choice = asked_model
+        .as_ref()
+        .map_or(member.model.as_deref(), Option::as_deref);
+    let target_route = model::effective_route(target_choice, ctx, fs)?;
+    binding.check_quota(&target_route)?;
     let title = format!("return {}", member.title());
     let earlier = binding.earlier_work(name)?;
     let changes = binding.changed_by_user(name, fs.as_ref())?;
@@ -1047,7 +1059,14 @@ fn return_work(
     let launch = Launch::new(binding, &member, title, ctx, fs).returning(returned);
     launch.start(
         |pid| {
-            binding.prepare_return(name, reason, &scope, pid)?;
+            binding.prepare_return_with_model(
+                name,
+                reason,
+                &scope,
+                pid,
+                asked_model.as_ref().map(|choice| choice.as_deref()),
+                Some(&target_route),
+            )?;
             // Read after the claim. No other agent of this worker can save now.
             Ok(binding.earlier_work(name)?.checkpoint)
         },

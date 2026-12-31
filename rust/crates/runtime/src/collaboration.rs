@@ -208,6 +208,9 @@ struct Member {
     /// The latest switch to another model in this generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_switch: Option<crate::ModelSwitch>,
+    /// Resolved route for the member's effective model, for quota lookups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_route: Option<crate::ModelRoute>,
     /// Its agents that ended with a result that starts no turn and that the
     /// coordinator has not read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -282,6 +285,7 @@ impl Member {
             model: spec.model.clone(),
             inherited_model: None,
             model_switch: None,
+            model_route: None,
             unread_results: Vec::new(),
             queued_results: Vec::new(),
         }
@@ -394,6 +398,9 @@ impl Member {
         self.pause = None;
         self.inherited_model = None;
         self.model_switch = None;
+        if self.model.is_none() {
+            self.model_route = None;
+        }
         self.work.take();
     }
 
@@ -531,6 +538,18 @@ pub struct Run {
     /// Models without quota, until one answers again or the user resumes the run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exhausted: Vec<crate::ModelRoute>,
+    /// Codex quota usage reported per model route.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    quota_usage: BTreeMap<String, crate::QuotaUsage>,
+    /// Monotonic counter bumped when quota exhaustion or usage changes.
+    #[serde(default, skip_serializing_if = "crate::agent_mailbox::is_zero")]
+    quota_epoch: u64,
+    /// `quota_epoch` at which each route was marked exhausted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    exhausted_epoch: BTreeMap<String, u64>,
+    /// `quota_epoch` at which each route's `quota_usage` was last updated.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    usage_epoch: BTreeMap<String, u64>,
     /// The state that the latest stall notice described.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stall_notice: Option<String>,
@@ -677,6 +696,10 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
         prior_checks: Vec::new(),
         rework: rework::Rework::default(),
         exhausted: Vec::new(),
+        quota_usage: BTreeMap::new(),
+        quota_epoch: 0,
+        exhausted_epoch: BTreeMap::new(),
+        usage_epoch: BTreeMap::new(),
         stall_notice: None,
         ignored,
         left: false,
@@ -1029,6 +1052,7 @@ impl Run {
             "resume" if self.phase == Phase::Running => {
                 self.rework.resume();
                 self.exhausted.clear();
+                self.exhausted_epoch.clear();
                 start = true;
             }
             "resume" => {
@@ -1607,6 +1631,7 @@ impl Run {
         if m.model_switch.is_none() {
             let _ = write!(s, " · model {}", m.present_model());
         }
+        self.describe_member_quota(m, s);
         // In another phase nobody can return or kill it.
         if self.phase == Phase::Running && m.holding() {
             s.push_str(if m.comes_back() {
@@ -1926,23 +1951,7 @@ impl Binding {
         scope: &[String],
         pid: &str,
     ) -> Result<(), String> {
-        let paused = self.update(|run| {
-            run.check_return(name, scope)?;
-            run.invalidate_checks_for_scope(name, scope);
-            run.assign_work();
-            let revision = run.revision;
-            let member = run.members.get_mut(name).ok_or("Unknown member")?;
-            let paused = member.paused();
-            member.start(pid, revision);
-            member.return_scope = Some(scope.to_vec());
-            member.reason = Some(format!("{}{reason}", takeover::RETURNED));
-            Ok(paused)
-        })?;
-        // Continuing after a pause corrects nothing.
-        if !paused {
-            self.record(CollaborationKind::Return, Some("worker"));
-        }
-        Ok(())
+        self.prepare_return_with_model(name, reason, scope, pid, None, None)
     }
 
     pub fn member_environment_blocked(&self, pid: &str, detail: &str) -> Result<(), String> {

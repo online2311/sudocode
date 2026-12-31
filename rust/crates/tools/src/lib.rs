@@ -7764,16 +7764,37 @@ impl ProviderEntry {
     }
 }
 
-/// Gets a model and whether it has quota.
-type QuotaReporter = Box<dyn Fn(&ModelRoute, bool) + Send>;
+/// Gets a model, whether it has quota, optional Codex usage, and the
+/// request's starting epoch.
+type QuotaReporter = Box<dyn Fn(&ModelRoute, bool, Option<&runtime::QuotaUsage>, u64) + Send>;
+/// Reads the run's current monotonic quota epoch without locking writes.
+type QuotaEpochReader = Box<dyn Fn() -> u64 + Send + Sync>;
+/// Checks without locking writes whether `route` can be cleared at `epoch`.
+type QuotaClearChecker = Box<dyn Fn(&ModelRoute, u64) -> bool + Send + Sync>;
+/// Records the route that now answers for this member.
+type RouteServingReporter = Box<dyn Fn(&ModelRoute) + Send>;
 
 /// What one agent job learned about its models. All its clients share it.
 #[derive(Default)]
 struct JobRoutes {
     /// Models that ran out of quota.
     exhausted: Vec<ModelRoute>,
-    /// Told of each of them at once, and of each model that answered.
+    /// Local monotonic counter bumped on quota exhaustion or new usage.
+    epoch: u64,
+    /// Local `epoch` at which each route key was marked exhausted.
+    exhausted_at: BTreeMap<String, u64>,
+    /// Latest Codex quota usage reported per route key.
+    last_usage: BTreeMap<String, runtime::QuotaUsage>,
+    /// Local `epoch` at which `last_usage` was recorded per route key.
+    usage_at: BTreeMap<String, u64>,
+    /// Told of each of them at once, and of each model that answered when state changes.
     on_quota: Option<QuotaReporter>,
+    /// Reads the run's quota epoch before sending a request.
+    on_quota_epoch: Option<QuotaEpochReader>,
+    /// Checks whether `Run.exhausted` has a clearable entry for a route.
+    can_clear_exhausted: Option<QuotaClearChecker>,
+    /// Updates the member's active route when fallback switches models.
+    on_route_serving: Option<RouteServingReporter>,
     /// The model that the user knows to answer after the latest switch.
     serving: Option<ModelRoute>,
 }
@@ -7917,7 +7938,13 @@ impl ProviderRuntimeClient {
 
     /// Tell the user that `to` answers instead of the model that did so far.
     fn report_switch(&mut self, to: &ModelRoute, reason: SwitchReason) {
-        lock_routes(&self.routes).serving = Some(to.clone());
+        {
+            let mut known = lock_routes(&self.routes);
+            known.serving = Some(to.clone());
+            if let Some(report) = &known.on_route_serving {
+                report(to);
+            }
+        }
         let Some(from) = self.serving.replace(to.clone()) else {
             return;
         };
@@ -7935,10 +7962,18 @@ impl ProviderRuntimeClient {
     /// Returns where the chain continues, or `None` if no model is left.
     fn drop_exhausted(&mut self, index: usize, usage: &runtime::QuotaUsage) -> Option<usize> {
         let exhausted = self.chain[index].route();
+        let key = exhausted.quota_key();
         let mut known = lock_routes(&self.routes);
+        known.epoch = known.epoch.saturating_add(1);
+        let epoch = known.epoch;
         known.exhausted.push(exhausted.clone());
+        known.exhausted_at.insert(key.clone(), epoch);
+        if usage.is_known() {
+            known.last_usage.insert(key.clone(), usage.clone());
+            known.usage_at.insert(key, epoch);
+        }
         if let Some(report) = &known.on_quota {
-            report(&exhausted, false);
+            report(&exhausted, false, usage.is_known().then_some(usage), 0);
         }
         drop(known);
         // A fallback that never answered is no news to the user.
@@ -8215,6 +8250,57 @@ impl ApiClient for ProviderRuntimeClient {
 }
 
 impl ProviderRuntimeClient {
+    fn quota_request_epochs(&self) -> (u64, u64) {
+        let known = lock_routes(&self.routes);
+        let run_epoch = known.on_quota_epoch.as_ref().map_or(0, |read| read());
+        (known.epoch, run_epoch)
+    }
+
+    fn record_quota_success(
+        &self,
+        entry_route: &ModelRoute,
+        quota_usage: Option<&runtime::QuotaUsage>,
+        local_epoch: u64,
+        run_epoch: u64,
+    ) {
+        let key = entry_route.quota_key();
+        let mut known = lock_routes(&self.routes);
+        let stale_exhaustion = known
+            .exhausted_at
+            .get(&key)
+            .is_some_and(|&at| local_epoch < at);
+        let had_local_exhausted = known.exhausted.contains(entry_route);
+        if !stale_exhaustion && had_local_exhausted {
+            known.exhausted.retain(|r| r != entry_route);
+            known.exhausted_at.remove(&key);
+        }
+        let usage_changed = quota_usage.is_some_and(|usage| {
+            usage.is_known()
+                && !stale_exhaustion
+                && known.usage_at.get(&key).is_none_or(|&at| local_epoch >= at)
+                && known.last_usage.get(&key) != Some(usage)
+        });
+        if usage_changed {
+            if let Some(usage) = quota_usage {
+                known.epoch = known.epoch.saturating_add(1);
+                let next_epoch = known.epoch;
+                known.last_usage.insert(key.clone(), usage.clone());
+                known.usage_at.insert(key, next_epoch);
+            }
+        }
+        let needs_clear = !stale_exhaustion
+            && (had_local_exhausted
+                || known
+                    .can_clear_exhausted
+                    .as_ref()
+                    .is_some_and(|check| check(entry_route, run_epoch)));
+        if needs_clear || usage_changed {
+            if let Some(report) = &known.on_quota {
+                report(entry_route, true, quota_usage, run_epoch);
+            }
+        }
+    }
+
     async fn stream_with_tool_availability(
         &mut self,
         request: ApiRequest,
@@ -8261,15 +8347,20 @@ impl ProviderRuntimeClient {
             message_request.max_tokens = max_tokens_for_model(&entry.model);
 
             let model = entry.model.clone();
+            let (local_epoch, run_epoch) = self.quota_request_epochs();
             let error = match stream_with_provider(&entry.client, &message_request).await {
-                Ok((events, stop_reason)) => {
+                Ok((events, stop_reason, quota_usage)) => {
                     let ended =
                         matches!(stop_reason.as_deref(), Some("end_turn" | "stop_sequence"));
                     self.cut_off = !ended;
-                    if let Some(report) = &lock_routes(&self.routes).on_quota {
-                        report(&entry.route(), true);
-                    }
-                    let route = Some(entry.route());
+                    let entry_route = entry.route();
+                    self.record_quota_success(
+                        &entry_route,
+                        quota_usage.as_ref(),
+                        local_epoch,
+                        run_epoch,
+                    );
+                    let route = Some(entry_route);
                     if route != self.serving {
                         let mut skipped = self.chain[..index].iter().map(ProviderEntry::route);
                         let reason = if let Some(usage) = self.serving_usage.take() {
@@ -8322,7 +8413,14 @@ impl ProviderRuntimeClient {
 async fn stream_with_provider(
     client: &ProviderClient,
     message_request: &MessageRequest,
-) -> Result<(Vec<AssistantEvent>, Option<String>), Box<ApiError>> {
+) -> Result<
+    (
+        Vec<AssistantEvent>,
+        Option<String>,
+        Option<runtime::QuotaUsage>,
+    ),
+    Box<ApiError>,
+> {
     let mut stream = client.stream_message(message_request, None).await?;
     let mut events = Vec::new();
     let mut pending_tools: BTreeMap<u32, (String, String, String, Option<String>)> =
@@ -8418,7 +8516,7 @@ async fn stream_with_provider(
         .iter()
         .any(|event| matches!(event, AssistantEvent::MessageStop))
     {
-        return Ok((events, stop_reason));
+        return Ok((events, stop_reason, stream.quota_usage().cloned()));
     }
 
     // Nothing usable came out of the stream. Ask once more — same request,
@@ -8429,11 +8527,19 @@ async fn stream_with_provider(
     // (measured: `stream: false` died at 50.3s where `stream: true` had its
     // first byte at 1.7s and ran 201.8s to completion). A sub-agent's request
     // carries a whole conversation, so it is exactly the slow kind.
-    let mut response = client.send_message_streamed(message_request, None).await?;
+    let streaming = MessageRequest {
+        stream: true,
+        ..message_request.clone()
+    };
+    let mut retry_stream = client.stream_message(&streaming, None).await?;
+    let mut response = retry_stream
+        .collect_response(&message_request.model)
+        .await?;
+    let quota_usage = retry_stream.quota_usage().cloned();
     let stop_reason = response.stop_reason.take();
     let mut events = response_to_events(response);
     push_prompt_cache_record(client, &mut events);
-    Ok((events, stop_reason))
+    Ok((events, stop_reason, quota_usage))
 }
 
 struct SubagentToolExecutor {

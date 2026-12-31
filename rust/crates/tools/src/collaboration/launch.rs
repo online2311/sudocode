@@ -452,20 +452,27 @@ impl<'a> Launch<'a> {
         };
         // Read after the claim, from which on nobody can change it.
         let chosen = self.binding.assignment(&self.member.name)?.model;
-        if let Some(model) = &chosen {
-            model::available(model, self.ctx, self.fs)?;
+        let effective_route = model::effective_route(chosen.as_deref(), self.ctx, self.fs)?;
+        if self.returned.is_some() {
+            self.binding.check_quota(&effective_route)?;
         }
+        let warning = model::quota_warning(self.binding, &effective_route)?.unwrap_or_default();
         let args = from_value(&json!({
             "description": self.title,
             "name": self.member.name,
-            "prompt": format!("{brief}\n{instruction}"),
+            "prompt": format!("{brief}\n{instruction}{warning}"),
             "subagent_type": preset,
             "model": chosen,
             "run_in_background": true
         }))?;
         let mut agent =
             prepare_unregistered_agent_job(args, pid.to_owned(), Some(self.ctx), self.fs)?;
-        model::assign(self.binding, &mut agent.job, chosen.is_some())?;
+        model::assign(
+            self.binding,
+            &mut agent.job,
+            chosen.is_some(),
+            Some(&effective_route),
+        )?;
         Ok((agent, saved))
     }
 

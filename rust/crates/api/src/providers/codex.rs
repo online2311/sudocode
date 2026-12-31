@@ -192,12 +192,14 @@ impl CodexClient {
             )
             .await?;
 
+        let quota_usage = crate::quota::usage(result.response.headers());
         Ok(MessageStream {
             response: result.response,
             parser: SseParser::new(),
             pending: VecDeque::new(),
             done: false,
             state: StreamState::new(request.model.clone()),
+            quota_usage: quota_usage.is_known().then_some(quota_usage),
         })
     }
 }
@@ -464,6 +466,7 @@ pub struct MessageStream {
     pending: VecDeque<StreamEvent>,
     done: bool,
     state: StreamState,
+    quota_usage: Option<runtime::QuotaUsage>,
 }
 
 impl MessageStream {
@@ -471,6 +474,11 @@ impl MessageStream {
     #[must_use]
     pub fn request_id(&self) -> Option<&str> {
         None
+    }
+
+    #[must_use]
+    pub const fn quota_usage(&self) -> Option<&runtime::QuotaUsage> {
+        self.quota_usage.as_ref()
     }
 
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {

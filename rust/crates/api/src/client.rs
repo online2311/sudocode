@@ -397,6 +397,7 @@ impl ProviderClient {
             .scope(self.stream_message_raw(request, trace_id))
             .await?;
         let provider = inner.provider_label();
+        let quota_usage = inner.quota_usage();
         Ok(MessageStream {
             inner: Some(inner),
             replay: (!request_bound()).then(|| ReplayRequest {
@@ -412,6 +413,7 @@ impl ProviderClient {
             done: false,
             last_request_id: None,
             dashscope: self.dashscope(),
+            quota_usage,
         })
     }
 
@@ -540,6 +542,14 @@ impl RawMessageStream {
             Self::Gemini(_) => "gemini",
         }
     }
+
+    #[must_use]
+    pub fn quota_usage(&self) -> Option<runtime::QuotaUsage> {
+        match self {
+            Self::Codex(stream) => stream.quota_usage().cloned(),
+            Self::Anthropic(_) | Self::OpenAiCompat(_) | Self::Gemini(_) => None,
+        }
+    }
 }
 
 /// A logical provider stream. Socket bytes, SSE comments and provider pings do
@@ -557,6 +567,7 @@ pub struct MessageStream {
     done: bool,
     last_request_id: Option<String>,
     dashscope: bool,
+    quota_usage: Option<runtime::QuotaUsage>,
 }
 
 struct ReplayRequest {
@@ -588,6 +599,11 @@ impl MessageStream {
     #[must_use]
     pub const fn provider_label(&self) -> &'static str {
         self.provider
+    }
+
+    #[must_use]
+    pub const fn quota_usage(&self) -> Option<&runtime::QuotaUsage> {
+        self.quota_usage.as_ref()
     }
 
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {
@@ -664,6 +680,7 @@ impl MessageStream {
                         {
                             Ok(inner) => {
                                 self.last_request_id = inner.request_id().map(ToOwned::to_owned);
+                                self.quota_usage = inner.quota_usage();
                                 self.inner = Some(inner);
                             }
                             Err(error) => {

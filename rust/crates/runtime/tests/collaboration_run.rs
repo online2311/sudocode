@@ -3803,3 +3803,116 @@ fn members_of_a_damaged_run_that_wait_for_each_other_end_no_command() {
     let stopped = store.collaborate(Mode::Swarm, "stop").unwrap().message;
     assert!(stopped.contains("Stopped"), "{stopped}");
 }
+
+#[test]
+fn normal_quota_turns_do_not_acquire_write_lock_or_rewrite_run() {
+    let (dir, store, binding) = swarm();
+    let pid = start(&binding, "one", "worker", &["a.txt"]);
+    let route = runtime::ModelRoute {
+        model: "gpt-5-codex".into(),
+        account: "api-key/codex".into(),
+    };
+    binding.record_model_route(&pid, &route).unwrap();
+    let tasks_path = dir.path().join("session.tasks.json");
+    let before_bytes = std::fs::read(&tasks_path).unwrap();
+
+    // Hold the writer lock to prove normal turns never touch it when quota state is unchanged.
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(dir.path().join("session.writer.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let epoch = binding.quota_epoch().unwrap();
+    binding.record_quota_at(&route, true, None, epoch).unwrap();
+    assert_eq!(std::fs::read(&tasks_path).unwrap(), before_bytes);
+    drop(lock);
+
+    let usage_42 = QuotaUsage {
+        used: Some("42%".into()),
+        remaining: Some("20 credits".into()),
+    };
+    binding
+        .record_quota_at(&route, true, Some(&usage_42), epoch)
+        .unwrap();
+    let after_first_codex = std::fs::read(&tasks_path).unwrap();
+    assert_ne!(after_first_codex, before_bytes);
+    let report = status(&store);
+    assert!(
+        report.contains("quota used 42%, remaining 20 credits"),
+        "{report}"
+    );
+    assert!(!report.contains("quota warning"), "{report}");
+
+    // Same Codex usage does not re-acquire the write lock or rewrite the run.
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(dir.path().join("session.writer.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let epoch2 = binding.quota_epoch().unwrap();
+    binding
+        .record_quota_at(&route, true, Some(&usage_42), epoch2)
+        .unwrap();
+    assert_eq!(std::fs::read(&tasks_path).unwrap(), after_first_codex);
+    drop(lock);
+
+    // Crossing the 90% threshold writes and shows the warning in status.
+    let usage_91 = QuotaUsage {
+        used: Some("91%".into()),
+        remaining: Some("3 credits".into()),
+    };
+    binding
+        .record_quota_at(&route, true, Some(&usage_91), epoch2)
+        .unwrap();
+    let warn_report = status(&store);
+    assert!(
+        warn_report.contains("quota warning: used 91%, remaining 3 credits"),
+        "{warn_report}"
+    );
+}
+
+#[test]
+fn late_successful_response_does_not_clear_newly_recorded_exhaustion() {
+    let (_dir, _store, binding) = swarm();
+    let route = runtime::ModelRoute {
+        model: "gpt-5-codex".into(),
+        account: "api-key/codex".into(),
+    };
+    let early_epoch = binding.quota_epoch().unwrap();
+
+    let usage_100 = QuotaUsage {
+        used: Some("100%".into()),
+        remaining: Some("0 credits".into()),
+    };
+    binding
+        .record_quota_at(&route, false, Some(&usage_100), 0)
+        .unwrap();
+
+    // A concurrent stream that started at `early_epoch` now finishes with 200 OK.
+    let stale_50 = QuotaUsage {
+        used: Some("50%".into()),
+        remaining: Some("10 credits".into()),
+    };
+    assert!(!binding.can_clear_exhausted(&route, early_epoch).unwrap());
+    binding
+        .record_quota_at(&route, true, Some(&stale_50), early_epoch)
+        .unwrap();
+    assert!(binding
+        .check_quota(&route)
+        .unwrap_err()
+        .contains("is used up"));
+    assert_eq!(binding.quota_usage(&route).unwrap(), Some(usage_100));
+
+    // A new stream started after the exhaustion clears it and updates usage.
+    let fresh_epoch = binding.quota_epoch().unwrap();
+    let fresh_20 = QuotaUsage {
+        used: Some("20%".into()),
+        remaining: Some("50 credits".into()),
+    };
+    assert!(binding.can_clear_exhausted(&route, fresh_epoch).unwrap());
+    binding
+        .record_quota_at(&route, true, Some(&fresh_20), fresh_epoch)
+        .unwrap();
+    binding.check_quota(&route).unwrap();
+    assert_eq!(binding.quota_usage(&route).unwrap(), Some(fresh_20));
+}

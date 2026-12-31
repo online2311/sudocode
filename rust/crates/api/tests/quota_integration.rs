@@ -655,3 +655,52 @@ async fn only_an_exhausted_codex_or_gemini_quota_ends_the_retries() {
     ])
     .await;
 }
+
+#[tokio::test]
+async fn codex_successful_response_surfaces_quota_usage_and_non_codex_is_none() {
+    let body = concat!(
+        "event: response.created\ndata: {\"id\":\"r1\",\"model\":\"gpt-5-codex\"}\n\n",
+        "event: response.content_part.added\ndata: {\"output_index\":0}\n\n",
+        "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\n",
+        "event: response.output_text.done\ndata: {}\n\n",
+        "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+    );
+    let with_headers = response(
+        "200 OK",
+        &format!(
+            "{SSE}x-codex-primary-used-percent: 42\r\nx-codex-secondary-used-percent: 91.5\r\nx-codex-credits-balance: 18\r\n"
+        ),
+        body,
+    );
+    let without_headers = response("200 OK", SSE, body);
+
+    let (base_url, _) = serve(with_headers.clone(), without_headers).await;
+    let codex = client(
+        ProviderKind::Codex,
+        ApiFormat::OpenAiResponses,
+        "codex",
+        &base_url,
+    );
+    let mut stream = codex.stream_message(&hello(), None).await.unwrap();
+    while stream.next_event().await.unwrap().is_some() {}
+    let usage = stream.quota_usage().expect("Codex headers must surface");
+    assert_eq!(usage.used.as_deref(), Some("91.5%"));
+    assert_eq!(usage.remaining.as_deref(), Some("18 credits"));
+
+    // A Codex response without x-codex-* headers reports None.
+    let mut no_header_stream = codex.stream_message(&hello(), None).await.unwrap();
+    while no_header_stream.next_event().await.unwrap().is_some() {}
+    assert!(no_header_stream.quota_usage().is_none());
+
+    // Non-Codex providers ignore x-codex-* headers.
+    let (openai_url, _) = serve(with_headers.clone(), with_headers).await;
+    let openai = client(
+        ProviderKind::OpenAi,
+        ApiFormat::OpenAiResponses,
+        "openai",
+        &openai_url,
+    );
+    let mut openai_stream = openai.stream_message(&hello(), None).await.unwrap();
+    while openai_stream.next_event().await.unwrap().is_some() {}
+    assert!(openai_stream.quota_usage().is_none());
+}
