@@ -4333,3 +4333,423 @@ fn succeed_rejects_double_succession_of_already_succeeded_member() {
         .succeed(&spec("w3", "worker", &[], &[]), "w2")
         .unwrap();
 }
+
+#[test]
+fn helper_enforces_depth_per_parent_limit_capacity_and_file_scope() {
+    let (_dir, _store, binding) = swarm();
+    let w1 = start(&binding, "w1", "worker", &["sub/a.txt", "sub/b.txt"]);
+    let w2 = start(&binding, "w2", "worker", &["other.txt"]);
+    let empty_ctx = call("noop");
+
+    // Out-of-scope file refused cleanly (`Nothing was saved`).
+    let err = binding
+        .helper_add(
+            &w1,
+            &spec("h-bad", "worker", &["other.txt"], &[]),
+            None,
+            None,
+            &call("h-bad"),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("outside w1's file scope") && err.contains("Nothing was saved"),
+        "{err}"
+    );
+    assert!(binding.assignment("h-bad").is_err());
+
+    // Parent may add up to 4 helpers; 5th is refused.
+    for i in 1..=4 {
+        let name = format!("h{i}");
+        let req = binding
+            .helper_add(
+                &w1,
+                &spec(&name, "worker", &[], &[]),
+                None,
+                None,
+                &call(&format!("add-h{i}")),
+            )
+            .unwrap()
+            .request_id;
+        assert_eq!(req, format!("R{i}"));
+    }
+    let err = binding
+        .helper_add(
+            &w1,
+            &spec("h5", "worker", &[], &[]),
+            None,
+            None,
+            &call("add-h5"),
+        )
+        .unwrap_err();
+    assert!(err.contains("Helper limit reached"), "{err}");
+
+    // Depth = 1: a helper cannot add or manage helpers of its own.
+    binding.activate_queued("h1", "pid-h1").unwrap();
+    let err = binding
+        .helper_add(
+            "pid-h1",
+            &spec("h1-child", "worker", &[], &[]),
+            None,
+            None,
+            &call("depth2"),
+        )
+        .unwrap_err();
+    assert!(err.contains("Helpers cannot add"), "{err}");
+    assert!(binding.helper_status("pid-h1", None).is_err());
+
+    // Cross-worker unauthorized management is refused (`w2` cannot manage `w1`'s `h1`).
+    let err = binding.helper_status(&w2, Some("h1")).unwrap_err();
+    assert!(err.contains("not a helper of w2"), "{err}");
+    let err = binding.helper_kill(&w2, "h1").unwrap_err();
+    assert!(err.contains("not a helper of w2"), "{err}");
+    let err = binding.helper_kill(&w1, "w2").unwrap_err();
+    assert!(err.contains("not a helper of w1"), "{err}");
+    let _ = empty_ctx;
+
+    // Helpers count against the 32-member active capacity.
+    // Currently active non-killed members: w1, w2, h1, h2, h3, h4 = 6. Add 26 more -> 32.
+    for i in 1..=26 {
+        enqueue(&binding, &format!("extra-{i}"), "worker", &[]);
+    }
+    let err = binding
+        .helper_add(
+            &w2,
+            &spec("h-over-cap", "worker", &[], &[]),
+            None,
+            None,
+            &call("over-cap"),
+        )
+        .unwrap_err();
+    assert!(err.contains("capacity reached"), "{err}");
+}
+
+#[test]
+fn helper_locks_parent_writes_until_idle_or_killed_and_allows_own_writes() {
+    let (_dir, _store, binding) = swarm();
+    let w1 = start(&binding, "w1", "worker", &["dir/a.txt", "dir/b.txt"]);
+    let w1_h = binding
+        .helper_add(
+            &w1,
+            &spec("h1", "worker", &["dir/b.txt"], &[]),
+            None,
+            None,
+            &call("add-h1"),
+        )
+        .unwrap()
+        .request_id;
+    assert_eq!(w1_h, "R1");
+
+    // While h1 is queued, parent cannot write dir/b.txt, but CAN write dir/a.txt.
+    let err = binding.record_write(&w1, "dir/b.txt").unwrap_err();
+    assert!(err.contains("Helper h1"), "{err}");
+    assert!(binding.record_write(&w1, "dir/a.txt").unwrap());
+
+    // Ready queue lets h1 start concurrently with working parent w1!
+    assert_eq!(binding.ready_members().unwrap(), ["h1"]);
+    binding.activate_queued("h1", "pid-h1").unwrap();
+
+    // Helper can write its delegated file while w1 is working, but not w1's other files.
+    assert!(binding.record_write("pid-h1", "dir/b.txt").unwrap());
+    let err = binding.record_write("pid-h1", "dir/a.txt").unwrap_err();
+    assert!(err.contains("no file delegation"), "{err}");
+
+    // While h1 is working, w1 is still locked out of dir/b.txt.
+    let err = binding.record_write(&w1, "dir/b.txt").unwrap_err();
+    assert!(err.contains("Helper h1"), "{err}");
+
+    // Once h1 delivers cleanly with no pending work, w1 regains write access to dir/b.txt!
+    binding
+        .handoff(
+            Some("pid-h1"),
+            &json!({"action": "reply", "request_id": "R1", "revision": 1, "text": "h1 done"}),
+            &call("h1-reply"),
+        )
+        .unwrap();
+    done(&binding, "pid-h1", None);
+    assert!(binding.record_write(&w1, "dir/b.txt").unwrap());
+
+    // Second helper that fails still locks dir/b.txt until parent kills it.
+    binding
+        .helper_add(
+            &w1,
+            &spec("h2", "worker", &["dir/b.txt"], &[]),
+            None,
+            None,
+            &call("add-h2"),
+        )
+        .unwrap();
+    binding.activate_queued("h2", "pid-h2").unwrap();
+    binding.member_done("pid-h2", None, None).unwrap(); // h2 failed -> holds dir/b.txt
+    let err = binding.record_write(&w1, "dir/b.txt").unwrap_err();
+    assert!(err.contains("Helper h2"), "{err}");
+
+    binding.helper_kill(&w1, "h2").unwrap();
+    binding.check_write(&w1, "dir/b.txt").unwrap();
+}
+
+#[test]
+fn helper_inherits_open_and_parent_restricted_channels_only() {
+    let (_dir, _store, binding) = swarm();
+    let w1 = start(&binding, "w1", "worker", &["w1.txt"]);
+
+    // Coordinator creates open channel + restricted channel admitting w1.
+    binding
+        .board(
+            None,
+            "swarm_channel",
+            &json!({"action": "create", "name": "open-ch", "topic": "Open"}),
+            &call("ch-open"),
+        )
+        .unwrap();
+    binding
+        .board(
+            Some(&w1),
+            "swarm_channel",
+            &json!({"action": "subscribe", "name": "open-ch"}),
+            &call("sub-open"),
+        )
+        .unwrap();
+    binding
+        .board(
+            None,
+            "swarm_channel",
+            &json!({"action": "create", "name": "coord-secret", "topic": "Coord only", "members": ["w1"]}),
+            &call("ch-coord"),
+        )
+        .unwrap();
+    binding
+        .board(
+            None,
+            "swarm_post_message",
+            &json!({"text": "CONFIDENTIAL_COORD_MSG", "channel": "coord-secret"}),
+            &call("post-coord"),
+        )
+        .unwrap();
+
+    // Parent creates its own restricted channel (`members: ["w1"]`).
+    binding
+        .board(
+            Some(&w1),
+            "swarm_channel",
+            &json!({"action": "create", "name": "w1-secret", "topic": "W1 team", "members": ["w1"]}),
+            &call("ch-w1"),
+        )
+        .unwrap();
+
+    binding
+        .helper_add(
+            &w1,
+            &spec("h1", "worker", &[], &[]),
+            None,
+            None,
+            &call("add-h1"),
+        )
+        .unwrap();
+    binding.activate_queued("h1", "pid-h1").unwrap();
+
+    // Helper cannot read Coordinator's restricted channel.
+    let list = binding
+        .board(
+            Some("pid-h1"),
+            "swarm_channel",
+            &json!({"action": "list"}),
+            &call("h1-list"),
+        )
+        .unwrap();
+    assert!(list.contains("open-ch"), "{list}");
+    assert!(!list.contains("CONFIDENTIAL_COORD_MSG"), "{list}");
+    let err = binding
+        .board(
+            Some("pid-h1"),
+            "swarm_read_board",
+            &json!({"channel": "coord-secret"}),
+            &call("h1-read-secret"),
+        )
+        .unwrap_err();
+    assert!(err.contains("restricted channel"), "{err}");
+
+    // Posts WITHOUT @h1 in open-ch and restricted w1-secret reach h1 automatically via inheritance!
+    binding
+        .board(
+            Some(&w1),
+            "swarm_post_message",
+            &json!({"text": "hello helper in open-ch", "channel": "open-ch"}),
+            &call("post-open"),
+        )
+        .unwrap();
+    binding
+        .board(
+            Some(&w1),
+            "swarm_post_message",
+            &json!({"text": "hello helper in w1-secret", "channel": "w1-secret"}),
+            &call("post-w1"),
+        )
+        .unwrap();
+    let read_w1 = binding
+        .board(
+            Some("pid-h1"),
+            "swarm_read_board",
+            &json!({"channel": "w1-secret"}),
+            &call("h1-read-w1"),
+        )
+        .unwrap();
+    assert!(read_w1.contains("hello helper in w1-secret"), "{read_w1}");
+    let unread = binding.unread_page("pid-h1").unwrap();
+    assert!(unread.contains("hello helper in open-ch"), "{unread}");
+    assert!(unread.contains("hello helper in w1-secret"), "{unread}");
+}
+
+#[test]
+fn helper_parent_retirement_transfers_open_request_to_coordinator_and_marks_orphaned() {
+    let (_dir, store, binding) = swarm();
+    let w1 = start(&binding, "w1", "worker", &["w1.txt"]);
+    let req_id = binding
+        .helper_add(
+            &w1,
+            &spec("h1", "worker", &["w1.txt"], &[]),
+            None,
+            None,
+            &call("add-h1"),
+        )
+        .unwrap()
+        .request_id;
+    assert_eq!(req_id, "R1");
+    binding.activate_queued("h1", "pid-h1").unwrap();
+
+    // Coordinator retires w1 while h1 has open request R1.
+    kill(&binding, "w1");
+    binding.member_stopped(&w1).unwrap();
+
+    // Frozen: retired w1 cannot add new helpers.
+    let err = binding
+        .helper_add(
+            &w1,
+            &spec("h2", "worker", &[], &[]),
+            None,
+            None,
+            &call("add-h2"),
+        )
+        .unwrap_err();
+    assert!(err.contains("retired"), "{err}");
+
+    // Status lists helper with orphaned tag.
+    let st = status(&store);
+    assert!(st.contains("helper of w1 (orphaned)"), "{st}");
+
+    // Helper replies to R1; Coordinator sees it in pending and can resolve it.
+    binding
+        .handoff(
+            Some("pid-h1"),
+            &json!({"action": "reply", "request_id": "R1", "revision": 1, "text": "helper completed"}),
+            &call("h1-reply"),
+        )
+        .unwrap();
+    let Handoff::Page(pending) = binding
+        .handoff(None, &json!({"action": "pending"}), &call("coord-pending"))
+        .unwrap()
+    else {
+        panic!("expected pending page");
+    };
+    assert!(
+        pending.contains("R1") && pending.contains("helper completed"),
+        "{pending}"
+    );
+
+    binding
+        .handoff(
+            None,
+            &json!({"action": "resolve", "request_id": "R1", "revision": 1, "text": "Coordinator verified helper output"}),
+            &call("coord-resolve"),
+        )
+        .unwrap();
+    let Handoff::Page(after) = binding
+        .handoff(None, &json!({"action": "pending"}), &call("coord-after"))
+        .unwrap()
+    else {
+        panic!("expected pending page");
+    };
+    assert!(!after.contains("R1"), "{after}");
+}
+
+#[test]
+fn helper_without_delegated_files_cannot_write_any_file() {
+    let (_dir, _store, binding) = swarm();
+    // Case A: parent has files, helper has files: [].
+    let w1 = start(&binding, "w1", "worker", &["owned.txt"]);
+    binding
+        .helper_add(
+            &w1,
+            &spec("h1", "worker", &[], &[]),
+            None,
+            None,
+            &call("add-h1"),
+        )
+        .unwrap();
+    binding.activate_queued("h1", "pid-h1").unwrap();
+    let err_owned = binding.record_write("pid-h1", "owned.txt").unwrap_err();
+    assert!(err_owned.contains("no file delegation"), "{err_owned}");
+    let err_unowned = binding.record_write("pid-h1", "unowned.txt").unwrap_err();
+    assert!(err_unowned.contains("no file delegation"), "{err_unowned}");
+
+    // Case B: parent has files: [], helper has files: [].
+    let w2 = start(&binding, "w2", "worker", &[]);
+    binding
+        .helper_add(
+            &w2,
+            &spec("h2", "worker", &[], &[]),
+            None,
+            None,
+            &call("add-h2"),
+        )
+        .unwrap();
+    binding.activate_queued("h2", "pid-h2").unwrap();
+    let err_any = binding.record_write("pid-h2", "any.txt").unwrap_err();
+    assert!(err_any.contains("no file delegation"), "{err_any}");
+}
+
+#[test]
+fn helper_rollback_keeps_request_numbers_monotonic_across_concurrent_requests() {
+    let (_dir, _store, binding) = swarm();
+    let w1 = start(&binding, "w1", "worker", &["w1.txt"]);
+    let w2 = start(&binding, "w2", "worker", &["w2.txt"]);
+
+    // Helper add creates R1 (`w1 -> h-fail`).
+    let grant = binding
+        .helper_add(
+            &w1,
+            &spec("h-fail", "worker", &["w1.txt"], &[]),
+            None,
+            None,
+            &call("add-h-fail"),
+        )
+        .unwrap();
+    assert_eq!(grant.request_id, "R1");
+
+    // Concurrent request creates R2 before h-fail is rolled back.
+    let Handoff::Saved { receipt, .. } = binding
+        .handoff(
+            None,
+            &json!({"action": "request", "to": "w2", "text": "concurrent R2"}),
+            &call("concurrent-r2"),
+        )
+        .unwrap()
+    else {
+        panic!("expected saved receipt");
+    };
+    assert_eq!(receipt["request_id"], "R2");
+
+    // Roll back R1; subsequent request MUST allocate R3 (not collide with R2).
+    binding.helper_rollback(&w1, "h-fail", &grant).unwrap();
+    let Handoff::Saved { receipt: next, .. } = binding
+        .handoff(
+            None,
+            &json!({"action": "request", "to": "w2", "text": "after rollback"}),
+            &call("after-rb"),
+        )
+        .unwrap()
+    else {
+        panic!("expected saved receipt");
+    };
+    assert_eq!(next["request_id"], "R3", "{next:#}");
+    let _ = w2;
+}

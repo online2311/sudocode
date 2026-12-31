@@ -230,6 +230,65 @@ impl Channels {
             |channel: &str| self.may_read(name, channel) && !self.may_read(other, channel);
         posts.iter().any(|post| private(post.channel()))
     }
+
+    /// Inherit open subscribed channels and parent-created restricted channels for a helper,
+    /// returning `(subscribed, restricted)` channel names added for rollback.
+    pub(super) fn inherit_parent_channels(
+        &mut self,
+        parent: &str,
+        helper: &str,
+        head: u64,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut subscribed = Vec::new();
+        let mut restricted = Vec::new();
+        for (name, channel) in &mut self.0 {
+            if channel.archived {
+                continue;
+            }
+            if let Some(members) = &mut channel.members {
+                if channel.creator == parent {
+                    if members.insert(helper.to_owned()) {
+                        restricted.push(name.clone());
+                    }
+                    if channel
+                        .subscribers
+                        .insert(helper.to_owned(), head)
+                        .is_none()
+                    {
+                        subscribed.push(name.clone());
+                    }
+                }
+            } else if channel.subscribers.contains_key(parent)
+                && channel
+                    .subscribers
+                    .insert(helper.to_owned(), head)
+                    .is_none()
+            {
+                subscribed.push(name.clone());
+            }
+        }
+        (subscribed, restricted)
+    }
+
+    pub(super) fn revoke_helper_grant(
+        &mut self,
+        helper: &str,
+        subscribed: &[String],
+        restricted: &[String],
+    ) {
+        for name in subscribed {
+            if let Some(channel) = self.0.get_mut(name) {
+                channel.subscribers.remove(helper);
+            }
+        }
+        for name in restricted {
+            if let Some(channel) = self.0.get_mut(name) {
+                if let Some(members) = &mut channel.members {
+                    members.remove(helper);
+                }
+            }
+        }
+    }
 }
 
 /// Why nobody is called who could not read the post.

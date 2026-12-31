@@ -226,32 +226,60 @@ pub(crate) type Deliverables = BTreeMap<String, bool>;
 impl Run {
     /// Whether a write to this path adds a claim, or why the member may not write it.
     fn adds_write(&self, pid: &str, path: &str) -> Result<bool, String> {
-        if self.members.values().any(|m| {
-            m.agent_id != pid && m.at_work() && m.paths().any(|p| super::paths_overlap(p, path))
+        let (caller_name, member) = self
+            .members
+            .iter()
+            .find(|(_, m)| m.agent_id == pid && m.status == "working" && m.role == "worker")
+            .ok_or("Only an active worker may claim a write")?;
+        if member.parent.is_some()
+            && !member
+                .files
+                .iter()
+                .any(|allowed| super::path_within(allowed, path))
+        {
+            return Err(format!(
+                "Helper {caller_name} has no file delegation covering {path}"
+            ));
+        }
+        if let Some((helper_name, _)) = self.members.iter().find(|(_, m)| {
+            m.agent_id != pid
+                && m.parent.as_deref() == Some(caller_name.as_str())
+                && (m.at_work() || m.waits() || m.holding())
+                && m.paths().any(|p| super::paths_overlap(p, path))
+        }) {
+            return Err(format!(
+                "Helper {helper_name} owns or holds this artifact until it finishes or is killed"
+            ));
+        }
+        let allow_parent_while_helper = |other_name: &str| {
+            member.parent.as_deref() == Some(other_name)
+                && member
+                    .files
+                    .iter()
+                    .any(|allowed| super::path_within(allowed, path))
+        };
+        if self.members.iter().any(|(name, m)| {
+            m.agent_id != pid
+                && !allow_parent_while_helper(name)
+                && m.at_work()
+                && m.paths().any(|p| super::paths_overlap(p, path))
         }) {
             return Err("Another active worker owns this artifact".into());
         }
         // The coordinator chose the scope of a returned worker, so another
         // failed worker cannot keep it from that work.
-        let returned = self
-            .members
-            .values()
-            .any(|m| m.agent_id == pid && m.return_scope.is_some());
-        let holder = self
-            .members
-            .iter()
-            .find(|(_, m)| m.holding() && m.paths().any(|held| super::paths_overlap(held, path)));
+        let returned = member.return_scope.is_some();
+        let holder = self.members.iter().find(|(name, m)| {
+            !allow_parent_while_helper(name)
+                && m.holding()
+                && m.paths().any(|held| super::paths_overlap(held, path))
+        });
         if let Some((name, m)) = holder.filter(|_| !returned) {
             let state = if m.paused() { "is paused" } else { "failed" };
             return Err(format!(
                 "Worker {name} {state} and holds this artifact until the coordinator returns or kills {name}"
             ));
         }
-        let member = self
-            .members
-            .values()
-            .find(|m| m.agent_id == pid && m.status == "working" && m.role == "worker")
-            .ok_or("Only an active worker may claim a write")?;
         let key = super::path_key(path);
         if let Some(scope) = &member.return_scope {
             if !scope

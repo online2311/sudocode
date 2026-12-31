@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub(super) struct Route {
     /// The settings and sinks of that turn, without the turn itself.
-    settings: ToolDispatchContext,
+    pub(super) settings: ToolDispatchContext,
     /// A member's own runtime ends with its turn and waits for its tasks.
     pub(super) runtime: tokio::runtime::Handle,
     workspace: WorkspaceRootHandoff,
@@ -57,7 +57,7 @@ impl Route {
 
     /// The lower of the starter's mode and the session's mode now, or why no
     /// member may start outside a coordinator turn.
-    fn outside_turn(
+    pub(super) fn outside_turn(
         &self,
         starter: Option<PermissionMode>,
     ) -> Result<PermissionMode, &'static str> {
@@ -87,7 +87,7 @@ pub(super) struct Started {
     /// The name of each member whose launch failed, and why.
     failed: Vec<(String, String)>,
     /// Why the host starts nobody now.
-    host: Option<&'static str>,
+    pub(super) host: Option<&'static str>,
 }
 
 /// Start every member that can run now, workers first. Board posts, saved
@@ -492,6 +492,15 @@ impl<'a> Launch<'a> {
         }))?;
         let mut agent =
             prepare_unregistered_agent_job(args, pid.to_owned(), Some(self.ctx), self.fs)?;
+        if let Some(ceiling) = self.binding.member_permission_mode(&self.member.name)? {
+            if agent.job.permission_mode != ceiling {
+                agent.job.permission_mode = agent
+                    .job
+                    .permission_mode
+                    .lower(ceiling)
+                    .unwrap_or(PermissionMode::ReadOnly);
+            }
+        }
         model::assign(
             self.binding,
             &mut agent.job,
@@ -556,6 +565,9 @@ impl<'a> Launch<'a> {
             );
         }
         job.allowed_tools.insert("handoff".into());
+        if member.role == "worker" && !binding.is_helper(&member.name)? {
+            job.allowed_tools.insert("helper".into());
+        }
         if binding.mode == Mode::Swarm {
             job.allowed_tools.extend(
                 [
@@ -615,10 +627,15 @@ impl<'a> Launch<'a> {
         if direct {
             // The session can have changed since the claim.
             let admitted = route.outside_turn(self.ctx.parent_permission_mode);
+            let ceiling = self.binding.member_permission_mode(&self.member.name)?;
             let admitted = admitted.and_then(|mode| {
+                let capped = match ceiling {
+                    Some(cap) if mode != cap => mode.lower(cap).unwrap_or(PermissionMode::ReadOnly),
+                    _ => mode,
+                };
                 let aborted = job.abort_signal.is_aborted();
                 (!aborted)
-                    .then_some(mode)
+                    .then_some(capped)
                     .ok_or("The session stopped this member before it started")
             });
             self.refused.set(admitted.is_err());

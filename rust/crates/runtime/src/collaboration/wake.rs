@@ -192,19 +192,25 @@ impl Run {
         if self.limit().is_some() {
             return Vec::new();
         }
-        let mut active: Vec<_> = self.members.values().filter(|m| m.at_work()).collect();
+        let mut active: Vec<_> = self
+            .members
+            .iter()
+            .filter(|(_, m)| m.at_work())
+            .map(|(n, m)| (n.as_str(), m))
+            .collect();
         let mut ready = Vec::new();
         let in_order = ROLES
             .iter()
             .flat_map(|role| self.members.iter().filter(move |(_, m)| m.role == *role));
         for (name, m) in in_order {
+            let cand = Some((name.as_str(), m.parent.as_deref()));
             let wakes = m.called()
                 && self.permits().is_ok()
-                && self.check_holds(&m.role, &m.paths()).is_ok();
-            if (wakes || self.can_start(name, m).is_ok() || self.can_continue(m).is_ok())
-                && admits(active.iter().copied(), &m.role, &m.paths()).is_ok()
+                && self.check_holds(cand, &m.role, &m.paths()).is_ok();
+            if (wakes || self.can_start(name, m).is_ok() || self.can_continue(name, m).is_ok())
+                && admits(active.iter().copied(), cand, &m.role, &m.paths()).is_ok()
             {
-                active.push(m);
+                active.push((name.as_str(), m));
                 ready.push(name.clone());
             }
         }
@@ -320,12 +326,13 @@ impl Run {
 
     /// The other members that keep this one from starting.
     pub(super) fn in_the_way(&self, name: &str, member: &Member) -> Option<String> {
-        let busy = || self.admits(&member.role, &member.paths()).err();
+        let cand = Some((name, member.parent.as_deref()));
+        let busy = || self.admits(cand, &member.role, &member.paths()).err();
         self.blocked_by(name, member)
-            .or_else(|| self.held_up(member))
+            .or_else(|| self.held_up(name, member))
             .or_else(|| self.awaits_request(name, member))
             .or_else(|| self.awaits_pause(member))
-            .or_else(|| self.held_back(member))
+            .or_else(|| self.held_back(name, member))
             .or_else(|| self.upstream(name, member))
             .or_else(|| (member.status == "queued").then(busy).flatten())
     }
@@ -368,9 +375,14 @@ impl Run {
         let refused = refusal.is_some();
         let reason = refusal.or_else(|| match status {
             "working" => Some("It is at work and continues with this afterwards.".into()),
-            "queued" | "blocked" | "waiting" => self
-                .waits_for(name, member)
-                .or_else(|| self.admits(&member.role, &member.paths()).err()),
+            "queued" | "blocked" | "waiting" => self.waits_for(name, member).or_else(|| {
+                self.admits(
+                    Some((name, member.parent.as_deref())),
+                    &member.role,
+                    &member.paths(),
+                )
+                .err()
+            }),
             _ => {
                 let why = member.notes().next().filter(|_| member.paused());
                 let why = why.or_else(|| member.reason.clone());
@@ -380,7 +392,7 @@ impl Run {
                 } else {
                     " Return it to continue."
                 };
-                let held = self.held_back(member);
+                let held = self.held_back(name, member);
                 let held = held.map_or_else(String::new, |held| format!(" {held}"));
                 Some(format!("It is {status}{why}.{way_on}{held}"))
             }

@@ -241,11 +241,30 @@ pub(super) struct Requests {
     list: Vec<Request>,
     /// The number of the latest entry.
     seq: u64,
+    /// Highest rolled-back request number above `list`, so IDs stay monotonic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired_number: Option<u64>,
 }
 
 impl Requests {
     pub(super) fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    fn next_number(&self) -> u64 {
+        self.list
+            .iter()
+            .map(|r| r.number)
+            .max()
+            .unwrap_or(0)
+            .max(self.retired_number.unwrap_or(0))
+            + 1
+    }
+
+    fn allocate_number(&mut self) -> u64 {
+        let next = self.next_number();
+        self.retired_number = None;
+        next
     }
 
     pub(super) fn events(&self) -> impl Iterator<Item = &EventRef> {
@@ -412,6 +431,29 @@ impl Request {
     fn question(&self, round: u32) -> Option<&Entry> {
         let mut entries = self.entries.iter();
         entries.find(|entry| entry.kind == Kind::Request && entry.round == round)
+    }
+
+    fn fresh(
+        number: u64,
+        from: String,
+        to: String,
+        replaces: Option<u64>,
+        spec_revision: usize,
+    ) -> Self {
+        Self {
+            number,
+            from,
+            to,
+            former: Vec::new(),
+            round: 1,
+            replaces,
+            spec_revision,
+            state: State::Submitted,
+            seen: None,
+            reminded: None,
+            reason: None,
+            entries: Vec::new(),
+        }
     }
 }
 
@@ -803,7 +845,9 @@ impl Run {
             waiting.extend(upstream.map(String::as_str).filter(|dep| {
                 self.upstream_state(name, dep) != DepState::Satisfied && seen.insert(*dep)
             }));
-            let holder = self.holder(&m.role, &m.paths()).filter(|_| m.waits());
+            let holder = self
+                .holder(Some((name, m.parent.as_deref())), &m.role, &m.paths())
+                .filter(|_| m.waits());
             if let Some((holder, _)) = holder.filter(|(_, h)| !h.comes_back()) {
                 return Some(holder);
             }
@@ -1024,6 +1068,73 @@ impl Run {
         Ok((*name).clone())
     }
 
+    /// Create the mandatory `parent -> helper` request when adding a helper,
+    /// returning `(request_id, entry_seq)` for rollback if launch fails.
+    pub(super) fn submit_helper_request(
+        &mut self,
+        parent: &str,
+        helper: &str,
+        brief: &str,
+        call: &Call<'_>,
+    ) -> Result<(String, u64), String> {
+        let mut limit = brief.len().min(TEXT_BYTES);
+        while !brief.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        let text = brief[..limit].trim();
+        let text = if text.is_empty() {
+            "Complete the assigned helper task."
+        } else {
+            text
+        };
+        let caller = Caller {
+            name: parent.to_owned(),
+            past_agent: None,
+        };
+        let new = Submission {
+            kind: Kind::Request,
+            text,
+            to: Some(helper),
+            target: None,
+            call,
+            waiver: None,
+            passed_on: None,
+            files: Vec::new(),
+        };
+        let seq = self.submit(&caller, self.specs.len(), &new)?;
+        let (request, _) = self
+            .requests
+            .entry(|entry| entry.seq == seq)
+            .ok_or("Missing helper request")?;
+        Ok((request.id(), seq))
+    }
+
+    pub(super) fn rollback_helper_request(&mut self, parent: &str, request_id: &str, seq: u64) {
+        if let Some(index) = self.requests.list.iter().position(|r| {
+            r.id() == request_id
+                && r.from == parent
+                && r.state == State::Submitted
+                && r.entries.len() == 1
+                && r.entries[0].seq == seq
+        }) {
+            let removed = self.requests.list.remove(index);
+            let floor = self
+                .requests
+                .retired_number
+                .unwrap_or(0)
+                .max(removed.number);
+            let list_max = self
+                .requests
+                .list
+                .iter()
+                .map(|r| r.number)
+                .max()
+                .unwrap_or(0);
+            self.requests.retired_number = (floor > list_max).then_some(floor);
+            self.call_for_requests(parent);
+        }
+    }
+
     /// Save what `caller` submits and return the number of the event.
     /// `spec_revision` is the task that the caller works on.
     fn submit(
@@ -1159,21 +1270,11 @@ impl Run {
 
     /// Add the first round of a request and return its place.
     fn begin(&mut self, from: String, to: String, replaces: Option<u64>) -> usize {
+        let number = self.requests.allocate_number();
         let index = self.requests.list.len();
-        self.requests.list.push(Request {
-            number: index as u64 + 1,
-            from,
-            to,
-            former: Vec::new(),
-            round: 1,
-            replaces,
-            spec_revision: self.specs.len(),
-            state: State::Submitted,
-            seen: None,
-            reminded: None,
-            reason: None,
-            entries: Vec::new(),
-        });
+        self.requests
+            .list
+            .push(Request::fresh(number, from, to, replaces, self.specs.len()));
         index
     }
 
@@ -1208,7 +1309,7 @@ impl Run {
                 self.next(request, &room)
             ));
         }
-        let number = self.requests.list.len() + 1;
+        let number = self.requests.next_number();
         let spec_revision = self.specs.len();
         let request = &mut self.requests.list[index];
         if request.round >= ROUNDS {
@@ -2201,50 +2302,47 @@ impl Run {
                 .find(|(num, _, _, _)| *num == number)
                 .map(|(_, actor, text, files)| (actor.clone(), text.clone(), files.clone()))
                 .ok_or_else(|| format!("Missing question event for request R{number}"))?;
-            let (target_index, round, replaces) = if self.requests.list[index].round >= ROUNDS {
-                let next_number = self.requests.list.len() + added.len() + 1;
-                let from = {
+            let (target_index, req_id, round, replaces) =
+                if self.requests.list[index].round >= ROUNDS {
+                    let next_number = self
+                        .requests
+                        .next_number()
+                        .max(added.iter().map(|r: &Request| r.number).max().unwrap_or(0) + 1);
+                    let from = {
+                        let request = &mut self.requests.list[index];
+                        request.state = State::Superseded;
+                        request.reason = Some(format!("R{next_number} replaces it."));
+                        request.seen = None;
+                        request.reminded = None;
+                        request.from.clone()
+                    };
+                    added.push(Request::fresh(
+                        next_number,
+                        from,
+                        new.to_owned(),
+                        Some(number),
+                        self.specs.len(),
+                    ));
+                    (
+                        count + added.len() - 1,
+                        format!("R{next_number}"),
+                        1,
+                        Some(number),
+                    )
+                } else {
                     let request = &mut self.requests.list[index];
-                    request.state = State::Superseded;
-                    request.reason = Some(format!("R{next_number} replaces it."));
+                    let former = std::mem::replace(&mut request.to, new.to_owned());
+                    request.former.push((request.round, former));
+                    request.round += 1;
+                    request.spec_revision = self.specs.len();
+                    request.state = State::Submitted;
                     request.seen = None;
                     request.reminded = None;
-                    request.from.clone()
+                    request.reason = None;
+                    (index, request.id(), request.round, None)
                 };
-                added.push(Request {
-                    number: next_number as u64,
-                    from,
-                    to: new.to_owned(),
-                    former: Vec::new(),
-                    round: 1,
-                    replaces: Some(number),
-                    spec_revision: self.specs.len(),
-                    state: State::Submitted,
-                    seen: None,
-                    reminded: None,
-                    reason: None,
-                    entries: Vec::new(),
-                });
-                (count + added.len() - 1, 1, Some(number))
-            } else {
-                let request = &mut self.requests.list[index];
-                let former = std::mem::replace(&mut request.to, new.to_owned());
-                request.former.push((request.round, former));
-                request.round += 1;
-                request.spec_revision = self.specs.len();
-                request.state = State::Submitted;
-                request.seen = None;
-                request.reminded = None;
-                request.reason = None;
-                (index, request.round, None)
-            };
-
-            let req_id = format!("R{}", replaces.map_or(number, |_| target_index as u64 + 1));
             let mut body = json!({
-                "request_id": req_id,
-                "revision": round,
-                "to": new,
-                "text": text,
+                "request_id": req_id, "revision": round, "to": new, "text": text,
             });
             if let Some(prev) = replaces {
                 body["replaces"] = json!(format!("R{prev}"));
@@ -2278,6 +2376,9 @@ impl Run {
             } else {
                 added[target_index - count].entries.push(entry);
             }
+        }
+        if !added.is_empty() {
+            self.requests.retired_number = None;
         }
         self.requests.list.extend(added);
         self.call_for_requests(new);

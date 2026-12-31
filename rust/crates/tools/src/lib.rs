@@ -8643,6 +8643,9 @@ impl ToolExecutor for SubagentToolExecutor {
             if tool_name == "handoff" {
                 return member.handoff(&value, ctx, &self.fs);
             }
+            if tool_name == "helper" {
+                return member.helper(&value, ctx, &self.fs);
+            }
             if is_collaboration_tool(tool_name) {
                 return member.board(tool_name, &value, ctx, &self.fs);
             }

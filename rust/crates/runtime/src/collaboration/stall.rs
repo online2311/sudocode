@@ -171,7 +171,7 @@ impl Run {
     /// Who starts with the next turn.
     fn starting(&self) -> Option<Reason> {
         let mut members = self.members.iter();
-        if let Some((name, m)) = members.find(|(_, m)| self.can_continue(m).is_ok()) {
+        if let Some((name, m)) = members.find(|(name, m)| self.can_continue(name, m).is_ok()) {
             // The run does not know whether the user still has control.
             let why = "continues once the tools are returned, at the latest with the next turn";
             return Some((stopped(name, m, why), None));
@@ -226,7 +226,7 @@ impl Run {
         // Whoever comes back is held up by another member or by a request.
         let spent = |name: &str, m: &Member| {
             let why = self
-                .can_continue(m)
+                .can_continue(name, m)
                 .err()
                 .filter(|_| m.taken_over() && !m.comes_back())?;
             Some(stopped(name, m, &format!("cannot continue: {why}")))

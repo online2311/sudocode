@@ -145,14 +145,16 @@ impl Run {
     }
 
     /// What keeps a member that the user interrupted from starting again.
-    pub(super) fn held_back(&self, member: &Member) -> Option<String> {
+    pub(super) fn held_back(&self, name: &str, member: &Member) -> Option<String> {
         let waits = member.comes_back();
-        waits.then(|| self.can_continue(member).err()).flatten()
+        waits
+            .then(|| self.can_continue(name, member).err())
+            .flatten()
     }
 
     /// Whether a member that the user interrupted can start again. A worker
     /// already had its files, so what a failed one holds does not matter.
-    pub(super) fn can_continue(&self, member: &Member) -> Result<(), String> {
+    pub(super) fn can_continue(&self, name: &str, member: &Member) -> Result<(), String> {
         if !member.taken_over() {
             return Err("Member does not wait for the user".into());
         }
@@ -161,11 +163,12 @@ impl Run {
         }
         self.check_limit()?;
         self.permits()?;
-        self.admits_beside_work(&member.role, &member.paths())?;
+        let cand = Some((name, member.parent.as_deref()));
+        self.admits_beside_work(cand, &member.role, &member.paths())?;
         if member.role == "worker" {
             return Ok(());
         }
-        self.check_holds(&member.role, &member.paths())
+        self.check_holds(cand, &member.role, &member.paths())
     }
 }
 
@@ -214,7 +217,7 @@ impl Binding {
     pub fn continue_member(&self, name: &str, pid: &str) -> Result<Option<String>, String> {
         self.update(|run| {
             let member = run.members.get(name).ok_or("Unknown member")?;
-            run.can_continue(member)?;
+            run.can_continue(name, member)?;
             let mut member = member.clone();
             let worker = member.role == "worker";
             if worker {

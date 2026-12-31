@@ -22,6 +22,7 @@ mod draft;
 mod evidence;
 pub(crate) mod exact;
 mod findings;
+mod helper;
 mod lineage;
 mod model;
 mod pause;
@@ -46,6 +47,7 @@ pub use evidence::Artifacts;
 use evidence::Observed;
 pub use exact::name as shown_name;
 pub use goal::quote_commands;
+pub use helper::HelperGrant;
 pub use model::chosen_model;
 pub use pause::Pause;
 pub use peer::{check_peer, PEER_KIND};
@@ -233,6 +235,12 @@ struct Member {
     /// Channel membership/subscription granted when this member was enqueued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     brief_grant: Option<channels::ChannelGrant>,
+    /// Parent worker name when this member is a depth-1 local helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
+    /// Stored permission ceiling for helpers so wakes preserve parent mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_mode: Option<crate::PermissionMode>,
 }
 
 const ENDED: &str = "Collaboration is stopped, superseded or awaiting approval";
@@ -307,6 +315,8 @@ impl Member {
             succeeded: None,
             brief_seq: None,
             brief_grant: None,
+            parent: None,
+            permission_mode: None,
         }
     }
 
@@ -506,11 +516,12 @@ const ROLES: [&str; 3] = ["worker", "reviewer", "verifier"];
 /// Workers may overlap on separate files. Checks need finished work, so they
 /// only run beside each other, and never two verifiers.
 fn admits<'a>(
-    working: impl Iterator<Item = &'a Member>,
+    working: impl Iterator<Item = (&'a str, &'a Member)>,
+    candidate: Option<(&str, Option<&str>)>,
     role: &str,
     paths: &(impl Iterator<Item = &'a String> + Clone),
 ) -> Result<(), String> {
-    for member in working {
+    for (other_name, member) in working {
         match (role, member.role.as_str()) {
             ("worker", "worker") => {}
             (_, "worker") => {
@@ -522,9 +533,13 @@ fn admits<'a>(
             }
             _ => continue,
         }
-        if paths
-            .clone()
-            .any(|path| member.paths().any(|p| paths_overlap(p, path)))
+        let is_family = candidate.is_some_and(|(cand_name, cand_parent)| {
+            member.parent.as_deref() == Some(cand_name) || cand_parent == Some(other_name)
+        });
+        if !is_family
+            && paths
+                .clone()
+                .any(|path| member.paths().any(|p| paths_overlap(p, path)))
         {
             return Err("Another active member owns this file. Wait for its result.".into());
         }
@@ -1299,25 +1314,35 @@ impl Run {
         }
         self.check_limit()?;
         self.permits()?;
-        self.admits(&member.role, &member.paths())
+        self.admits(
+            Some((name, member.parent.as_deref())),
+            &member.role,
+            &member.paths(),
+        )
     }
 
     fn admits<'a>(
         &'a self,
+        candidate: Option<(&str, Option<&str>)>,
         role: &str,
         paths: &(impl Iterator<Item = &'a String> + Clone),
     ) -> Result<(), String> {
-        self.admits_beside_work(role, paths)?;
-        self.check_holds(role, paths)
+        self.admits_beside_work(candidate, role, paths)?;
+        self.check_holds(candidate, role, paths)
     }
 
     fn admits_beside_work<'a>(
         &'a self,
+        candidate: Option<(&str, Option<&str>)>,
         role: &str,
         paths: &(impl Iterator<Item = &'a String> + Clone),
     ) -> Result<(), String> {
-        let working = self.members.values().filter(|m| m.at_work());
-        admits(working, role, paths)
+        let working = self
+            .members
+            .iter()
+            .filter(|(_, m)| m.at_work())
+            .map(|(n, m)| (n.as_str(), m));
+        admits(working, candidate, role, paths)
     }
 
     /// Nobody builds on or checks what a failed worker left before the
@@ -1325,10 +1350,11 @@ impl Run {
     /// an open request.
     fn check_holds<'a>(
         &'a self,
+        candidate: Option<(&str, Option<&str>)>,
         role: &str,
         paths: &(impl Iterator<Item = &'a String> + Clone),
     ) -> Result<(), String> {
-        let Some((name, member)) = self.holder(role, paths) else {
+        let Some((name, member)) = self.holder(candidate, role, paths) else {
             return if role == "worker" {
                 Ok(())
             } else {
@@ -1351,11 +1377,18 @@ impl Run {
     /// The failed or paused worker whose files are in the way.
     fn holder<'a>(
         &self,
+        candidate: Option<(&str, Option<&str>)>,
         role: &str,
         paths: &(impl Iterator<Item = &'a String> + Clone),
     ) -> Option<(&String, &Member)> {
-        self.members.iter().find(|(_, m)| {
-            m.holding()
+        self.members.iter().find(|(other_name, m)| {
+            let is_family = role == "worker"
+                && candidate.is_some_and(|(cand_name, cand_parent)| {
+                    m.parent.as_deref() == Some(cand_name)
+                        || cand_parent == Some(other_name.as_str())
+                });
+            !is_family
+                && m.holding()
                 && (role != "worker"
                     || m.paths()
                         .any(|held| paths.clone().any(|path| paths_overlap(held, path))))
@@ -1363,8 +1396,15 @@ impl Run {
     }
 
     /// The worker that keeps a member from starting beside its files.
-    fn held_up(&self, member: &Member) -> Option<String> {
-        let holds = || self.check_holds(&member.role, &member.paths()).err();
+    fn held_up(&self, name: &str, member: &Member) -> Option<String> {
+        let holds = || {
+            self.check_holds(
+                Some((name, member.parent.as_deref())),
+                &member.role,
+                &member.paths(),
+            )
+            .err()
+        };
         member.waits().then(holds).flatten()
     }
 
@@ -1389,7 +1429,7 @@ impl Run {
             return Err("Only a finished worker can receive a targeted return".into());
         }
         // Two failed workers of one file must not lock each other.
-        let busy = self.admits_beside_work("worker", &scope.iter());
+        let busy = self.admits_beside_work(None, "worker", &scope.iter());
         // No worker is at work beside a check, so the checks are what is waited for.
         let checks = self
             .members
@@ -1523,7 +1563,7 @@ impl Run {
             return Err(format!("Unverified work. {paused}"));
         }
         self.check_requests()?;
-        if let Err(held) = self.check_holds("verifier", &std::iter::empty()) {
+        if let Err(held) = self.check_holds(None, "verifier", &std::iter::empty()) {
             return Err(format!("Unverified work. {held}"));
         }
         let holds = |m: &Member| {
@@ -1656,6 +1696,7 @@ impl Run {
         );
         self.describe_subscriptions(name, s);
         self.describe_unread_of(name, m, s);
+        self.describe_helper_tag(m, s);
         if m.stopping {
             s.push_str(" · stopping");
         }
@@ -2067,7 +2108,11 @@ impl Binding {
             if member.generation >= wake::GENERATIONS {
                 return Err("Member wake budget exhausted".into());
             }
-            run.admits(&member.role, &member.paths())?;
+            run.admits(
+                Some((name, member.parent.as_deref())),
+                &member.role,
+                &member.paths(),
+            )?;
             run.wake_worker();
             // Results can fill a run beyond the limit for new work. A member that
             // is woken then may be the only one that can close a request. That

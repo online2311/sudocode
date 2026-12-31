@@ -22,6 +22,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 mod checks;
 mod guard;
 mod handoff;
+mod helper;
 mod launch;
 mod model;
 mod refused;
@@ -112,7 +113,7 @@ pub(super) struct Assignment {
     required_checks: Vec<String>,
     baseline: Option<runtime::collaboration::Artifacts>,
     checks: Arc<Mutex<Vec<Check>>>,
-    route: launch::Route,
+    pub(in crate::collaboration) route: launch::Route,
 }
 
 impl Assignment {
@@ -360,6 +361,16 @@ impl Assignment {
         self.check_attachment_reads(input, fs.as_ref())?;
         let starter = Starter::Member(self, ctx.parent_permission_mode);
         handoff::run(&self.binding, Some(&self.pid), &starter, input, ctx, fs).map_err(refused)
+    }
+
+    /// A top-level worker's local helper management.
+    pub(super) fn helper(
+        &self,
+        input: &Value,
+        ctx: &ToolDispatchContext,
+        fs: &Arc<dyn FsBackend>,
+    ) -> Result<String, ToolError> {
+        helper::run(self, input, ctx, fs).map_err(refused)
     }
 
     fn checks(&self) -> std::sync::MutexGuard<'_, Vec<Check>> {
@@ -647,6 +658,7 @@ pub fn is_collaboration_tool(name: &str) -> bool {
             | "swarm_wait"
             | "swarm_channel"
             | "handoff"
+            | "helper"
     )
 }
 
@@ -694,6 +706,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
     }
     if Mode::Teamwork.enabled() || Mode::Swarm.enabled() {
         specs.push(handoff::spec());
+        specs.push(helper::spec());
     }
     if Mode::Swarm.enabled() {
         for (name, description, schema) in [
@@ -781,7 +794,7 @@ fn board(
 }
 
 /// How long a kill waits for the agent to end. Most end at once.
-const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn descendant_task_ids(tasks: &BackgroundTasks, pids: &[String]) -> Vec<String> {
     let all = tasks.snapshots();
@@ -800,7 +813,7 @@ fn descendant_task_ids(tasks: &BackgroundTasks, pids: &[String]) -> Vec<String> 
     owned.into_iter().skip(root_count).collect()
 }
 
-fn has_active_child_tasks(tasks: Option<&BackgroundTasks>, pids: &[String]) -> bool {
+pub(super) fn has_active_child_tasks(tasks: Option<&BackgroundTasks>, pids: &[String]) -> bool {
     let Some(tasks) = tasks.filter(|_| !pids.is_empty()) else {
         return false;
     };
@@ -812,7 +825,7 @@ fn has_active_child_tasks(tasks: Option<&BackgroundTasks>, pids: &[String]) -> b
             .any(|task| children.contains(&task.id) && task.status.is_active())
 }
 
-fn request_stop_for_pids(tasks: Option<&BackgroundTasks>, pids: &[String]) {
+pub(super) fn request_stop_for_pids(tasks: Option<&BackgroundTasks>, pids: &[String]) {
     let Some(tasks) = tasks else {
         return;
     };
@@ -932,7 +945,7 @@ fn kill(
 }
 
 /// Wait until these agents and the background tasks that they started ended.
-fn await_member_end(
+pub(super) fn await_member_end(
     tasks: Option<&BackgroundTasks>,
     pids: &[String],
     deadline: Option<std::time::Instant>,
@@ -945,7 +958,7 @@ fn await_member_end(
     ended && wait_for_member_background_tasks(tasks, pids, deadline)
 }
 
-fn optional<T: for<'de> serde::Deserialize<'de>>(
+pub(super) fn optional<T: for<'de> serde::Deserialize<'de>>(
     input: &Value,
     key: &str,
 ) -> Result<Option<T>, String> {
@@ -956,7 +969,7 @@ fn optional<T: for<'de> serde::Deserialize<'de>>(
         .map_err(|error| format!("Expected a valid {key}: {error}"))
 }
 
-fn parse_rel_paths(input: &Value, key: &str) -> Result<Vec<String>, String> {
+pub(super) fn parse_rel_paths(input: &Value, key: &str) -> Result<Vec<String>, String> {
     let raw: Vec<String> = optional(input, key)?.unwrap_or_default();
     raw.iter().try_for_each(|path| one_spelling(path))?;
     raw.iter()
