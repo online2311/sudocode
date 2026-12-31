@@ -14,6 +14,7 @@ use std::fmt::Write;
 use std::path::Path;
 use uuid::Uuid;
 mod attachments;
+mod brief;
 mod call;
 mod channels;
 mod conventions;
@@ -32,6 +33,7 @@ mod requests;
 mod retire;
 mod rework;
 mod stall;
+mod status;
 mod stopped;
 mod takeover;
 mod undecided;
@@ -225,6 +227,12 @@ struct Member {
     /// Earlier member replaced by this member via `add(succeeds=...)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     succeeded: Option<String>,
+    /// The board post seq of this member's public brief (Swarm only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brief_seq: Option<u64>,
+    /// Channel membership/subscription granted when this member was enqueued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brief_grant: Option<channels::ChannelGrant>,
 }
 
 const ENDED: &str = "Collaboration is stopped, superseded or awaiting approval";
@@ -297,6 +305,8 @@ impl Member {
             queued_results: Vec::new(),
             forked_from: None,
             succeeded: None,
+            brief_seq: None,
+            brief_grant: None,
         }
     }
 
@@ -578,6 +588,11 @@ pub struct Run {
     /// The board. The texts are in the record.
     #[serde(default)]
     post_index: Vec<reader::Post>,
+    /// Highest board sequence number allocated so far (kept monotonic even if an unstarted brief post is retracted).
+    #[serde(default, skip_serializing_if = "crate::agent_mailbox::is_zero")]
+    pub(super) board_seq: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    brief_posts: BTreeMap<String, brief::BriefPost>,
     #[serde(default, skip_serializing_if = "channels::Channels::is_empty")]
     channels: channels::Channels,
     #[serde(default)]
@@ -715,6 +730,8 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
         corrections: Vec::new(),
         correcting: None,
         post_index: Vec::new(),
+        board_seq: 0,
+        brief_posts: BTreeMap::new(),
         channels: channels::Channels::default(),
         record: record::Record::default(),
         coordinator: reader::Reader::default(),
@@ -793,7 +810,7 @@ impl TaskStore {
             Some(run) if run.mode == mode => run.inspect_delivery(args, self.collaboration_fs()),
             _ => Ok(None),
         };
-        let (mut reply, board) = self.update_run(|slot| {
+        let (mut reply, board, enrich_run) = self.update_run(|slot| {
             if start {
                 if let Some(current) = slot.as_ref().filter(|r| r.busy()) {
                     let action = if current.phase == Phase::Stopped {
@@ -847,8 +864,12 @@ impl TaskStore {
             }
             let board = args == "board" || args.starts_with("board ");
             let board = board.then(|| run.view_board(args)).transpose()?;
-            Ok((reply, board))
+            let enrich_run = (args == "status").then(|| run.clone());
+            Ok((reply, board, enrich_run))
         })?;
+        if let Some(run) = enrich_run {
+            self.enrich_status(&run, &mut reply.message);
+        }
         // Members go on posting while the texts are read.
         if let Some(view) = board {
             reply.message.push_str(&self.board_page(&view)?);
@@ -1618,6 +1639,8 @@ impl Run {
         self.describe_reading(&mut s);
         self.describe_channels(&mut s);
         self.describe_requests(&mut s);
+        self.describe_posts(&mut s);
+        self.describe_verification(&mut s);
         s
     }
 
@@ -1834,8 +1857,19 @@ impl Binding {
     /// Add a member to the run. It starts once its upstream members are done and
     /// no active member conflicts with it.
     pub fn enqueue(&self, spec: &NewMember) -> Result<(), String> {
+        self.enqueue_in(spec, None)
+    }
+
+    /// Add a member to the run, posting its public brief to `channel` (Swarm only)
+    /// and setting its initial read position past that brief post.
+    pub fn enqueue_in(&self, spec: &NewMember, channel: Option<&str>) -> Result<(), String> {
         check_assignment(spec)?;
+        let raw_channel = channel.map(str::trim).filter(|c| !c.is_empty());
+        let channel = brief::normalize_channel(channel);
         self.update(|run| {
+            if run.mode != Mode::Swarm && raw_channel.is_some() {
+                return Err("Channels are only supported in /swarm. Nothing was saved.".into());
+            }
             run.check_limit()?;
             // Only existing members qualify, so dependencies cannot form a cycle.
             if let Some(dep) = spec
@@ -1850,7 +1884,14 @@ impl Binding {
             }
             run.permits()?;
             run.check_capacity(&spec.role)?;
-            let member = Member::new(spec, run.revision, run.board_head());
+            let brief_seq = run.ensure_brief_post(spec, channel.as_deref())?;
+            let mut member = Member::new(spec, run.revision, brief_seq);
+            if run.mode == Mode::Swarm {
+                member.brief_seq = Some(brief_seq);
+                if let Some(ch) = &channel {
+                    member.brief_grant = run.channels.subscribe_member(&spec.name, ch, brief_seq);
+                }
+            }
             run.members.insert(spec.name.clone(), member);
             run.check_asked(&spec.name)?;
             run.check_room()
@@ -1899,6 +1940,10 @@ impl Binding {
             });
             if unstarted {
                 if let Some(removed) = run.members.remove(name) {
+                    if let Some(grant) = &removed.brief_grant {
+                        run.channels.revoke_grant(name, grant);
+                    }
+                    run.retract_brief_post(name, removed.brief_seq);
                     if removed.generation == 1
                         && removed.role == "worker"
                         && run.revision == removed.revision
@@ -2149,7 +2194,18 @@ impl Binding {
         brief: &str,
         model: Option<&str>,
     ) -> Result<Option<String>, String> {
-        self.existing_assignment_with_lineage(name, role, brief, model, None, None)
+        self.existing_member(name, role, brief, model, None, (None, None))
+    }
+
+    pub fn existing_assignment_in(
+        &self,
+        name: &str,
+        role: &str,
+        brief: &str,
+        model: Option<&str>,
+        channel: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        self.existing_member(name, role, brief, model, channel, (None, None))
     }
     /// The files of a check. It keeps them, so a repeat may leave them out.
     pub fn check_files(&self, name: &str) -> Result<Option<Vec<String>>, String> {
@@ -2193,12 +2249,12 @@ impl Binding {
         } else {
             None
         };
-        let output = self.update(|run| {
+        let (mut output, run_snapshot) = self.update(|run| {
             let mut unread = None;
             match action {
                 "status" => {}
                 "title" => run.title = title(field(input, "title")?),
-                "kill" => return run.retire(field(input, "name")?),
+                "kill" => return run.retire(field(input, "name")?).map(|msg| (msg, None)),
                 "finish" => {
                     let observed = observed.as_ref().ok_or("Missing verification snapshot")?;
                     run.check_finish(observed)?;
@@ -2212,8 +2268,13 @@ impl Binding {
             if let Some(unread) = unread {
                 let _ = write!(status, "\n{unread}");
             }
-            Ok(neutralize_untrusted_markup(&status))
+            let snapshot = matches!(action, "status" | "finish").then(|| run.clone());
+            Ok((status, snapshot))
         })?;
+        if let Some(run) = run_snapshot {
+            self.store.enrich_status(&run, &mut output);
+        }
+        let output = neutralize_untrusted_markup(&output);
         if action == "finish" {
             self.record(CollaborationKind::Verified, None);
         }

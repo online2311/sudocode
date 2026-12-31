@@ -181,7 +181,7 @@ fn member_post_only_resumes_the_addressed_session() {
     }
     cli.expect("Sub-agent worker parser: completed").unwrap();
     cli.send("/swarm board\r").unwrap();
-    cli.expect("#1 sender @parser handle marker").unwrap();
+    cli.expect("#4 sender @parser handle marker").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let mut counts = std::collections::BTreeMap::new();
@@ -235,7 +235,7 @@ fn a_killed_worker_hands_its_file_to_the_next_one() {
     cli.send(&format!("{replace}\r")).unwrap();
     cli.expect("Sub-agent worker next: completed").unwrap();
     cli.send("/swarm status\r").unwrap();
-    cli.expect(r"former \(worker\) killed . \S+ . read #0\s")
+    cli.expect(r"former \(worker\) killed . \S+ . read #1\s")
         .unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
@@ -268,8 +268,9 @@ fn mentions_in_punctuation_wake_the_member_and_unknown_names_are_reported() {
         let post = env.tool_batch_prompt(&json!([{
             "id":format!("post-{index}"),"name":"swarm_post_message","input":{"text":text}
         }]));
+        let before = common::turn_status_marker(&cli);
         cli.send(&format!("{post}\r")).unwrap();
-        cli.expect("Sub-agent worker alice: completed").unwrap();
+        common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "mention");
     }
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
@@ -374,16 +375,16 @@ fn calls_while_working_resume_once_after_a_partial_read() {
         common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), text);
     }
     cli.send("/swarm board\r").unwrap();
-    cli.expect("called by #4").unwrap();
-    cli.expect("#4 coordinator @owner three").unwrap();
+    cli.expect("called by #5").unwrap();
+    cli.expect("#5 coordinator @owner three").unwrap();
     std::fs::write(gate, "go").unwrap();
     for _ in 0..2 {
         cli.expect("Sub-agent worker owner: completed").unwrap();
     }
     cli.send("/swarm status\r").unwrap();
-    cli.expect("read #4").unwrap();
+    cli.expect("read #5").unwrap();
     cli.send("/swarm board\r").unwrap();
-    cli.expect("Board end #4").unwrap();
+    cli.expect("Board end #5").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let state = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"));
@@ -402,7 +403,7 @@ fn calls_while_working_resume_once_after_a_partial_read() {
     sessions.sort_by_key(|s| s.messages().len());
     assert_eq!(sessions[0].session_id, sessions[1].session_id);
     assert!(sessions[0].messages().iter().flat_map(|m| &m.blocks).any(|b| {
-        matches!(b, runtime::ContentBlock::ToolResult { output, .. } if output.contains("\"has_more\":true") && output.contains("\"next\":1"))
+        matches!(b, runtime::ContentBlock::ToolResult { output, .. } if output.contains("\"has_more\":true") && output.contains("\"next\":2"))
     }));
     assert!(sessions[1].messages().iter().flat_map(|m| &m.blocks).any(|b| {
         matches!(b, runtime::ContentBlock::Text { text } if text.contains("@owner two") && text.contains("@owner three") && !text.contains("@owner one"))
@@ -435,7 +436,7 @@ fn subscribing_after_ordinary_posts_keeps_the_unread_tail() {
     cli.send(&format!("{post}\r")).unwrap();
     common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "ordinary posts");
     cli.send("/swarm board\r").unwrap();
-    cli.expect("#21 coordinator ordinary").unwrap();
+    cli.expect("#22 coordinator ordinary").unwrap();
     // The turn that reports the member would run the batch again otherwise, and
     // its posts would be new ones.
     let before = common::turn_status_marker(&cli);
@@ -447,7 +448,7 @@ fn subscribing_after_ordinary_posts_keeps_the_unread_tail() {
         cli.expect("Sub-agent worker listener: completed").unwrap();
     }
     cli.send("/swarm status\r").unwrap();
-    cli.expect("read #21").unwrap();
+    cli.expect("read #22").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
@@ -486,8 +487,8 @@ fn failed_checkpoint_preserves_the_pending_call() {
     std::fs::write(gate, "go").unwrap();
     cli.expect("Sub-agent worker owner: failed").unwrap();
     cli.send("/swarm status\r").unwrap();
-    cli.expect("read #0").unwrap();
-    cli.expect("called by #1").unwrap();
+    cli.expect("read #1").unwrap();
+    cli.expect("called by #2").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
@@ -593,7 +594,7 @@ fn board_broadcast_keeps_completed_verifier_evidence_and_killed_members_free_cap
         "add-announcer",
         json!({"action": "add", "name": "announcer", "brief": worker_bcast}),
         // Its broadcast calls the coordinator too, and its result adds nothing.
-        "Call for the coordinator: #2 from @announcer",
+        "Call for the coordinator: #39 from @announcer",
     );
     cli.expect("Sub-agent worker alice: completed").unwrap();
 

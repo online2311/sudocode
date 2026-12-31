@@ -920,23 +920,23 @@ fn three_hundred_posts_and_what_is_unread_survive_restarts() {
     };
     binding.enqueue(&owner).unwrap();
     binding.activate_queued("owner", "pid").unwrap();
-    let writer = |seq| if seq <= 5 { "owner" } else { "coordinator" };
+    let writer = |seq| if seq <= 6 { "owner" } else { "coordinator" };
     let text = |seq: usize| {
         let calls = match seq {
-            1..=5 => "@coordinator",
-            7 => "@owner",
+            2..=6 => "@coordinator",
+            8 => "@owner",
             _ => "nobody",
         };
         let text = format!("post {seq} for {calls} goes on from #{} ", seq - 1);
         format!("{text:-<4096}")
     };
-    for seq in 1..=POSTS {
+    for seq in 2..=POSTS + 1 {
         let input = json!({ "text": text(seq) });
         let pid = (writer(seq) == "owner").then_some("pid");
         let posted = binding.board(pid, "swarm_post_message", &input, &call(&response()));
         let posted: Value = serde_json::from_str(&posted.unwrap()).unwrap();
         assert_eq!(posted["seq"], seq);
-        if seq == 5 {
+        if seq == 6 {
             binding
                 .member_done("pid", Some("pid".into()), None)
                 .unwrap();
@@ -950,8 +950,8 @@ fn three_hundred_posts_and_what_is_unread_survive_restarts() {
         }
     }
 
-    let (mut since, mut pages) = (0, 0);
-    while since < POSTS {
+    let (mut since, mut pages) = (1, 0);
+    while since <= POSTS {
         let input = json!({"since": since, "limit": 50});
         let page = binding.board(None, "swarm_read_board", &input, &call(&response()));
         let page: Value = serde_json::from_str(&page.unwrap()).unwrap();
@@ -962,7 +962,7 @@ fn three_hundred_posts_and_what_is_unread_survive_restarts() {
             assert!(post["text"] == text(since), "post {since}");
         }
         assert_eq!(page["next"], since);
-        assert_eq!(page["has_more"], since < POSTS);
+        assert_eq!(page["has_more"], since <= POSTS);
         pages += 1;
         assert!(pages <= POSTS, "an empty page");
     }
@@ -970,8 +970,8 @@ fn three_hundred_posts_and_what_is_unread_survive_restarts() {
     let store = session.task_store().unwrap();
     let status = store.collaborate(Mode::Swarm, "status").unwrap().message;
     for part in [
-        "unread calls #1, #2, #3 and 2 more",
-        "called by #7",
+        "unread calls #2, #3, #4 and 2 more",
+        "called by #8",
         "Requests: 1 open",
         "R1 round 1",
     ] {
@@ -1182,9 +1182,9 @@ fn a_post_beside_the_page_of_a_wait_still_calls_the_coordinator() {
     executor
         .block_on(runtime.run_turn("wait for news", None, None))
         .unwrap();
-    assert_eq!(read_position(&path), 1);
+    assert_eq!(read_position(&path), 2);
     let called = tasks.take_call().expect("the call was dropped");
-    assert_eq!(called.posts, [2]);
+    assert_eq!(called.posts, [3]);
 }
 
 /// Reads the board on a thread of its own, as the real dispatcher does.
@@ -1596,7 +1596,7 @@ fn attachments_persist_in_record_verify_across_restart_and_respect_channel_and_b
         )
         .unwrap();
     let receipt: Value = serde_json::from_str(&receipt).unwrap();
-    assert_eq!(receipt["seq"], 1);
+    assert_eq!(receipt["seq"], 4);
     assert_eq!(receipt["files"][0]["path"], "report.md");
 
     let retry = binding
@@ -1607,14 +1607,14 @@ fn attachments_persist_in_record_verify_across_restart_and_respect_channel_and_b
             &call(&post_call),
         )
         .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&retry).unwrap()["seq"], 1);
+    assert_eq!(serde_json::from_str::<Value>(&retry).unwrap()["seq"], 4);
 
-    // Unprivileged member eve cannot probe #secret attachment via seq=1.
+    // Unprivileged member eve cannot probe #secret attachment via seq=4.
     let denied = binding
         .board(
             Some("eve"),
             "swarm_read_board",
-            &json!({"seq": 1}),
+            &json!({"seq": 4}),
             &call(&response()),
         )
         .unwrap();
@@ -1623,7 +1623,9 @@ fn attachments_persist_in_record_verify_across_restart_and_respect_channel_and_b
 
     // Privileged member bob sees unchanged attachment, and after reload/mutation sees changed.
     let bob_page: Value = serde_json::from_str(&binding.unread_page("bob").unwrap()).unwrap();
-    assert_eq!(bob_page["messages"][0]["files"][0]["status"], "unchanged");
+    let bob_msgs = bob_page["messages"].as_array().unwrap();
+    let bob_msg = bob_msgs.iter().find(|m| m["seq"] == 4).unwrap();
+    assert_eq!(bob_msg["files"][0]["status"], "unchanged");
 
     // Verify record event body persisted `files` alongside text.
     let events = std::fs::read_to_string(record(&path)).unwrap();
@@ -1635,17 +1637,15 @@ fn attachments_persist_in_record_verify_across_restart_and_respect_channel_and_b
     drop((binding, session));
     let session = load(&path, &Interrupted::default());
     let binding = bind(&session, "resume");
-    let coord_page: Value = serde_json::from_str(
-        &binding
-            .board(
-                None,
-                "swarm_read_board",
-                &json!({"seq": 1}),
-                &call(&response()),
-            )
-            .unwrap(),
-    )
-    .unwrap();
+    let coord_raw = binding
+        .board(
+            None,
+            "swarm_read_board",
+            &json!({"seq": 4}),
+            &call(&response()),
+        )
+        .unwrap();
+    let coord_page: Value = serde_json::from_str(&coord_raw).unwrap();
     assert_eq!(coord_page["messages"][0]["text"], "Secret report");
     assert_eq!(coord_page["messages"][0]["files"][0]["status"], "changed");
 }

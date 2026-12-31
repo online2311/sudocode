@@ -101,7 +101,12 @@ impl Run {
             ));
         }
         let posts = self.coordinator_calls();
-        let posts: Vec<_> = posts.map(post_of).collect();
+        let posts: Vec<_> = posts
+            .map(|(seq, actor)| match self.post_channel(seq) {
+                Some(ch) => format!("#{seq} from @{actor} (in #{ch})"),
+                None => post_of((seq, actor)),
+            })
+            .collect();
         (!posts.is_empty()).then(|| {
             let posts = first(&posts);
             (

@@ -15,7 +15,8 @@ use team::{exit, saved_run, wait_for, Team};
 
 const START: &str = "PARITY_SCENARIO:single_turn_text start";
 const STALLED: &str = "nobody is at work";
-const CALL: &str = "Board posts that call you: #1 from @caller. Read the board with swarm_read_board. Then decide. If you have already dealt with this, end your turn.";
+const CALL: &str = "Board posts that call you: #2 from @caller. Read the board with swarm_read_board. Then decide. If you have already dealt with this, end your turn.";
+const CALL_AFTER_OTHER: &str = "Board posts that call you: #3 from @caller. Read the board with swarm_read_board. Then decide. If you have already dealt with this, end your turn.";
 const RESULT: &str = "<task-notification>";
 /// Begins the input that names results without their texts.
 const NOTE: &str = "Results that you have not read";
@@ -145,20 +146,20 @@ fn a_call_starts_a_turn_while_the_member_works_on() {
     let calls = [post("@coordinator which one?"), block("posted", "end")];
     let (mut team, place) = start("coordinator-wake-idle", &calls);
     release(&place, "post");
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    team.expect("Call for the coordinator: #2 from @caller", "the call");
     wait_for(&place.0.join("posted"));
     let told = wait_for_input(&team, CALL);
     assert!(told.ends_with(CALL), "{told}");
     assert_eq!(team.member("caller")["status"], "working");
     team.cli.send("/swarm status\r").unwrap();
-    team.expect("coordinator read #0 · unread calls #1", "status");
+    team.expect("coordinator read #0 · unread calls #2", "status");
 
     // Nobody is at work after this result, so it still gets a turn of its own.
     assert_eq!(inputs(&team.env, RESULT).len(), 0);
     release(&place, "end");
     wait_for_input(&team, RESULT);
     // That turn does nothing about it, and then the user has to act.
-    let unread = "Posts that call the coordinator and that it has not read: #1 from @caller. The next step is for coordinator: read the board with swarm_read_board.";
+    let unread = "Posts that call the coordinator and that it has not read: #2 from @caller. The next step is for coordinator: read the board with swarm_read_board.";
     team.expect_stall(unread);
     assert_eq!(inputs(&team.env, CALL).len(), 1);
 
@@ -166,7 +167,7 @@ fn a_call_starts_a_turn_while_the_member_works_on() {
     team = team.killed_and_resumed();
     team.turn("/swarm resume");
     team.cli.send("/swarm status\r").unwrap();
-    team.expect("coordinator read #0 · unread calls #1", "after a restart");
+    team.expect("coordinator read #0 · unread calls #2", "after a restart");
     // The state is the same, so there was no other notice. The coordinator still
     // has to be told.
     assert_eq!(team.shows(STALLED), 0);
@@ -177,9 +178,9 @@ fn a_call_starts_a_turn_while_the_member_works_on() {
         "No verifier has approved the work yet. The next step is for coordinator: add a verifier.",
     );
     team.cli.send("/swarm status\r").unwrap();
-    team.expect("coordinator read #1", "after reading");
+    team.expect("coordinator read #2", "after reading");
     let screen = team.cli.render(common::screen_contents);
-    let line = screen.lines().find(|line| line.contains("read #1"));
+    let line = screen.lines().find(|line| line.contains("read #2"));
     assert!(!line.unwrap().contains("unread"), "{screen}");
 
     // A post that calls nobody brings no other notice, also once it is read.
@@ -189,7 +190,7 @@ fn a_call_starts_a_turn_while_the_member_works_on() {
     team.turn(&note);
     read_board(&mut team);
     team.cli.send("/swarm status\r").unwrap();
-    team.expect("coordinator read #2", "after another post");
+    team.expect("coordinator read #3", "after another post");
     assert_eq!(team.run()["stall_notice"], noticed);
     exit(team.cli);
 }
@@ -201,8 +202,8 @@ fn a_call_and_the_result_of_its_sender_are_one_input() {
     add(&mut team, "other", &json!([block("other", "end-other")]));
     wait_for(&place.0.join("other"));
     release(&place, "post");
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
-    wait_for_input(&team, CALL);
+    team.expect("Call for the coordinator: #3 from @caller", "the call");
+    wait_for_input(&team, CALL_AFTER_OTHER);
     team.wait_for_status("caller", "waiting");
 
     // Results arrive in order, so that of the caller would be first.
@@ -211,7 +212,7 @@ fn a_call_and_the_result_of_its_sender_are_one_input() {
     assert_eq!(result.matches(RESULT).count(), 1, "{result}");
     assert!(result.contains("other"), "{result}");
     assert_eq!(inputs(&team.env, RESULT).len(), 1);
-    assert_eq!(inputs(&team.env, CALL).len(), 1);
+    assert_eq!(inputs(&team.env, CALL_AFTER_OTHER).len(), 1);
     exit(team.cli);
 }
 
@@ -259,7 +260,7 @@ fn a_coordinator_that_waits_for_any_post_gets_the_next_one() {
     std::fs::write(place.0.join("script.json"), script.to_string()).unwrap();
     release(&place, "ask");
     // It gets this one because it waits for any, not because the post calls it.
-    let told = wait_for_input(&team, "New board posts: #2 from @caller.");
+    let told = wait_for_input(&team, "New board posts: #3 from @caller.");
     assert!(told.contains("swarm_read_board"), "{told}");
     until("the reading", || {
         let bodies = team.env.captured_message_bodies().concat();
@@ -507,7 +508,7 @@ fn a_call_and_the_last_result_reach_a_busy_coordinator_together() {
     team.cli.send(&format!("{look}\r")).unwrap();
     wait_for(&place.0.join("busy"));
     release(&place, "post");
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    team.expect("Call for the coordinator: #2 from @caller", "the call");
     until("the result", || {
         let screen = team.cli.render(common::screen_contents);
         screen.contains("1 new result")
@@ -551,9 +552,8 @@ fn start_with_a_long_summary(env: TestEnv) -> (Team, ReleaseOnDrop) {
     wait_for(&place.0.join("ready"));
     // This is the work of the caller after its first result.
     let next = post("@caller PARITY_SCENARIO:read_file_roundtrip now");
-    add(&mut team, "other", &json!([next]));
-    wait_for_input(&team, RESULT);
-    team.turn(START);
+    let next_turn = team.env.tool_batch_prompt(&json!([next]));
+    team.turn(&next_turn);
     (team, place)
 }
 
@@ -572,9 +572,9 @@ fn a_result_is_named_once_its_summary_is_written() {
     let limit = Duration::from_secs(20);
     common::expect_turn_complete_after(&team.cli, &before, limit, "the turn with the call");
     let bodies = team.env.captured_message_bodies().concat();
-    assert!(bodies.contains("Board posts that call you: #2 from @caller."));
+    assert!(bodies.contains("Board posts that call you: #3 from @caller."));
     // The first result of the caller has a turn of its own, as it works again.
-    until("the first result", || inputs(&team.env, RESULT).len() == 2);
+    until("the first result", || inputs(&team.env, RESULT).len() == 1);
     team.turn(START);
     assert_eq!(inputs(&team.env, NOTE).len(), 0);
     let screen = team.cli.render(common::screen_contents);
@@ -590,7 +590,7 @@ fn a_result_is_named_once_its_summary_is_written() {
     assert_eq!(manifest["status"], "completed", "{manifest}");
     team.expect(STALLED, "the notice");
     assert_eq!(inputs(&team.env, NOTE).len(), 1);
-    assert_eq!(inputs(&team.env, RESULT).len(), 2);
+    assert_eq!(inputs(&team.env, RESULT).len(), 1);
     exit(team.cli);
 }
 
@@ -641,8 +641,8 @@ fn a_result_after_an_answered_call_starts_a_turn() {
     add(&mut team, "other", &json!([block("other", "end-other")]));
     wait_for(&place.0.join("other"));
     release(&place, "post");
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
-    wait_for_input(&team, CALL);
+    team.expect("Call for the coordinator: #3 from @caller", "the call");
+    wait_for_input(&team, CALL_AFTER_OTHER);
     read_board(&mut team);
     release(&place, "end");
     let result = wait_for_input(&team, RESULT);
@@ -665,13 +665,16 @@ fn a_call_reaches_the_turn_that_is_running() {
     team.expect("Running PidOutput", "the turn");
     release(&place, "post");
     wait_for(&place.0.join("posted"));
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
-    assert_eq!(inputs(&team.env, CALL).len(), 0);
+    team.expect("Call for the coordinator: #3 from @caller", "the call");
+    assert_eq!(inputs(&team.env, CALL_AFTER_OTHER).len(), 0);
     release(&place, "end-other");
-    wait_for_input(&team, CALL);
+    wait_for_input(&team, CALL_AFTER_OTHER);
     // It follows the result that the turn waited for.
     let bodies = team.env.captured_message_bodies();
-    let body = bodies.iter().find(|body| body.contains(CALL)).unwrap();
+    let body = bodies
+        .iter()
+        .find(|body| body.contains(CALL_AFTER_OTHER))
+        .unwrap();
     let body: Value = serde_json::from_str(body).unwrap();
     let messages = body["messages"].as_array().unwrap();
     let before = &messages[messages.len() - 2]["content"][0];
@@ -698,7 +701,7 @@ fn a_call_reaches_the_turn_that_waits_for_an_approval() {
         "the approval",
     );
     release(&place, "post");
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    team.expect("Call for the coordinator: #2 from @caller", "the call");
     wait_for(&place.0.join("posted"));
     assert_eq!(inputs(&team.env, CALL).len(), 0);
 
@@ -739,7 +742,7 @@ fn an_unread_result_gets_an_input_once_nobody_works() {
     team.cli.send(&format!("{line}\r")).unwrap();
     team.expect("Running PidOutput", "the turn");
     release(&place, "post");
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    team.expect("Call for the coordinator: #3 from @caller", "the call");
     wait_until_unread(&team, "caller");
     release(&place, "end-other");
     let pid = team.member("caller")["agent_id"].clone();
@@ -773,11 +776,11 @@ fn a_call_in_a_cancelled_turn_gets_the_turn_after_the_next_command() {
     team.cli.send(&format!("{line}\r")).unwrap();
     team.expect("Running PidOutput", "the turn");
     release(&place, "post");
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    team.expect("Call for the coordinator: #2 from @caller", "the call");
     wait_for(&place.0.join("posted"));
     team.cli.send("\x03").unwrap();
     team.expect(
-        "queued: Call for the coordinator: #1 from @caller",
+        "queued: Call for the coordinator: #2 from @caller",
         "the queue",
     );
     release(&place, "end");
@@ -787,7 +790,7 @@ fn a_call_in_a_cancelled_turn_gets_the_turn_after_the_next_command() {
     // The notice does not come before that, although nobody works.
     team.expect(STALLED, "the notice");
     let screen = team.cli.render(common::screen_contents);
-    let call = screen.rfind("Call for the coordinator: #1 from @caller");
+    let call = screen.rfind("Call for the coordinator: #2 from @caller");
     assert!(call.unwrap() < screen.find(STALLED).unwrap(), "{screen}");
     exit(team.cli);
 }
@@ -825,7 +828,7 @@ fn wait_in_paused_queue(env: TestEnv) -> (Team, ReleaseOnDrop, String) {
     team.expect("Running PidOutput", "the turn");
     // A cancel pauses the queue only if an input waits.
     release(&place, "post");
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    team.expect("Call for the coordinator: #2 from @caller", "the call");
     team.cli.send("\x03").unwrap();
     team.expect("queued: Call for the coordinator", "the queue");
     release(&place, "end");
@@ -973,7 +976,7 @@ fn a_result_in_the_queue_of_a_live_terminal_is_not_unread_in_another() {
     team.cli.send(&format!("{line}\r")).unwrap();
     team.expect("Running PidOutput", "the turn");
     release(&place, "post");
-    team.expect("Call for the coordinator: #1 from @caller", "the call");
+    team.expect("Call for the coordinator: #2 from @caller", "the call");
     team.cli.send("\x03").unwrap();
     team.expect("queued: Call for the coordinator", "the queue");
     release(&place, "end");
@@ -1136,20 +1139,25 @@ fn a_call_reaches_the_running_turn_of_a_client() {
     wait_for(&run.place.0.join("other"));
     run.lead_turn("other");
     release(&run.place, "post");
-    run.wait_for_pending("Call for the coordinator: #1 from @caller");
-    assert_eq!(inputs(&run.env, CALL).len(), 0);
+    run.wait_for_pending("Call for the coordinator: #3 from @caller");
+    assert_eq!(inputs(&run.env, CALL_AFTER_OTHER).len(), 0);
     release(&run.place, "end-other");
-    until("the call", || !inputs(&run.env, CALL).is_empty());
+    until("the call", || {
+        !inputs(&run.env, CALL_AFTER_OTHER).is_empty()
+    });
     // It follows the result that the turn waited for.
-    assert_eq!(inputs(&run.env, CALL), [CALL]);
+    assert_eq!(inputs(&run.env, CALL_AFTER_OTHER), [CALL_AFTER_OTHER]);
     let bodies = run.env.captured_message_bodies();
-    let body = bodies.iter().find(|body| body.contains(CALL)).unwrap();
+    let body = bodies
+        .iter()
+        .find(|body| body.contains(CALL_AFTER_OTHER))
+        .unwrap();
     let body: Value = serde_json::from_str(body).unwrap();
     let messages = body["messages"].as_array().unwrap();
     let before = &messages[messages.len() - 2]["content"][0];
     assert_eq!(before["tool_use_id"], "lead", "{before}");
     assert_eq!(run.host.idle()["pending"], json!([]));
-    assert_eq!(inputs(&run.env, CALL).len(), 1);
+    assert_eq!(inputs(&run.env, CALL_AFTER_OTHER).len(), 1);
     run.host.close();
 }
 
@@ -1159,7 +1167,7 @@ fn a_call_waits_until_the_user_returns_the_tools() {
     let mut run = Hosted::start("coordinator-wake-takeover");
     run.lead_turn("caller");
     release(&run.place, "post");
-    run.wait_for_pending("Call for the coordinator: #1 from @caller");
+    run.wait_for_pending("Call for the coordinator: #2 from @caller");
 
     let back = run.take_control();
     // The caller must not end before a turn has the call.
@@ -1191,7 +1199,7 @@ fn a_call_and_the_last_result_come_once_after_the_return() {
             run.lead_turn("caller");
         }
         release(&run.place, "post");
-        run.wait_for_pending("Call for the coordinator: #1 from @caller");
+        run.wait_for_pending("Call for the coordinator: #2 from @caller");
         if ended {
             run.wait_for_pending("Call for the coordinator: result of caller");
         }
@@ -1338,7 +1346,7 @@ fn a_call_waits_behind_a_queue_that_the_user_paused() {
     let back = run.take_control();
     std::fs::write(&run.script, calls.to_string()).unwrap();
     run.host.request("_sudocode/session/resume_tools", &back);
-    run.wait_for_pending("Call for the coordinator: #1 from @caller");
+    run.wait_for_pending("Call for the coordinator: #3 from @caller");
     wait_for(&run.place.0.join("posted"));
     let state = run.host.snapshot();
     assert_eq!(state["paused"], true, "{state}");
@@ -1353,10 +1361,12 @@ fn a_call_waits_behind_a_queue_that_the_user_paused() {
         bodies.contains("unless the user paused the inputs"),
         "{bodies}"
     );
-    assert_eq!(inputs(&run.env, CALL).len(), 0);
+    assert_eq!(inputs(&run.env, CALL_AFTER_OTHER).len(), 0);
     let input = run.env.prompt("go on", "single_turn_text");
     run.host.submit("go-on", &input, "steer");
-    until("the call", || !inputs(&run.env, CALL).is_empty());
+    until("the call", || {
+        !inputs(&run.env, CALL_AFTER_OTHER).is_empty()
+    });
     run.host.close();
 }
 
@@ -1613,9 +1623,9 @@ impl Prompting {
         assert_eq!(self.notices(), expected);
     }
 
-    /// Let the caller call twice while it works on.
-    fn calls(&mut self) -> Vec<Value> {
-        let mut expected = vec![notice(&json!({"posts": [1]}))];
+    /// Let the caller call twice while it works on (posts shift by `offset` briefs).
+    fn calls_with_offset(&mut self, offset: u64) -> Vec<Value> {
+        let mut expected = vec![notice(&json!({"posts": [1 + offset]}))];
         release(&self.place, "post");
         self.wait_for_notices(&expected);
         wait_for(&self.place.0.join("posted"));
@@ -1633,9 +1643,9 @@ impl Prompting {
     }
 
     /// Let the caller end with another call.
-    fn end(&mut self, expected: &mut Vec<Value>) {
+    fn end_with_offset(&mut self, expected: &mut Vec<Value>, offset: u64) {
         release(&self.place, "end");
-        expected.push(notice(&json!({"posts": [2]})));
+        expected.push(notice(&json!({"posts": [2 + offset]})));
         self.wait_for_notices(expected);
         let env = &self.env;
         until("the end of the caller", || {
@@ -1682,8 +1692,8 @@ const UNREAD: &str = "you have not read their results";
 #[test]
 fn a_client_without_notices_and_queue_learns_of_calls_and_the_coordinator_of_results() {
     let mut run = Prompting::start("coordinator-wake-prompts", &json!({}));
-    let mut expected = run.calls();
-    run.end(&mut expected);
+    let mut expected = run.calls_with_offset(1);
+    run.end_with_offset(&mut expected, 1);
     // The run saves this after the end of the caller.
     until("the unread result", || {
         saved_run(&run.env)["members"]["caller"]["unread_results"].is_array()
@@ -1693,7 +1703,7 @@ fn a_client_without_notices_and_queue_learns_of_calls_and_the_coordinator_of_res
     let pid = pid.as_str().unwrap().to_owned();
     let hint = format!("{UNREAD}: caller (pid {pid}). Read each one with pid_output(pid).");
     let told = run.reminder();
-    for part in [hint.as_str(), "unread calls #1, #2", "R1"] {
+    for part in [hint.as_str(), "unread calls #2, #3", "R1"] {
         assert!(told.contains(part), "{part}: {told}");
     }
 
@@ -1713,7 +1723,7 @@ fn a_client_without_notices_and_queue_learns_of_calls_and_the_coordinator_of_res
     assert!(result.contains("completed"), "{result}");
     let told = run.reminder();
     assert!(!told.contains(UNREAD), "{told}");
-    assert!(told.contains("unread calls #1, #2"), "{told}");
+    assert!(told.contains("unread calls #2, #3"), "{told}");
     assert_eq!(run.notices(), expected);
     run.host.close();
 }
@@ -1727,8 +1737,8 @@ fn a_client_with_durable_notices_gets_the_call_and_the_result() {
     // While others work, a result could be merged into the unread calls.
     run.add("other", &json!([block("other", "end-other")]));
     wait_for(&run.place.0.join("other"));
-    let mut expected = run.calls();
-    run.end(&mut expected);
+    let mut expected = run.calls_with_offset(2);
+    run.end_with_offset(&mut expected, 2);
 
     let pid = saved_run(&run.env)["members"]["caller"]["agent_id"].clone();
     let completed = run.host.incoming_request("_sudocode/subagent/completed");
@@ -1740,7 +1750,7 @@ fn a_client_with_durable_notices_gets_the_call_and_the_result() {
     run.host.respond(&completed, &stored);
 
     let told = run.reminder();
-    assert!(told.contains("unread calls #1, #2"), "{told}");
+    assert!(told.contains("unread calls #3, #4"), "{told}");
     assert!(!told.contains(UNREAD), "{told}");
     assert_eq!(run.notices(), expected);
     release(&run.place, "end-other");
@@ -1807,8 +1817,8 @@ fn an_answer_to_a_question_does_not_make_the_client_a_user_of_the_queue() {
     });
 
     run.reminder();
-    let mut expected = run.calls();
-    run.end(&mut expected);
+    let mut expected = run.calls_with_offset(1);
+    run.end_with_offset(&mut expected, 1);
     let completed = run.host.incoming_request("_sudocode/subagent/completed");
     assert_eq!(completed["params"]["status"], "completed", "{completed}");
     run.host.close();

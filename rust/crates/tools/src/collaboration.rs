@@ -660,26 +660,33 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
             Mode::Teamwork => format!("{files} Finish needs one reviewer that approved all deliverables together, so omit files for it. A review of only some files is an early look."),
             Mode::Swarm => files.to_owned(),
         };
+        let mut properties = json!({
+            "action":{"type":"string","enum":["add","wake","model","return","status","kill","title","finish"]},
+            "name":{"type":"string"},
+            "role":{"type":"string","enum":["worker","reviewer","verifier"]},
+            "brief":match mode {
+                Mode::Swarm => json!({"type":"string","description":"Public assignment brief (posted to the board/channel; never include credentials or private data)."}),
+                Mode::Teamwork => json!({"type":"string"}),
+            },
+            "files":{"type":"array","items":{"type":"string"},"description":files},
+            "model":{"type":"string","description":"Only if the user asked for this model, otherwise omit it. A member without it uses yours. With add, the model of the member. A check that you add again keeps its own unless you give another one. With action model, the new one of a worker that has not started, has a result, failed or is paused for its quota. It applies from the next start, for the last two from their return, and the worker keeps its session. `inherit` stands for your model."},
+            "depends_on":{"type":"array","items":{"type":"string"},"description":"Members that must finish first."},
+            "from":{"type":"string","description":"With add, fork a new worker from this worker's saved checkpoint, keeping a new read position and no carried requests. Worker to worker only, and not with succeeds."},
+            "succeeds":{"type":"string","description":"With add, replace this inactive member of the same role, transferring its files, open requests, held writes, and downstream dependencies, and retiring it. Not with from."},
+            "required":{"type":"boolean","description":"Default true. If false, its failure does not block dependents, but return or kill it before checks can start."},
+            "reason":{"type":"string","description":"What a returned worker must correct."},
+            "scope":{"type":"array","items":{"type":"string"},"description":"Workspace-relative paths that a returned worker may modify."},
+            "title":{"type":"string"}
+        });
+        if mode == Mode::Swarm {
+            properties["channel"] = json!({"type":"string","description":"Initial channel for this member and its public brief post (defaults to main)."});
+        }
         specs.push(ToolSpec {
             name: &mode.slash()[1..],
             description: "Add a named member with a self-contained brief. In the brief of a worker, name who acts next, not the coordinator by default. Reviewers inspect changes, and one without files checks all deliverables. Verifiers run checks. A member waits for its depends_on and for conflicting work. To repeat a check, add it again with its name, role and full brief, which replaces the old one. It keeps its files. Repeat an approved check only after the work changed. If it already judged the present work, change the brief. Several reviewers and one verifier can run at the same time. A failed or paused worker keeps its files, and checks wait, until you return or kill it. Use return for scoped rework, status to inspect work, and finish after verification.",
             input_schema: json!({
                 "type":"object",
-                "properties":{
-                    "action":{"type":"string","enum":["add","wake","model","return","status","kill","title","finish"]},
-                    "name":{"type":"string"},
-                    "role":{"type":"string","enum":["worker","reviewer","verifier"]},
-                    "brief":{"type":"string"},
-                    "files":{"type":"array","items":{"type":"string"},"description":files},
-                    "model":{"type":"string","description":"Only if the user asked for this model, otherwise omit it. A member without it uses yours. With add, the model of the member. A check that you add again keeps its own unless you give another one. With action model, the new one of a worker that has not started, has a result, failed or is paused for its quota. It applies from the next start, for the last two from their return, and the worker keeps its session. With return, switch the worker to this model and continue from its checkpoint. `inherit` stands for your model."},
-                    "depends_on":{"type":"array","items":{"type":"string"},"description":"Members that must finish first."},
-                    "from":{"type":"string","description":"With add, fork a new worker from this worker's saved checkpoint, keeping a new read position and no carried requests. Worker to worker only, and not with succeeds."},
-                    "succeeds":{"type":"string","description":"With add, replace this inactive member of the same role, transferring its files, open requests, held writes, and downstream dependencies, and retiring it. Not with from."},
-                    "required":{"type":"boolean","description":"Default true. If false, its failure does not block dependents, but return or kill it before checks can start."},
-                    "reason":{"type":"string","description":"What a returned worker must correct."},
-                    "scope":{"type":"array","items":{"type":"string"},"description":"Workspace-relative paths that a returned worker may modify."},
-                    "title":{"type":"string"}
-                },
+                "properties":properties,
                 "required":["action"],"additionalProperties":false
             }),
             required_permission: PermissionMode::ReadOnly,
@@ -981,6 +988,12 @@ fn add(
     if from.is_some() && succeeds.is_some() {
         return Err("`from` and `succeeds` cannot be used together".into());
     }
+    let channel: Option<String> = optional(input, "channel")?;
+    if (from.is_some() || succeeds.is_some())
+        && channel.as_deref().is_some_and(|c| !c.trim().is_empty())
+    {
+        return Err("`channel` cannot be used with `from` or `succeeds`".into());
+    }
     let mut member = NewMember {
         name: field(input, "name")?.to_owned(),
         role: input["role"].as_str().unwrap_or("worker").to_owned(),
@@ -995,24 +1008,16 @@ fn add(
             member.files = files;
         }
     }
-    let NewMember {
-        name,
-        role,
-        brief,
-        model,
-        ..
-    } = &member;
-    let model = model.as_deref();
-    if let Some(existing) = binding.existing_assignment_with_lineage(
-        name,
-        role,
-        brief,
-        model,
+    if let Some(existing) = binding.existing_assignment_in_with_lineage(
+        &member,
+        channel.as_deref(),
         from.as_deref(),
         succeeds.as_deref(),
     )? {
         return Ok(existing);
     }
+    let NewMember { name, model, .. } = &member;
+    let model = model.as_deref();
     let route = model
         .map(|model| model::check(binding, model, ctx, fs))
         .transpose()?;
@@ -1023,6 +1028,7 @@ fn add(
         }
         return wake(binding, name, ctx, fs);
     }
+    launch::preflight(&member, ctx, fs)?;
     if let Some(source) = &from {
         binding.fork(&member, source)?;
     } else if let Some(old) = &succeeds {
@@ -1032,7 +1038,7 @@ fn add(
         }
         binding.succeed(&member, old)?;
     } else {
-        binding.enqueue(&member)?;
+        binding.enqueue_in(&member, channel.as_deref())?;
     }
     if let Some(route) = &route {
         binding.set_model_route(name, Some(route))?;

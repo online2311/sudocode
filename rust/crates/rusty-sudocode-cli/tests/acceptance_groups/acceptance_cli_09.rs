@@ -101,6 +101,9 @@ mod pty_run_stats;
 #[path = "../pty_swarm.rs"]
 mod pty_swarm;
 
+#[path = "../pty_swarm_brief_status.rs"]
+mod pty_swarm_brief_status;
+
 #[path = "../pty_swarm_channels.rs"]
 mod pty_swarm_channels;
 

@@ -154,33 +154,33 @@ fn calls_before_a_turn_become_one_input_and_a_replay_none() {
     let receipt = place.post("one", "@coordinator which one?");
     assert_eq!(
         receipt,
-        json!({"seq": 1, "wakes": [{"name": "coordinator", "status": "queued", "reason": NOW}]})
+        json!({"seq": 3, "wakes": [{"name": "coordinator", "status": "queued", "reason": NOW}]})
     );
     place.post("two", "No call");
     place.post("two", "@all use tabs");
     let called = place.take();
-    assert_eq!(called.posts, [1, 3]);
+    assert_eq!(called.posts, [3, 5]);
     assert_eq!(called.requests, Vec::<String>::new());
     assert!(called.starts_turn);
     assert_eq!(
         called.display,
-        "Call for the coordinator: #1 from @one, #3 from @two"
+        "Call for the coordinator: #3 from @one, #5 from @two"
     );
     assert_eq!(
         called.prompt,
-        "Board posts that call you: #1 from @one, #3 from @two. Read the board with swarm_read_board. Then decide. If you have already dealt with this, end your turn."
+        "Board posts that call you: #3 from @one, #5 from @two. Read the board with swarm_read_board. Then decide. If you have already dealt with this, end your turn."
     );
 
     // Neither the same call again nor an own post is a call.
     assert_eq!(
         place.post("one", "@coordinator which one?"),
-        json!({"seq": 1})
+        json!({"seq": 3})
     );
     place.post("", "@coordinator @all a note");
     assert!(!place.tasks.has_call());
     assert!(place
         .status()
-        .contains("\ncoordinator read #0 · unread calls #1, #3"));
+        .contains("\ncoordinator read #0 · unread calls #3, #5"));
 }
 
 /// The coordinator waits first, and the calls come later.
@@ -198,7 +198,7 @@ fn a_waiting_coordinator_is_called_by_its_name_and_by_all() {
     assert_eq!(board("swarm_wait", &json!({})).unwrap(), parked);
     place.post("one", "Half of it works.");
     assert!(!place.tasks.has_call());
-    for (seq, text) in [(2, "@coordinator which one?"), (3, "@all use tabs")] {
+    for (seq, text) in [(4, "@coordinator which one?"), (5, "@all use tabs")] {
         place.post("two", text);
         let called = place.take();
         assert_eq!(called.posts.last(), Some(&seq));
@@ -207,7 +207,7 @@ fn a_waiting_coordinator_is_called_by_its_name_and_by_all() {
         assert!(!place.tasks.has_call());
     }
     let page = board("swarm_read_board", &json!({})).unwrap();
-    assert_eq!(page["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(page["messages"].as_array().unwrap().len(), 5);
 }
 
 /// While the coordinator waits for any post, one without a mention is a call like
@@ -225,10 +225,10 @@ fn any_post_calls_a_coordinator_that_waits_for_it() {
     assert!(!place.tasks.has_call());
     let receipt = place.post("one", "It works.");
     assert_eq!(receipt["wakes"][0]["reason"], NOW);
-    assert_eq!(place.take().posts, [2]);
-    assert_eq!(place.post("one", "It works."), json!({"seq": 2}));
+    assert_eq!(place.take().posts, [4]);
+    assert_eq!(place.post("one", "It works."), json!({"seq": 4}));
     assert!(!place.tasks.has_call());
-    assert!(place.status().contains("read #0 · unread calls #2"));
+    assert!(place.status().contains("read #0 · unread calls #4"));
     // Its sender ends, which is no other news.
     place.done("one");
     assert!(!place.reports("one"));
@@ -246,14 +246,14 @@ fn a_call_names_the_posts_that_call_apart_from_the_others() {
     place.post("one", "It works.");
     place.post("two", "@coordinator which one?");
     let called = place.take();
-    assert_eq!(called.posts, [1, 2]);
+    assert_eq!(called.posts, [3, 4]);
     assert_eq!(
         called.display,
-        "Call for the coordinator: #1 from @one, #2 from @two"
+        "Call for the coordinator: #3 from @one, #4 from @two"
     );
     assert_eq!(
         called.prompt,
-        "Board posts that call you: #2 from @two. New board posts: #1 from @one. Read the board with swarm_read_board. Then decide. If you have already dealt with this, end your turn."
+        "Board posts that call you: #4 from @two. New board posts: #3 from @one. Read the board with swarm_read_board. Then decide. If you have already dealt with this, end your turn."
     );
 }
 
@@ -301,7 +301,7 @@ fn a_call_brings_the_result_of_its_sender_along() {
     assert!(!place.reports("three"));
     place.binding.call_for_results(Some(&place.tasks));
     let called = place.take();
-    assert_eq!(called.posts, [1, 2]);
+    assert_eq!(called.posts, [4, 5]);
     let results = "Results that you have not read: one (pid one), three (pid three). Read";
     assert!(called.prompt.contains(results), "{}", called.prompt);
 
@@ -460,7 +460,7 @@ fn unread_results_call_once_all_of_them_are_written() {
         place.tasks.update(pid, done);
         place.binding.call_for_results(Some(&place.tasks));
     };
-    assert_eq!(place.take().posts, [1, 2]);
+    assert_eq!(place.take().posts, [3, 4]);
     written("two");
     assert!(!place.tasks.has_call(), "one still writes");
     written("one");
@@ -526,7 +526,7 @@ fn a_call_waits_while_the_user_has_control() {
     );
     assert!(!place.tasks.has_call());
     place.tasks.resume_operations(epoch).unwrap();
-    assert_eq!(place.take().posts, [1]);
+    assert_eq!(place.take().posts, [2]);
 }
 
 /// Either the coordinator gets a turn, or the user learns that nobody works.
@@ -571,7 +571,7 @@ fn a_call_stays_until_the_run_can_be_read() {
     std::fs::write(&path, "damaged").unwrap();
     assert_eq!(place.tasks.take_call(), None);
     std::fs::write(&path, saved).unwrap();
-    assert_eq!(place.take().posts, [1]);
+    assert_eq!(place.take().posts, [2]);
 }
 
 /// The call would keep the session open for writing.
@@ -678,7 +678,7 @@ fn a_host_that_starts_no_turn_says_so_and_keeps_the_results() {
     let (binding, reminder) = bind(&store);
     assert!(reminder.contains(unread), "{reminder}");
     assert!(
-        reminder.contains("coordinator read #0 · unread calls #1"),
+        reminder.contains("coordinator read #0 · unread calls #3"),
         "{reminder}"
     );
     binding.result_read("one").unwrap();

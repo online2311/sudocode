@@ -140,7 +140,7 @@ fn a_subscription_brings_the_posts_from_then_on() {
     // The earlier post is there for whoever asks, and that moves no position.
     let history = json!({"channel": "design"});
     assert_eq!(swarm.read(bob, &history).unwrap(), ["one", "three"]);
-    let later = json!({"channel": "design", "since": 1});
+    let later = json!({"channel": "design", "since": 3});
     assert_eq!(swarm.read(bob, &later).unwrap(), ["three"]);
     let page = swarm.tool(bob, "swarm_read_board", &json!({"limit": 1}));
     let page = page.unwrap();
@@ -151,12 +151,19 @@ fn a_subscription_brings_the_posts_from_then_on() {
     );
     assert!(page["messages"][0]["channel"].is_null());
     assert_eq!(swarm.news("bob"), ["two", "three"]);
-    // The coordinator has not subscribed, but may see everything.
-    assert_eq!(swarm.read(None, &json!({})).unwrap(), ["two"]);
+    // The coordinator has not subscribed, but may see everything (including both briefs).
+    assert_eq!(
+        swarm.read(None, &json!({})).unwrap(),
+        [
+            "Brief for ann (worker): Do it",
+            "Brief for bob (worker): Do it",
+            "two"
+        ]
+    );
     assert_eq!(swarm.read(None, &history).unwrap(), ["one", "three"]);
     let status = swarm.status();
     for line in [
-        "read #0 · in #design",
+        "read #1 · in #design",
         "\n#design `the API` · by ann · 2 subscribed",
     ] {
         assert!(status.contains(line), "{line}: {status}");
@@ -233,7 +240,15 @@ fn a_mention_calls_only_who_may_see_the_post() {
         let refused = swarm.post(ann, channel, text).unwrap_err();
         assert!(refused.contains(why), "{refused}");
     }
-    assert_eq!(swarm.run()["post_index"], json!([]));
+    assert_eq!(
+        swarm.run()["post_index"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|post| post["kind"].as_str() != Some("brief"))
+            .count(),
+        0
+    );
     assert_eq!(swarm.pending("bob"), Value::Null);
 
     let text = "@#none @#old @#7 a@#secret `@#secret` hello";
@@ -247,9 +262,12 @@ fn a_mention_calls_only_who_may_see_the_post() {
     swarm.post(ann, "secret", "for nobody").unwrap();
     swarm.post(ann, "secret", "@bob look").unwrap();
     swarm.post(ann, "open", "@cat look").unwrap();
-    assert_eq!(swarm.pending("bob"), 3);
-    assert_eq!(swarm.pending("cat"), 4);
-    assert_eq!(swarm.news("bob"), [text, "@bob look"]);
+    assert_eq!(swarm.pending("bob"), 6);
+    assert_eq!(swarm.pending("cat"), 7);
+    assert_eq!(
+        swarm.news("bob"),
+        ["Brief for cat (worker): Do it", text, "@bob look"]
+    );
     assert_eq!(swarm.news("cat"), [text, "@cat look"]);
     swarm.done("bob");
     swarm.done("cat");
@@ -264,15 +282,15 @@ fn a_mention_calls_only_who_may_see_the_post() {
         )
         .unwrap();
     swarm.post(ann, "main", "@#Open look").unwrap();
-    assert_eq!(swarm.pending("cat"), 5);
+    assert_eq!(swarm.pending("cat"), 8);
     assert_eq!(swarm.pending("bob"), Value::Null);
-    assert!(swarm.status().contains("unread calls #5"));
+    assert!(swarm.status().contains("unread calls #8"));
     // A subscriber of the other channel may not see this one.
     let refused = swarm.post(ann, "secret", "@#open look").unwrap_err();
     assert!(refused.contains("cat may not see #secret"), "{refused}");
     // Nor may the sender call whom it cannot know.
     let refused = swarm.post(Some("ann"), "open", "@#secret x");
-    assert_eq!(refused.unwrap()["seq"], 6);
+    assert_eq!(refused.unwrap()["seq"], 9);
     swarm.binding.reserve("cat", "cat-2").unwrap();
     let refused = swarm.post(Some("cat-2"), "open", "@#secret x").unwrap_err();
     assert!(refused.contains("restricted"), "{refused}");
@@ -299,7 +317,7 @@ fn a_member_without_the_right_gets_nothing_of_a_restricted_channel() {
     for (tool, input) in [
         ("swarm_read_board", json!({})),
         ("swarm_read_board", json!({"since": 0})),
-        ("swarm_read_board", json!({"seq": 1})),
+        ("swarm_read_board", json!({"seq": 4})),
         ("swarm_read_board", json!({"channel": "secret"})),
         ("swarm_wait", json!({"mentions_only": false})),
         ("swarm_wait", json!({"channel": "secret"})),
@@ -334,25 +352,25 @@ fn a_member_without_the_right_gets_nothing_of_a_restricted_channel() {
     }
     let seen = seen.join("\n");
     assert!(!seen.contains("4711"), "{seen}");
-    assert!(seen.contains(r#""restricted":true,"seq":1"#), "{seen}");
+    assert!(seen.contains(r#""restricted":true,"seq":4"#), "{seen}");
     assert!(
         seen.contains(r#""parked":true"#) && seen.contains(r#"{"channels":[]}"#),
         "{seen}"
     );
-    assert_eq!(swarm.run()["post_index"].as_array().unwrap().len(), 1);
+    assert_eq!(swarm.run()["post_index"].as_array().unwrap().len(), 4);
     assert_eq!(swarm.pending("eve"), Value::Null);
 
     // Who has the right sees where the referred post stands.
-    let reference = json!({"seq": 1});
+    let reference = json!({"seq": 4});
     let post = json!({"messages": [{
-        "seq": 1, "actor": "ann", "text": SECRET, "channel": "#secret", "restricted": true
+        "seq": 4, "actor": "ann", "text": SECRET, "channel": "#secret", "restricted": true
     }]});
     for actor in [None, Some("bob")] {
         let page = swarm.tool(actor, "swarm_read_board", &reference);
         assert_eq!(page.unwrap(), post);
     }
     assert!(swarm
-        .tool(eve, "swarm_read_board", &json!({"seq": 2}))
+        .tool(eve, "swarm_read_board", &json!({"seq": 5}))
         .is_err());
 
     // The coordinator can admit it later.
@@ -443,7 +461,7 @@ fn a_wait_for_a_channel_ends_with_a_post_there_or_a_call() {
         swarm.channel(bob, &subscribe).unwrap();
     }
     let parked = swarm.tool(bob, "swarm_wait", &wait).unwrap();
-    assert_eq!(parked, json!({"parked": true, "since": 0}));
+    assert_eq!(parked, json!({"parked": true, "since": 2}));
     // These come while its result is being saved, or before.
     swarm.post(ann, "other", "one").unwrap();
     swarm.post(ann, "main", "two").unwrap();
@@ -451,11 +469,11 @@ fn a_wait_for_a_channel_ends_with_a_post_there_or_a_call() {
     swarm.done("bob");
     assert_eq!(swarm.pending("bob"), Value::Null);
     swarm.post(ann, "side", "three").unwrap();
-    assert_eq!(swarm.pending("bob"), 3);
+    assert_eq!(swarm.pending("bob"), 5);
     // A launch that failed ends no wait.
     swarm.binding.reserve("bob", "bob-2").unwrap();
     swarm.binding.release_launch("bob-2", "no host").unwrap();
-    assert_eq!(swarm.pending("bob"), 3);
+    assert_eq!(swarm.pending("bob"), 5);
     swarm.binding.reserve("bob", "bob-3").unwrap();
     assert_eq!(swarm.news("bob-3"), ["one", "two", "three"]);
     // The next generation waits for calls only, until it says otherwise.
@@ -463,7 +481,7 @@ fn a_wait_for_a_channel_ends_with_a_post_there_or_a_call() {
     swarm.post(ann, "side", "four").unwrap();
     assert_eq!(swarm.pending("bob"), Value::Null);
     swarm.post(ann, "other", "@bob five").unwrap();
-    assert_eq!(swarm.pending("bob"), 5);
+    assert_eq!(swarm.pending("bob"), 7);
 }
 
 #[test]
@@ -537,7 +555,7 @@ fn racing_members_agree_on_a_channel_and_its_first_post() {
     assert_eq!(created.iter().filter(|created| **created).count(), 1);
     let run = swarm.run();
     let posts = run["post_index"].as_array().unwrap();
-    assert_eq!(posts.len(), 30);
+    assert_eq!(posts.len(), 36);
     let all = swarm
         .read(None, &json!({"channel": "side", "limit": 50}))
         .unwrap();
@@ -546,7 +564,10 @@ fn racing_members_agree_on_a_channel_and_its_first_post() {
         let from = run["channels"]["side"]["subscribers"][name]
             .as_u64()
             .unwrap();
-        let from = usize::try_from(from).unwrap();
+        let side_before = posts
+            .iter()
+            .filter(|post| post["seq"].as_u64().unwrap() <= from && post["channel"] == "side")
+            .count();
         let page = swarm.binding.board(
             Some(name),
             "swarm_read_board",
@@ -554,7 +575,11 @@ fn racing_members_agree_on_a_channel_and_its_first_post() {
             &call("r"),
         );
         let page = serde_json::from_str(&page.unwrap()).unwrap();
-        assert_eq!(texts(&page), all[from..], "{name}");
+        let non_brief: Vec<_> = texts(&page)
+            .into_iter()
+            .filter(|text| !text.starts_with("Brief for "))
+            .collect();
+        assert_eq!(non_brief, all[side_before..], "{name}");
     }
 }
 
@@ -717,19 +742,19 @@ fn unsubscribe_retains_unread_posts_and_calls_across_resubscribe() {
         .channel(bob, &json!({"action": "subscribe", "name": "side"}))
         .unwrap();
 
-    // Two posts while bob is subscribed: #1 in #side, #2 in #side calling @#side.
+    // Two posts while bob is subscribed: #3 in #side, #4 in #side calling @#side.
     swarm.post(ann, "side", "before-leave").unwrap();
     swarm.post(ann, "side", "@#side call-before-leave").unwrap();
 
-    // bob unsubscribes before reading #1 and #2.
+    // bob unsubscribes before reading #3 and #4.
     swarm
         .channel(bob, &json!({"action": "unsubscribe", "name": "side"}))
         .unwrap();
-    // Posts after unsubscribe must not reach bob (and #4 in #main must not call bob).
+    // Posts after unsubscribe must not reach bob (and #6 in #main must not call bob).
     swarm.post(ann, "side", "while-away").unwrap();
     swarm.post(ann, "main", "@#side call-while-away").unwrap();
 
-    assert_eq!(swarm.pending("bob"), 2);
+    assert_eq!(swarm.pending("bob"), 4);
     assert_eq!(
         swarm.news("bob"),
         [
@@ -749,7 +774,7 @@ fn unsubscribe_retains_unread_posts_and_calls_across_resubscribe() {
         .channel(None, &json!({"action": "unsubscribe", "name": "side"}))
         .unwrap();
     assert!(
-        swarm.status().contains("unread calls #5"),
+        swarm.status().contains("unread calls #7"),
         "{}",
         swarm.status()
     );
@@ -828,7 +853,7 @@ fn status_shows_unread_count_and_channel_board_hint_and_finish_allows_unfollowed
 
     let status = swarm.status();
     assert!(
-        status.contains("coordinator read #0 · 1 unread"),
+        status.contains("coordinator read #0 · 3 unread"),
         "{status}"
     );
     assert!(status.contains("ann (worker)"), "{status}");
@@ -870,5 +895,315 @@ fn status_shows_unread_count_and_channel_board_hint_and_finish_allows_unfollowed
         .binding
         .manage("finish", &json!({}), &StdFsBackend)
         .unwrap();
-    assert!(finished.contains("Unread mentions: bob (#4)"), "{finished}");
+    assert!(finished.contains("Unread mentions: bob (#6)"), "{finished}");
+}
+
+#[test]
+fn public_brief_posts_are_atomic_deduplicated_bounded_and_scoped_to_channel() {
+    let swarm = Swarm::new(&["ann"]);
+    // Create a restricted channel #secret initially admitting only ann, and post an earlier #main note.
+    swarm
+        .channel(
+            None,
+            &json!({"action": "create", "name": "secret", "topic": "top", "members": ["ann"]}),
+        )
+        .unwrap();
+    swarm.post(None, "main", "before bob").unwrap();
+
+    // Oversized brief (> PAGE_BYTES JSON) is refused atomically without saving member or post.
+    let head_before = swarm.run()["post_index"].as_array().unwrap().len();
+    let too_large = NewMember {
+        brief: "\u{1}".repeat(10_000),
+        ..worker("too_big", "x")
+    };
+    let refused = swarm
+        .binding
+        .enqueue_in(&too_large, Some("secret"))
+        .unwrap_err();
+    assert!(refused.contains("board page limit"), "{refused}");
+    assert!(refused.contains("Nothing was saved"), "{refused}");
+    assert!(swarm.run()["members"].get("too_big").is_none());
+    assert_eq!(
+        swarm.run()["post_index"].as_array().unwrap().len(),
+        head_before
+    );
+
+    // Unknown or archived channel on add is refused atomically before mutating state.
+    let bad_chan = worker("bad", "Do work");
+    let err = swarm
+        .binding
+        .enqueue_in(&bad_chan, Some("missing_chan"))
+        .unwrap_err();
+    assert!(err.contains("Unknown channel"), "{err}");
+    assert!(swarm.run()["members"].get("bad").is_none());
+
+    // Large brief (> TEXT_BYTES 4096, < PAGE_BYTES 40000) succeeds and admits/subscribes bob to #secret.
+    let long_brief = format!("Implement {}", "a".repeat(9_000));
+    let bob_spec = worker("bob", &long_brief);
+    swarm.binding.enqueue_in(&bob_spec, Some("secret")).unwrap();
+
+    // Verify withdraw + retry deduplicates the brief post cleanly without duplicates.
+    swarm.binding.withdraw("bob").unwrap();
+    swarm.binding.enqueue_in(&bob_spec, Some("secret")).unwrap();
+    assert!(swarm
+        .binding
+        .existing_assignment_in("bob", "worker", &long_brief, None, Some("secret"))
+        .unwrap()
+        .is_some());
+    let posts = swarm.run()["post_index"].as_array().unwrap().clone();
+    let bob_briefs: Vec<_> = posts
+        .iter()
+        .filter(|p| p["kind"] == "brief" && p["channel"] == "secret")
+        .collect();
+    assert_eq!(bob_briefs.len(), 1, "{posts:#?}");
+    let brief_seq = bob_briefs[0]["seq"].as_u64().unwrap();
+    assert_eq!(swarm.run()["members"]["bob"]["read"], brief_seq);
+    assert!(swarm.run()["channels"]["secret"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m == "bob"));
+
+    // Activate bob: bob skips its own brief on startup, while later mentions are unread
+    // and earlier #main history + #secret history remain readable via since=0 / channel.
+    swarm.binding.activate_queued("bob", "bob").unwrap();
+    assert_eq!(swarm.news("bob"), [""; 0]);
+    let history = swarm.read(Some("bob"), &json!({"since": 0})).unwrap();
+    assert!(history.iter().any(|t| t == "before bob"), "{history:?}");
+    let secret_bob = swarm
+        .read(Some("bob"), &json!({"channel": "secret"}))
+        .unwrap();
+    assert!(
+        secret_bob
+            .iter()
+            .any(|t| t.starts_with("Brief for bob (worker): Implement ")),
+        "{secret_bob:?}"
+    );
+    swarm.post(Some("ann"), "secret", "@bob start now").unwrap();
+    assert_eq!(swarm.news("bob"), ["@bob start now"]);
+    // Coordinator also sees the brief post in #secret.
+    let secret_hist = swarm.read(None, &json!({"channel": "secret"})).unwrap();
+    assert!(
+        secret_hist[0].starts_with("Brief for bob (worker): Implement "),
+        "{secret_hist:?}"
+    );
+}
+
+#[test]
+fn structured_status_separates_requests_progress_done_and_verification() {
+    let swarm = Swarm::new(&["ann"]);
+    swarm.post(Some("ann"), "main", "Halfway done").unwrap();
+    swarm
+        .post(Some("ann"), "main", "@coordinator [done] Completed.")
+        .unwrap();
+    swarm
+        .binding
+        .handoff(
+            None,
+            &json!({"action": "request", "to": "ann", "text": "Which port?"}),
+            &call("ask"),
+        )
+        .unwrap();
+    let _ws = WorkspaceRootScope::enter(swarm.dir.path().to_path_buf());
+    std::fs::write(swarm.dir.path().join("ann.txt"), "v1\n").unwrap();
+    swarm.done("ann");
+    let check = NewMember {
+        name: "verify".into(),
+        role: "verifier".into(),
+        brief: "Verify".into(),
+        files: Vec::new(),
+        depends_on: Vec::new(),
+        required: true,
+        model: None,
+    };
+    swarm.binding.enqueue(&check).unwrap();
+    swarm.binding.activate_queued("verify", "verify-1").unwrap();
+    let artifacts = swarm.binding.artifacts(&StdFsBackend).unwrap();
+    swarm
+        .binding
+        .record_artifacts("verify-1", artifacts)
+        .unwrap();
+    swarm
+        .binding
+        .member_done(
+            "verify-1",
+            Some("verify-1".into()),
+            Some("all green".into()),
+        )
+        .unwrap();
+
+    // Assign follow-up work via prepare_return so revision advances and Verification shows outdated reason.
+    swarm
+        .binding
+        .prepare_return("ann", "fix", &["ann.txt".into()], "ann-2")
+        .unwrap();
+    swarm.done("ann-2");
+    let status = swarm.status();
+    for section in [
+        "Requests: 1 open, 0 resolved",
+        "  States: submitted 1, read/pending 0, replied 0, rejected 0, blocked/exception 0",
+        "Progress posts: 1 (#2 @ann)",
+        "Completion posts ([done]): 1 (#3 @ann)",
+        "Verification:\n  - verify (verifier) delivered · evidence outdated · outdated: work was assigned after the check",
+    ] {
+        assert!(status.contains(section), "missing {section} in:\n{status}");
+    }
+}
+
+#[test]
+fn withdraw_revokes_restricted_channel_access_and_tail_brief_and_brief_fits_page_matches_fit_budget(
+) {
+    let swarm = Swarm::new(&["ann"]);
+    swarm
+        .channel(
+            None,
+            &json!({"action": "create", "name": "secret", "topic": "restricted", "members": ["ann"]}),
+        )
+        .unwrap();
+
+    // Queued rollback (pre-claim failure) and failed-launch rollback (post-claim failure) both revoke
+    // newly granted restricted channel membership/subscription and retract the orphan brief post.
+    swarm
+        .binding
+        .enqueue_in(&worker("carol", "Secret carol"), Some("secret"))
+        .unwrap();
+    swarm.binding.withdraw("carol").unwrap();
+
+    swarm
+        .binding
+        .enqueue_in(&worker("bob", "Secret bob"), Some("secret"))
+        .unwrap();
+    swarm.binding.activate_queued("bob", "bob-1").unwrap();
+    swarm
+        .binding
+        .release_launch("bob-1", "spawn failed")
+        .unwrap();
+    swarm.binding.withdraw("bob").unwrap();
+
+    let run = swarm.run();
+    assert_eq!(run["channels"]["secret"]["members"], json!(["ann"]));
+    assert!(run["channels"]["secret"]["subscribers"]
+        .get("bob")
+        .is_none());
+    assert!(run["channels"]["secret"]["subscribers"]
+        .get("carol")
+        .is_none());
+    assert_eq!(
+        swarm.read(None, &json!({"channel": "secret"})).unwrap(),
+        Vec::<String>::new()
+    );
+
+    // Re-adding bob in #main must NOT inherit #secret access from the withdrawn attempt.
+    swarm
+        .binding
+        .enqueue_in(&worker("bob", "Public bob"), None)
+        .unwrap();
+    swarm.binding.activate_queued("bob", "bob-2").unwrap();
+    assert!(
+        swarm
+            .read(Some("bob"), &json!({"channel": "secret"}))
+            .is_err(),
+        "withdrawn member re-added in #main must not read #secret"
+    );
+
+    // Boundary check: brief_fits_page uses +128 reserve matching check_post_page_fit/fit.
+    // Raw brief <= 16384 bytes can still serialize near PAGE_BYTES via JSON escaping (\x01 -> \u0001).
+    let danger_brief = "\x01".repeat(6_640);
+    let err = swarm
+        .binding
+        .enqueue_in(&worker("ed", &danger_brief), None)
+        .unwrap_err();
+    assert!(
+        err.contains("board page limit"),
+        "expected board page limit error inside PAGE_BYTES-128..PAGE_BYTES-64 danger zone, got: {err}"
+    );
+    let valid_brief = "\x01".repeat(6_625);
+    swarm
+        .binding
+        .enqueue_in(&worker("ed", &valid_brief), None)
+        .unwrap();
+    let collect_all = |channel: Option<&str>| {
+        let mut out = Vec::new();
+        let mut since = 0u64;
+        loop {
+            let mut input = json!({"since": since});
+            if let Some(ch) = channel {
+                input["channel"] = json!(ch);
+            }
+            let page = swarm.tool(None, "swarm_read_board", &input).unwrap();
+            out.extend(texts(&page));
+            if !page["has_more"].as_bool().unwrap_or(false) {
+                break;
+            }
+            since = page["next"].as_u64().unwrap();
+        }
+        out
+    };
+    assert!(collect_all(None).iter().any(|t| t.contains(&valid_brief)));
+    assert!(collect_all(Some("main"))
+        .iter()
+        .any(|t| t.contains(&valid_brief)));
+}
+
+#[test]
+fn retract_brief_post_keeps_board_head_monotonic_and_cursors_valid() {
+    let swarm = Swarm::new(&["ann"]);
+    // seq 1 is ann's brief; enqueue bob -> brief at seq 2; ann posts seq 3.
+    swarm
+        .binding
+        .enqueue_in(&worker("bob", "Brief seq 2"), None)
+        .unwrap();
+    let p3 = swarm
+        .post(Some("ann"), "main", "post between add and withdraw")
+        .unwrap();
+    assert_eq!(p3["seq"], json!(3));
+    assert_eq!(
+        swarm.read(None, &json!({"since": 2})).unwrap(),
+        ["post between add and withdraw"]
+    );
+
+    // Launch fails and bob is withdrawn -> brief seq 2 is retracted from post_index.
+    swarm.binding.withdraw("bob").unwrap();
+
+    // A reader whose cursor already reached 3 must NOT fail with "Cursor exceeds board head",
+    // and the next post must allocate seq 4 (not duplicate 3).
+    assert_eq!(
+        swarm.read(None, &json!({"since": 3})).unwrap(),
+        Vec::<String>::new()
+    );
+    let p4 = swarm
+        .post(Some("ann"), "main", "post after withdraw")
+        .unwrap();
+    assert_eq!(p4["seq"], json!(4), "retract must not reuse seq 3: {p4}");
+    assert_eq!(
+        swarm.read(None, &json!({"since": 3})).unwrap(),
+        ["post after withdraw"]
+    );
+    assert_eq!(
+        swarm.read(None, &json!({"since": 0})).unwrap(),
+        [
+            "Brief for ann (worker): Do it",
+            "post between add and withdraw",
+            "post after withdraw",
+        ]
+    );
+
+    // Tail retract case: cursor reads tail brief seq 5, then carol is withdrawn -> cursor 5 stays valid.
+    swarm
+        .binding
+        .enqueue_in(&worker("carol", "Brief seq 5"), None)
+        .unwrap();
+    assert_eq!(
+        swarm.read(None, &json!({"since": 4})).unwrap(),
+        ["Brief for carol (worker): Brief seq 5"]
+    );
+    swarm.binding.withdraw("carol").unwrap();
+    assert_eq!(
+        swarm.read(None, &json!({"since": 5})).unwrap(),
+        Vec::<String>::new()
+    );
+    let p6 = swarm
+        .post(Some("ann"), "main", "post after tail withdraw")
+        .unwrap();
+    assert_eq!(p6["seq"], json!(6));
 }

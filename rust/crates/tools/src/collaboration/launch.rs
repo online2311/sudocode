@@ -2,7 +2,7 @@
 //! launch leaves no job behind.
 use super::super::{
     agent_session_path, agent_store_dir, from_value, make_agent_id, prepare_unregistered_agent_job,
-    spawn_agent_job_on, spawn_prepared_agent, AgentJob, PreparedAgent,
+    resolve_agent_model, spawn_agent_job_on, spawn_prepared_agent, AgentJob, PreparedAgent,
 };
 use super::{
     handoff, model, takeover, verdict, Assignment, Binding, FsBackend, Mode, NewMember,
@@ -185,6 +185,22 @@ impl Started {
             });
         running.chain(failed).chain(others).collect()
     }
+}
+
+/// Validate launch preconditions for a new member before [`Binding::enqueue_in`]
+/// persists any public brief post or channel grant.
+pub(super) fn preflight(
+    member: &NewMember,
+    ctx: &ToolDispatchContext,
+    fs: &Arc<dyn FsBackend>,
+) -> Result<(), String> {
+    if !matches!(member.role.as_str(), "worker" | "reviewer" | "verifier") {
+        return Err("Expected a worker, reviewer or verifier role".into());
+    }
+    let _ = Route::of(ctx)?;
+    let _ = agent_store_dir(fs.as_ref())?;
+    let _ = resolve_agent_model(member.model.as_deref(), Some(ctx))?;
+    Ok(())
 }
 
 /// Start a queued member, or continue a waiting one that has new work or one

@@ -346,8 +346,16 @@ impl Run {
                 let _ = write!(status, ", {count} {name}");
             }
         }
-        // Nobody can act on them after the run.
         if open > 0 && self.phase == Phase::Running {
+            let _ = write!(
+                status,
+                "\n  States: submitted {}, read/pending {}, replied {}, rejected {}, blocked/exception {}",
+                count(State::Submitted),
+                count(State::Pending),
+                count(State::Replied),
+                count(State::Rejected),
+                count(State::Exception),
+            );
             let _ = write!(status, "\n{}", self.open_requests());
         }
     }

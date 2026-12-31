@@ -18,17 +18,35 @@ fn push_unique(target: &mut Vec<String>, paths: impl IntoIterator<Item = String>
 }
 
 impl Binding {
-    /// Reuse an existing member only when role, brief, model, and lineage
-    /// match; repeat a finished check when its brief changes.
-    pub fn existing_assignment_with_lineage(
+    /// Reuse an existing member only when role, brief, model, channel, and
+    /// lineage match; repeat a finished check when its brief changes.
+    pub fn existing_assignment_in_with_lineage(
+        &self,
+        spec: &NewMember,
+        channel: Option<&str>,
+        from: Option<&str>,
+        succeeds: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        self.existing_member(
+            &spec.name,
+            &spec.role,
+            &spec.brief,
+            spec.model.as_deref(),
+            channel,
+            (from, succeeds),
+        )
+    }
+
+    pub(super) fn existing_member(
         &self,
         name: &str,
         role: &str,
         brief: &str,
         model: Option<&str>,
-        from: Option<&str>,
-        succeeds: Option<&str>,
+        channel: Option<&str>,
+        (from, succeeds): (Option<&str>, Option<&str>),
     ) -> Result<Option<String>, String> {
+        let channel = super::brief::normalize_channel(channel);
         self.update(|run| match run.members.get(name) {
             Some(member)
                 if from.is_none() && succeeds.is_none() && run.repeats(member, role, brief) =>
@@ -39,7 +57,11 @@ impl Binding {
                 if member.brief == brief
                     && member.role == role
                     && member.forked_from.as_deref() == from
-                    && member.succeeded.as_deref() == succeeds =>
+                    && member.succeeded.as_deref() == succeeds
+                    && run
+                        .brief_posts
+                        .get(name)
+                        .is_none_or(|post| post.channel == channel) =>
             {
                 member.check_model(name, model)?;
                 Ok(Some(
@@ -55,6 +77,20 @@ impl Binding {
             Some(_) => Err("Member name already reserved".into()),
             None => Ok(None),
         })
+    }
+
+    /// Reuse an existing member only when role, brief, model, and lineage
+    /// match; repeat a finished check when its brief changes.
+    pub fn existing_assignment_with_lineage(
+        &self,
+        name: &str,
+        role: &str,
+        brief: &str,
+        model: Option<&str>,
+        from: Option<&str>,
+        succeeds: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        self.existing_member(name, role, brief, model, None, (from, succeeds))
     }
 
     /// Whether `name` is a freshly forked worker launching with its source

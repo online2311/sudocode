@@ -229,7 +229,7 @@ fn a_paused_worker_keeps_its_files_and_unread_calls() {
     assert_eq!(member["status"], "paused", "{member:#}");
     assert_eq!(
         (&member["pending"], &member["read"]),
-        (&json!(1), &json!(0))
+        (&json!(5), &json!(1))
     );
     // Nothing starts it, takes its files or gives up on it.
     assert_eq!(binding.ready_members().unwrap(), ["other"]);
@@ -258,7 +258,7 @@ fn a_paused_worker_keeps_its_files_and_unread_calls() {
     assert!(refused.contains("Worker first is paused"), "{refused}");
     let report = status(&store);
     assert!(report.contains("first (worker) paused"), "{report}");
-    assert!(report.contains("called by #1"), "{report}");
+    assert!(report.contains("called by #5"), "{report}");
 
     give_back(&binding, "first", "pid-first-2", "a.txt").unwrap();
     let page = binding.board(
@@ -617,8 +617,8 @@ fn a_full_run_still_records_results() {
     let (_dir, store, binding) = swarm();
     enqueue(&binding, "worker", "worker", &["a.txt"]);
     binding.activate_queued("worker", "pid-worker").unwrap();
-    // JSON writes each of these characters as six bytes.
-    let brief = "\u{1}".repeat(16_384);
+    // JSON writes each of these characters as six bytes (36 KB < 40 KB PAGE_BYTES).
+    let brief = "\u{1}".repeat(6_000);
     let error = (0..255)
         .find_map(|index| {
             let member = NewMember {
@@ -1494,18 +1494,21 @@ fn a_post_around_a_wait_starts_the_member_once() {
                 answer.map(|text| serde_json::from_str::<serde_json::Value>(&text).unwrap())
             };
             post(&binding, &poster, "earlier");
-            assert_eq!(read(&binding, &reader), ["earlier"]);
+            assert_eq!(
+                read(&binding, &reader),
+                ["Brief for poster (worker): Do it", "earlier"]
+            );
             // Nobody can skip what it has not read.
-            let refused = wait(2).unwrap_err();
-            assert!(refused.contains("read up to #1"), "{refused}");
+            let refused = wait(4).unwrap_err();
+            assert!(refused.contains("read up to #3"), "{refused}");
 
             let mut unread = vec![news];
             if moment == "before" {
                 // The wait returns the post, but the result is never saved.
                 post(&binding, &poster, news);
-                assert_eq!(wait(1).unwrap()["messages"][0]["text"], news, "{case}");
+                assert_eq!(wait(3).unwrap()["messages"][0]["text"], news, "{case}");
             } else {
-                assert_eq!(wait(1).unwrap(), parked(1), "{case}");
+                assert_eq!(wait(3).unwrap(), parked(3), "{case}");
             }
             if moment == "after" || moment == "read" {
                 post(&binding, &poster, news);
@@ -1541,6 +1544,10 @@ fn a_failed_launch_does_not_end_a_wait_for_any_post() {
         let (_dir, _store, binding) = swarm();
         let reader = start(&binding, "reader", "worker", &["a.txt"]);
         let poster = start(&binding, "poster", "worker", &["b.txt"]);
+        assert_eq!(
+            read(&binding, &reader),
+            ["Brief for poster (worker): Do it"]
+        );
         let input = json!({"mentions_only": false});
         let context = call("wait");
         binding
@@ -1767,7 +1774,7 @@ fn a_killed_member_whose_end_could_not_be_saved_frees_its_files_later() {
     kill(&binding, "old");
     // Its agent still runs, and nothing may free the files before it ends.
     assert_eq!(binding.ready_members().unwrap(), [""; 0]);
-    assert!(status(&store).contains("old (worker) killed · pid-old · read #0 · stopping"));
+    assert!(status(&store).contains("old (worker) killed · pid-old · read #1 · stopping"));
     assert_eq!(binding.stalled(&|_| false).unwrap(), None);
     without_storage(dir.path(), || {
         assert!(binding.member_done(&old, None, None).is_err());
@@ -1954,7 +1961,7 @@ fn a_member_that_was_woken_too_often_refuses_a_call() {
     assert!(wake(&binding, "idle", "pid-more").is_err());
     let calls = binding.called_since(seq).unwrap();
     assert!(calls[0].refused, "{calls:?}");
-    assert!(status(&store).contains("called by #64 · wake budget exhausted"));
+    assert!(status(&store).contains("called by #66 · wake budget exhausted"));
 }
 
 #[test]
@@ -2159,7 +2166,7 @@ fn a_stall_is_reported_once_per_state() {
     );
     binding.activate_queued("later", "pid-later").unwrap();
     let seq = post(&binding, "pid-later", "done");
-    assert_eq!(seq, 1);
+    assert_eq!(seq, 3);
     done(&binding, "pid-later", None);
     let missing =
         "No verifier has approved the work yet. The next step is for coordinator: add a verifier.";
@@ -3988,7 +3995,8 @@ fn fork_requires_worker_with_checkpoint_and_refuses_restricted_channel_leak() {
         run["members"]["w2"]["read"],
         run["post_index"].as_array().unwrap().len()
     );
-    assert_eq!(run["members"]["w1"]["pending"], 1);
+    // seq 1 = w1 brief, seq 2 = rev brief, seq 3 = Pre-fork @w1 post.
+    assert_eq!(run["members"]["w1"]["pending"], 3);
     assert!(run["members"]["w2"]["pending"].is_null());
 
     // Starting forked w2 yields source checkpoint on activate_queued_checkpoint, with no requests.

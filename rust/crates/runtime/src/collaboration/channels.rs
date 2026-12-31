@@ -162,6 +162,67 @@ impl Channels {
         let channels = self.0.iter().filter(|(_, c)| subscribed(c));
         channels.map(|(name, _)| format!("#{name}")).collect()
     }
+}
+
+/// Channel membership and subscription granted when adding a Swarm member.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct ChannelGrant {
+    pub(super) channel: String,
+    #[serde(default)]
+    pub(super) admitted: bool,
+    #[serde(default)]
+    pub(super) subscribed: bool,
+}
+
+impl Channels {
+    /// Subscribe `actor` (and admit to restricted `members` if needed) at `from`.
+    pub(super) fn subscribe_member(
+        &mut self,
+        actor: &str,
+        name: &str,
+        from: u64,
+    ) -> Option<ChannelGrant> {
+        let channel = self.0.get_mut(name)?;
+        let admitted = channel
+            .members
+            .as_mut()
+            .is_some_and(|members| members.insert(actor.to_owned()));
+        let subscribed = !channel.subscribers.contains_key(actor);
+        channel.subscribers.entry(actor.to_owned()).or_insert(from);
+        (admitted || subscribed).then(|| ChannelGrant {
+            channel: name.to_owned(),
+            admitted,
+            subscribed,
+        })
+    }
+
+    /// Undo a [`ChannelGrant`] when a member fails to launch and is withdrawn.
+    pub(super) fn revoke_grant(&mut self, actor: &str, grant: &ChannelGrant) {
+        let Some(channel) = self.0.get_mut(&grant.channel) else {
+            return;
+        };
+        if grant.admitted {
+            if let Some(members) = &mut channel.members {
+                members.remove(actor);
+            }
+        }
+        if grant.subscribed {
+            channel.subscribers.remove(actor);
+            channel.ended.remove(actor);
+        }
+    }
+
+    /// Non-archived channels with their current subscriber names.
+    pub(super) fn active_channel_subscribers(&self) -> Vec<(&str, Vec<&str>)> {
+        self.0
+            .iter()
+            .filter(|(_, c)| !c.archived)
+            .map(|(name, c)| {
+                let subs = c.subscribers.keys().map(String::as_str).collect();
+                (name.as_str(), subs)
+            })
+            .collect()
+    }
 
     /// Whether `name` could have read posts that `other` may not see.
     fn knows_more(&self, name: &str, other: &str, posts: &[Post]) -> bool {

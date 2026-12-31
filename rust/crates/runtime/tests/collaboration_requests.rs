@@ -812,7 +812,7 @@ fn an_open_request_blocks_finish_and_a_finished_run_takes_none() {
     }
     let report = team.finish().unwrap();
     assert!(report.contains("Verified"), "{report}");
-    assert!(report.contains("Unread mentions: asker (#1)"), "{report}");
+    assert!(report.contains("Unread mentions: asker (#4)"), "{report}");
     assert!(report.contains("0 open, 2 resolved"), "{report}");
     let question = json!({"action": "request", "to": "asker", "text": "One more"});
     let refused = refuse(binding, "", &question);
@@ -1116,7 +1116,7 @@ fn a_run_holds_1024_events_of_requests_and_300_posts() {
             let posted = team
                 .binding
                 .board(None, "swarm_post_message", &input, &call);
-            assert_eq!(posted.unwrap(), json!({ "seq": posts }).to_string());
+            assert_eq!(posted.unwrap(), json!({ "seq": posts + 8 }).to_string());
         }
         // Another process gets the answers of each second round.
         if round % 2 == 0 {
@@ -1140,7 +1140,7 @@ fn a_run_holds_1024_events_of_requests_and_300_posts() {
     let saved: Value = serde_json::from_slice(&team.saved()).unwrap();
     let run = &saved["collaboration"];
     assert_eq!(run["requests"]["seq"], 1024);
-    assert_eq!(run["post_index"].as_array().unwrap().len(), 300);
+    assert_eq!(run["post_index"].as_array().unwrap().len(), 308);
     for name in &workers {
         let generation = run["members"][name]["generation"].as_u64().unwrap();
         assert!(generation <= 64, "{name}: {generation}");

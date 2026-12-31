@@ -39,6 +39,23 @@ pub(crate) fn first_post(result: &str) -> Option<u64> {
     page["messages"][0]["seq"].as_u64()
 }
 
+/// Category of a board post for structured status reporting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum PostKind {
+    #[default]
+    Progress,
+    Done,
+    Brief,
+}
+
+impl PostKind {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    const fn is_progress(&self) -> bool {
+        matches!(self, Self::Progress)
+    }
+}
+
 /// A post as the snapshot keeps it. The text is in the record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Post {
@@ -54,13 +71,36 @@ pub(super) struct Post {
     /// Attached workspace files with persisted size and SHA-256 digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) files: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "PostKind::is_progress")]
+    pub(super) kind: PostKind,
     #[serde(flatten)]
-    event: EventRef,
+    pub(super) event: EventRef,
 }
 
 impl Post {
+    pub(super) fn new_brief(
+        seq: u64,
+        actor: String,
+        channel: Option<String>,
+        event: EventRef,
+    ) -> Self {
+        Self {
+            seq,
+            actor,
+            calls: Vec::new(),
+            channel,
+            files: Vec::new(),
+            kind: PostKind::Brief,
+            event,
+        }
+    }
+
     pub(super) fn channel(&self) -> &str {
         self.channel.as_deref().unwrap_or(MAIN)
+    }
+
+    pub(super) fn channel_opt(&self) -> Option<&str> {
+        self.channel.as_deref()
     }
 }
 
@@ -162,7 +202,9 @@ impl PageSlot {
 
 impl Run {
     pub(super) fn board_head(&self) -> u64 {
-        self.post_index.len() as u64
+        self.board_seq
+            .max(self.post_index.last().map_or(0, |p| p.seq))
+            .max(self.post_index.len() as u64)
     }
 
     pub(super) fn participant(&self, pid: Option<&str>) -> Result<String, String> {
@@ -397,7 +439,7 @@ impl TaskStore {
         Ok(page)
     }
 
-    fn texts<'a>(
+    pub(super) fn texts<'a>(
         &self,
         record: &Record,
         posts: &'a [Post],
@@ -525,24 +567,7 @@ impl Binding {
                 ));
             }
             if !files.is_empty() {
-                let mut worst = json!({
-                    "seq": run.board_head() + 1,
-                    "actor": actor,
-                    "text": neutralize_untrusted_markup(text),
-                    "files": attachments::worst_case_json(&files),
-                });
-                if let Some(ch) = &channel {
-                    worst["channel"] = json!(format!("#{ch}"));
-                    if run.channels.is_restricted(ch) {
-                        worst["restricted"] = json!(true);
-                    }
-                }
-                let page_bytes = worst.to_string().len() + 128;
-                if page_bytes > PAGE_BYTES {
-                    return Err(format!(
-                        "Expected post with attached files to fit within {PAGE_BYTES} bytes (got {page_bytes}). Nothing was saved."
-                    ));
-                }
+                check_post_page_fit(run, &actor, channel.as_deref(), text, &files)?;
             }
             let seq = run.board_head() + 1;
             let name = channel.as_deref().unwrap_or(MAIN);
@@ -556,15 +581,22 @@ impl Binding {
                 receipt["files"] = json!(files);
             }
             let event = run.record.append(event);
+            let kind = if text.contains("[done]") {
+                PostKind::Done
+            } else {
+                PostKind::Progress
+            };
             let post = Post {
                 seq,
                 actor,
                 calls,
                 channel,
                 files,
+                kind,
                 event,
             };
             run.call_members(&post);
+            run.board_seq = seq;
             run.post_index.push(post);
             calls_coordinator = run.coordinator_calls().any(|(call, _)| call == seq);
             run.check_room()?;
@@ -710,6 +742,25 @@ impl Binding {
             receipt: None,
         })
     }
+}
+
+/// Whether a synthetic brief post fits within a single `PAGE_BYTES` board page.
+pub(super) fn brief_fits_page(
+    seq: u64,
+    actor: &str,
+    text: &str,
+    channel: Option<&str>,
+    restricted: bool,
+) -> bool {
+    let text = neutralize_untrusted_markup(text);
+    let mut msg = json!({"seq": seq, "actor": actor, "text": text});
+    if let Some(ch) = channel {
+        msg["channel"] = json!(format!("#{ch}"));
+        if restricted {
+            msg["restricted"] = json!(true);
+        }
+    }
+    msg.to_string().len() + 128 <= PAGE_BYTES
 }
 
 /// A post as a model gets it.
@@ -859,4 +910,32 @@ fn called_names(text: &str) -> impl Iterator<Item = &str> {
         };
         (!name.is_empty() && !text[..at].ends_with(joined) && !continues).then_some(name)
     })
+}
+
+fn check_post_page_fit(
+    run: &Run,
+    actor: &str,
+    channel: Option<&str>,
+    text: &str,
+    files: &[Attachment],
+) -> Result<(), String> {
+    let mut worst = json!({
+        "seq": run.board_head() + 1,
+        "actor": actor,
+        "text": neutralize_untrusted_markup(text),
+        "files": attachments::worst_case_json(files),
+    });
+    if let Some(ch) = channel {
+        worst["channel"] = json!(format!("#{ch}"));
+        if run.channels.is_restricted(ch) {
+            worst["restricted"] = json!(true);
+        }
+    }
+    let page_bytes = worst.to_string().len() + 128;
+    if page_bytes > PAGE_BYTES {
+        return Err(format!(
+            "Expected post with attached files to fit within {PAGE_BYTES} bytes (got {page_bytes}). Nothing was saved."
+        ));
+    }
+    Ok(())
 }

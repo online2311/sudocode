@@ -200,7 +200,7 @@ fn a_member_without_the_right_never_gets_the_text_of_a_restricted_post() {
     let eve = Script::of(&mut team, "eve");
     bob.set(vec![
         post("bob-answer", "secret", &format!("{SECRET} is right")),
-        post("bob-tells", "main", "@eve see #1"),
+        post("bob-tells", "main", "@eve see #4"),
     ]);
     let record = || find_record(&root.join(".scode/sessions"));
     let looks = |round: u32| {
@@ -210,7 +210,7 @@ fn a_member_without_the_right_never_gets_the_text_of_a_restricted_post() {
         vec![
             read(&id("news"), json!({})),
             read(&id("all"), json!({"since": 0, "limit": 50})),
-            read(&id("one"), json!({"seq": 1})),
+            read(&id("one"), json!({"seq": 3})),
             read(&id("channel"), json!({"channel": "#secret"})),
             channel(&id("list"), json!({"action": "list"})),
             channel(
@@ -303,7 +303,7 @@ fn a_member_without_the_right_never_gets_the_text_of_a_restricted_post() {
             let refused = result(name);
             assert!(refused.contains("saved histories"), "{name}: {refused}");
         }
-        assert!(result("all").contains("see #1"));
+        assert!(result("all").contains("see #4"));
     }
     for request in requests_of(&team.env, "eve") {
         assert!(!request.contains(SECRET), "{request}");
@@ -311,10 +311,10 @@ fn a_member_without_the_right_never_gets_the_text_of_a_restricted_post() {
     // The user sees everything.
     team.cli.send("/swarm board #secret 0 1\r").unwrap();
     team.expect(
-        &format!("#1 coordinator in #secret: @bob use {SECRET}"),
+        &format!("#3 coordinator in #secret: @bob use {SECRET}"),
         "the board",
     );
-    team.expect(r"Next: /swarm board #secret 1 1", "the next page");
+    team.expect(r"Next: /swarm board #secret 3 1", "the next page");
     exit(team.cli);
 }
 
@@ -350,7 +350,7 @@ fn a_subscription_holds_across_a_restart_until_it_ends() {
     let mut team = team.killed_and_resumed();
     team.turn("/swarm resume");
     team.cli.send("/swarm status\r").unwrap();
-    team.expect(r"read #3 · in #side", "the member");
+    team.expect(r"read #4 · in #side", "the member");
     team.expect(
         r"#side `the parser` · by coordinator · 2 subscribed",
         "the channel",
@@ -374,7 +374,7 @@ fn a_subscription_holds_across_a_restart_until_it_ends() {
         ]),
     );
     let receipt = page(&team.env, "gone");
-    assert_eq!(receipt, json!({"seq": 5, "wakes": []}));
+    assert_eq!(receipt, json!({"seq": 6, "wakes": []}));
     assert!(result(&team.env, "late").contains("#side is archived"));
     let receipt = page(&team.env, "calls");
     assert_eq!(receipt["unmatched"], json!(["#side", "#other"]));
@@ -403,8 +403,8 @@ fn a_subscription_holds_across_a_restart_until_it_ends() {
         (&json!("#side"), &Value::Null)
     );
     team.cli.send("/swarm board #side\r").unwrap();
-    team.expect(r"#5 coordinator in #side: GONE", "the last post");
-    team.expect("Board end #6", "the end");
+    team.expect(r"#6 coordinator in #side: GONE", "the last post");
+    team.expect("Board end #7", "the end");
     exit(team.cli);
 }
 
@@ -413,9 +413,9 @@ fn a_subscription_holds_across_a_restart_until_it_ends() {
 #[test]
 fn a_call_from_a_channel_reaches_who_may_see_it() {
     let mut team = Team::start(TestEnv::new_mock("channel-calls"), "swarm", START);
-    let ann = Script::of(&mut team, "ann");
     team.add("bob", "worker", TEXT, "completed");
     team.turn(SETTLE);
+    let ann = Script::of(&mut team, "ann");
     ann.set(vec![
         channel(
             "create",
@@ -435,11 +435,15 @@ fn a_call_from_a_channel_reaches_who_may_see_it() {
     assert_eq!(receipt["wakes"][0]["name"], "bob");
     let bob = requests_of(&team.env, "bob").join("\n");
     assert!(bob.contains("@bob look") && !bob.contains("QUIET"), "{bob}");
-    team.expect("Call for the coordinator: #4 from @ann", "the call");
+    team.expect("Call for the coordinator: #6 from @ann", "the call");
     team.turn(SETTLE);
     call(&mut team, &json!([read("read", json!({}))]));
     let read = page(&team.env, "read");
-    assert_eq!(texts(&read), ["@ann go on", "@coordinator decide"]);
+    let non_brief: Vec<_> = texts(&read)
+        .into_iter()
+        .filter(|text| !text.starts_with("Brief for "))
+        .collect();
+    assert_eq!(non_brief, ["@ann go on", "@coordinator decide"]);
     exit(team.cli);
 }
 
@@ -447,8 +451,9 @@ fn a_call_from_a_channel_reaches_who_may_see_it() {
 fn a_reassigned_request_does_not_leak_earlier_rounds_to_eve() {
     const SECRET: &str = "SECRET-9911";
     let mut team = Team::start(TestEnv::new_mock("channel-reassign"), "swarm", START);
-    let _bob = Script::of(&mut team, "bob");
+    let bob = Script::of(&mut team, "bob");
     let eve = Script::of(&mut team, "eve");
+    bob.set(vec![]);
 
     let create = json!({"action": "create", "name": "secret", "topic": "x", "members": ["bob"]});
     call(
@@ -463,7 +468,7 @@ fn a_reassigned_request_does_not_leak_earlier_rounds_to_eve() {
             ),
         ]),
     );
-    wait_generation(&team, "bob", 2);
+    bob.finish(&mut team, 2);
 
     eve.set(vec![
         tool("eve-hist", "handoff", json!({"action": "history"})),
@@ -596,7 +601,7 @@ fn coordinator_wait_for_channel_survives_restart() {
     );
     ann.release();
     wait_generation(&team, "ann", 3);
-    team.expect("Call for the coordinator: #4 from @ann", "channel wake");
+    team.expect("Call for the coordinator: #5 from @ann", "channel wake");
     team.turn(SETTLE);
 
     let first_req: Value = serde_json::from_str(&team.env.captured_message_bodies()[0]).unwrap();

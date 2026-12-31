@@ -338,7 +338,7 @@ fn resume_vs_fork_isolates_requests_and_read_cursor_preserves_brief_and_blocks_r
     exit(team.cli);
 }
 
-fn setup_succession_gated_workers(team: &mut Team, root: &Path, gate_path: &Path) -> PathBuf {
+fn start_helper_and_gated_w1(team: &mut Team, root: &Path) {
     let helper_script = root.join("helper-script.json");
     let helper_brief = script_brief(
         &team.env,
@@ -386,6 +386,10 @@ fn setup_succession_gated_workers(team: &mut Team, root: &Path, gate_path: &Path
     ]));
     team.turn(&add_w1_and_rev);
     wait_for(&root.join("at-w1"));
+}
+
+fn setup_succession_gated_workers(team: &mut Team, root: &Path, gate_path: &Path) -> PathBuf {
+    start_helper_and_gated_w1(team, root);
 
     // Add ann while w1 is gated (`working`), so ann submits R2 to w1 before w1 fails.
     let ann_script = root.join("ann-script.json");
@@ -425,6 +429,7 @@ fn setup_succession_gated_workers(team: &mut Team, root: &Path, gate_path: &Path
         0,
         "expected refusal while w1 is working"
     );
+    team.turn(SETTLE);
 
     std::fs::write(
         &ann_script,

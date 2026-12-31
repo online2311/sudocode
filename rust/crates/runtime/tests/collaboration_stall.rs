@@ -407,7 +407,7 @@ const CASES: &[Case] = &[
             run.post("b", "@a look");
             run.done("b");
         },
-        reason: "Ready to start with the next turn: a (called by #1).",
+        reason: "Ready to start with the next turn: a (called by #3).",
         act: |run| drop(run.binding.reserve("a", "a-2").unwrap()),
     },
     Case {
@@ -1098,7 +1098,7 @@ fn whoever_can_act_alone_comes_before_the_coordinator() {
     run.kill("behind");
     next("Results that the coordinator has not read: caller (pid caller).");
     run.binding.result_read("caller").unwrap();
-    next("Posts that call the coordinator and that it has not read: #1 from @caller. The next step is for coordinator: read the board with swarm_read_board.");
+    next("Posts that call the coordinator and that it has not read: #5 from @caller. The next step is for coordinator: read the board with swarm_read_board.");
     assert_eq!(run.stall(), None);
 
     // Without the call, the circle is next.
@@ -1855,4 +1855,86 @@ fn the_named_steps_finish_a_swarm() {
 #[test]
 fn the_named_steps_finish_teamwork() {
     the_named_steps_finish(Mode::Teamwork);
+}
+
+#[test]
+fn channel_stall_identifies_stalled_channel_while_other_channel_works() {
+    let run = Team::new(Mode::Swarm);
+    run.binding
+        .enqueue_in(&member("ann", "worker", &["a.rs"]), Some("design"))
+        .unwrap_err();
+    // Create both channels first, then add ann in #design and bob in #impl.
+    run.binding
+        .board(
+            None,
+            "swarm_channel",
+            &json!({"action": "create", "name": "design", "topic": "design"}),
+            &Team::context("c1"),
+        )
+        .unwrap();
+    run.binding
+        .board(
+            None,
+            "swarm_channel",
+            &json!({"action": "create", "name": "impl", "topic": "impl"}),
+            &Team::context("c2"),
+        )
+        .unwrap();
+    run.binding
+        .enqueue_in(&member("ann", "worker", &["a.rs"]), Some("design"))
+        .unwrap();
+    run.binding.activate_queued("ann", "ann").unwrap();
+    run.binding
+        .enqueue_in(&member("bob", "worker", &["b.rs"]), Some("impl"))
+        .unwrap();
+    run.binding.activate_queued("bob", "bob").unwrap();
+
+    // Case 1: ann fails in #design while bob keeps working in #impl.
+    run.binding
+        .board(
+            None,
+            "swarm_post_message",
+            &json!({"text": "@ann update API", "channel": "design"}),
+            &Team::context("p1"),
+        )
+        .unwrap();
+    run.fail("ann");
+
+    let status = run.status();
+    assert!(
+        status.contains("Channel stalled: Channel #design") && status.contains("ann"),
+        "{status}"
+    );
+    let stalled = run
+        .stall()
+        .expect("channel stall should fire while bob works");
+    assert!(
+        stalled.contains("#design") && stalled.contains("ann"),
+        "{stalled}"
+    );
+    // Identical channel stall state emits only once.
+    assert_eq!(run.stall(), None);
+
+    // Once #design recovers / progresses (bob or coordinator acts -> kill/return ann), stall clears
+    // and then another channel stall (unread @coordinator call in #design) triggers freshly.
+    run.kill("ann");
+    assert_eq!(run.stall(), None);
+
+    run.binding
+        .board(
+            Some("bob"),
+            "swarm_post_message",
+            &json!({"text": "@coordinator check #design", "channel": "design"}),
+            &Team::context("p2"),
+        )
+        .unwrap();
+    let call_stall = run.stall().expect("unread coordinator call in #design");
+    assert!(
+        call_stall.contains("#design")
+            && call_stall.contains("coordinator")
+            && call_stall.contains("read the board with swarm_read_board")
+            && !call_stall.contains("channel="),
+        "{call_stall}"
+    );
+    assert_eq!(run.stall(), None);
 }

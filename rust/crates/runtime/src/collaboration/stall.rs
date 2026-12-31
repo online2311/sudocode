@@ -9,6 +9,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
+mod channels;
 mod missing;
 mod unsettled;
 
@@ -74,7 +75,11 @@ impl Run {
     /// Whether nothing moves this run. `reporting` tells whether the result of
     /// an agent is still on its way, which starts the next turn by itself.
     fn stalls(&self, reporting: &dyn Fn(&str) -> bool) -> bool {
-        self.is_idle() && !self.members.values().any(|m| reporting(&m.agent_id))
+        let run_idle = self.is_idle() && !self.members.values().any(|m| reporting(&m.agent_id));
+        let chan_stalled = self.phase == Phase::Running
+            && self.limit().is_none()
+            && self.channel_stall_unreported(reporting).is_some();
+        run_idle || chan_stalled
     }
 
     /// Add to the status why nobody works. A result in the queue of the session
@@ -84,17 +89,27 @@ impl Run {
         let mut members = self.members.values();
         if self.is_idle() && members.all(|m| m.queued_results.is_empty()) {
             let _ = write!(status, "\nNobody is at work: {}", self.stall_text());
+        } else if self.phase == Phase::Running && self.limit().is_none() {
+            if let Some((_, reason)) = self.channel_stall() {
+                let _ = write!(status, "\nChannel stalled: {}", format_reason(reason));
+            }
         }
     }
 
     /// The same for the reminder of the coordinator. It does not name members that
     /// start with the turn.
     pub(super) fn stall_hint(&self) -> String {
-        if !self.is_idle() || !self.ready().is_empty() {
-            return String::new();
+        if self.is_idle() && self.ready().is_empty() {
+            let text = json!(neutralize_untrusted_markup(&self.stall_text()));
+            return format!(" Nobody is at work now: {text} Act on that first, unless the user asks for something else. If only the user can decide, say what you need and end your turn.");
         }
-        let text = json!(neutralize_untrusted_markup(&self.stall_text()));
-        format!(" Nobody is at work now: {text} Act on that first, unless the user asks for something else. If only the user can decide, say what you need and end your turn.")
+        if self.phase == Phase::Running && self.limit().is_none() {
+            if let Some((_, reason)) = self.channel_stall() {
+                let text = json!(neutralize_untrusted_markup(&format_reason(reason)));
+                return format!(" Channel stalled now: {text} Act on that first, unless the user asks for something else.");
+            }
+        }
+        String::new()
     }
 
     /// Changes whenever the members, their calls, the work, the requests or what
@@ -122,19 +137,15 @@ impl Run {
             self.specs.len(),
             members,
             self.requests_state(),
-            self.unread_state()
+            self.unread_state(),
+            self.channel_stall_state()
         ]);
         format!("{:x}", Sha256::digest(state.to_string()))
     }
 
     /// The reason and the next step. A long reason must not hide the step.
     fn stall_text(&self) -> String {
-        // Room for a request with the way out and who waits for whom.
-        const BYTES: usize = 480;
-        let (reason, step) = self.stall_reason();
-        let step = step.map(|step| format!(" The next step is for {COORDINATOR}: {step}."));
-        let step = step.unwrap_or_default();
-        shorten(&reason, BYTES.saturating_sub(step.len())) + &step
+        format_reason(self.stall_reason())
     }
 
     /// Why nobody works, and what the coordinator can do about it if the reason
@@ -150,6 +161,7 @@ impl Run {
             .or_else(|| self.unread())
             .or_else(open)
             .or_else(|| self.paused(&room, |m| m.role == "worker"))
+            .or_else(|| self.channel_stall().map(|(_, reason)| reason))
             .unwrap_or_else(|| {
                 let (reason, step) = self.missing(&room);
                 (reason, Some(step))
@@ -246,7 +258,15 @@ impl Run {
                 return None;
             }
             Some(match m.pending {
-                Some(seq) => format!("Worker {name} cannot answer the call in #{seq}{}.", why(m)),
+                Some(seq) => {
+                    let ch = self
+                        .post_channel(seq)
+                        .map_or_else(String::new, |ch| format!(" (in #{ch})"));
+                    format!(
+                        "Worker {name} cannot answer the call in #{seq}{ch}{}.",
+                        why(m)
+                    )
+                }
                 None => format!("Worker {name} cannot start its new work{}.", why(m)),
             })
         };
@@ -265,6 +285,14 @@ impl Run {
             .or_else(asked)
             .or_else(|| stuck(&called))
     }
+}
+
+/// Format a reason and optional step within `480` bytes.
+fn format_reason((reason, step): Reason) -> String {
+    const BYTES: usize = 480;
+    let step = step.map(|step| format!(" The next step is for {COORDINATOR}: {step}."));
+    let step = step.unwrap_or_default();
+    shorten(&reason, BYTES.saturating_sub(step.len())) + &step
 }
 
 /// The user interrupted `m`, and `why` tells what becomes of it.
@@ -421,9 +449,16 @@ impl Binding {
                 return Ok(None);
             };
             run.stall_notice = Some(run.stall_state());
+            let reason = if run.is_idle() {
+                run.stall_text()
+            } else if let Some((_, chan_reason)) = run.channel_stall_unreported(reporting) {
+                format_reason(chan_reason)
+            } else {
+                run.stall_text()
+            };
             Ok(Some(Stalled {
                 mode: run.mode,
-                reason: run.stall_text(),
+                reason,
                 can_resume: true,
             }))
         })

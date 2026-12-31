@@ -234,7 +234,8 @@ fn a_member_that_could_not_start_waits_and_its_caller_learns_why() {
     wait_for(&root.join("at-poster"));
     let idle = team.member("idle");
     assert_eq!(idle["status"], "waiting", "{idle:#}");
-    assert_eq!(idle["pending"], 1, "{idle:#}");
+    // seq 1 = idle brief, seq 2 = poster brief, seq 3 = post("@idle look").
+    assert_eq!(idle["pending"], 3, "{idle:#}");
     let reason = idle["reason"].as_str().unwrap();
     assert!(reason.starts_with("Could not start: "), "{reason}");
     hold_coordinator(&mut team);
@@ -482,7 +483,8 @@ fn a_crash_before_the_caller_has_its_receipt_loses_no_call() {
         assert_eq!(member["reason"], "interrupted", "{member:#}");
     }
     let idle = team.member("idle");
-    assert_eq!(idle["pending"], 1, "{idle:#}");
+    // seq 1 = idle brief, seq 2 = poster brief, seq 3 = post("@idle look").
+    assert_eq!(idle["pending"], 3, "{idle:#}");
     assert_eq!(idle["generation"], 2, "{idle:#}");
     let back = json!({"action": "return", "name": "idle", "reason": TEXT, "scope": ["a.txt"]});
     team.call(&back, "Sub-agent return worker idle: completed");

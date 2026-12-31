@@ -255,8 +255,8 @@ fn board_attachments_track_unchanged_changed_missing_and_unreadable_across_resta
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["seq"] == 2)
-        .expect("post #2 in bob unread_page");
+        .find(|m| m["seq"] == 4)
+        .expect("post #4 in bob unread_page");
     assert_eq!(msg["text"], "@bob Summary for board review");
     let bob_files = msg["files"].as_array().unwrap();
     assert_eq!(bob_files.len(), 4);
@@ -272,7 +272,7 @@ fn board_attachments_track_unchanged_changed_missing_and_unreadable_across_resta
         &mut team,
         &json!([
             tool("coord-read", "swarm_read_board", &json!({})),
-            tool("coord-ref", "swarm_read_board", &json!({"seq": 2}))
+            tool("coord-ref", "swarm_read_board", &json!({"seq": 4}))
         ]),
     );
     let expected_link = if cfg!(unix) {
@@ -286,8 +286,8 @@ fn board_attachments_track_unchanged_changed_missing_and_unreadable_across_resta
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["seq"] == 2)
-            .unwrap_or_else(|| panic!("{id}: missing #2 in {page}"));
+            .find(|m| m["seq"] == 4)
+            .unwrap_or_else(|| panic!("{id}: missing #4 in {page}"));
         assert_eq!(msg["text"], "@bob Summary for board review");
         assert_board_statuses(
             msg["files"].as_array().unwrap(),
@@ -299,7 +299,7 @@ fn board_attachments_track_unchanged_changed_missing_and_unreadable_across_resta
 
     // /swarm board also verifies attachments while keeping text summary readable.
     team.cli.send("/swarm board\r").unwrap();
-    team.expect("Board end #2", "the board");
+    team.expect("Board end #4", "the board");
     for part in [
         "@bob Summary for board review",
         "reports/unchanged.md",
@@ -540,7 +540,8 @@ fn submit_refuses_invalid_and_withheld_attachments_without_saving() {
     }
 
     let run = team.run();
-    assert_eq!(run["post_index"], json!([]), "{run:#}");
+    let posts = run["post_index"].as_array().unwrap();
+    assert!(posts.iter().all(|p| p["kind"] == "brief"), "{run:#}");
     assert_eq!(run["requests"]["list"][0]["state"], "pending", "{run:#}");
     assert_eq!(
         run["requests"]["list"][0]["entries"]
@@ -651,7 +652,8 @@ fn submit_refuses_whitespace_padded_withheld_and_oversized_file_lists() {
     }
 
     let run = team.run();
-    assert_eq!(run["post_index"], json!([]), "{run:#}");
+    let posts = run["post_index"].as_array().unwrap();
+    assert!(posts.iter().all(|p| p["kind"] == "brief"), "{run:#}");
     assert_eq!(run["requests"]["list"][0]["state"], "pending", "{run:#}");
     exit(team.cli);
 }

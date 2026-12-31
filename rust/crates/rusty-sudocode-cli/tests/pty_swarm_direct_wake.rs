@@ -383,7 +383,7 @@ fn a_member_named_during_a_check_waits_without_a_failed_launch() {
     wait_for(&root.join("checking"));
     let idle = team.member("idle");
     assert_eq!(idle["status"], "waiting", "{idle:#}");
-    assert_eq!(idle["pending"], 1, "{idle:#}");
+    assert_eq!(idle["pending"], 3, "{idle:#}");
     assert_eq!(idle["generation"], 1, "{idle:#}");
     // Otherwise the mock adds the check again after the work of the worker.
     team.turn("PARITY_SCENARIO:single_turn_text settle");
@@ -656,8 +656,8 @@ fn a_client_with_durable_completions_starts_a_called_member_in_its_next_turn() {
     prompt(&mut host, &add("poster", &brief));
     std::fs::write(root.join("go"), "").unwrap();
     wait("poster", 1);
-    assert_eq!(tasks()["post_index"][0]["actor"], "poster");
-    assert_eq!(wait("idle", 1)["pending"], 1);
+    assert_eq!(tasks()["post_index"][2]["actor"], "poster");
+    assert_eq!(wait("idle", 1)["pending"], 3);
     assert_eq!(outcomes(&root), ["completed"; 2]);
     let told = env.captured_message_bodies().concat();
     for part in [r#"\"status\":\"queued\""#, "only in a coordinator turn"] {
