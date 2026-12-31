@@ -127,7 +127,13 @@ impl Assignment {
         self.binding.actor(&self.pid).map_err(refused)?;
         if !matches!(
             tool,
-            "read_file" | "write_file" | "edit_file" | "grep_search" | "glob_search"
+            "read_file"
+                | "write_file"
+                | "edit_file"
+                | "grep_search"
+                | "glob_search"
+                | "swarm_post_message"
+                | "handoff"
         ) {
             return Ok(());
         }
@@ -139,10 +145,30 @@ impl Assignment {
             "read_file" => return guard::check_read(&input["path"], &self.withheld(fs)?, fs),
             "grep_search" => return guard::check_grep(&input, &self.withheld(fs)?, fs),
             "glob_search" => return guard::check_glob(&input, &self.withheld(fs)?, fs),
+            "swarm_post_message" | "handoff" => {
+                return self.check_attachment_reads(&input, fs);
+            }
             _ => {}
         }
         let (path, _) = effective_write_path(tool, &input, &self.binding, fs)?;
         self.binding.check_write(&self.pid, &path).map_err(refused)
+    }
+
+    fn check_attachment_reads(&self, input: &Value, fs: &dyn FsBackend) -> Result<(), ToolError> {
+        let Some(files) = input.get("files").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        let withheld = self.withheld(fs)?;
+        for file in files {
+            guard::check_read(file, &withheld, fs)?;
+            if let Some(raw) = file.as_str() {
+                let trimmed = raw.trim();
+                if trimmed != raw {
+                    guard::check_read(&json!(trimmed), &withheld, fs)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Where the saved histories are, which no member may inspect with file tools.
@@ -300,6 +326,9 @@ impl Assignment {
         ctx: &ToolDispatchContext,
         fs: &Arc<dyn FsBackend>,
     ) -> Result<String, ToolError> {
+        if tool == "swarm_post_message" {
+            self.check_attachment_reads(input, fs.as_ref())?;
+        }
         let output = self
             .binding
             .board(Some(&self.pid), tool, input, ctx)
@@ -328,6 +357,7 @@ impl Assignment {
         ctx: &ToolDispatchContext,
         fs: &Arc<dyn FsBackend>,
     ) -> Result<String, ToolError> {
+        self.check_attachment_reads(input, fs.as_ref())?;
         let starter = Starter::Member(self, ctx.parent_permission_mode);
         handoff::run(&self.binding, Some(&self.pid), &starter, input, ctx, fs).map_err(refused)
     }
@@ -661,7 +691,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
             (
                 "swarm_post_message",
                 POST.as_str(),
-                json!({"type":"object","properties":{"text":{"type":"string"},"channel":{"type":"string","description":"Without it, the main channel."}},"required":["text"]}),
+                json!({"type":"object","properties":{"text":{"type":"string"},"channel":{"type":"string","description":"Without it, the main channel."},"files":{"type":"array","items":{"type":"string"},"description":"Optional workspace-relative files to attach."}},"required":["text"]}),
             ),
             (
                 "swarm_read_board",

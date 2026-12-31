@@ -351,6 +351,21 @@ pub(super) fn digest(
     may_be_absent: bool,
     budget: &mut u64,
 ) -> Result<Option<String>, String> {
+    Ok(
+        digest_with_len(fs, root, host_root, path, may_be_absent, budget)?
+            .map(|(digest, _)| digest),
+    )
+}
+
+/// The digest and byte length of a workspace file, or `None` if it may be absent and is.
+pub(super) fn digest_with_len(
+    fs: &dyn FsBackend,
+    root: &str,
+    host_root: Option<&Path>,
+    path: &str,
+    may_be_absent: bool,
+    budget: &mut u64,
+) -> Result<Option<(String, u64)>, String> {
     let mut full = root.to_owned();
     let mut host_full = host_root.map(Path::to_path_buf);
     for component in Path::new(path).components() {
@@ -409,7 +424,7 @@ pub(super) fn digest(
         ));
     }
     *budget -= metadata.len;
-    Ok(Some(format!("{:x}", Sha256::digest(data))))
+    Ok(Some((format!("{:x}", Sha256::digest(data)), metadata.len)))
 }
 
 impl Artifacts {

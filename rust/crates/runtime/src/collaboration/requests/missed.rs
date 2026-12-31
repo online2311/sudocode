@@ -175,6 +175,7 @@ impl Run {
             call: &Call::of_runtime(&call),
             waiver: None,
             passed_on: Some(report.pid),
+            files: Vec::new(),
         };
         self.submit(&caller, self.specs.len(), &new).ok()?;
         // It takes the place of a member that cannot confirm the answer.

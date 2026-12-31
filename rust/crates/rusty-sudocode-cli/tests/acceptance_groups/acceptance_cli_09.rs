@@ -65,6 +65,9 @@ mod pty_handoff;
 #[path = "../pty_kill_after_end.rs"]
 mod pty_kill_after_end;
 
+#[path = "../pty_long_report.rs"]
+mod pty_long_report;
+
 #[path = "../pty_member_contract.rs"]
 mod pty_member_contract;
 

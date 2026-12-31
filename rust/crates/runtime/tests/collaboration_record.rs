@@ -215,6 +215,12 @@ impl FsBackend for Interrupted {
     fn host_workspace_root(&self) -> Option<PathBuf> {
         StdFsBackend.host_workspace_root()
     }
+    fn working_root(&self) -> io::Result<String> {
+        StdFsBackend.working_root()
+    }
+    fn join_path(&self, dir: &str, name: &str) -> String {
+        StdFsBackend.join_path(dir, name)
+    }
     fn fenced_locks(&self) -> bool {
         StdFsBackend.fenced_locks()
     }
@@ -1521,4 +1527,356 @@ fn lookback_pages_do_not_move_coordinator_read_backward_at_compaction() {
     let note = newest_page(requests.last().unwrap()).unwrap();
     assert!(note.contains("unread again"), "{note:.200}");
     assert_eq!(read_position(&path), 5);
+}
+
+#[test]
+fn attachments_persist_in_record_verify_across_restart_and_respect_channel_and_budget() {
+    let (dir, path) = workspace();
+    let session = load(&path, &Interrupted::default());
+    let binding = bind(&session, "split the work");
+
+    let member = |name: &str| NewMember {
+        name: name.into(),
+        role: "worker".into(),
+        brief: "Do it".into(),
+        files: vec![format!("{name}.txt")],
+        depends_on: Vec::new(),
+        required: true,
+        model: None,
+    };
+    binding.enqueue(&member("ann")).unwrap();
+    binding.activate_queued("ann", "ann").unwrap();
+    binding.enqueue(&member("bob")).unwrap();
+    binding.activate_queued("bob", "bob").unwrap();
+    binding.enqueue(&member("eve")).unwrap();
+    binding.activate_queued("eve", "eve").unwrap();
+
+    // Restricted channel only for ann & bob.
+    binding
+        .board(
+            None,
+            "swarm_channel",
+            &json!({"action": "create", "name": "secret", "topic": "x", "members": ["ann", "bob"]}),
+            &call(&response()),
+        )
+        .unwrap();
+
+    std::fs::write(dir.path().join("report.md"), b"secret report content").unwrap();
+    let f35_a = dir.path().join("part_a.bin");
+    std::fs::File::create(&f35_a)
+        .unwrap()
+        .set_len(35 * 1024 * 1024)
+        .unwrap();
+    let f35_b = dir.path().join("part_b.bin");
+    std::fs::File::create(&f35_b)
+        .unwrap()
+        .set_len(35 * 1024 * 1024)
+        .unwrap();
+
+    // Cumulative > 64 MiB across two files in one post must be refused at submit.
+    let over_budget = binding
+        .board(
+            Some("ann"),
+            "swarm_post_message",
+            &json!({"text": "too big", "files": ["part_a.bin", "part_b.bin"]}),
+            &call(&response()),
+        )
+        .unwrap_err();
+    assert!(over_budget.contains("64 MiB"), "{over_budget}");
+    assert!(over_budget.contains("Nothing was saved"), "{over_budget}");
+
+    // Post with valid attachment on #secret; verify idempotent retry vs conflict on change.
+    let post_call = response();
+    let receipt = binding
+        .board(
+            Some("ann"),
+            "swarm_post_message",
+            &json!({"text": "Secret report", "channel": "secret", "files": ["report.md"]}),
+            &call(&post_call),
+        )
+        .unwrap();
+    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(receipt["seq"], 1);
+    assert_eq!(receipt["files"][0]["path"], "report.md");
+
+    let retry = binding
+        .board(
+            Some("ann"),
+            "swarm_post_message",
+            &json!({"text": "Secret report", "channel": "secret", "files": ["report.md"]}),
+            &call(&post_call),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&retry).unwrap()["seq"], 1);
+
+    // Unprivileged member eve cannot probe #secret attachment via seq=1.
+    let denied = binding
+        .board(
+            Some("eve"),
+            "swarm_read_board",
+            &json!({"seq": 1}),
+            &call(&response()),
+        )
+        .unwrap();
+    assert!(!denied.contains("report.md"), "{denied}");
+    assert!(denied.contains("\"restricted\":true"), "{denied}");
+
+    // Privileged member bob sees unchanged attachment, and after reload/mutation sees changed.
+    let bob_page: Value = serde_json::from_str(&binding.unread_page("bob").unwrap()).unwrap();
+    assert_eq!(bob_page["messages"][0]["files"][0]["status"], "unchanged");
+
+    // Verify record event body persisted `files` alongside text.
+    let events = std::fs::read_to_string(record(&path)).unwrap();
+    assert!(events.contains("\"files\""), "{events}");
+    assert!(events.contains("report.md"), "{events}");
+
+    // Modify report.md and reload session from disk (simulating restart).
+    std::fs::write(dir.path().join("report.md"), b"updated secret report").unwrap();
+    drop((binding, session));
+    let session = load(&path, &Interrupted::default());
+    let binding = bind(&session, "resume");
+    let coord_page: Value = serde_json::from_str(
+        &binding
+            .board(
+                None,
+                "swarm_read_board",
+                &json!({"seq": 1}),
+                &call(&response()),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(coord_page["messages"][0]["text"], "Secret report");
+    assert_eq!(coord_page["messages"][0]["files"][0]["status"], "changed");
+}
+
+#[derive(Clone)]
+struct CustomAgentsFs(PathBuf);
+
+impl FsBackend for CustomAgentsFs {
+    fn managed_root(&self, kind: runtime::ManagedRoot) -> Option<String> {
+        match kind {
+            runtime::ManagedRoot::SubAgents => Some(self.0.to_string_lossy().into_owned()),
+            _ => StdFsBackend.managed_root(kind),
+        }
+    }
+    fn host_workspace_root(&self) -> Option<PathBuf> {
+        StdFsBackend.host_workspace_root()
+    }
+    fn working_root(&self) -> io::Result<String> {
+        StdFsBackend.working_root()
+    }
+    fn join_path(&self, dir: &str, name: &str) -> String {
+        StdFsBackend.join_path(dir, name)
+    }
+    fn record_log(&self, path: &str, mode: RecordLogMode) -> io::Result<Arc<dyn RecordLog>> {
+        StdFsBackend.record_log(path, mode)
+    }
+    fn write_atomic(&self, path: &str, data: &[u8]) -> io::Result<()> {
+        StdFsBackend.write_atomic(path, data)
+    }
+    fn append(&self, path: &str, data: &[u8]) -> io::Result<()> {
+        StdFsBackend.append(path, data)
+    }
+    fn fenced_locks(&self) -> bool {
+        StdFsBackend.fenced_locks()
+    }
+    fn try_lock(&self, path: &str, ttl_ms: u64) -> io::Result<Option<Arc<dyn FsLock>>> {
+        StdFsBackend.try_lock(path, ttl_ms)
+    }
+    fn recover_append_log(&self, path: &str) -> io::Result<()> {
+        StdFsBackend.recover_append_log(path)
+    }
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        StdFsBackend.read(path)
+    }
+    fn read_snapshot(&self, path: &str) -> io::Result<Vec<u8>> {
+        StdFsBackend.read_snapshot(path)
+    }
+    fn write(&self, path: &str, data: &[u8]) -> io::Result<()> {
+        StdFsBackend.write(path, data)
+    }
+    fn delete(&self, path: &str) -> io::Result<()> {
+        StdFsBackend.delete(path)
+    }
+    fn stat(&self, path: &str) -> io::Result<FsMetadata> {
+        StdFsBackend.stat(path)
+    }
+    fn readdir(&self, path: &str) -> io::Result<Vec<FsDirEntry>> {
+        StdFsBackend.readdir(path)
+    }
+    fn create_dir_all(&self, path: &str) -> io::Result<()> {
+        StdFsBackend.create_dir_all(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        StdFsBackend.rename(from, to)
+    }
+    fn canonicalize(&self, path: &str) -> io::Result<String> {
+        StdFsBackend.canonicalize(path)
+    }
+    fn symlink_metadata(&self, path: &str) -> io::Result<FsMetadata> {
+        StdFsBackend.symlink_metadata(path)
+    }
+    fn tail_read(&self, path: &str, cursor: u64, block: u64) -> io::Result<(Vec<u8>, u64, bool)> {
+        StdFsBackend.tail_read(path, cursor, block)
+    }
+}
+
+fn setup_custom_agent_binding() -> (tempfile::TempDir, Session, Binding) {
+    let (dir, path) = workspace();
+    let custom_agents = dir.path().join("custom-agents");
+    std::fs::create_dir_all(&custom_agents).unwrap();
+    std::fs::write(custom_agents.join("agent-1.json"), b"secret agent state").unwrap();
+    std::fs::write(dir.path().join("ok.txt"), b"ok\n").unwrap();
+
+    let session = Session::load_from_path(&path)
+        .unwrap()
+        .with_persistence_path(&path)
+        .with_workspace_root(dir.path().to_path_buf())
+        .with_fs_backend(Arc::new(CustomAgentsFs(custom_agents)));
+    let binding = bind(&session, "split the work");
+    let member = |name: &str| NewMember {
+        name: name.into(),
+        role: "worker".into(),
+        brief: "Do it".into(),
+        files: vec![format!("{name}.txt")],
+        depends_on: Vec::new(),
+        required: true,
+        model: None,
+    };
+    binding.enqueue(&member("ann")).unwrap();
+    binding.activate_queued("ann", "ann").unwrap();
+    binding.enqueue(&member("bob")).unwrap();
+    binding.activate_queued("bob", "bob").unwrap();
+    (dir, session, binding)
+}
+
+#[test]
+fn attachments_enforce_custom_agent_store_whitespace_and_page_budget() {
+    let (dir, _session, binding) = setup_custom_agent_binding();
+
+    // Custom ManagedRoot::SubAgents must be withheld from member attachments.
+    let err = binding
+        .board(
+            Some("ann"),
+            "swarm_post_message",
+            &json!({"text": "probe", "files": ["custom-agents/agent-1.json"]}),
+            &call(&response()),
+        )
+        .unwrap_err();
+    assert!(err.contains("saved histories"), "{err}");
+
+    // Whitespace-padded normal paths must be refused (not trimmed silently).
+    let padded = binding
+        .board(
+            Some("ann"),
+            "swarm_post_message",
+            &json!({"text": "padded", "files": [" ok.txt "]}),
+            &call(&response()),
+        )
+        .unwrap_err();
+    assert!(padded.contains("Nothing was saved"), "{padded}");
+
+    // Oversized multi-file attachment list (> PAGE_BYTES / 8 KiB metadata cap) must be refused.
+    let mut big_files = Vec::new();
+    let long_dir = format!(
+        "{}/{}/{}",
+        "a".repeat(200),
+        "b".repeat(200),
+        "c".repeat(200)
+    );
+    std::fs::create_dir_all(dir.path().join(&long_dir)).unwrap();
+    for i in 0..16 {
+        let rel = format!("{long_dir}/report_{i:02}.md");
+        std::fs::write(dir.path().join(&rel), b"data").unwrap();
+        big_files.push(rel);
+    }
+    let ask = binding
+        .handoff(
+            Some("ann"),
+            &json!({"action": "request", "to": "bob", "text": "Need report"}),
+            &call(&response()),
+        )
+        .unwrap();
+    assert!(matches!(ask, Handoff::Saved { .. }));
+
+    let post_oversized = binding
+        .board(
+            Some("ann"),
+            "swarm_post_message",
+            &json!({"text": "too many long paths", "files": big_files}),
+            &call(&response()),
+        )
+        .unwrap_err();
+    assert!(
+        post_oversized.contains("Nothing was saved"),
+        "{post_oversized}"
+    );
+
+    let reply_oversized = binding
+        .handoff(
+            Some("bob"),
+            &json!({
+                "action": "reply",
+                "request_id": "R1",
+                "revision": 1,
+                "text": "too many long paths",
+                "files": big_files
+            }),
+            &call(&response()),
+        )
+        .err()
+        .expect("expected oversized reply error");
+    assert!(
+        reply_oversized.contains("Nothing was saved"),
+        "{reply_oversized}"
+    );
+}
+
+#[test]
+fn attachments_large_valid_batch_paginates_without_wedging() {
+    let (dir, _session, binding) = setup_custom_agent_binding();
+    let ask = binding
+        .handoff(
+            Some("ann"),
+            &json!({"action": "request", "to": "bob", "text": "Need batch"}),
+            &call(&response()),
+        )
+        .unwrap();
+    assert!(matches!(ask, Handoff::Saved { .. }));
+
+    let mut valid_files = Vec::new();
+    std::fs::create_dir_all(dir.path().join("batch")).unwrap();
+    for i in 0..20 {
+        let rel = format!("batch/f{i:02}.txt");
+        std::fs::write(dir.path().join(&rel), format!("file {i}")).unwrap();
+        valid_files.push(rel);
+    }
+    binding
+        .handoff(
+            Some("bob"),
+            &json!({
+                "action": "reply",
+                "request_id": "R1",
+                "revision": 1,
+                "text": "Batch complete",
+                "files": valid_files
+            }),
+            &call(&response()),
+        )
+        .unwrap();
+    let Handoff::Page(pend) = binding
+        .handoff(
+            Some("ann"),
+            &json!({"action": "pending"}),
+            &call(&response()),
+        )
+        .unwrap()
+    else {
+        panic!("expected page");
+    };
+    let pend: Value = serde_json::from_str(&pend).unwrap();
+    assert_eq!(pend["requests"].as_array().unwrap().len(), 1, "{pend}");
+    assert_eq!(pend["requests"][0]["files"].as_array().unwrap().len(), 20);
+    assert!(binding.requests_for("ann").unwrap().is_some());
 }

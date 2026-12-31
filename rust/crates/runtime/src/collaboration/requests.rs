@@ -2,6 +2,7 @@
 //!
 //! The snapshot keeps the state of each request. The texts are events in the
 //! record of the run.
+use super::attachments::{self, Attachment, Verifier};
 use super::channels::Hears;
 use super::reader::{pending_post, COORDINATOR, PAGE_BYTES};
 use super::record::{short_digest, Call, EventRef, Record};
@@ -199,6 +200,9 @@ struct Entry {
     /// The runtime took it from the final text of the actor.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     passed_on: bool,
+    /// Attached workspace files with persisted size and SHA-256 digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<Attachment>,
     #[serde(flatten)]
     event: EventRef,
 }
@@ -456,6 +460,8 @@ struct Submission<'a> {
     waiver: Option<&'a Waiver>,
     /// The agent whose final text this is.
     passed_on: Option<&'a str>,
+    /// Attached workspace files verified at submit.
+    files: Vec<Attachment>,
 }
 
 impl<'a> Submission<'a> {
@@ -483,11 +489,18 @@ impl<'a> Submission<'a> {
             call,
             waiver: None,
             passed_on: None,
+            files: Vec::new(),
         })
     }
 
     fn digest(&self) -> String {
-        short_digest(&json!([self.kind, self.to, self.target, self.text]))
+        short_digest(&json!([
+            self.kind,
+            self.to,
+            self.target,
+            self.text,
+            self.files
+        ]))
     }
 }
 
@@ -1085,6 +1098,7 @@ impl Run {
         if self.phase != Phase::Running || spec_revision != self.specs.len() {
             return Err(ENDED.into());
         }
+        self.check_attachment_page_fit(index, new)?;
         let before = index.map(|index| self.requests.list[index].to.clone());
         let index = match (new.kind, index) {
             (Kind::Request, index) => self.ask(actor, index, new)?,
@@ -1269,6 +1283,9 @@ impl Run {
             body["question"] = json!(waiver.question);
             body["answer"] = json!(waiver.answer);
         }
+        if !new.files.is_empty() {
+            body["files"] = json!(new.files);
+        }
         let mut event = self.event(actor, new.call, new.kind.name(), body);
         if let Some(agent) = caller.past_agent {
             // Only the agent tells which generation this was.
@@ -1289,6 +1306,7 @@ impl Run {
             content: new.digest(),
             late,
             passed_on: new.passed_on.is_some(),
+            files: new.files.clone(),
             event,
         };
         self.requests.list[index].entries.push(entry);
@@ -1673,6 +1691,7 @@ struct Item {
     seq: u64,
     view: Value,
     texts: Vec<Text>,
+    files: Vec<(&'static str, Vec<Attachment>)>,
 }
 
 /// A field of an [`Item`], the event and the part of it that has the text, and
@@ -1728,9 +1747,25 @@ impl Binding {
                 ),
             };
         let call = Call::of(ctx)?;
+        let raw_files = attachments::parse_files(input)?;
+        if !raw_files.is_empty() && !matches!(kind, Kind::Reply | Kind::Reject | Kind::Request) {
+            return Err(
+                "Expected `files` only with request, reply, or reject. Nothing was saved.".into(),
+            );
+        }
         let mut new = Submission::of(kind, input, &call)?;
         if kind == Kind::Waive {
             new.waiver = ctx.waiver.as_deref();
+        }
+        if !raw_files.is_empty() {
+            self.update(|run| run.caller(pid).map(|_| ()))?;
+            new.files = attachments::collect(
+                self.store.collaboration_fs(),
+                self.store.workspace(),
+                pid.is_some(),
+                self.saved_in().ok().as_deref(),
+                &raw_files,
+            )?;
         }
         // Nobody can read past a damaged event, so do not write behind one.
         self.check_record()?;
@@ -1908,6 +1943,11 @@ impl Binding {
                     seq: entry.seq,
                     view,
                     texts: texts.collect(),
+                    files: if entry.files.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![("files", entry.files.clone())]
+                    },
                 }
             });
             Ok(items.collect())
@@ -1945,6 +1985,10 @@ impl Binding {
             .flat_map(|item| item.texts.iter().map(|(_, event, _, _)| event))
             .collect();
         let mut events = self.store.events(record, &references)?.into_iter();
+        let mut verifier = items
+            .iter()
+            .any(|item| !item.files.is_empty())
+            .then(|| Verifier::new(self.store.collaboration_fs(), self.store.workspace()));
         let mut views = Vec::new();
         for item in items {
             let mut view = item.view.clone();
@@ -1953,6 +1997,11 @@ impl Binding {
                 let text = event.body[*part].as_str().unwrap_or_default();
                 let text: String = text.chars().take(*length).collect();
                 view[*key] = untrusted_json(&text);
+            }
+            if let Some(verifier) = verifier.as_mut() {
+                for (key, files) in &item.files {
+                    view[*key] = json!(verifier.json_list(files));
+                }
             }
             views.push((item.number, view));
         }
@@ -1988,6 +2037,41 @@ impl Binding {
 }
 
 impl Run {
+    fn check_attachment_page_fit(
+        &self,
+        index: Option<usize>,
+        new: &Submission<'_>,
+    ) -> Result<(), String> {
+        let question_files_bytes = index
+            .and_then(|idx| self.requests.list.get(idx))
+            .and_then(|request| {
+                let round = match (new.kind, new.target) {
+                    (Kind::Request, Some((_, round))) => round + 1,
+                    (_, Some((_, round))) => round,
+                    _ => request.round,
+                };
+                (new.kind != Kind::Request)
+                    .then(|| request.question(round))
+                    .flatten()
+                    .map(|q| attachments::worst_case_json_len(&q.files))
+            })
+            .unwrap_or(0);
+        let own_files_bytes = attachments::worst_case_json_len(&new.files);
+        if own_files_bytes == 0 && question_files_bytes == 0 {
+            return Ok(());
+        }
+        // Worst-case pending item size in Page::after (256 base + 1024 fields + EXCERPT*6 + text + files).
+        let text_bytes = neutralize_untrusted_markup(&untrusted_json(new.text).to_string()).len();
+        let worst_pending =
+            256 + 1024 + (240 * 6) + question_files_bytes + own_files_bytes + text_bytes + 1;
+        if worst_pending > PAGE_BYTES {
+            return Err(format!(
+                "Expected message with attached files to fit within the {PAGE_BYTES}-byte handoff page limit. Nothing was saved."
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether `actor` may read `entry` of `request`.
     fn shows_entry(&self, request: &Request, entry: &Entry, actor: &str) -> bool {
         request.shows(actor, entry.round)
@@ -2026,10 +2110,14 @@ impl Run {
                 view[field] = json!(note);
             }
             let mut texts = Vec::new();
+            let mut files = Vec::new();
             if latest.kind != Kind::Request {
                 let question = request.question(request.round)?;
                 if self.shows_entry(request, question, name) {
                     texts.push(("question", question.event.clone(), "text", EXCERPT));
+                    if !question.files.is_empty() {
+                        files.push(("question_files", question.files.clone()));
+                    }
                 } else {
                     view["question"] = json!("[restricted]");
                 }
@@ -2041,6 +2129,9 @@ impl Run {
             };
             if self.shows_entry(request, latest, name) {
                 texts.push((key, latest.event.clone(), "text", TEXT_BYTES));
+                if !latest.files.is_empty() {
+                    files.push(("files", latest.files.clone()));
+                }
             } else {
                 view[key] = json!("[restricted]");
             }
@@ -2049,6 +2140,7 @@ impl Run {
                 seq: latest.seq,
                 view,
                 texts,
+                files,
             })
         })
         .collect()

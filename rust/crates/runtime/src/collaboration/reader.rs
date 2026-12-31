@@ -1,4 +1,5 @@
 //! The board as its participants read it, in pages that fit a tool result.
+use super::attachments::{self, Attachment, Verifier};
 use super::channels::{self, Channels, Hears, MAIN};
 use super::record::{Call, EventRef, Record};
 use super::requests::TEXT_BYTES;
@@ -50,6 +51,9 @@ pub(super) struct Post {
     /// Without one it is in the main channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel: Option<String>,
+    /// Attached workspace files with persisted size and SHA-256 digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) files: Vec<Attachment>,
     #[serde(flatten)]
     event: EventRef,
 }
@@ -354,6 +358,7 @@ impl TaskStore {
 
     /// What `/swarm board` shows. It moves nobody's read position.
     pub(super) fn board_page(&self, view: &BoardView) -> Result<String, String> {
+        let mut verifier = Verifier::new(self.collaboration_fs(), self.workspace());
         let mut page = String::new();
         for (post, text) in self.texts(&view.record, &view.posts)? {
             // A member wrote this text. It must not control the terminal, hide
@@ -375,6 +380,17 @@ impl TaskStore {
                     let indent = if line.is_empty() { "" } else { "  " };
                     let _ = write!(page, "\n{indent}{line}");
                 }
+            }
+            for file in &post.files {
+                let status = verifier.status(file);
+                let path = exact::reveal(&file.path);
+                let short = &file.sha256[..file.sha256.len().min(12)];
+                let _ = write!(
+                    page,
+                    "\n  File: {path} ({} bytes, sha256:{short}, {})",
+                    file.size,
+                    status.as_str()
+                );
             }
         }
         page.push_str(&view.end);
@@ -426,7 +442,8 @@ impl Binding {
         if tool == "swarm_post_message" {
             let channel = channels::named(input, "channel")?;
             let channel = channel.filter(|name| name != MAIN);
-            return self.post(pid, field(input, "text")?, channel, ctx);
+            let files = attachments::parse_files(input)?;
+            return self.post(pid, field(input, "text")?, channel, &files, ctx);
         }
         let page = match input["seq"].as_u64() {
             Some(seq) if tool == "swarm_read_board" => self.referred(pid, seq)?,
@@ -463,10 +480,25 @@ impl Binding {
         pid: Option<&str>,
         text: &str,
         channel: Option<String>,
+        raw_files: &[String],
         ctx: &ToolDispatchContext,
     ) -> Result<String, String> {
         let call = Call::of(ctx)?;
         self.check_record()?;
+        let files = if raw_files.is_empty() {
+            Vec::new()
+        } else {
+            if let Some(pid) = pid {
+                self.actor(pid)?;
+            }
+            attachments::collect(
+                self.store.collaboration_fs(),
+                self.store.workspace(),
+                pid.is_some(),
+                self.saved_in().ok().as_deref(),
+                raw_files,
+            )?
+        };
         let mut calls_coordinator = false;
         let mut receipt = self.update(|run| {
             let actor = run.participant(pid)?;
@@ -474,16 +506,43 @@ impl Binding {
             if let Some(channel) = &channel {
                 body["channel"] = json!(channel);
             }
+            if !files.is_empty() {
+                body["files"] = json!(files);
+            }
             let event = run.event(&actor, &call, "post", body);
             let mut posts = run.post_index.iter();
             if let Some(post) = posts.find(|post| post.event.id == event.id) {
-                return Ok(json!({"seq": post.seq}));
+                let mut existing = json!({"seq": post.seq});
+                if !post.files.is_empty() {
+                    existing["files"] = json!(post.files);
+                }
+                return Ok(existing);
             }
             if text.len() > TEXT_BYTES {
                 return Err(format!(
                     "A post has at most {TEXT_BYTES} bytes, and this text has {}. Nothing was saved.",
                     text.len()
                 ));
+            }
+            if !files.is_empty() {
+                let mut worst = json!({
+                    "seq": run.board_head() + 1,
+                    "actor": actor,
+                    "text": neutralize_untrusted_markup(text),
+                    "files": attachments::worst_case_json(&files),
+                });
+                if let Some(ch) = &channel {
+                    worst["channel"] = json!(format!("#{ch}"));
+                    if run.channels.is_restricted(ch) {
+                        worst["restricted"] = json!(true);
+                    }
+                }
+                let page_bytes = worst.to_string().len() + 128;
+                if page_bytes > PAGE_BYTES {
+                    return Err(format!(
+                        "Expected post with attached files to fit within {PAGE_BYTES} bytes (got {page_bytes}). Nothing was saved."
+                    ));
+                }
             }
             let seq = run.board_head() + 1;
             let name = channel.as_deref().unwrap_or(MAIN);
@@ -493,12 +552,16 @@ impl Binding {
             if !unmatched.is_empty() {
                 receipt["unmatched"] = json!(unmatched);
             }
+            if !files.is_empty() {
+                receipt["files"] = json!(files);
+            }
             let event = run.record.append(event);
             let post = Post {
                 seq,
                 actor,
                 calls,
                 channel,
+                files,
                 event,
             };
             run.call_members(&post);
@@ -590,7 +653,15 @@ impl Binding {
             }
         };
         let texts = self.store.texts(&record, &posts)?;
-        let (text, next) = fit(&channels, &texts, since, total, read.is_none())?;
+        let mut verifier = Verifier::new(self.store.collaboration_fs(), self.store.workspace());
+        let (text, next) = fit(
+            &channels,
+            &texts,
+            since,
+            total,
+            read.is_none(),
+            &mut verifier,
+        )?;
         // Looking back at earlier posts leaves the position alone.
         let receipt = read.filter(|read| next > *read).map(|_| Receipt {
             page: text.clone(),
@@ -628,9 +699,10 @@ impl Binding {
             });
         };
         let texts = self.store.texts(&record, &post)?;
+        let mut verifier = Verifier::new(self.store.collaboration_fs(), self.store.workspace());
         let messages: Vec<_> = texts
             .iter()
-            .map(|(post, text)| message(&channels, post, text))
+            .map(|(post, text)| message(&channels, post, text, &mut verifier))
             .collect();
         Ok(Page {
             text: json!({"messages": messages}).to_string(),
@@ -641,7 +713,7 @@ impl Binding {
 }
 
 /// A post as a model gets it.
-fn message(channels: &Channels, post: &Post, text: &str) -> Value {
+fn message(channels: &Channels, post: &Post, text: &str, verifier: &mut Verifier<'_>) -> Value {
     // Another agent wrote this text. It must not look like the harness.
     let text = neutralize_untrusted_markup(text);
     let mut message = json!({"seq": post.seq, "actor": post.actor, "text": text});
@@ -650,6 +722,9 @@ fn message(channels: &Channels, post: &Post, text: &str) -> Value {
         if channels.is_restricted(channel) {
             message["restricted"] = json!(true);
         }
+    }
+    if !post.files.is_empty() {
+        message["files"] = json!(verifier.json_list(&post.files));
     }
     message
 }
@@ -662,6 +737,7 @@ fn fit(
     since: u64,
     total: usize,
     lookback: bool,
+    verifier: &mut Verifier<'_>,
 ) -> Result<(String, u64), String> {
     let render = |messages: &[Value], next: u64| {
         let remaining = total - messages.len();
@@ -678,7 +754,7 @@ fn fit(
     let mut messages = Vec::new();
     let mut next = since;
     for (post, text) in posts {
-        let message = message(channels, post, text);
+        let message = message(channels, post, text, verifier);
         // With the comma between two posts.
         size += message.to_string().len() + 1;
         if size > PAGE_BYTES {

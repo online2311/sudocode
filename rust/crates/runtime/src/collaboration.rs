@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
 use uuid::Uuid;
+mod attachments;
 mod call;
 mod channels;
 mod conventions;

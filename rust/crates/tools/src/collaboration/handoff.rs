@@ -27,6 +27,7 @@ pub(super) fn spec() -> ToolSpec {
                 "action":{"type":"string","enum":["request","reply","reject","resolve","waive","pending","history","members"]},
                 "to":{"type":"string","description":"The exact name of a worker, or `coordinator`. With `request_id`, it gives the request to another one."},
                 "text":{"type":"string","description":"The question, the answer or the reason, up to 4096 bytes. Refer to files and posts instead of copying them."},
+                "files":{"type":"array","items":{"type":"string"},"description":"reply/request/reject: optional workspace-relative files to attach."},
                 "request_id":{"type":"string","description":"For example R1."},
                 "revision":{"type":"integer","description":"The round of the request that you mean, as `pending` or a receipt shows it."},
                 "name":{"type":"string","description":"members: this name, also if it is retired."},
