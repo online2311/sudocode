@@ -125,15 +125,29 @@ impl Assignment {
     ) -> Result<(), ToolError> {
         let refused = ToolError::policy_denied;
         self.binding.actor(&self.pid).map_err(refused)?;
-        if !matches!(tool, "write_file" | "edit_file") {
+        if !matches!(
+            tool,
+            "read_file" | "write_file" | "edit_file" | "grep_search" | "glob_search"
+        ) {
             return Ok(());
         }
         // The call itself reports arguments that are no JSON.
-        let Ok(input) = serde_json::from_str(input) else {
+        let Ok(input) = serde_json::from_str::<Value>(input) else {
             return Ok(());
         };
+        match tool {
+            "read_file" => return guard::check_read(&input["path"], &self.withheld(fs)?, fs),
+            "grep_search" => return guard::check_grep(&input, &self.withheld(fs)?, fs),
+            "glob_search" => return guard::check_glob(&input, &self.withheld(fs)?, fs),
+            _ => {}
+        }
         let (path, _) = effective_write_path(tool, &input, &self.binding, fs)?;
         self.binding.check_write(&self.pid, &path).map_err(refused)
+    }
+
+    /// Where the saved histories are, which no member may inspect with file tools.
+    pub(super) fn withheld(&self, fs: &dyn FsBackend) -> Result<Vec<PathBuf>, ToolError> {
+        guard::histories(&self.binding, fs)
     }
 
     /// Claim a write or list a check before the tool runs. A check that never
@@ -596,7 +610,13 @@ fn effective_write_path(
 pub fn is_collaboration_tool(name: &str) -> bool {
     matches!(
         name,
-        "teamwork" | "swarm" | "swarm_read_board" | "swarm_post_message" | "swarm_wait" | "handoff"
+        "teamwork"
+            | "swarm"
+            | "swarm_read_board"
+            | "swarm_post_message"
+            | "swarm_wait"
+            | "swarm_channel"
+            | "handoff"
     )
 }
 
@@ -641,17 +661,22 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
             (
                 "swarm_post_message",
                 POST.as_str(),
-                json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
+                json!({"type":"object","properties":{"text":{"type":"string"},"channel":{"type":"string","description":"Without it, the main channel."}},"required":["text"]}),
             ),
             (
                 "swarm_read_board",
-                "Read the posts that you have not read yet, oldest first. A long page ends early, and `remaining` counts the posts behind it. Call again without `since` for the next page. Earlier posts stay available with `since`, which keeps your reading position.",
-                json!({"type":"object","properties":{"since":{"type":"integer"},"limit":{"type":"integer"}}}),
+                "Read unread posts; repeat for `remaining`. `since`, `seq`, or `channel` keep your cursor; pass `since=next` to page `channel` or `since`.",
+                json!({"type":"object","properties":{"since":{"type":"integer"},"limit":{"type":"integer"},"seq":{"type":"integer"},"channel":{"type":"string"}}}),
             ),
             (
                 "swarm_wait",
-                "Yield this turn when caught up. A mention wakes a waiting worker or the coordinator, and with mentions_only=false any post of somebody else does. Requests wake them too, and results wake the coordinator. Posts never wake a reviewer or verifier. The coordinator first gets every post that it has not read, and its wait for any post ends once it reads a new one. The one of a worker ends when it starts again.",
-                json!({"type":"object","properties":{"since":{"type":"integer"},"mentions_only":{"type":"boolean"}}}),
+                "Yield when caught up. Wakes on mentions (`mentions_only=false` or `channel` for any post); never wakes checks.",
+                json!({"type":"object","properties":{"since":{"type":"integer"},"mentions_only":{"type":"boolean"},"channel":{"type":"string"}}}),
+            ),
+            (
+                "swarm_channel",
+                "Side channels: `create` (`name`, `topic`, optional `members`; keep `restricted` private), `subscribe`, `unsubscribe`, `archive`, `list`. Use `@#name`, not `@all`.",
+                json!({"type":"object","properties":{"action":{"type":"string","enum":["create","list","subscribe","unsubscribe","archive"]},"name":{"type":"string"},"topic":{"type":"string"},"members":{"type":"array","items":{"type":"string"}}},"required":["action"]}),
             ),
         ] {
             specs.push(ToolSpec {
@@ -666,7 +691,7 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
 
 static POST: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "Post a message. {} If you need an answer, use handoff instead. In the result, `wakes` lists what became of each call: `running`, `queued` with the reason, or `refused` with the reason. `unmatched` lists the mentions that reach nobody.",
+        "Post a message. {} If you need an answer, use handoff instead. Returns `wakes`, `unmatched`.",
         Mode::Swarm.conventions()
     )
 });

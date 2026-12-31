@@ -519,7 +519,13 @@ impl<'a> Launch<'a> {
         job.allowed_tools.insert("handoff".into());
         if binding.mode == Mode::Swarm {
             job.allowed_tools.extend(
-                ["swarm_read_board", "swarm_post_message", "swarm_wait"].map(str::to_owned),
+                [
+                    "swarm_read_board",
+                    "swarm_post_message",
+                    "swarm_wait",
+                    "swarm_channel",
+                ]
+                .map(str::to_owned),
             );
         }
         let _ = write!(job.prompt, "\n{}", handoff::instructions(binding, member)?);

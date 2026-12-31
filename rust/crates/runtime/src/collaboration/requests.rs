@@ -2,9 +2,11 @@
 //!
 //! The snapshot keeps the state of each request. The texts are events in the
 //! record of the run.
+use super::channels::Hears;
 use super::reader::{pending_post, COORDINATOR, PAGE_BYTES};
 use super::record::{short_digest, Call, EventRef, Record};
 use super::stall::one_line;
+use super::takeover::RETURNED;
 use super::wake::GENERATIONS;
 use super::{
     field, path_key, paths_overlap, Binding, DepState, Member, Mode, Phase, Run, ENDED, ROLES,
@@ -293,6 +295,13 @@ impl Request {
     /// Whether `actor` may read that round.
     fn shows(&self, actor: &str, round: u32) -> bool {
         self.role_of(actor).is_ok() || self.recipient_of(round) == actor
+    }
+
+    fn entry_addressee(&self, entry: &Entry) -> &str {
+        match entry.kind {
+            Kind::Request | Kind::Resolve => self.recipient_of(entry.round),
+            Kind::Reply | Kind::Reject | Kind::Waive => &self.from,
+        }
     }
 
     /// Whether another round for `to` gives it to somebody. The coordinator can
@@ -1492,7 +1501,13 @@ impl Run {
             .filter_map(|(name, m)| Some(format!("{name} (#{})", m.pending?)))
             .collect();
         let read = self.read_position(COORDINATOR);
-        if let Some(seq) = pending_post(&self.post_index, COORDINATOR, read, false) {
+        if let Some(seq) = pending_post(
+            &self.post_index,
+            &self.channels,
+            COORDINATOR,
+            read,
+            Hears::Calls,
+        ) {
             unread.push(format!("{COORDINATOR} (#{seq})"));
         }
         (!unread.is_empty()).then(|| format!("Unread mentions: {}", unread.join(", ")))
@@ -1543,7 +1558,12 @@ impl Run {
             let blocked = (m.role != "worker").then(|| "Checks take no requests.".to_owned());
             let blocked = blocked.or_else(|| self.cannot_answer(name));
             card["takes_requests"] = json!(blocked.is_none() && name != actor);
-            if let Some(reason) = blocked.or_else(|| self.waits_for(name, m)) {
+            // The coordinator can have quoted what the reader may not see.
+            let quotes = |reason: &String| {
+                reason.starts_with(RETURNED) && self.knows_more(COORDINATOR, actor)
+            };
+            let waits = self.waits_for(name, m).filter(|reason| !quotes(reason));
+            if let Some(reason) = blocked.or(waits) {
                 card["reason"] = json!(one_line(&reason));
             }
             card
@@ -1842,17 +1862,22 @@ impl Binding {
             let list = match input["request_id"].as_str() {
                 Some(id) => {
                     let request = &run.requests.list[run.requests.find(id)?];
-                    if !(1..=request.round).any(|round| request.shows(name, round)) {
+                    if !request
+                        .entries
+                        .iter()
+                        .any(|entry| run.shows_entry(request, entry, name))
+                    {
                         request.role_of(name)?;
                     }
                     std::slice::from_ref(request)
                 }
                 None => run.requests.list.as_slice(),
             };
-            // Who had it before sees only its own rounds.
+            // Who had it before sees only its own rounds, and unprivileged members
+            // never see entries written by someone who knows a restricted channel.
             let entries = list.iter().flat_map(|request| {
                 let entries = request.entries.iter();
-                let entries = entries.filter(|entry| request.shows(name, entry.round));
+                let entries = entries.filter(|entry| run.shows_entry(request, entry, name));
                 entries.map(move |entry| (request, entry))
             });
             let items = entries.map(|(request, entry)| {
@@ -1963,6 +1988,15 @@ impl Binding {
 }
 
 impl Run {
+    /// Whether `actor` may read `entry` of `request`.
+    fn shows_entry(&self, request: &Request, entry: &Entry, actor: &str) -> bool {
+        request.shows(actor, entry.round)
+            && (actor == COORDINATOR
+                || entry.actor == actor
+                || request.entry_addressee(entry) == actor
+                || !self.knows_more(&entry.actor, actor))
+    }
+
     /// The unfinished requests that `test` selects, as `name` sees them.
     fn pending_items(&self, name: &str, test: impl Fn(&Request) -> bool) -> Vec<Item> {
         /// An answer comes with the start of its question.
@@ -1994,14 +2028,22 @@ impl Run {
             let mut texts = Vec::new();
             if latest.kind != Kind::Request {
                 let question = request.question(request.round)?;
-                texts.push(("question", question.event.clone(), "text", EXCERPT));
+                if self.shows_entry(request, question, name) {
+                    texts.push(("question", question.event.clone(), "text", EXCERPT));
+                } else {
+                    view["question"] = json!("[restricted]");
+                }
             }
             let key = if latest.kind == Kind::Request {
                 "text"
             } else {
                 "answer"
             };
-            texts.push((key, latest.event.clone(), "text", TEXT_BYTES));
+            if self.shows_entry(request, latest, name) {
+                texts.push((key, latest.event.clone(), "text", TEXT_BYTES));
+            } else {
+                view[key] = json!("[restricted]");
+            }
             Some(Item {
                 number: request.number,
                 seq: latest.seq,

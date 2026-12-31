@@ -1117,7 +1117,7 @@ Three experimental commands join this table when enabled in `settings.json` or
   could open an element such as `<details>` or `<div hidden>`, which the engine does not
   close.
   Spec previews and management subcommands (`status`, `stop`, `abandon`,
-  `/swarm board [since [limit]]`, `/teamwork spec <JSON>`) return 0-usage status
+  `/swarm board [#channel] [since [limit]]`, `/teamwork spec <JSON>`) return 0-usage status
   replies. The status text also counts the
   [requests between members](usage.md#questions-between-members) and lists the open
   ones. The coordinator's `handoff` calls are ordinary tool calls. Their JSON result

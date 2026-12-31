@@ -1,7 +1,7 @@
 //! Which members can start now, and what became of a call.
 use super::{
-    admits, pause::PAUSED, reader, Binding, DepState, Member, Mode, Pause, ResultWaits, Run,
-    TaskStore, ROLES,
+    admits, channels::Hears, pause::PAUSED, reader, Binding, DepState, Member, Mode, Pause,
+    ResultWaits, Run, TaskStore, ROLES,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -145,14 +145,18 @@ impl Member {
             || (self.status == "working" && generation == self.generation)
     }
 
-    /// Whether any post calls it. A wait lasts until the next generation, and a
-    /// launch that failed was none.
-    pub(super) fn hears_all(&self) -> bool {
+    /// Which posts wake it. A wait lasts until the next generation, and a launch that
+    /// failed was none.
+    pub(super) fn hears(&self) -> Hears<'_> {
         let latest = match self.status.as_str() {
             "waiting" => self.work.settled,
             _ => self.generation,
         };
-        self.any_post_for == Some(latest)
+        if self.any_post_for == Some(latest) {
+            Hears::any(self.any_post_in.as_ref())
+        } else {
+            Hears::Calls
+        }
     }
 
     pub(super) fn check_launches(&self) -> Result<(), String> {
@@ -271,9 +275,15 @@ impl Run {
             Ok(()) => format!("Could not start: {}", ended.reason),
             Err(limit) => format!("{limit} {}", ended.reason),
         });
-        if member.hears_all() {
+        if member.hears() != Hears::Calls {
             // A post since the claim did not call it.
-            member.pending = reader::pending_post(&self.post_index, name, member.read, true);
+            member.pending = reader::pending_post(
+                &self.post_index,
+                &self.channels,
+                name,
+                member.read,
+                member.hears(),
+            );
         }
         Ok(())
     }

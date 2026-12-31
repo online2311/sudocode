@@ -329,8 +329,16 @@ fn unseen_page(session: &Session) -> Option<usize> {
     };
     let messages = &session.messages;
     let start = messages.iter().rposition(answered).map_or(0, |at| at + 1);
-    let holds_page =
-        |message: &ConversationMessage| message.blocks.iter().any(crate::collaboration::is_page);
+    let holds_page = |message: &ConversationMessage| {
+        message.blocks.iter().any(|block| {
+            crate::collaboration::is_page(block)
+                && matches!(
+                    block,
+                    ContentBlock::ToolResult { output, .. }
+                        if crate::collaboration::first_post(output).is_some()
+                )
+        })
+    };
     let page = messages[start..].iter().position(holds_page)?;
     Some(start + page)
 }

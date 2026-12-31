@@ -376,6 +376,51 @@ fn an_interrupted_post_takes_effect_once() {
     }
 }
 
+/// The model repeats the call that it got no result for.
+#[test]
+fn an_interrupted_channel_change_takes_effect_once() {
+    let (_dir, path) = workspace();
+    let fs = Interrupted::default();
+    let mut session = load(&path, &fs);
+    let mut binding = bind(&session, "split the work");
+    for (input, before, after) in [
+        (
+            json!({"action": "create", "name": "side", "topic": "x"}),
+            json!(null),
+            json!({"coordinator": 0}),
+        ),
+        (
+            json!({"action": "unsubscribe", "name": "side"}),
+            json!({"coordinator": 0}),
+            json!({}),
+        ),
+        (
+            json!({"action": "subscribe", "name": "side"}),
+            json!({}),
+            json!({"coordinator": 2}),
+        ),
+    ] {
+        let change =
+            |binding: &Binding| binding.board(None, "swarm_channel", &input, &call(&response()));
+        let subscribers = || {
+            let saved = std::fs::read(path.with_extension("tasks.json")).unwrap();
+            let saved: Value = serde_json::from_slice(&saved).unwrap();
+            saved["collaboration"]["channels"]["side"]["subscribers"].clone()
+        };
+        fs.arm(Stop::BeforeSnapshot);
+        assert!(change(&binding).unwrap_err().contains("interrupted"));
+        assert_eq!(subscribers(), before);
+        drop((binding, session));
+        session = load(&path, &fs);
+        binding = bind(&session, "resume");
+        assert_eq!(subscribers(), before);
+        change(&binding).unwrap();
+        post(&binding, "later", &response()).unwrap();
+        change(&binding).unwrap();
+        assert_eq!(subscribers(), after);
+    }
+}
+
 fn request(binding: &Binding, input: &Value) {
     let mut call = call(&response());
     call.tool_use_id = Some(input.to_string());
@@ -1409,4 +1454,71 @@ fn a_summary_does_not_replace_a_page_that_no_request_delivered() {
     let page = newest_page(sent).expect("the summary replaced the page");
     let page = serde_json::from_str(page).unwrap();
     assert_eq!(texts(&page), expected);
+}
+
+#[test]
+fn lookback_pages_do_not_move_coordinator_read_backward_at_compaction() {
+    let (_dir, path) = workspace();
+    let mut session = load(&path, &Interrupted::default());
+    let binding = bind(&session, "split the work");
+    binding
+        .board(
+            None,
+            "swarm_channel",
+            &json!({"action": "create", "name": "side", "topic": "x"}),
+            &call(&response()),
+        )
+        .unwrap();
+    // Create 6 long posts in #side; Turn 1 reads the first 5 so coordinator.read == 5.
+    for n in 1..=6 {
+        let text = format!("{n} {}", "word ".repeat(800)).trim_end().to_owned();
+        binding
+            .board(
+                None,
+                "swarm_post_message",
+                &json!({"text": text, "channel": "side"}),
+                &call(&response()),
+            )
+            .unwrap();
+    }
+    // Seed an earlier turn just below the compaction threshold so Turn 2's large write_file
+    // makes the preserved turn cramped and triggers `return_unseen_pages` -> `drop_unseen_pages`.
+    session.push_user_text("old ".repeat(20_000)).unwrap();
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "seen".into(),
+        }]))
+        .unwrap();
+
+    // Turn 1: coordinator reads the first 5 posts in #side and finishes -> read position becomes 5.
+    // Turn 2: coordinator runs look-back reads (channel, since=0, seq=1) plus a forward read of #6
+    // beside a large write_file, hits context_window_blocked and drops unseen forward pages ->
+    // #6 becomes unread again (`coordinator.read` == 5), and look-backs MUST NOT rewind it to 0.
+    let write = json!({"path": "a.txt", "content": "new ".repeat(10_000)});
+    let responses = vec![
+        Ok(calls(&[("swarm_read_board", json!({"limit": 5}))])),
+        Ok(done()),
+        Ok(calls(&[
+            ("write_file", write),
+            ("swarm_read_board", json!({"channel": "side", "limit": 2})),
+            ("swarm_read_board", json!({"since": 0, "limit": 2})),
+            ("swarm_read_board", json!({"seq": 1})),
+            ("swarm_read_board", json!({"limit": 1})),
+        ])),
+        Err(RuntimeError::context_window_blocked("prompt is too long")),
+        Ok(done()),
+    ];
+    let (mut runtime, requests) = coordinator(session, Board(binding), responses);
+    let executor = tokio::runtime::Runtime::new().unwrap();
+    executor
+        .block_on(runtime.run_turn("read forward", None, None))
+        .unwrap();
+    assert_eq!(read_position(&path), 5);
+    executor
+        .block_on(runtime.run_turn("look back", None, None))
+        .unwrap();
+    let requests = requests.lock().unwrap();
+    let note = newest_page(requests.last().unwrap()).unwrap();
+    assert!(note.contains("unread again"), "{note:.200}");
+    assert_eq!(read_position(&path), 5);
 }

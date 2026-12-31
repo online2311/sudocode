@@ -58,7 +58,12 @@ pub fn wait_for(path: &Path) {
 }
 
 pub fn saved_run(env: &TestEnv) -> Value {
-    let sessions = env.workspace_root().join(".scode/sessions");
+    saved_run_at(env.workspace_root())
+}
+
+/// The same for the workspace at `root`.
+pub fn saved_run_at(root: &Path) -> Value {
+    let sessions = root.join(".scode/sessions");
     let path = common::find_session_transcript(&sessions)
         .unwrap()
         .with_extension("tasks.json");

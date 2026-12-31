@@ -157,6 +157,11 @@ impl Run {
             return None;
         }
         let (id, from) = (request.id(), request.from.clone());
+        // It wrote this for the coordinator, so it can quote what the other one may
+        // not see.
+        if self.knows_more(name, &from) {
+            return None;
+        }
         let call = format!("passed-on:{}", report.pid);
         let caller = Caller {
             name: name.to_owned(),

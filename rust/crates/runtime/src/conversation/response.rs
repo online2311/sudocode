@@ -55,6 +55,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 .as_deref()
                 .and_then(PermissionPrompter::delegation_sink),
             page: PageSlot::default(),
+            withheld: Vec::new(),
             waiver: None,
         }
     }

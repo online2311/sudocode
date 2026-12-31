@@ -14,6 +14,7 @@ use std::fmt::Write;
 use std::path::Path;
 use uuid::Uuid;
 mod call;
+mod channels;
 mod conventions;
 mod draft;
 mod evidence;
@@ -97,9 +98,8 @@ impl Mode {
     #[must_use]
     pub fn allows(self, tool: &str) -> bool {
         match tool {
-            "swarm" | "swarm_post_message" | "swarm_read_board" | "swarm_wait" => {
-                self == Self::Swarm
-            }
+            "swarm" | "swarm_post_message" | "swarm_read_board" | "swarm_wait"
+            | "swarm_channel" => self == Self::Swarm,
             "teamwork" => self == Self::Teamwork,
             "handoff" | "agent_list" | "read_file" | "read_tool_output" | "glob_search"
             | "grep_search" | "AskUserQuestion" | "pid_status" | "pid_output" => true,
@@ -153,6 +153,9 @@ struct Member {
     /// The generation that waits for any post, unless it waited for a call since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     any_post_for: Option<u32>,
+    /// The only channel that this wait is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    any_post_in: Option<String>,
     generation: u32,
     checkpoint: Option<String>,
     evidence: Option<String>,
@@ -258,6 +261,7 @@ impl Member {
             pending: None,
             work: wake::Work::default(),
             any_post_for: None,
+            any_post_in: None,
             generation: 0,
             checkpoint: None,
             evidence: None,
@@ -545,6 +549,8 @@ pub struct Run {
     /// The board. The texts are in the record.
     #[serde(default)]
     post_index: Vec<reader::Post>,
+    #[serde(default, skip_serializing_if = "channels::Channels::is_empty")]
+    channels: channels::Channels,
     #[serde(default)]
     record: record::Record,
     /// How far the coordinator has read the board.
@@ -676,6 +682,7 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
         corrections: Vec::new(),
         correcting: None,
         post_index: Vec::new(),
+        channels: channels::Channels::default(),
         record: record::Record::default(),
         coordinator: reader::Reader::default(),
         requests: requests::Requests::default(),
@@ -1572,74 +1579,81 @@ impl Run {
             );
         }
         for (name, m) in &self.members {
-            let _ = write!(
-                s,
-                "\n{name} ({}) {} · {} · read #{}",
-                m.role,
-                self.left_status(m)
-                    .unwrap_or_else(|| self.shown_status(name, m)),
-                m.agent_id,
-                m.read
-            );
-            if m.stopping {
-                s.push_str(" · stopping");
-            }
-            // The note about a switch names both models.
-            if m.model_switch.is_none() {
-                let _ = write!(s, " · model {}", m.present_model());
-            }
-            // In another phase nobody can return or kill it.
-            if self.phase == Phase::Running && m.holding() {
-                s.push_str(if m.comes_back() {
-                    " · keeps its files"
-                } else {
-                    " · holds its files until returned or killed"
-                });
-            }
-            if let Some(seq) = m.pending {
-                let _ = write!(s, " · called by #{seq}");
-                if m.generation >= wake::GENERATIONS {
-                    s.push_str(" · wake budget exhausted");
-                }
-            }
-            if m.work.new {
-                s.push_str(" · has new work");
-            }
-            if m.role != "worker" && matches!(m.status.as_str(), "delivered" | "waiting") {
-                // Only a review of named files outlives the revision it saw.
-                let scoped = m.role == "reviewer" && !m.files.is_empty();
-                let result = match &m.evidence {
-                    Some(evidence) if scoped || self.is_current(m) => evidence,
-                    None if self.is_current(m) => "missing or failed",
-                    None if m.has_findings() && m.found_problems() => "open findings",
-                    None if m.has_findings() => "missing or failed",
-                    _ => "outdated",
-                };
-                let _ = write!(s, " · evidence {result}");
-            }
-            let waits = self.in_the_way(name, m);
-            if let Some(reason) = waits.as_ref().or(m.reason.as_ref()) {
-                let _ = write!(s, " · {}", exact::line(reason));
-            }
-            for note in m.notes() {
-                let _ = write!(s, " · {}", exact::line(&note));
-            }
-            if !m.depends_on.is_empty() {
-                let _ = write!(s, " · depends_on {}", m.depends_on.join(","));
-            }
-            let mut paths: Vec<&str> = Vec::new();
-            for path in m.paths() {
-                if !paths.contains(&path.as_str()) {
-                    paths.push(path);
-                }
-            }
-            if !paths.is_empty() {
-                let _ = write!(s, " · {}", exact::line(&paths.join(", ")));
-            }
+            self.describe_member(name, m, &mut s);
         }
         self.describe_reading(&mut s);
+        self.describe_channels(&mut s);
         self.describe_requests(&mut s);
         s
+    }
+
+    fn describe_member(&self, name: &str, m: &Member, s: &mut String) {
+        let _ = write!(
+            s,
+            "\n{name} ({}) {} · {} · read #{}",
+            m.role,
+            self.left_status(m)
+                .unwrap_or_else(|| self.shown_status(name, m)),
+            m.agent_id,
+            m.read
+        );
+        self.describe_subscriptions(name, s);
+        self.describe_unread_of(name, m, s);
+        if m.stopping {
+            s.push_str(" · stopping");
+        }
+        // The note about a switch names both models.
+        if m.model_switch.is_none() {
+            let _ = write!(s, " · model {}", m.present_model());
+        }
+        // In another phase nobody can return or kill it.
+        if self.phase == Phase::Running && m.holding() {
+            s.push_str(if m.comes_back() {
+                " · keeps its files"
+            } else {
+                " · holds its files until returned or killed"
+            });
+        }
+        if let Some(seq) = m.pending {
+            let _ = write!(s, " · called by #{seq}");
+            if m.generation >= wake::GENERATIONS {
+                s.push_str(" · wake budget exhausted");
+            }
+        }
+        if m.work.new {
+            s.push_str(" · has new work");
+        }
+        if m.role != "worker" && matches!(m.status.as_str(), "delivered" | "waiting") {
+            // Only a review of named files outlives the revision it saw.
+            let scoped = m.role == "reviewer" && !m.files.is_empty();
+            let result = match &m.evidence {
+                Some(evidence) if scoped || self.is_current(m) => evidence,
+                None if self.is_current(m) => "missing or failed",
+                None if m.has_findings() && m.found_problems() => "open findings",
+                None if m.has_findings() => "missing or failed",
+                _ => "outdated",
+            };
+            let _ = write!(s, " · evidence {result}");
+        }
+        let waits = self.in_the_way(name, m);
+        if let Some(reason) = waits.as_ref().or(m.reason.as_ref()) {
+            let _ = write!(s, " · {}", exact::line(reason));
+        }
+        for note in m.notes() {
+            let _ = write!(s, " · {}", exact::line(&note));
+        }
+        if !m.depends_on.is_empty() {
+            let _ = write!(s, " · depends_on {}", m.depends_on.join(","));
+        }
+        let mut paths: Vec<&str> = Vec::new();
+        for path in m.paths() {
+            if !paths.contains(&path.as_str()) {
+                paths.push(path);
+            }
+        }
+        if !paths.is_empty() {
+            let _ = write!(s, " · {}", exact::line(&paths.join(", ")));
+        }
     }
     fn status(&self) -> String {
         let mut status = self.report();
@@ -2071,7 +2085,8 @@ impl Binding {
                 // pending after us. Only acknowledge a contiguous saved page.
                 if role == "worker" {
                     m.delivered_revision = Some(m.revision);
-                    m.pending = reader::pending_post(&run.post_index, &name, m.read, m.hears_all());
+                    let (posts, channels) = (&run.post_index, &run.channels);
+                    m.pending = reader::pending_post(posts, channels, &name, m.read, m.hears());
                 }
             } else {
                 m.fail();

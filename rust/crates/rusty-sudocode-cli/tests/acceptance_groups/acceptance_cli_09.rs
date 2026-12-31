@@ -95,6 +95,9 @@ mod pty_run_stats;
 #[path = "../pty_swarm.rs"]
 mod pty_swarm;
 
+#[path = "../pty_swarm_channels.rs"]
+mod pty_swarm_channels;
+
 #[path = "../pty_swarm_direct_wake.rs"]
 mod pty_swarm_direct_wake;
 

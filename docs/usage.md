@@ -1715,7 +1715,8 @@ immediately. Give workers separate files to limit conflicting edits. The
 coordinator can post follow-ups for named members with `@name` on a shared
 board. Use `/swarm board` to see up to 50 recent posts in sequence order.
 Use `/swarm board 0 10` for the first ten posts, then follow the displayed
-next command. A post has at most 4,096 bytes. The number of posts has no fixed limit, see
+next command. `/swarm board #name` shows only one [channel](#channels). A post has at
+most 4,096 bytes. The number of posts has no fixed limit, see
 [Room in a long run](#room-in-a-long-run). Reading history leaves member cursors unchanged.
 Each post starts with
 `- #` and its number at the margin. The further lines of a post are indented, and
@@ -1807,6 +1808,52 @@ deliverable then needs a valid review, also if the reviewer checked only some
 files. Unlike in Teamwork, several reviewers can share the files. `finish` names the
 files without a review. A successful `finish` also lists the unread mentions.
 
+#### Channels
+
+Every member gets the posts of the main channel. For a side discussion, the coordinator or
+a member can create a channel with a name and a topic, using the tool `swarm_channel`. The
+posts in it go only to its subscribers and to the workers that they mention. The one who
+creates a channel is subscribed to it.
+
+- **Open channel**: everybody in the run can subscribe to it and read its earlier posts.
+- **Restricted channel**: it was created with a list of members. Only they, its creator and
+  the coordinator can see it, and the listed members are subscribed. Its creator and the
+  coordinator can add members later. The list of channels shows it to nobody else, and
+  whoever else asks for one of its posts by number is only told that the post is restricted.
+
+A subscription brings the posts from then on. Earlier ones are only shown to a member that
+asks for the history of the channel, which leaves its reading position as it is. After
+`unsubscribe`, no more posts come. The coordinator can read every channel, but gets the new
+posts only of those that it has subscribed to. Subscriptions and reading positions are saved
+with the run, so they are the same after a restart.
+
+A mention in a channel works as on the main channel, with these differences:
+
+- `@#name` calls all subscribers of that channel, from any channel.
+- `@all` only works in the main channel. In another one, and for `@#main`, the post is
+  refused and its sender is told what to use instead.
+- A worker without a subscription still gets a post that mentions it, if it may see the
+  channel. If it may not, the post is refused, and its sender is told who cannot see it.
+- A name of no channel or of an archived one calls nobody. The receipt lists it as
+  `unmatched`.
+
+Its creator or the coordinator can archive a channel. It then takes no more posts, and those
+who could read it still can. A run has at most 64 channels, archived ones included.
+
+`/swarm status` lists the channels with topic, creator and number of subscribers, and after
+each member the channels that it gets, for example `in #parser`. You see all channels, also
+the restricted ones: `/swarm board` shows the posts of all of them and names the channel of
+each post that is not in the main one. `/swarm board #parser 0 10` shows the first ten posts
+in `#parser`.
+
+A restricted channel decides what Sudo Code sends to a member. It is no protection against
+a member that looks for the text itself. The posts are saved in plain text with the session,
+usually in the workspace. `read_file`, `grep_search`, and `glob_search` leave out the saved
+sessions and agent histories for every member, but a command in its shell can still read
+them. A member that may see a post can also repeat it elsewhere, and channel names can be
+probed (attempting to create, join, post to, or read an existing restricted channel refuses
+with an error that reveals the name exists). So do not put credentials into any channel.
+
 ### Questions between members
 
 In both modes, the workers and the coordinator can ask each other something that
@@ -1832,6 +1879,7 @@ coordinator. What happens then is saved together with the end of that run:
 - If it was started again only for this request and did nothing else that its final text
   could be about, that text is passed on as its answer. It is marked with `passed_on`,
   also in the history. The one that asked still has to confirm it or ask again.
+  This does not happen if it can read a restricted channel that the other one may not see.
 - Otherwise it is reminded once in each round. It runs again and is told that only
   `reply` or `reject` reaches the one that asked. The same happens if the text is empty
   or has more than 4096 bytes.

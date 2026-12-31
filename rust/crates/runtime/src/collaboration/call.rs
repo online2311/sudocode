@@ -60,6 +60,25 @@ impl Run {
         if !calls.is_empty() {
             let _ = write!(status, " · unread calls {}", first(&calls));
         }
+        self.describe_subscriptions(COORDINATOR, status);
+        let unread = self.unread_posts().count();
+        if unread > 0 {
+            let _ = write!(status, " · {unread} unread");
+        }
+    }
+
+    pub(super) fn describe_unread_of(&self, name: &str, member: &Member, status: &mut String) {
+        if member.status == "killed" {
+            return;
+        }
+        let unread = self
+            .post_index
+            .iter()
+            .filter(|post| post.seq > member.read && self.channels.sees(name, post))
+            .count();
+        if unread > 0 {
+            let _ = write!(status, " · {unread} unread");
+        }
     }
 
     /// The agents whose results no turn brought to the coordinator, with their

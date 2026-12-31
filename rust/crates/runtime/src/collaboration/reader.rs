@@ -1,4 +1,5 @@
 //! The board as its participants read it, in pages that fit a tool result.
+use super::channels::{self, Channels, Hears, MAIN};
 use super::record::{Call, EventRef, Record};
 use super::requests::TEXT_BYTES;
 use super::{exact, field, Binding, Mode, Phase, Run, TaskStore};
@@ -25,29 +26,37 @@ pub(crate) fn is_page(block: &ContentBlock) -> bool {
         if matches!(tool_name.as_str(), "swarm_read_board" | "swarm_wait"))
 }
 
-/// The number of the first post on the page in `result`.
+/// The number of the first post on the page in `result`, if it moved a reading
+/// position forward and may become unread again on compaction.
 pub(crate) fn first_post(result: &str) -> Option<u64> {
     let page = result.find('{').map(|start| &result[start..])?;
     let page = serde_json::Deserializer::from_str(page).into_iter::<Value>();
-    page.flatten().next()?["messages"][0]["seq"].as_u64()
+    let page = page.flatten().next()?;
+    if page.get("next").is_none() || page["lookback"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    page["messages"][0]["seq"].as_u64()
 }
 
 /// A post as the snapshot keeps it. The text is in the record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Post {
-    seq: u64,
-    actor: String,
-    /// The members that the text calls, `all` and `coordinator`.
+    pub(super) seq: u64,
+    pub(super) actor: String,
+    /// The members that the text calls, `all` and `coordinator`, and with `#` the
+    /// channels whose subscribers it calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    calls: Vec<String>,
+    pub(super) calls: Vec<String>,
+    /// Without one it is in the main channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
     #[serde(flatten)]
     event: EventRef,
 }
 
 impl Post {
-    /// Whether it calls `name`, which did not write it.
-    fn calls(&self, name: &str) -> bool {
-        self.actor != name && self.calls.iter().any(|call| call == name || call == "all")
+    pub(super) fn channel(&self) -> &str {
+        self.channel.as_deref().unwrap_or(MAIN)
     }
 }
 
@@ -60,6 +69,9 @@ pub(super) struct Reader {
     /// for a call. The wait is over once it has read on from there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     any_post_from: Option<u64>,
+    /// The only channel that this wait is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    any_post_in: Option<String>,
 }
 
 /// A page on its way to the reader.
@@ -170,23 +182,28 @@ impl Run {
     /// senders. While it waits for any post, each one of a member calls it.
     pub(super) fn coordinator_calls(&self) -> impl Iterator<Item = (u64, &str)> {
         let read = self.read_position(COORDINATOR);
-        let any_post = self.coordinator.any_post_from == Some(read);
+        let hears = match self.coordinator.any_post_from {
+            Some(from) if from == read => Hears::any(self.coordinator.any_post_in.as_ref()),
+            _ => Hears::Calls,
+        };
         let unread = self.post_index.iter().filter(move |post| post.seq > read);
         unread
-            .filter(move |post| post.calls(COORDINATOR) || (any_post && post.actor != COORDINATOR))
+            .filter(move |post| self.channels.reaches(post, COORDINATOR, hears))
             .map(|post| (post.seq, post.actor.as_str()))
     }
 
     pub(super) fn post_calls_coordinator(&self, seq: u64) -> bool {
         let mut posts = self.post_index.iter();
-        posts.any(|post| post.seq == seq && post.calls(COORDINATOR))
+        posts.any(|post| post.seq == seq && self.channels.calls(post, COORDINATOR))
     }
 
-    /// The posts that the coordinator has not read, with their senders.
+    /// The posts that the coordinator gets and has not read, with their senders.
     pub(super) fn unread_posts(&self) -> impl Iterator<Item = (u64, &str)> {
         let read = self.read_position(COORDINATOR);
         let unread = self.post_index.iter().filter(move |post| post.seq > read);
-        unread.map(|post| (post.seq, post.actor.as_str()))
+        unread
+            .filter(|post| self.channels.sees(COORDINATOR, post))
+            .map(|post| (post.seq, post.actor.as_str()))
     }
 
     /// A run of an earlier version kept the texts of its board in the snapshot.
@@ -210,42 +227,55 @@ impl Run {
         );
     }
 
-    /// Note post `seq` for each member that it calls. Returns the names it calls
-    /// and those that call nobody.
-    fn call_members<'a>(
-        &mut self,
+    /// Whom a post of `actor` with this text in `channel` calls, and the names in it
+    /// that call nobody. An error if somebody is called who may not see it.
+    fn called_in<'a>(
+        &self,
         actor: &str,
+        channel: &str,
         text: &'a str,
-        seq: u64,
-    ) -> (Vec<String>, Vec<&'a str>) {
-        let mut workers = self
-            .members
-            .iter_mut()
-            .filter(|(name, m)| *name != actor && m.role == "worker" && m.status != "killed")
-            .collect::<Vec<_>>();
-        for (_, member) in workers.iter_mut().filter(|(_, m)| m.hears_all()) {
-            member.pending = Some(seq);
-        }
+    ) -> Result<(Vec<String>, Vec<&'a str>), String> {
         let mut calls: Vec<String> = Vec::new();
         let mut unmatched = Vec::new();
         for target in mentions(text) {
-            if target == actor || calls.iter().any(|name| name == target) {
+            let call = match target.strip_prefix('#') {
+                Some(name) => format!("#{}", name.to_ascii_lowercase()),
+                None => target.to_owned(),
+            };
+            if target == actor || calls.contains(&call) {
                 continue;
             }
-            let mut found = matches!(target, "all" | COORDINATOR);
-            for (name, member) in &mut workers {
-                if target == "all" || target == *name {
-                    member.pending = Some(seq);
-                    found = true;
+            let found = if let Some(name) = call.strip_prefix('#') {
+                self.check_channel_call(actor, name, channel)?
+            } else if target == "all" && channel != MAIN {
+                return Err(format!("@all is only for the main channel. Use @#{channel} to call everybody who gets the posts of this one. Nothing was saved."));
+            } else {
+                let member = self.members.get(target);
+                let called = member.is_some_and(|m| m.role == "worker" && m.status != "killed");
+                if called && !self.channels.may_read(target, channel) {
+                    return Err(channels::cannot_see(target, channel));
                 }
-            }
+                called || matches!(target, "all" | COORDINATOR)
+            };
             if found {
-                calls.push(target.to_owned());
+                calls.push(call);
             } else if !unmatched.contains(&target) {
                 unmatched.push(target);
             }
         }
-        (calls, unmatched)
+        Ok((calls, unmatched))
+    }
+
+    /// Note `post` for each worker that waits for it.
+    fn call_members(&mut self, post: &Post) {
+        for (name, member) in &mut self.members {
+            if member.role == "worker"
+                && member.status != "killed"
+                && self.channels.reaches(post, name, member.hears())
+            {
+                member.pending = Some(post.seq);
+            }
+        }
     }
 }
 
@@ -265,32 +295,42 @@ impl Run {
         if let Some(reason) = &self.unreadable {
             return Err(reason.clone());
         }
-        let posts = &self.post_index;
-        let usage = "Usage: /swarm board [since [limit: 1-50]]";
-        let mut bounds = args.split_whitespace().skip(1);
-        let since = bounds
-            .next()
-            .map(str::parse::<usize>)
-            .transpose()
-            .map_err(|_| usage)?
-            .unwrap_or_else(|| posts.len().saturating_sub(50));
-        let limit = bounds
-            .next()
-            .map(str::parse::<usize>)
-            .transpose()
-            .map_err(|_| usage)?
-            .unwrap_or(50);
-        if bounds.next().is_some() || !(1..=50).contains(&limit) || since > posts.len() {
+        let usage = "Usage: /swarm board [#channel] [since [limit: 1-50]]";
+        let mut words = args.split_whitespace().skip(1).peekable();
+        let channel = words.next_if(|word| word.starts_with('#'));
+        let channel = channel.map(|name| name[1..].to_ascii_lowercase());
+        if let Some(name) = &channel {
+            self.channels.check(COORDINATOR, name)?;
+        }
+        let shown = |post: &&Post| channel.as_ref().is_none_or(|name| post.channel() == name);
+        let mut bounds = words.map(|word| word.parse::<u64>().map_err(|_| usage));
+        let since = bounds.next().transpose()?;
+        let limit = bounds.next().transpose()?.unwrap_or(50);
+        let head = self.board_head();
+        if bounds.next().is_some()
+            || !(1..=50).contains(&limit)
+            || since.is_some_and(|since| since > head)
+        {
             return Err(usage.into());
         }
-        let next = (since + limit).min(posts.len());
+        let limit = usize::try_from(limit).unwrap_or(50);
+        let posts: Vec<_> = self.post_index.iter().filter(shown).collect();
+        let first = match since {
+            Some(since) => posts.partition_point(|post| post.seq <= since),
+            None => posts.len().saturating_sub(50),
+        };
+        let page = &posts[first..posts.len().min(first + limit)];
+        let next = match page.last() {
+            Some(post) if first + page.len() < posts.len() => Some(post.seq),
+            _ => None,
+        };
+        let name = channel.map_or_else(String::new, |name| format!("#{name} "));
         Ok(BoardView {
             record: self.record.clone(),
-            posts: posts[since..next].to_vec(),
-            end: if next < posts.len() {
-                format!("\n\nNext: /swarm board {next} {limit}")
-            } else {
-                format!("\n\nBoard end #{next}")
+            posts: page.iter().map(|post| (*post).clone()).collect(),
+            end: match next {
+                Some(next) => format!("\n\nNext: /swarm board {name}{next} {limit}"),
+                None => format!("\n\nBoard end #{head}"),
             },
         })
     }
@@ -323,7 +363,11 @@ impl TaskStore {
             let text = text.replace("\r\n", "\n").replace('\t', "    ");
             let text = exact::reveal(&text);
             let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
-            let _ = write!(page, "\n- #{} {} {first}", post.seq, post.actor);
+            let _ = write!(page, "\n- #{} {} ", post.seq, post.actor);
+            if let Some(channel) = &post.channel {
+                let _ = write!(page, "in #{channel}: ");
+            }
+            page.push_str(first);
             if !rest.is_empty() {
                 page.push('\n');
                 // Two more spaces make it a block of the item in Markdown.
@@ -371,13 +415,23 @@ impl Binding {
         if self.mode != Mode::Swarm {
             return Err("A swarm is required".into());
         }
-        if let Some(pid) = pid.filter(|_| tool != "swarm_read_board") {
+        let reads = tool == "swarm_read_board"
+            || (tool == "swarm_channel" && input["action"].as_str().map(str::trim) == Some("list"));
+        if let Some(pid) = pid.filter(|_| !reads) {
             self.keep_report(pid)?;
         }
-        if tool == "swarm_post_message" {
-            return self.post(pid, field(input, "text")?, ctx);
+        if tool == "swarm_channel" {
+            return self.channel(pid, input);
         }
-        let page = self.page(pid, input, tool == "swarm_wait")?;
+        if tool == "swarm_post_message" {
+            let channel = channels::named(input, "channel")?;
+            let channel = channel.filter(|name| name != MAIN);
+            return self.post(pid, field(input, "text")?, channel, ctx);
+        }
+        let page = match input["seq"].as_u64() {
+            Some(seq) if tool == "swarm_read_board" => self.referred(pid, seq)?,
+            _ => self.page(pid, input, tool == "swarm_wait")?,
+        };
         ctx.page.set(page.posts, page.receipt);
         Ok(page.text)
     }
@@ -408,6 +462,7 @@ impl Binding {
         &self,
         pid: Option<&str>,
         text: &str,
+        channel: Option<String>,
         ctx: &ToolDispatchContext,
     ) -> Result<String, String> {
         let call = Call::of(ctx)?;
@@ -415,7 +470,11 @@ impl Binding {
         let mut calls_coordinator = false;
         let mut receipt = self.update(|run| {
             let actor = run.participant(pid)?;
-            let event = run.event(&actor, &call, "post", json!({ "text": text }));
+            let mut body = json!({ "text": text });
+            if let Some(channel) = &channel {
+                body["channel"] = json!(channel);
+            }
+            let event = run.event(&actor, &call, "post", body);
             let mut posts = run.post_index.iter();
             if let Some(post) = posts.find(|post| post.event.id == event.id) {
                 return Ok(json!({"seq": post.seq}));
@@ -427,7 +486,9 @@ impl Binding {
                 ));
             }
             let seq = run.board_head() + 1;
-            let (calls, unmatched) = run.call_members(&actor, text, seq);
+            let name = channel.as_deref().unwrap_or(MAIN);
+            run.channels.check_post(&actor, name)?;
+            let (calls, unmatched) = run.called_in(&actor, name, text)?;
             let mut receipt = json!({ "seq": seq });
             if !unmatched.is_empty() {
                 receipt["unmatched"] = json!(unmatched);
@@ -437,8 +498,10 @@ impl Binding {
                 seq,
                 actor,
                 calls,
+                channel,
                 event,
             };
+            run.call_members(&post);
             run.post_index.push(post);
             calls_coordinator = run.coordinator_calls().any(|(call, _)| call == seq);
             run.check_room()?;
@@ -455,10 +518,13 @@ impl Binding {
     }
 
     fn page(&self, pid: Option<&str>, input: &Value, waits: bool) -> Result<Page, String> {
+        let channel = channels::named(input, "channel")?;
         let selected = self.update(|run| {
             let actor = run.participant(pid)?;
             let read = run.read_position(&actor);
-            let mut since = input["since"].as_u64().unwrap_or(read);
+            // The history of one channel begins with its first post.
+            let start = channel.as_ref().filter(|_| !waits).map_or(read, |_| 0);
+            let mut since = input["since"].as_u64().unwrap_or(start);
             if waits {
                 if since > read {
                     return Err(format!(
@@ -466,31 +532,54 @@ impl Binding {
                     ));
                 }
                 since = read;
-                let any_post = input["mentions_only"].as_bool() == Some(false);
-                match run.members.get_mut(&actor) {
-                    Some(member) => member.any_post_for = any_post.then_some(member.generation),
-                    None => run.coordinator.any_post_from = any_post.then_some(read),
+                if let Some(name) = &channel {
+                    run.channels.check_wait(&actor, name)?;
                 }
-                // Nobody may be at work who could wake the coordinator later, so
-                // it waits only once it has read what the others posted.
-                let any_post = any_post || !run.members.contains_key(&actor);
-                if pending_post(&run.post_index, &actor, read, any_post).is_none() {
+                let any_post = match input["mentions_only"].as_bool() {
+                    Some(calls_only) => !calls_only,
+                    None => channel.is_some(),
+                };
+                let only = channel.clone().filter(|_| any_post);
+                let mut hears = Hears::Calls;
+                if any_post {
+                    hears = Hears::any(only.as_ref());
+                }
+                if let Some(member) = run.members.get_mut(&actor) {
+                    member.any_post_for = any_post.then_some(member.generation);
+                    member.any_post_in.clone_from(&only);
+                } else {
+                    run.coordinator.any_post_from = any_post.then_some(read);
+                    run.coordinator.any_post_in.clone_from(&only);
+                    // Nobody may be at work who could wake the coordinator later, so
+                    // it waits only once it has read what the others posted.
+                    hears = Hears::All;
+                }
+                if pending_post(&run.post_index, &run.channels, &actor, read, hears).is_none() {
                     return Ok(Err(json!({"parked": true, "since": read}).to_string()));
                 }
+            } else if let Some(name) = &channel {
+                run.channels.check(&actor, name)?;
             }
-            let head = run.board_head();
-            if since > head {
+            if since > run.board_head() {
                 return Err("Cursor exceeds board head".into());
             }
             let limit = input["limit"].as_u64().unwrap_or(20).clamp(1, 50);
+            let one = channel.as_ref().filter(|_| !waits);
+            let shown = |post: &&Post| match one {
+                Some(name) => post.channel() == name,
+                None => run.channels.sees(&actor, post),
+            };
             let posts = run.post_index.iter().filter(|post| post.seq > since);
-            let posts: Vec<_> = posts
-                .take(usize::try_from(limit).unwrap_or(50))
-                .cloned()
-                .collect();
-            Ok(Ok((run.record.clone(), posts, since, read, head)))
+            let posts: Vec<_> = posts.filter(shown).collect();
+            let total = posts.len();
+            let posts = posts.into_iter().cloned();
+            let posts: Vec<_> = posts.take(usize::try_from(limit).unwrap_or(50)).collect();
+            // Only a page of everything new moves the position.
+            let read = (one.is_none() && since == read).then_some(read);
+            let board = (run.record.clone(), run.channels.clone());
+            Ok(Ok((board, posts, since, read, total)))
         })?;
-        let (record, posts, since, read, head) = match selected {
+        let ((record, channels), posts, since, read, total) = match selected {
             Ok(selected) => selected,
             Err(text) => {
                 return Ok(Page {
@@ -501,9 +590,9 @@ impl Binding {
             }
         };
         let texts = self.store.texts(&record, &posts)?;
-        let (text, next) = fit(&texts, since, head)?;
+        let (text, next) = fit(&channels, &texts, since, total, read.is_none())?;
         // Looking back at earlier posts leaves the position alone.
-        let receipt = (since == read && next > read).then(|| Receipt {
+        let receipt = read.filter(|read| next > *read).map(|_| Receipt {
             page: text.clone(),
             binding: self.clone(),
             pid: pid.map(str::to_owned),
@@ -518,22 +607,78 @@ impl Binding {
     }
 }
 
-/// The posts that fit into one result, all complete, and the last one's number.
-fn fit(posts: &[(&Post, String)], since: u64, head: u64) -> Result<(String, u64), String> {
-    let render = |messages: &[Value], next: u64| {
-        json!({
-            "messages": messages, "next": next,
-            "has_more": next < head, "remaining": head - next
+impl Binding {
+    /// Post `seq` for a participant that found its number somewhere, whether it got
+    /// the post or not.
+    fn referred(&self, pid: Option<&str>, seq: u64) -> Result<Page, String> {
+        let found = self.update(|run| {
+            let actor = run.participant(pid)?;
+            let mut posts = run.post_index.iter();
+            let post = posts.find(|post| post.seq == seq);
+            let post = post.ok_or_else(|| format!("Unknown post #{seq}"))?;
+            let allowed = run.channels.may_read(&actor, post.channel());
+            Ok(allowed.then(|| (run.record.clone(), run.channels.clone(), [post.clone()])))
+        })?;
+        let Some((record, channels, post)) = found else {
+            let note = "This post is in a restricted channel that you may not see. If you need something from it, ask the coordinator.";
+            return Ok(Page {
+                text: json!({"seq": seq, "restricted": true, "note": note}).to_string(),
+                posts: false,
+                receipt: None,
+            });
+        };
+        let texts = self.store.texts(&record, &post)?;
+        let messages: Vec<_> = texts
+            .iter()
+            .map(|(post, text)| message(&channels, post, text))
+            .collect();
+        Ok(Page {
+            text: json!({"messages": messages}).to_string(),
+            posts: true,
+            receipt: None,
         })
-        .to_string()
+    }
+}
+
+/// A post as a model gets it.
+fn message(channels: &Channels, post: &Post, text: &str) -> Value {
+    // Another agent wrote this text. It must not look like the harness.
+    let text = neutralize_untrusted_markup(text);
+    let mut message = json!({"seq": post.seq, "actor": post.actor, "text": text});
+    if let Some(channel) = &post.channel {
+        message["channel"] = json!(format!("#{channel}"));
+        if channels.is_restricted(channel) {
+            message["restricted"] = json!(true);
+        }
+    }
+    message
+}
+
+/// Those of `total` posts that fit into one result, all complete, and the last one's
+/// number.
+fn fit(
+    channels: &Channels,
+    posts: &[(&Post, String)],
+    since: u64,
+    total: usize,
+    lookback: bool,
+) -> Result<(String, u64), String> {
+    let render = |messages: &[Value], next: u64| {
+        let remaining = total - messages.len();
+        let mut page = json!({
+            "messages": messages, "next": next,
+            "has_more": remaining > 0, "remaining": remaining
+        });
+        if lookback {
+            page["lookback"] = json!(true);
+        }
+        page.to_string()
     };
     let mut size = render(&[], since).len();
     let mut messages = Vec::new();
     let mut next = since;
     for (post, text) in posts {
-        // Another agent wrote this text. It must not look like the harness.
-        let text = neutralize_untrusted_markup(text);
-        let message = json!({"seq": post.seq, "actor": post.actor, "text": text});
+        let message = message(channels, post, text);
         // With the comma between two posts.
         size += message.to_string().len() + 1;
         if size > PAGE_BYTES {
@@ -543,21 +688,32 @@ fn fit(posts: &[(&Post, String)], since: u64, head: u64) -> Result<(String, u64)
         next = post.seq;
     }
     if let (true, Some((post, _))) = (messages.is_empty(), posts.first()) {
+        let chan = post
+            .channel
+            .as_deref()
+            .map_or_else(String::new, |name| format!("#{name} "));
         return Err(format!(
-            "Post #{0} is too large for one page. The user can see it with /swarm board {since} 1. Read on behind it with since={0}.",
-            post.seq
+            "Post #{0} is too large for one page. The user can see it with /swarm board {chan}{1} 1. Read on behind it with since={0}.",
+            post.seq,
+            post.seq - 1
         ));
     }
     Ok((render(&messages, next), next))
 }
 
 /// The latest post behind `read` that `name` waits for.
-pub(super) fn pending_post(posts: &[Post], name: &str, read: u64, any_post: bool) -> Option<u64> {
+pub(super) fn pending_post(
+    posts: &[Post],
+    channels: &Channels,
+    name: &str,
+    read: u64,
+    hears: Hears<'_>,
+) -> Option<u64> {
     posts
         .iter()
         .rev()
         .take_while(|post| post.seq > read)
-        .find(|post| post.calls(name) || (any_post && post.actor != name))
+        .find(|post| channels.reaches(post, name, hears))
         .map(|post| post.seq)
 }
 
@@ -611,7 +767,13 @@ fn called_names(text: &str) -> impl Iterator<Item = &str> {
         let joined = |ch: char| ch.is_ascii_alphanumeric() || "_-./@".contains(ch);
         let part = |ch: char| ch.is_ascii_alphanumeric() || "_-".contains(ch);
         let rest = &text[at + 1..];
-        let end = rest.find(|ch| !part(ch)).unwrap_or(rest.len());
+        // `@#name` calls a channel. `@#7` looks like the number of a post.
+        let channel = rest.strip_prefix('#');
+        let channel =
+            channel.is_some_and(|name| name.starts_with(|ch: char| ch.is_ascii_alphabetic()));
+        let mark = usize::from(channel);
+        let end = rest[mark..].find(|ch| !part(ch));
+        let end = end.map_or(rest.len(), |end| end + mark);
         let (name, after) = rest.split_at(end);
         let mut after = after.chars();
         let continues = match after.next() {

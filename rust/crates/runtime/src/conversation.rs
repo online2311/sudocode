@@ -998,6 +998,8 @@ pub struct ToolDispatchContext {
     pub permission_sink: Option<crate::permissions::PermissionPromptSink>,
     /// The board page that this call returns, until its result is saved.
     pub page: crate::collaboration::PageSlot,
+    /// Files and directories whose text a search must not return to this agent.
+    pub withheld: Vec<std::path::PathBuf>,
     /// The consent of the user that this call needs, from the host that asked.
     /// Nothing in the input of a tool leads to one.
     pub waiver: Option<Arc<crate::collaboration::Waiver>>,

@@ -282,7 +282,7 @@ use runtime::collaboration::Undecided;
 use runtime::{
     agent_mailbox::{kinds as mailbox_kinds, MailboxEnvelope},
     check_freshness, current_workspace_root, dedupe_superseded_commit_events, edit_file,
-    glob_search,
+    glob_search_with_withheld,
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
     plan_store::compose_task_framing,
     read_file,
@@ -2039,11 +2039,13 @@ fn execute_tool_with_enforcer(
         }
         "glob_search" => {
             permit()?;
-            run_glob_search(tool_input(input)?, fs)
+            let withheld = ctx.map_or(&[][..], |ctx| &ctx.withheld);
+            run_glob_search(tool_input(input)?, fs, withheld)
         }
         "grep_search" => {
             permit()?;
-            run_grep_search(tool_input(input)?, fs.as_ref(), abort_signal)
+            let withheld = ctx.map_or(&[][..], |ctx| &ctx.withheld);
+            run_grep_search(tool_input(input)?, fs.as_ref(), abort_signal, withheld)
         }
         "WebFetch" => run_web_fetch(tool_input(input)?),
         "WebSearch" => run_web_search(tool_input(input)?),
@@ -3841,8 +3843,15 @@ fn run_edit_file(
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn run_glob_search(input: GlobSearchInputValue, fs: &dyn FsBackend) -> Result<String, String> {
-    to_pretty_json(glob_search(fs, &input.pattern, input.path.as_deref()).map_err(io_to_string)?)
+fn run_glob_search(
+    input: GlobSearchInputValue,
+    fs: &dyn FsBackend,
+    withheld: &[PathBuf],
+) -> Result<String, String> {
+    to_pretty_json(
+        glob_search_with_withheld(fs, &input.pattern, input.path.as_deref(), withheld)
+            .map_err(io_to_string)?,
+    )
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -3850,8 +3859,10 @@ fn run_grep_search(
     input: GrepSearchInput,
     fs: &dyn FsBackend,
     abort_signal: Option<&HookAbortSignal>,
+    withheld: &[PathBuf],
 ) -> Result<String, String> {
-    to_pretty_json(runtime::grep_search_with_abort(fs, &input, abort_signal).map_err(io_to_string)?)
+    let found = runtime::grep_search_with_abort(fs, &input, abort_signal, withheld);
+    to_pretty_json(found.map_err(io_to_string)?)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -8562,6 +8573,12 @@ impl ToolExecutor for SubagentToolExecutor {
         let fs = Arc::clone(&self.fs);
         let mut ctx = ctx.clone();
         ctx.goal_turn.clone_from(&self.goal_turn);
+        if let (Some(member), "grep_search" | "glob_search") = (
+            &self.collaboration,
+            canonicalize_tool_name(&tool_name).as_str(),
+        ) {
+            ctx.withheld = member.withheld(self.fs.as_ref())?;
+        }
         let workspace = WorkspaceRootHandoff::capture();
         let mailbox = Arc::clone(&self.mailbox);
         // Like the parent executor, keep blocking tools off the async polling
