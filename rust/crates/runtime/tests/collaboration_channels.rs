@@ -1207,3 +1207,331 @@ fn retract_brief_post_keeps_board_head_monotonic_and_cursors_valid() {
         .unwrap();
     assert_eq!(p6["seq"], json!(6));
 }
+
+#[test]
+fn numbered_groups_brief_dedup_retry_and_validation() {
+    use runtime::collaboration::GroupShard;
+
+    // Teamwork refuses numbered groups.
+    let dir = tempfile::tempdir().unwrap();
+    config_home::use_own_config_home();
+    init_workspace_flags(dir.path(), BTreeMap::from([("teamwork".to_owned(), true)]));
+    let path = dir.path().join("session.jsonl");
+    let session = Session::new()
+        .with_persistence_path(path.clone())
+        .with_workspace_root(dir.path().to_path_buf());
+    session.save_to_path(&path).unwrap();
+    let tw_store = session.task_store().unwrap();
+    tw_store.collaborate(Mode::Teamwork, "work").unwrap();
+    tw_store.collaborate(Mode::Teamwork, "approve").unwrap();
+    let tw_binding = TaskTurn::begin(tw_store, None)
+        .unwrap()
+        .0
+        .collaboration
+        .unwrap();
+    let tw_shards = vec![GroupShard {
+        member: worker("dev-1", "do"),
+        channel: None,
+    }];
+    assert!(tw_binding
+        .enqueue_group("dev", "do", None, true, &tw_shards)
+        .is_err());
+
+    // Swarm: count > 1 with overlapping files refuses atomically.
+    let swarm = Swarm::new(&["ann"]);
+    let bad_shards = vec![
+        GroupShard {
+            member: worker("dev-1", "Shared work"),
+            channel: None,
+        },
+        GroupShard {
+            member: worker("dev-2", "Shared work"),
+            channel: None,
+        },
+    ];
+    assert!(swarm
+        .binding
+        .enqueue_group("dev", "Shared work", None, true, &bad_shards)
+        .is_err());
+    assert!(swarm.run()["groups"].is_null());
+
+    // Capacity check refuses atomically before admitting any shard.
+    let too_many: Vec<GroupShard> = (1..=32)
+        .map(|i| GroupShard {
+            member: GroupShard {
+                member: NewMember {
+                    name: format!("big-{i}"),
+                    role: "worker".into(),
+                    brief: "Too many".into(),
+                    files: Vec::new(),
+                    depends_on: Vec::new(),
+                    required: true,
+                    model: None,
+                },
+                channel: None,
+            }
+            .member,
+            channel: None,
+        })
+        .collect();
+    assert!(swarm
+        .binding
+        .enqueue_group("big", "Too many", None, true, &too_many)
+        .is_err());
+    assert!(swarm.run()["members"].get("big-1").is_none());
+}
+
+#[test]
+fn numbered_groups_brief_dedup_and_partial_retry() {
+    use runtime::collaboration::GroupShard;
+
+    let swarm = Swarm::new(&["ann"]);
+    // Homogeneous group dev (dev-1, dev-2): single brief post, initial read skips brief,
+    // partial failure + retry emits zero duplicate brief posts.
+    let shards = vec![
+        GroupShard {
+            member: NewMember {
+                name: "dev-1".into(),
+                role: "worker".into(),
+                brief: "Implement group task".into(),
+                files: Vec::new(),
+                depends_on: Vec::new(),
+                required: true,
+                model: None,
+            },
+            channel: None,
+        },
+        GroupShard {
+            member: NewMember {
+                name: "dev-2".into(),
+                role: "worker".into(),
+                brief: "Implement group task".into(),
+                files: Vec::new(),
+                depends_on: Vec::new(),
+                required: true,
+                model: None,
+            },
+            channel: None,
+        },
+    ];
+    let first = swarm
+        .binding
+        .enqueue_group("dev", "Implement group task", None, true, &shards)
+        .unwrap();
+    assert_eq!(first.to_start, ["dev-1", "dev-2"]);
+    assert_eq!(first.existing, []);
+
+    swarm.binding.activate_queued("dev-1", "dev-1").unwrap();
+    swarm.binding.withdraw("dev-2").unwrap();
+
+    // Retry reuses dev-1 and only enqueues dev-2 with NO duplicate brief post.
+    let retry = swarm
+        .binding
+        .enqueue_group("dev", "Implement group task", None, true, &shards)
+        .unwrap();
+    assert_eq!(retry.to_start, ["dev-2"]);
+    assert_eq!(retry.existing.len(), 1);
+    assert_eq!(retry.existing[0].0, "dev-1");
+
+    let brief_count = swarm
+        .read(None, &json!({"since": 0}))
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.contains("Brief for group dev"))
+        .count();
+    assert_eq!(brief_count, 1, "retry must not duplicate group brief");
+    assert_eq!(swarm.news("dev-1"), [""; 0]);
+    swarm.binding.activate_queued("dev-2", "dev-2").unwrap();
+    assert_eq!(swarm.news("dev-2"), [""; 0]);
+}
+
+fn add_active_member(swarm: &Swarm, name: &str, role: &str) {
+    swarm
+        .binding
+        .enqueue(&NewMember {
+            name: name.into(),
+            role: role.into(),
+            brief: "Do it".into(),
+            files: Vec::new(),
+            depends_on: Vec::new(),
+            required: true,
+            model: None,
+        })
+        .unwrap();
+    swarm.binding.activate_queued(name, name).unwrap();
+}
+
+#[test]
+fn mention_resolution_order_ambiguity_retired_guard_dedup_and_existing_verifier() {
+    use runtime::collaboration::GroupShard;
+
+    let swarm = Swarm::new(&[]);
+    for name in ["Alice", "alice", "Bob", "dev-extra", "team"] {
+        add_active_member(&swarm, name, "worker");
+    }
+    // Retire "team" before registering group "team" to test retired member guard.
+    swarm.done("team");
+    swarm
+        .binding
+        .manage("kill", &json!({"name": "team"}), &StdFsBackend)
+        .unwrap();
+
+    // Register group "dev" (dev-1, dev-2) and group "team" (team-1, team-2).
+    for g in ["dev", "team"] {
+        let shards = (1..=2)
+            .map(|i| GroupShard {
+                member: NewMember {
+                    name: format!("{g}-{i}"),
+                    role: "worker".into(),
+                    brief: "Work".into(),
+                    files: Vec::new(),
+                    depends_on: Vec::new(),
+                    required: true,
+                    model: None,
+                },
+                channel: None,
+            })
+            .collect::<Vec<_>>();
+        swarm
+            .binding
+            .enqueue_group(g, "Work", None, true, &shards)
+            .unwrap();
+        for i in 1..=2 {
+            let name = format!("{g}-{i}");
+            swarm.binding.activate_queued(&name, &name).unwrap();
+            swarm.done(&name);
+        }
+    }
+    for name in ["Alice", "alice", "Bob", "dev-extra"] {
+        swarm.done(name);
+    }
+
+    // Active verifier and killed verifier.
+    for v in ["inspector-1", "inspector-old"] {
+        swarm
+            .binding
+            .enqueue(&NewMember {
+                name: v.into(),
+                role: "verifier".into(),
+                brief: "Check".into(),
+                files: Vec::new(),
+                depends_on: Vec::new(),
+                required: true,
+                model: None,
+            })
+            .unwrap();
+        swarm.binding.activate_queued(v, v).unwrap();
+        swarm.done(v);
+    }
+    swarm
+        .binding
+        .manage("kill", &json!({"name": "inspector-old"}), &StdFsBackend)
+        .unwrap();
+
+    // 1. Ambiguous case-insensitive @ALICE wakes nobody and reports candidates.
+    let amb = swarm.post(None, "main", "@ALICE ambiguous check").unwrap();
+    assert_eq!(
+        amb["ambiguous"],
+        json!([{"mention": "ALICE", "candidates": ["Alice", "alice"]}])
+    );
+    assert!(swarm.pending("Alice").is_null());
+    assert!(swarm.pending("alice").is_null());
+
+    // 2. Exact match @alice wakes only alice.
+    swarm.post(None, "main", "@alice exact").unwrap();
+    assert!(swarm.pending("Alice").is_null());
+    assert!(swarm.pending("alice").is_number());
+
+    // 3. Case-insensitive unique @BOB wakes Bob.
+    swarm.post(None, "main", "@BOB unique ci").unwrap();
+    assert!(swarm.pending("Bob").is_number());
+
+    // 4. Retired member @team does NOT fall through to group "team".
+    let retired_hit = swarm.post(None, "main", "@team check").unwrap();
+    assert_eq!(retired_hit["unmatched"], json!(["team"]));
+    assert!(swarm.pending("team-1").is_null());
+    assert!(swarm.pending("team-2").is_null());
+
+    // 5. Existing active verifier @inspector-1 is NOT unmatched and does NOT set pending;
+    // killed verifier @inspector-old IS unmatched.
+    let ver = swarm
+        .post(None, "main", "@inspector-1 @inspector-old check")
+        .unwrap();
+    assert_eq!(ver["unmatched"], json!(["inspector-old"]));
+    assert!(swarm.pending("inspector-1").is_null());
+
+    // 6. Group @dev wakes dev-1 and dev-2 without waking dev-extra;
+    // mentioning @dev + @dev-1 deduplicates cleanly.
+    let grp = swarm.post(None, "main", "@dev @dev-1 batch").unwrap();
+    assert!(grp.get("unmatched").is_none(), "{grp}");
+    assert_eq!(swarm.pending("dev-1"), grp["seq"]);
+    assert_eq!(swarm.pending("dev-2"), grp["seq"]);
+    assert!(swarm.pending("dev-extra").is_null());
+
+    // 7. Restricted channel blocks group call if any active group member cannot read it.
+    swarm
+        .channel(
+            None,
+            &json!({"action": "create", "name": "secret", "topic": "priv", "members": ["dev-1"]}),
+        )
+        .unwrap();
+    let err = swarm
+        .post(None, "secret", "@dev private update")
+        .unwrap_err();
+    assert!(err.contains("may not see #secret"), "{err}");
+}
+
+#[test]
+fn crashed_generation_one_shard_keeps_held_and_written_on_group_retry() {
+    use runtime::collaboration::GroupShard;
+
+    let swarm = Swarm::new(&["ann"]);
+    let shards = vec![
+        GroupShard {
+            member: NewMember {
+                name: "dev-1".into(),
+                role: "worker".into(),
+                brief: "Shard 1".into(),
+                files: vec!["dev1.txt".into()],
+                depends_on: Vec::new(),
+                required: true,
+                model: None,
+            },
+            channel: None,
+        },
+        GroupShard {
+            member: NewMember {
+                name: "dev-2".into(),
+                role: "worker".into(),
+                brief: "Shard 2".into(),
+                files: vec!["dev2.txt".into()],
+                depends_on: Vec::new(),
+                required: true,
+                model: None,
+            },
+            channel: None,
+        },
+    ];
+    swarm
+        .binding
+        .enqueue_group("dev", "", None, false, &shards)
+        .unwrap();
+    swarm.binding.activate_queued("dev-1", "dev-1").unwrap();
+    swarm.binding.record_write("dev-1", "dev1.txt").unwrap();
+    // Simulate a worker crash after actually running and writing a file (sets ran() == true and held = Some).
+    swarm.binding.member_done("dev-1", None, None).unwrap();
+    swarm.binding.withdraw("dev-2").unwrap();
+
+    // Retrying enqueue_group must refuse instead of wiping crashed dev-1's held/written state.
+    assert!(
+        swarm
+            .binding
+            .enqueue_group("dev", "", None, false, &shards)
+            .is_err(),
+        "retrying group add must refuse when a generation-1 shard actually ran and crashed"
+    );
+    let dev1 = &swarm.run()["members"]["dev-1"];
+    assert_eq!(dev1["status"], json!("failed"));
+    assert!(dev1["held"].is_array(), "held files lost: {dev1:#}");
+    assert_eq!(dev1["written"], json!(["dev1.txt"]), "{dev1:#}");
+}

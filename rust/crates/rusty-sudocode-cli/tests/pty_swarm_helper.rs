@@ -266,12 +266,14 @@ fn parent_retirement_orphans_helper_and_coordinator_takes_over_request() {
     wait_until(&team, "w1 finished adding helper", || {
         team.member("w1")["status"] == "waiting"
     });
+    team.turn(SETTLE);
 
     // Retire parent w1 while helper h1 still works on R1.
     team.call(
         &json!({"action": "kill", "name": "w1"}),
         "Retired member w1",
     );
+    team.turn(SETTLE);
     team.cli.send("/swarm status\r").unwrap();
     wait_until(&team, "status shows orphaned helper", || {
         team.shows("helper of w1 (orphaned)") >= 1

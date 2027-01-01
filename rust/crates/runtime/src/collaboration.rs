@@ -22,6 +22,7 @@ mod draft;
 mod evidence;
 pub(crate) mod exact;
 mod findings;
+mod groups;
 mod helper;
 mod lineage;
 mod model;
@@ -47,6 +48,7 @@ pub use evidence::Artifacts;
 use evidence::Observed;
 pub use exact::name as shown_name;
 pub use goal::quote_commands;
+pub use groups::{GroupEnqueue, GroupShard};
 pub use helper::HelperGrant;
 pub use model::chosen_model;
 pub use pause::Pause;
@@ -252,15 +254,22 @@ const INTERRUPTED: &str = "interrupted";
 const REVISED: &str = "the task was revised before it ran again, so add it again";
 
 /// What the coordinator asked a new member to do.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NewMember {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub role: String,
+    #[serde(default)]
     pub brief: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    #[serde(default)]
     pub required: bool,
     /// The model that the user chose. `None` for the coordinator's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
 
@@ -608,6 +617,8 @@ pub struct Run {
     pub(super) board_seq: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     brief_posts: BTreeMap<String, brief::BriefPost>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    groups: BTreeMap<String, groups::Group>,
     #[serde(default, skip_serializing_if = "channels::Channels::is_empty")]
     channels: channels::Channels,
     #[serde(default)]
@@ -747,6 +758,7 @@ fn task(mode: Mode, args: &str) -> Result<Run, String> {
         post_index: Vec::new(),
         board_seq: 0,
         brief_posts: BTreeMap::new(),
+        groups: BTreeMap::new(),
         channels: channels::Channels::default(),
         record: record::Record::default(),
         coordinator: reader::Reader::default(),
@@ -1677,6 +1689,7 @@ impl Run {
             self.describe_member(name, m, &mut s);
         }
         self.describe_reading(&mut s);
+        groups::describe_groups(&self.groups, &self.members, &mut s);
         self.describe_channels(&mut s);
         self.describe_requests(&mut s);
         self.describe_posts(&mut s);

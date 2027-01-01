@@ -110,6 +110,9 @@ mod pty_swarm_channels;
 #[path = "../pty_swarm_direct_wake.rs"]
 mod pty_swarm_direct_wake;
 
+#[path = "../pty_swarm_groups.rs"]
+mod pty_swarm_groups;
+
 #[path = "../pty_swarm_helper.rs"]
 mod pty_swarm_helper;
 

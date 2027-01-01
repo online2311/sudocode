@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 mod checks;
+mod groups;
 mod guard;
 mod handoff;
 mod helper;
@@ -692,6 +693,8 @@ pub(super) fn append_specs(specs: &mut Vec<ToolSpec>) {
         });
         if mode == Mode::Swarm {
             properties["channel"] = json!({"type":"string","description":"Initial channel for this member and its public brief post (defaults to main)."});
+            properties["count"] = json!({"type":"integer","minimum":1,"description":"With add, create <name>-1..<name>-<count> homogeneous workers in a numbered group (Swarm only; not with shards, from, or succeeds)."});
+            properties["shards"] = json!({"type":"array","description":"With add, create <name>-1..<name>-N workers with per-shard brief, files, depends_on, required, model, or channel in a numbered group (Swarm only; not with count, from, or succeeds).","items":{"type":"object","properties":{"brief":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},"depends_on":{"type":"array","items":{"type":"string"}},"required":{"type":"boolean"},"model":{"type":"string"},"channel":{"type":"string"}},"additionalProperties":false}});
         }
         specs.push(ToolSpec {
             name: &mode.slash()[1..],
@@ -876,7 +879,14 @@ fn coordinate(
     let action = field(input, "action")?;
     match action {
         "add" => add(binding, input, ctx, fs),
-        "wake" => wake(binding, field(input, "name")?, ctx, fs),
+        "wake" => {
+            let name = field(input, "name")?;
+            if let Some(members) = binding.group_members(name)? {
+                groups::wake_group(binding, name, &members, ctx, fs)
+            } else {
+                wake(binding, name, ctx, fs)
+            }
+        }
         "model" => model::change(binding, input, ctx, fs),
         "return" => return_work(binding, input, ctx, fs),
         "kill" => kill(binding, input, ctx, fs),
@@ -891,6 +901,20 @@ fn kill(
     fs: &Arc<dyn FsBackend>,
 ) -> Result<String, String> {
     let name = field(input, "name")?;
+    if let Some(members) = binding.group_members(name)? {
+        return groups::kill_group(binding, name, &members, ctx, fs);
+    }
+    kill_member(binding, name, ctx, fs)
+}
+
+fn kill_member(
+    binding: &Binding,
+    name: &str,
+    ctx: &ToolDispatchContext,
+    fs: &Arc<dyn FsBackend>,
+) -> Result<String, String> {
+    let input = json!({"action": "kill", "name": name});
+    let input = &input;
     let tasks = ctx.background_tasks.clone();
     // Reserve the files while the agent or a command that it left behind can
     // still change them. The agent can end at any time from here on and clear
@@ -1000,6 +1024,20 @@ fn add(
     let succeeds = parse_member_ref(input, "succeeds")?;
     if from.is_some() && succeeds.is_some() {
         return Err("`from` and `succeeds` cannot be used together".into());
+    }
+    let has_group = input.get("count").is_some_and(|v| !v.is_null())
+        || input.get("shards").is_some_and(|v| !v.is_null());
+    if has_group {
+        if from.is_some() || succeeds.is_some() {
+            return Err("`count` and `shards` cannot be used with `from` or `succeeds`".into());
+        }
+        if binding.mode != Mode::Swarm {
+            return Err(
+                "Numbered groups (`count`/`shards`) are only supported in /swarm. Nothing was saved."
+                    .into(),
+            );
+        }
+        return groups::add_group(binding, input, ctx, fs);
     }
     let channel: Option<String> = optional(input, "channel")?;
     if (from.is_some() || succeeds.is_some())

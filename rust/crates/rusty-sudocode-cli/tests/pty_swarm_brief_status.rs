@@ -295,11 +295,19 @@ fn public_brief_posts_dedup_read_cursor_bounds_and_channel_scope() {
 #[test]
 fn structured_status_separates_requests_progress_done_and_verification() {
     let mut team = Team::start(TestEnv::new_mock("swarm-status-c12"), "swarm", START);
-    let _alice = Script::of_in(&mut team, "alice", None, "");
-    let check_cmd =
-        team.env.tool_batch_prompt(&json!([
-            tool("chk", "bash", json!({"command": "echo ok"}),)
-        ]));
+    let root = team.env.workspace_root().to_path_buf();
+    let alice = Script::of_in(&mut team, "alice", None, "");
+    alice.set(vec![tool(
+        "alice-reply",
+        "handoff",
+        json!({"action": "reply", "request_id": "R1", "revision": 1, "text": "ABI confirmed"}),
+    )]);
+    let verify_gate = root.join("verify.gate");
+    let check_cmd = team.env.tool_batch_prompt(&json!([tool(
+        "chk",
+        "bash",
+        json!({"command": "until [ -e verify.gate ]; do sleep 0.05; done; echo ok"})
+    )]));
     call(
         &mut team,
         &json!([
@@ -318,6 +326,8 @@ fn structured_status_separates_requests_progress_done_and_verification() {
         ]),
     );
 
+    alice.finish(&mut team, 2);
+    std::fs::write(&verify_gate, "").unwrap();
     team.expect("Sub-agent verifier verify: completed", "verifier finished");
     team.turn(SETTLE);
     team.cli.send("/swarm status\r").unwrap();
@@ -337,21 +347,67 @@ fn structured_status_separates_requests_progress_done_and_verification() {
     }
     exit(team.cli);
 
+    verify_teamwork_structured_status();
+}
+
+fn verify_teamwork_structured_status() {
     // Teamwork mode also reports structured Requests and Verification sections without brief posts.
     let mut tw = Team::start(TestEnv::new_mock("tw-status-c12"), "teamwork", START);
+    let tw_root = tw.env.workspace_root().to_path_buf();
+    let tw_script = tw_root.join("w1.json");
+    let tw_init = tw_root.join("tw-init.gate");
+    std::fs::write(
+        &tw_script,
+        json!([tool(
+            "w1-init",
+            "bash",
+            json!({"command": "until [ -e tw-init.gate ]; do sleep 0.05; done"})
+        )])
+        .to_string(),
+    )
+    .unwrap();
+    let w1_brief = tw.env.prompt(
+        &format!("TOOL_BATCH:{}", json!({"calls_path": tw_script})),
+        "tool_concurrency",
+    );
     let tw_add = tw.env.tool_batch_prompt(&json!([tool(
         "add-w",
         "teamwork",
-        json!({"action": "add", "name": "w1", "brief": "PARITY_SCENARIO:single_turn_text done"}),
+        json!({"action": "add", "name": "w1", "brief": w1_brief}),
     )]));
     tw.turn(&tw_add);
+    tw.turn(SETTLE);
+    std::fs::write(&tw_init, "").unwrap();
     tw.expect("Sub-agent worker w1: completed", "w1");
+    wait_generation(&tw, "w1", 1);
+    tw.turn(SETTLE);
+    let tw_go = tw_root.join("tw-w1.gate");
+    std::fs::write(
+        &tw_script,
+        json!([
+            tool(
+                "w1-wait",
+                "bash",
+                json!({"command": "until [ -e tw-w1.gate ]; do sleep 0.05; done"})
+            ),
+            tool(
+                "w1-reply",
+                "handoff",
+                json!({"action": "reply", "request_id": "R1", "revision": 1, "text": "port 8080"})
+            )
+        ])
+        .to_string(),
+    )
+    .unwrap();
     let tw_ask = tw.env.tool_batch_prompt(&json!([tool(
         "ask-w1",
         "handoff",
         json!({"action": "request", "to": "w1", "text": "Need port"}),
     )]));
     tw.turn(&tw_ask);
+    tw.turn(SETTLE);
+    std::fs::write(&tw_go, "").unwrap();
+    wait_generation(&tw, "w1", 2);
     tw.turn(SETTLE);
     tw.cli.send("/teamwork status\r").unwrap();
     tw.expect("Requests: 1 open, 0 resolved", "teamwork requests");

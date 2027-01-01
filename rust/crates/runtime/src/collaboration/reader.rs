@@ -39,6 +39,19 @@ pub(crate) fn first_post(result: &str) -> Option<u64> {
     page["messages"][0]["seq"].as_u64()
 }
 
+/// Result of resolving `@mentions` in a post.
+struct CalledIn<'a> {
+    calls: Vec<String>,
+    unmatched: Vec<&'a str>,
+    ambiguous: Vec<AmbiguousMention<'a>>,
+}
+
+#[derive(Serialize)]
+struct AmbiguousMention<'a> {
+    mention: &'a str,
+    candidates: Vec<String>,
+}
+
 /// Category of a board post for structured status reporting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -273,43 +286,109 @@ impl Run {
         );
     }
 
-    /// Whom a post of `actor` with this text in `channel` calls, and the names in it
-    /// that call nobody. An error if somebody is called who may not see it.
+    /// Whom a post of `actor` with this text in `channel` calls, the names in it
+    /// that call nobody, and any ambiguous case-insensitive mentions. An error if
+    /// somebody is called who may not see it.
     fn called_in<'a>(
         &self,
         actor: &str,
         channel: &str,
         text: &'a str,
-    ) -> Result<(Vec<String>, Vec<&'a str>), String> {
+    ) -> Result<CalledIn<'a>, String> {
         let mut calls: Vec<String> = Vec::new();
         let mut unmatched = Vec::new();
+        let mut ambiguous: Vec<AmbiguousMention<'a>> = Vec::new();
+        let mut seen_ambiguous = Vec::new();
         for target in mentions(text) {
-            let call = match target.strip_prefix('#') {
-                Some(name) => format!("#{}", name.to_ascii_lowercase()),
-                None => target.to_owned(),
-            };
-            if target == actor || calls.contains(&call) {
+            if let Some(ch_name) = target.strip_prefix('#') {
+                let lower = ch_name.to_ascii_lowercase();
+                let call = format!("#{lower}");
+                if calls.contains(&call) {
+                    continue;
+                }
+                if self.check_channel_call(actor, &lower, channel)? {
+                    calls.push(call);
+                } else if !unmatched.contains(&target) {
+                    unmatched.push(target);
+                }
                 continue;
             }
-            let found = if let Some(name) = call.strip_prefix('#') {
-                self.check_channel_call(actor, name, channel)?
-            } else if target == "all" && channel != MAIN {
-                return Err(format!("@all is only for the main channel. Use @#{channel} to call everybody who gets the posts of this one. Nothing was saved."));
-            } else {
-                let member = self.members.get(target);
-                let called = member.is_some_and(|m| m.role == "worker" && m.status != "killed");
-                if called && !self.channels.may_read(target, channel) {
-                    return Err(channels::cannot_see(target, channel));
+            match self.resolve_mention(target) {
+                super::groups::MentionMatch::Coordinator => {
+                    if actor != COORDINATOR && !calls.iter().any(|c| c == COORDINATOR) {
+                        calls.push(COORDINATOR.to_owned());
+                    }
                 }
-                called || matches!(target, "all" | COORDINATOR)
-            };
-            if found {
-                calls.push(call);
-            } else if !unmatched.contains(&target) {
-                unmatched.push(target);
+                super::groups::MentionMatch::All => {
+                    if channel != MAIN {
+                        return Err(format!("@all is only for the main channel. Use @#{channel} to call everybody who gets the posts of this one. Nothing was saved."));
+                    }
+                    if !calls.iter().any(|c| c == "all") {
+                        calls.push("all".to_owned());
+                    }
+                }
+                super::groups::MentionMatch::Member { name, active, role } => {
+                    if name == actor {
+                        continue;
+                    }
+                    if !active {
+                        if !unmatched.contains(&target) {
+                            unmatched.push(target);
+                        }
+                        continue;
+                    }
+                    if role != "worker" {
+                        // Existing non-retired reviewers/verifiers are valid known participants,
+                        // so do not report them as unmatched, and never wake them on @mention.
+                        continue;
+                    }
+                    if !self.channels.may_read(name, channel) {
+                        return Err(channels::cannot_see(name, channel));
+                    }
+                    if !calls.iter().any(|c| c == name) {
+                        calls.push(name.to_owned());
+                    }
+                }
+                super::groups::MentionMatch::Group { members } => {
+                    if members.is_empty() {
+                        if !unmatched.contains(&target) {
+                            unmatched.push(target);
+                        }
+                        continue;
+                    }
+                    for name in members {
+                        if name == actor {
+                            continue;
+                        }
+                        if !self.channels.may_read(name, channel) {
+                            return Err(channels::cannot_see(name, channel));
+                        }
+                        if !calls.iter().any(|c| c == name) {
+                            calls.push(name.to_owned());
+                        }
+                    }
+                }
+                super::groups::MentionMatch::Ambiguous(candidates) => {
+                    if !seen_ambiguous.contains(&target) {
+                        seen_ambiguous.push(target);
+                        ambiguous.push(AmbiguousMention {
+                            mention: target,
+                            candidates: candidates.into_iter().map(str::to_owned).collect(),
+                        });
+                    }
+                }
+                super::groups::MentionMatch::Unmatched => {
+                    if !unmatched.contains(&target) {
+                        unmatched.push(target);
+                    }
+                }
             }
         }
-        Ok((calls, unmatched))
+        Ok(CalledIn {
+            calls,
+            unmatched,
+            ambiguous,
+        })
     }
 
     /// Note `post` for each worker that waits for it.
@@ -572,10 +651,17 @@ impl Binding {
             let seq = run.board_head() + 1;
             let name = channel.as_deref().unwrap_or(MAIN);
             run.channels.check_post(&actor, name)?;
-            let (calls, unmatched) = run.called_in(&actor, name, text)?;
+            let CalledIn {
+                calls,
+                unmatched,
+                ambiguous,
+            } = run.called_in(&actor, name, text)?;
             let mut receipt = json!({ "seq": seq });
             if !unmatched.is_empty() {
                 receipt["unmatched"] = json!(unmatched);
+            }
+            if !ambiguous.is_empty() {
+                receipt["ambiguous"] = json!(ambiguous);
             }
             if !files.is_empty() {
                 receipt["files"] = json!(files);
