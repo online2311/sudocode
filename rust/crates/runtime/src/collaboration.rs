@@ -51,7 +51,7 @@ pub use exact::name as shown_name;
 pub use goal::quote_commands;
 pub use groups::{GroupEnqueue, GroupShard};
 pub use helper::HelperGrant;
-pub use limits::{init_rate_limits, RateLimitConfig, MAX_WINDOW_SECS};
+pub use limits::{init_rate_limits, RateLimitConfig, RateLimits, MAX_WINDOW_SECS};
 pub use model::chosen_model;
 pub use pause::Pause;
 pub use peer::{check_peer, PEER_KIND};

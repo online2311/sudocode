@@ -96,3 +96,29 @@ fn read_result(status: &str, block: bool) {
     assert!(!reminder(&store).contains(UNREAD));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn deferred_wake_permission_fallback_uses_read_only_for_incomparable_modes() {
+    use runtime::PermissionMode;
+
+    // When `mode` is incomparable with `session_mode` (e.g. Prompt vs DangerFullAccess),
+    // fallback MUST be ReadOnly rather than escalating to session_mode.
+    assert_eq!(
+        tools::cap_deferred_permission(
+            Some(PermissionMode::Prompt),
+            PermissionMode::DangerFullAccess
+        ),
+        PermissionMode::ReadOnly
+    );
+    assert_eq!(
+        tools::cap_deferred_permission(
+            Some(PermissionMode::ReadOnly),
+            PermissionMode::DangerFullAccess
+        ),
+        PermissionMode::ReadOnly
+    );
+    assert_eq!(
+        tools::cap_deferred_permission(None, PermissionMode::DangerFullAccess),
+        PermissionMode::DangerFullAccess
+    );
+}

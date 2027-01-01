@@ -106,7 +106,11 @@ impl Run {
         name: &str,
         report: &Report<'_>,
     ) -> Vec<String> {
-        let Some(generation) = self.members.get(name).map(|m| m.generation) else {
+        let Some((generation, work_generations)) = self
+            .members
+            .get(name)
+            .map(|m| (m.generation, m.work_generations()))
+        else {
             return Vec::new();
         };
         let list = &self.requests.list;
@@ -130,7 +134,7 @@ impl Run {
                     ));
                 }
             } else if waits.is_none()
-                && generation < GENERATIONS
+                && work_generations < GENERATIONS
                 && request.change(Step::Lose, By::Runtime).is_ok()
             {
                 request.seen = None;

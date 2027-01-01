@@ -5099,28 +5099,35 @@ model providers before graduation. See the
 <p>The <code>experimental.teamwork</code> and <code>experimental.swarm</code>
 settings default to off. The session task store tracks one active collaboration
 run. The coordinator delegates through the existing subagent runtime and
-permission checks. The REPL reads run and member status through the engine.</p>
-<p><code>/teamwork</code> offers assignment approval, local delegation and
-peer handoff. A peer accepts or declines the offer. After delivery the sender
-can start local verification. Completion requires verification and one review
-that covers all deliverables together. <code>/swarm</code> coordinates named
-workers through a shared, sequenced board and requires verification. File
-ownership depends on how the coordinator divides the work.</p>
-<p><b>Within one run.</b> Members and the coordinator send each other requests
-that keep their rounds and answers, and an open request blocks completion. Only
-the user can waive one. A mention or a request starts an idle worker, and calls
-the coordinator. Repeating a check starts a new session on the current files.
-If a member ends without an answer, the runtime passes on its final text or
-reminds it once, and then the coordinator decides. A run that stands still names
-one reason and who can go on. Board texts and request texts live in a record
-beside the transcript, and the run continues from it after a restart.</p>
-<p>Before graduation, verify interrupted delivery and cancellation across peers.
-Within one session, waking members after a restart and rejecting stale
-verification results have terminal tests. Also open: how many reviews and
-returns a run needs with real models, and a comparison with CCB.</p>
-<p>Requests reach only members of the same run. Requests to other runs or
-machines, board channels, quota warnings and an event view for clients are not
-started.
+permission checks. The REPL and ACP read run and member status through the engine.</p>
+<p><b>Implemented (P0 + P1).</b> <code>/teamwork</code> provides interview/draft
+approval, local delegation, scoped rework with independent review and foreground
+verification, and peer handoff (<code>accept</code>/<code>decline</code>/<code>deliver</code>
+with SHA-256 file digest checks). <code>/swarm</code> coordinates named workers,
+numbered worker groups (<code>count</code> / <code>shards</code>), and depth-1
+worker <code>helper</code>s through a sequenced board, open and restricted
+<code>swarm_channel</code>s, public assignment briefs, and SHA-256 verified file
+attachments.</p>
+<p><b>Requests, visibility, and runtime controls.</b> Members and the coordinator
+exchange structured <code>handoff</code> requests (at most 8 rounds and 64 open
+requests; only the user can waive an open request), while direct mentions,
+worker forks (<code>from</code>), and same-role successions (<code>succeeds</code>)
+enforce restricted-channel visibility and withhold saved session/agent histories
+from member file and search tools. Reassigned requests redact earlier restricted
+rounds. Codex header quota tracking warns at &ge;90% used, pauses exhausted models
+without silent fallback unless <code>providerFallbacks</code> applies, and preserves
+checkpoints across <code>return(model=...)</code> or user <code>resume</code>.
+<code>collaboration.rateLimits</code> enforces configurable sliding-window member post,
+run post, broadcast, and wake cooldown limits with automatic deferred timers and
+exempt catch-up reads past 64 generations.</p>
+<p><b>Status, recovery, and verification.</b> Structured <code>status</code> separates
+requests, progress posts, completion posts, verification, active channels, groups, and
+scheduled cooldowns, pinpointing per-channel blockers on stall. Board posts, request
+histories, channel subscriptions, and reading positions persist alongside the session
+transcript and recover cleanly across interrupts and restarts, verified offline and
+with real non-Claude models (<code>deepseek-flash</code> and
+<code>gpt-5.6-luna</code>) under <code>workspace-write</code>. Cross-machine
+file delivery (P2) and client event views (P3) remain ahead.
 See the <a href="docs/usage.md#teamwork-and-swarm-in-the-repl-experimental">REPL guide</a>.</p>
 
 <h3 id="agent-attention">Agent attention and inline navigation</h3>
@@ -5171,7 +5178,7 @@ ordered notifications and disconnection. Existing rendering/typing/CPU/RSS
 gates remain required. The native MossWork adapter still rejects permission
 requests until an authenticated product approval adapter is connected; a
 read-only attention observation is not an approval interface.
-Shared message-board channels and subscriptions are a later capability: reuse
+<a href="#session-collaboration">Message-board channels and subscriptions</a> reuse
 message scheduling and keep board writes, notifications and control separate.</p>
 
 <h3 id="peer-descriptions">Persistent peer descriptions</h3>

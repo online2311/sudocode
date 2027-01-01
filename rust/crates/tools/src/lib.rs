@@ -8980,7 +8980,7 @@ pub fn is_core_tool(name: &str) -> bool {
 
 mod collaboration;
 mod goal_work;
-pub use collaboration::is_collaboration_tool;
+pub use collaboration::{cap_deferred_permission, is_collaboration_tool};
 
 fn deferred_tool_specs() -> Vec<ToolSpec> {
     mvp_tool_specs()

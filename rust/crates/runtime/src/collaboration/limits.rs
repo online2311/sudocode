@@ -95,7 +95,7 @@ pub(crate) fn format_utc_timestamp(epoch_ms: u64) -> String {
 
 /// Persisted sliding-window timestamps for the four tracked collaboration limits.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct RateLimits {
+pub struct RateLimits {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     member_posts: BTreeMap<String, Vec<u64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -120,15 +120,15 @@ impl RateLimits {
             && self.wake_reason.is_none()
     }
 
-    pub(super) fn prune(&mut self, now: u64, cfg: &RateLimitConfig) {
+    pub fn prune(&mut self, now: u64, cfg: &RateLimitConfig) {
         let cutoff = now.saturating_sub(cfg.window_ms());
         self.member_posts.retain(|_, times| {
-            times.retain(|ts| *ts >= cutoff);
+            times.retain(|ts| *ts > cutoff);
             !times.is_empty()
         });
-        self.run_posts.retain(|ts| *ts >= cutoff);
-        self.broadcast_impacts.retain(|(ts, _)| *ts >= cutoff);
-        self.wakes.retain(|ts| *ts >= cutoff);
+        self.run_posts.retain(|ts| *ts > cutoff);
+        self.broadcast_impacts.retain(|(ts, _)| *ts > cutoff);
+        self.wakes.retain(|ts| *ts > cutoff);
         if self.wakes.len() < cfg.wakes_per_window || self.wake_retry_at.is_some_and(|at| at <= now)
         {
             self.wake_retry_at = None;
@@ -204,11 +204,7 @@ impl RateLimits {
         Ok(())
     }
 
-    pub(super) fn can_wake(
-        &mut self,
-        now: u64,
-        cfg: &RateLimitConfig,
-    ) -> Result<(), (u64, String)> {
+    pub fn can_wake(&mut self, now: u64, cfg: &RateLimitConfig) -> Result<(), (u64, String)> {
         self.prune(now, cfg);
         if self.wakes.len() < cfg.wakes_per_window {
             return Ok(());
@@ -232,7 +228,7 @@ impl RateLimits {
         Err((retry_at, reason))
     }
 
-    pub(super) fn record_wake(&mut self, now: u64, cfg: &RateLimitConfig) {
+    pub fn record_wake(&mut self, now: u64, cfg: &RateLimitConfig) {
         self.prune(now, cfg);
         self.wakes.push(now);
         self.wake_retry_at = None;
@@ -245,17 +241,15 @@ impl RateLimits {
         }
     }
 
-    pub(super) fn active_wake_count(&self, cutoff: u64) -> usize {
-        self.wakes.iter().filter(|ts| **ts >= cutoff).count()
+    #[must_use]
+    pub fn active_wake_count(&self, cutoff: u64) -> usize {
+        self.wakes.iter().filter(|ts| **ts > cutoff).count()
     }
 
-    pub(super) fn wake_cooldown_hint(
-        &self,
-        now: u64,
-        cfg: &RateLimitConfig,
-    ) -> Option<(u64, String)> {
+    #[must_use]
+    pub fn wake_cooldown_hint(&self, now: u64, cfg: &RateLimitConfig) -> Option<(u64, String)> {
         let cutoff = now.saturating_sub(cfg.window_ms());
-        let oldest = self.wakes.iter().copied().find(|ts| *ts >= cutoff)?;
+        let oldest = self.wakes.iter().copied().find(|ts| *ts > cutoff)?;
         let active_wakes = self.active_wake_count(cutoff);
         if active_wakes < cfg.wakes_per_window {
             return None;

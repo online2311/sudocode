@@ -542,6 +542,25 @@ fn a_print_run_starts_no_member() {
     let env = TestEnv::new_mock("schedule-print");
     let mut team = Team::start(env, "swarm", START);
     team.add("idle", "worker", TEXT, "completed");
+    let agent_id = team.member("idle")["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tag = format!("<task-id>{agent_id}</task-id>");
+    let deadline = Instant::now() + TIMEOUT;
+    while !team
+        .env
+        .captured_message_bodies()
+        .iter()
+        .any(|body| body.contains(&tag))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "idle completion notification never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    team.turn(SETTLE);
     let idle = team.member("idle");
     let Team { env, cli, .. } = team;
     exit(cli);

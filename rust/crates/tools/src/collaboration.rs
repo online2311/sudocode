@@ -3,6 +3,7 @@ use super::{
     agent_session_path, agent_store_dir, from_value, AgentFailure, AgentJob, AgentReply,
     SubagentLink, ToolSpec,
 };
+pub use launch::cap_deferred_permission;
 use launch::{start_member, start_ready, Launch, Returned, Starter};
 use runtime::{
     background_tasks::BackgroundTasks,

@@ -4766,3 +4766,36 @@ fn helper_rollback_keeps_request_numbers_monotonic_across_concurrent_requests() 
     assert_eq!(next["request_id"], "R3", "{next:#}");
     let _ = w2;
 }
+
+#[test]
+fn succeed_rejects_targeting_a_helper() {
+    let (dir, _store, binding) = swarm();
+    let w1 = start(&binding, "w1", "worker", &["w1.txt"]);
+    binding
+        .helper_add(
+            &w1,
+            &spec("h1", "worker", &[], &[]),
+            None,
+            None,
+            &call("add-h1"),
+        )
+        .unwrap();
+    binding.activate_queued("h1", "pid-h1").unwrap();
+    binding.member_done("pid-h1", None, None).unwrap();
+
+    // `add(succeeds=<helper>)` must be rejected so a helper cannot be promoted to top-level.
+    let err = binding
+        .succeed(&spec("w2", "worker", &[], &[]), "h1")
+        .unwrap_err();
+    assert!(
+        err.contains("helper") && err.contains("Nothing was saved"),
+        "{err}"
+    );
+    let run = serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(dir.path().join("session.tasks.json")).unwrap(),
+    )
+    .unwrap()["collaboration"]
+        .clone();
+    assert!(run["members"]["w2"].is_null(), "{run:#}");
+    assert_eq!(run["members"]["h1"]["parent"], "w1");
+}

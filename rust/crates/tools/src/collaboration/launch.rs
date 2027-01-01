@@ -211,6 +211,16 @@ pub(super) fn schedule_pending_wake(binding: &Binding, starter: &Starter, fs: &A
 
 const MAX_DEFERRED_SLEEP_MS: u64 = runtime::collaboration::MAX_WINDOW_SECS * 1000;
 
+#[must_use]
+pub fn cap_deferred_permission(
+    mode: Option<PermissionMode>,
+    session_mode: PermissionMode,
+) -> PermissionMode {
+    mode.map_or(session_mode, |m| {
+        m.lower(session_mode).unwrap_or(PermissionMode::ReadOnly)
+    })
+}
+
 async fn run_deferred_wake(
     binding: Binding,
     binding_key: String,
@@ -243,10 +253,7 @@ async fn run_deferred_wake(
             }
             match tasks.outside_turn() {
                 Ok(session_mode) => {
-                    perm = Some(
-                        mode.and_then(|m| m.lower(session_mode))
-                            .unwrap_or(session_mode),
-                    );
+                    perm = Some(cap_deferred_permission(mode, session_mode));
                     ready_outside = true;
                     break;
                 }

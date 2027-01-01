@@ -242,6 +242,11 @@ fn validate_successor(run: &Run, spec: &NewMember, old: &str) -> Result<Member, 
         .get(old)
         .ok_or_else(|| format!("Unknown member {old:?}. Nothing was saved."))?
         .clone();
+    if let Some(parent) = old_member.parent.as_deref() {
+        return Err(format!(
+            "Cannot succeed helper {old} of {parent}; manage or retire it through its parent instead. Nothing was saved."
+        ));
+    }
     if old_member.role != spec.role {
         return Err(format!(
             "Cannot succeed {} {old} with a {}. Role must match. Nothing was saved.",

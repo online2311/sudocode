@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use runtime::collaboration::{
-    init_rate_limits, Binding, Handoff, Mode, NewMember, RateLimitConfig,
+    init_rate_limits, Binding, Handoff, Mode, NewMember, RateLimitConfig, RateLimits,
 };
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::StdFsBackend;
 use runtime::session_tasks::{TaskStore, TaskTurn};
+use runtime::workspace_root::WorkspaceRootScope;
 use runtime::{validate_config_file, ConfigLoader, Session, ToolDispatchContext};
 use serde_json::{json, Value};
 
@@ -663,4 +664,258 @@ fn stalled_and_finish_use_workspace_rate_limits_in_stall_hints() {
         .manage("finish", &json!({"action": "finish"}), &StdFsBackend)
         .unwrap_err();
     assert!(!err.contains("Ready to start with the next turn"), "{err}");
+}
+
+fn seed_catchup_above_64(swarm: &Swarm) {
+    let backlog: Vec<String> = (1..=1350)
+        .map(|i| format!("backlog item #{i:04}"))
+        .collect();
+    swarm.binding.seed_board_posts(&backlog).unwrap();
+    let final_post = swarm
+        .post_with_id(None, "cu-1351", "@alice catchup done")
+        .unwrap();
+    let final_seq = final_post["seq"].as_u64().unwrap();
+
+    let mut page_turns = 0u32;
+    loop {
+        assert_eq!(swarm.binding.ready_members().unwrap(), ["alice"]);
+        let pid = format!("alice-cu2-{page_turns}");
+        swarm.binding.reserve("alice", &pid).unwrap();
+        let out = swarm.binding.unread_page(&pid).unwrap();
+        let page: Value = serde_json::from_str(&out).unwrap();
+        let read_to = page["next"].as_u64().unwrap_or(final_seq);
+        swarm
+            .binding
+            .member_done(&pid, Some(format!("cp-cu2-{page_turns}")), None)
+            .unwrap();
+        page_turns += 1;
+        if read_to >= final_seq {
+            break;
+        }
+        assert!(page_turns < 150);
+    }
+    assert!(page_turns > 64);
+    assert!(
+        swarm.run()["members"]["alice"]["generation"]
+            .as_u64()
+            .unwrap()
+            > 64
+    );
+}
+
+#[test]
+fn catchup_above_64_preserves_handoff_missed_reminder_and_takeover() {
+    let swarm = Swarm::new(
+        &["alice"],
+        RateLimitConfig {
+            window_secs: 60,
+            member_posts_per_window: 5000,
+            run_posts_per_window: 5000,
+            broadcast_recipients_per_window: 5000,
+            wakes_per_window: 5000,
+        },
+    );
+    seed_catchup_above_64(&swarm);
+
+    // 1. `handoff(action="members")` must still report `takes_requests: true` for alice.
+    let Handoff::Page(members_raw) = swarm
+        .binding
+        .handoff(None, &json!({"action": "members"}), &call("h-members"))
+        .unwrap()
+    else {
+        panic!("expected Handoff::Page for members");
+    };
+    let members_json: Value = serde_json::from_str(&members_raw).unwrap();
+    let alice_entry = members_json["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "alice")
+        .unwrap();
+    assert_eq!(
+        alice_entry["takes_requests"], true,
+        "alice should still accept requests after catchup: {alice_entry:#}"
+    );
+
+    // 2. `handoff(action="request", to="alice")` must succeed instead of refusing at 64 runs.
+    let Handoff::Saved { receipt, .. } = swarm
+        .binding
+        .handoff(
+            None,
+            &json!({"action": "request", "to": "alice", "text": "confirm status?"}),
+            &call("h-req"),
+        )
+        .unwrap()
+    else {
+        panic!("expected Handoff::Saved for request");
+    };
+    assert_eq!(receipt["request_id"], "R1");
+
+    // 3. When alice sees R1 and finishes without replying, missed-reply reminder MUST fire.
+    assert_eq!(swarm.binding.ready_members().unwrap(), ["alice"]);
+    swarm.binding.reserve("alice", "alice-r1").unwrap();
+    let seen = swarm.binding.requests_for("alice-r1").unwrap();
+    assert!(seen.is_some());
+    swarm
+        .binding
+        .member_done("alice-r1", Some("cp-r1".into()), Some("busy note".into()))
+        .unwrap();
+    assert_eq!(swarm.run()["requests"]["list"][0]["reminded"], 1);
+    assert_eq!(swarm.binding.ready_members().unwrap(), ["alice"]);
+
+    // 4. User takeover while alice handles the reminder must report automatic continuation.
+    swarm.binding.reserve("alice", "alice-r2").unwrap();
+    let r2_told: Value =
+        serde_json::from_str(&swarm.binding.requests_for("alice-r2").unwrap().unwrap()).unwrap();
+    assert!(
+        r2_told["requests"][0]["reminder"].is_string(),
+        "expected missed-reply reminder text on wake: {r2_told:#}"
+    );
+    let pause = {
+        let _root = WorkspaceRootScope::enter(swarm.dir.path());
+        swarm.binding.take_over("alice-r2", &StdFsBackend)
+    };
+    let notice = swarm.binding.pause("alice-r2", &pause).unwrap();
+    assert!(
+        notice.contains("continues by itself") && !notice.contains("has no attempts left"),
+        "{notice}"
+    );
+    assert_eq!(swarm.binding.ready_members().unwrap(), ["alice"]);
+    swarm
+        .binding
+        .continue_member("alice", "alice-r2-resume")
+        .unwrap();
+    swarm
+        .binding
+        .handoff(
+            Some("alice-r2-resume"),
+            &json!({"action": "reply", "request_id": "R1", "revision": 1, "text": "confirmed"}),
+            &call("h-rep"),
+        )
+        .unwrap();
+    swarm
+        .binding
+        .member_done("alice-r2-resume", Some("cp-r2".into()), None)
+        .unwrap();
+    verify_followup_ask_again_above_64(&swarm);
+}
+
+fn verify_followup_ask_again_above_64(swarm: &Swarm) {
+    // 5. Follow-up `handoff(action="request", request_id="R1")` (`ask_again`) must also succeed above 64 raw generations.
+    swarm
+        .binding
+        .handoff(
+            None,
+            &json!({"action": "request", "request_id": "R1", "revision": 1, "text": "one more detail?"}),
+            &call("h-again"),
+        )
+        .unwrap();
+    assert_eq!(swarm.binding.ready_members().unwrap(), ["alice"]);
+    swarm.binding.reserve("alice", "alice-r3").unwrap();
+    let _ = swarm.binding.requests_for("alice-r3").unwrap();
+    swarm
+        .binding
+        .handoff(
+            Some("alice-r3"),
+            &json!({"action": "reply", "request_id": "R1", "revision": 2, "text": "detail provided"}),
+            &call("h-rep2"),
+        )
+        .unwrap();
+    swarm
+        .binding
+        .member_done("alice-r3", Some("cp-r3".into()), None)
+        .unwrap();
+    swarm
+        .binding
+        .handoff(
+            None,
+            &json!({"action": "resolve", "request_id": "R1", "revision": 2}),
+            &call("h-res"),
+        )
+        .unwrap();
+}
+
+#[test]
+fn pending_uses_workspace_rate_limits_in_reason() {
+    let swarm = Swarm::new(
+        &["alice"],
+        RateLimitConfig {
+            window_secs: 60,
+            member_posts_per_window: 20,
+            run_posts_per_window: 20,
+            broadcast_recipients_per_window: 20,
+            wakes_per_window: 1,
+        },
+    );
+    swarm.post(None, "@alice step 1").unwrap();
+    swarm.binding.reserve("alice", "alice-w1").unwrap();
+    swarm
+        .binding
+        .member_done("alice-w1", Some("cp-w1".into()), None)
+        .unwrap();
+
+    // Install a more permissive second workspace afterwards so fallback `None` cannot mask workspace routing.
+    let _other = Swarm::new(
+        &["bob"],
+        RateLimitConfig {
+            window_secs: 60,
+            member_posts_per_window: 50,
+            run_posts_per_window: 50,
+            broadcast_recipients_per_window: 50,
+            wakes_per_window: 50,
+        },
+    );
+
+    // Create a pending request to cooldown-blocked alice; pending must see workspace wakes=1.
+    swarm
+        .binding
+        .handoff(
+            None,
+            &json!({"action": "request", "to": "alice", "text": "handle while cooled down"}),
+            &call("h-cool"),
+        )
+        .unwrap();
+    let Handoff::Page(pending_raw) = swarm
+        .binding
+        .handoff(None, &json!({"action": "pending"}), &call("h-cool-pend"))
+        .unwrap()
+    else {
+        panic!("expected Handoff::Page");
+    };
+    let pending: Value = serde_json::from_str(&pending_raw).unwrap();
+    let reason = pending["requests"][0]["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("Wake rate limit reached"),
+        "expected workspace cooldown reason in pending: {pending:#}"
+    );
+}
+
+#[test]
+fn wake_rate_limit_boundary_expires_consistently_at_exact_window_ms() {
+    let cfg = RateLimitConfig {
+        window_secs: 10,
+        member_posts_per_window: 10,
+        run_posts_per_window: 10,
+        broadcast_recipients_per_window: 10,
+        wakes_per_window: 1,
+    };
+    let mut limits = RateLimits::default();
+    let oldest = 1_000_000u64;
+    let window_ms = cfg.window_secs * 1000;
+    limits.record_wake(oldest, &cfg);
+
+    // 1 ms before expiry: still blocked and hint reports exact retry_at.
+    let just_before = oldest + window_ms - 1;
+    let err = limits.can_wake(just_before, &cfg).unwrap_err();
+    assert_eq!(err.0, oldest + window_ms);
+    let hint = limits.wake_cooldown_hint(just_before, &cfg).unwrap();
+    assert_eq!(hint.0, oldest + window_ms);
+
+    // At the exact boundary `now == oldest + window_ms` (`retry_at <= now`):
+    // prune, active_wake_count, can_wake, and wake_cooldown_hint MUST all agree it is expired.
+    let boundary = oldest + window_ms;
+    assert!(limits.wake_cooldown_hint(boundary, &cfg).is_none());
+    let cutoff = boundary.saturating_sub(window_ms);
+    assert_eq!(limits.active_wake_count(cutoff), 0);
+    assert!(limits.can_wake(boundary, &cfg).is_ok());
 }

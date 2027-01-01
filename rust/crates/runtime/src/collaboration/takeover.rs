@@ -94,7 +94,7 @@ impl Member {
 
     /// Whether it starts again without the coordinator.
     pub(super) fn comes_back(&self) -> bool {
-        self.taken_over() && self.generation < GENERATIONS
+        self.taken_over() && self.work_generations() < GENERATIONS
     }
 
     /// What becomes of it, for the reason of its pause.

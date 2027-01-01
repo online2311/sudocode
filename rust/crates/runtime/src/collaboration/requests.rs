@@ -628,7 +628,7 @@ impl Run {
                 let why = why.map_or_else(String::new, |why| format!(" ({why})"));
                 Some(format!("{name} failed{why}."))
             }
-            "waiting" if member.generation >= GENERATIONS => {
+            "waiting" if member.work_generations() >= GENERATIONS => {
                 Some(format!("{name} used up its {GENERATIONS} runs."))
             }
             "waiting" => {
@@ -1960,6 +1960,7 @@ impl Binding {
         starts: bool,
     ) -> Result<(Page, usize), String> {
         let mut listed = Vec::new();
+        let root = self.store.workspace();
         let page = self.page_of(pid, input, "requests", |run, name| {
             let new: BTreeSet<u64> = run.unseen(name).map(|request| request.number).collect();
             let generation = run.members.get(name).filter(|_| starts);
@@ -1970,7 +1971,7 @@ impl Binding {
             for request in &mut run.requests.list {
                 request.show(name, generation)?;
             }
-            let mut items = run.pending_items(name, |request| {
+            let mut items = run.pending_items(name, root, |request| {
                 !starts || request.needs(name) || run.responsible(request) == name
             });
             run.requests = saved;
@@ -2198,7 +2199,12 @@ impl Run {
     }
 
     /// The unfinished requests that `test` selects, as `name` sees them.
-    fn pending_items(&self, name: &str, test: impl Fn(&Request) -> bool) -> Vec<Item> {
+    fn pending_items(
+        &self,
+        name: &str,
+        workspace: Option<&std::path::Path>,
+        test: impl Fn(&Request) -> bool,
+    ) -> Vec<Item> {
         /// An answer comes with the start of its question.
         const EXCERPT: usize = 240;
         let room = Room::of(self);
@@ -2217,7 +2223,7 @@ impl Run {
             }
             let reason = match request.state {
                 State::Exception => request.reason.clone(),
-                _ => self.execution(request, latest, &request.to).1,
+                _ => self.execution_in(request, latest, &request.to, workspace).1,
             };
             if let Some(reason) = reason.filter(|_| !request.state.is_answered()) {
                 view["reason"] = json!(one_line(&reason));

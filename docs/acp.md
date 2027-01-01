@@ -1056,9 +1056,8 @@ with `_meta.sudocode.modelSwitch`. `agent` is its name:
 ```
 
 `reason.kind` is `quota_exhausted`, `unavailable` or `recovered`. In `usage`,
-`null` means that the provider did not report the amount. If both accounts offer
-the same model, `from` and `to` also name the account, as in
-`claude-sonnet (proxy/second)`. If the
+`null` means that the provider did not report the amount; for Codex responses, header
+usage populates `used`/`remaining` percentages and warns once used quota reaches 90%+. If the
 quota of a `/teamwork` or `/swarm` member is used up and no other model can take
 over, the member is paused and the key is `agentPaused`, with
 `{"reason": "…"}`. A member that stops because the user
@@ -1066,7 +1065,10 @@ over, the member is paused and the key is `agentPaused`, with
 way. Both keys are sent to every client, also without the
 [`subagentEvents`](#sub-agent-events-clientcapabilities_metasudocodesubagentevents)
 opt-in. If a call spawned the agent, `_meta.sudocode.subagent` names its stream
-and the update takes a `seq` there.
+and the update takes a `seq` there. Note that sliding-window throttling
+(`collaboration.rateLimits`) only queues/delays a wake (`Scheduled wait`) rather
+than emitting `agentPaused`; only quota exhaustion pauses the member until
+`/teamwork resume` or `/swarm resume` (or `return(model=...)`).
 
 ### Slash commands
 
@@ -1118,13 +1120,20 @@ Three experimental commands join this table when enabled in `settings.json` or
   close.
   Spec previews and management subcommands (`status`, `stop`, `abandon`,
   `/swarm board [#channel] [since [limit]]`, `/teamwork spec <JSON>`) return 0-usage status
-  replies. The status text also counts the
+  replies. `/swarm status` and `/teamwork status` show structured sections (`Requests`,
+  `Progress posts`, `Completion posts`, `Verification`, `Scheduled wait`, channels, and
+  numbered groups) plus per-channel stall reasons via `session_info_update`
+  (`_meta.sudocode.collaboration`). The status text also counts the
   [requests between members](usage.md#questions-between-members) and lists the open
-  ones. The coordinator's `handoff` calls are ordinary tool calls. Their JSON result
-  says whether the event was saved (`delivery`) and what the recipient does
-  (`execution`). A worker's request to an idle one stays `queued`, with a `reason`,
-  if the client starts members only in a coordinator turn. Peer delegation
-  (`--peer`) is rejected in ACP with
+  ones. Coordination tools (`swarm`, `swarm_channel`, `swarm_read_board`,
+  `swarm_post_message`, `swarm_wait`, `handoff`, `helper`), including channel visibility,
+  group `count`/`shards`, `from`/`succeeds`, file attachments, and `collaboration.rateLimits`
+  throttling, execute through the shared runtime and clamp member/helper permission
+  ceilings across wakes and deferred cooldown starts. The coordinator's `handoff` calls
+  are ordinary tool calls. Their JSON result says whether the event was saved
+  (`delivery`) and what the recipient does (`execution`). A worker's request to an idle
+  one stays `queued`, with a `reason`, if the client starts members only in a coordinator
+  turn. Peer delegation (`--peer`) is rejected in ACP with
   `Peer offers require an interactive mailbox receiver`.
 
 **Discovery.** Right after a successful `session/new` or `session/load`

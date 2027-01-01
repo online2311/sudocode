@@ -1465,18 +1465,64 @@ that there is quota.
 If a provider reports that the quota of a model is used up, scode does not ask
 that model again. The member becomes `paused`. The status names the model and the
 used and remaining quota, or `unknown` for an amount that the provider did not
-report. A paused worker keeps its files and its unread calls. A pause is not a
-failure and does not count as rework, but the run cannot finish while a member is
-paused, whether or not the member is required. When quota is available again, or
-after you switch the session to another model, send `/teamwork resume` or
-`/swarm resume`. That confirms it to the coordinator, which then returns the
-worker or adds the same check again. A switch of the session does not change a model
-that you chose for a member. To go on with another one, name it for this member. The
-coordinator then changes the model of the paused worker before it returns it, or adds
-the check again with it. The coordinator can also retire the member. Nothing else
-starts a member that is paused for its quota. Members that depend on a paused one,
-directly or through other queued members, say in the status that they wait for it.
-Ordinary rate limiting only delays a member.
+report. For Codex responses, scode tracks quota usage from response headers on
+successful turns; once remaining quota drops to 10% or less (used >= 90%),
+member start prompts and status display a quota warning. A paused worker keeps its
+files and its unread calls. A pause is not a failure and does not count as rework,
+but the run cannot finish while a member is paused, whether or not the member is
+required. When quota is available again, or after you switch the session to another
+model, send `/teamwork resume` or `/swarm resume`. That confirms it to the
+coordinator, which then returns the worker or adds the same check again. A switch of
+the session does not change a model that you chose for a member. To go on with
+another one, name it for this member or use `return(model=...)` on a paused or
+failed worker: it switches the worker's model cleanly while preserving its saved
+checkpoint and session, or adds the check again with it. The coordinator can also
+retire the member. Nothing else starts a member that is paused for its quota.
+Members that depend on a paused one, directly or through other queued members, say
+in the status that they wait for it. Ordinary rate limiting only delays a member.
+
+#### Worker fork and succession
+
+- **Fork (`add(from=...)`)**: starts a new worker from an existing worker's saved
+  checkpoint (`from`). Only worker-to-worker forks are allowed, and the source worker
+  must have a saved checkpoint and no restricted-channel knowledge unreadable by the
+  new worker. The fork gets a new agent ID, starts its board cursor at the current
+  head (`board_head`), preserves its own `brief`, and carries over zero open
+  requests.
+- **Succession (`add(succeeds=...)`)**: atomically replaces an inactive (`!working`)
+  top-level member of the same role (`worker`, `reviewer`, or `verifier`). It
+  transfers the predecessor's `files`, recorded writes (`written` and `held`),
+  open `handoff` requests (as requester or recipient), and downstream `depends_on`
+  edges, checks that no `depends_on` cycle or restricted-channel leak is introduced,
+  and retires the predecessor. A local helper (`parent != None`) cannot be target of
+  `succeeds`.
+
+#### Local helpers
+
+In both `/teamwork` and `/swarm`, a top-level `worker` can invoke the `helper` tool
+(`add`, `status`, `kill`) to delegate a subset of its own `files` to up to 4 active
+depth-1 local helpers (helpers count toward the run's 32 active members and cannot
+spawn further helpers).
+
+- While a helper is working or holds unconfirmed writes, it owns exclusive write
+  access to its delegated paths; write access returns to the parent worker once the
+  helper finishes or is killed.
+- `helper(action="add")` automatically opens a `parent -> helper` `handoff` request,
+  inherits only shareable channels (no restricted channel unseen by the parent or
+  helper), and clamps the helper's permission mode to the parent's ceiling (including
+  `ReadOnly`) across adds and subsequent wakes.
+- Killing or retiring the parent freezes `helper(action="add")`, tags surviving
+  helpers as `(orphaned)` in status, and transfers responsibility for `parent -> helper`
+  open requests to the coordinator.
+
+#### File attachments
+
+`swarm_post_message(..., files=[...])` and `handoff` (`request`, `reply`, `reject`)
+accept optional workspace-relative non-symlink `files` (up to 64 files per call, not
+withheld in `.scode/sessions` or `.sudocode-agents`, within a 64 MiB digest and page
+budget; invalid paths refuse before saving). On read and across restarts, each
+attached path reports its verified digest status (`unchanged`, `changed`, `missing`,
+or `unreadable`) while the post or reply text stays readable.
 
 In an editor or another ACP client you can take control of the tools, for example
 to change files yourself. This stops every running member and pauses it. The status
@@ -1801,12 +1847,43 @@ The coordinator and the members follow the same rules for posts:
 - End the final post with `[done]` and one sentence.
 - A mention never starts a reviewer or verifier.
 
+The coordinator can also add a worker with `swarm(action="add", ..., from=...)` or
+`succeeds=...`, or assign a member to a `channel` (defaults to the main channel).
+Adding a Swarm member atomically posts its public assignment `brief` (up to 16,384
+bytes and `PAGE_BYTES`-bounded; deduplicated on retry) to that channel so all eligible
+readers share context; never place credentials or private data in a `brief`. A member's
+starting read cursor skips its own brief post, and if launch fails, both the channel
+grant and tail brief are rolled back cleanly.
+
+#### Numbered groups and mention rules
+
+- **Numbered groups**: `swarm(action="add", name="mod", count=N, ...)` creates
+  homogeneous workers `mod-1..mod-N` (omit `files` on `count > 1` or use `shards`),
+  and `add(name="mod", shards=[...])` creates heterogeneous shards registered under
+  `Run.groups`, with a shared or per-shard brief post. Partial launch failures roll
+  back cleanly, and re-running fills only missing shards. `wake` and `kill` also
+  accept a group name, and intra-group `depends_on` handles killed/failed upstream
+  shards cleanly.
+- **Mention resolution**: `@mentions` resolve in strict order: exact member name >
+  `@all` / `@coordinator` > case-insensitive unique member > registered group name
+  (ambiguous names are refused; retired members are not shadowed by a same-named
+  group; fenced code and emails are ignored; each recipient wakes at most once per
+  post). Mentioning an already-delivered verifier does not wake it or trigger
+  `unmatched`; to re-run a verifier, add a fresh check with
+  `swarm(action="add", role="verifier", name=..., ...)`.
+
 The coordinator requests a verifier to run a shell check before finishing.
 A reviewer is optional. If there is one, its findings block the finish until the
 corrected work is approved or the coordinator retires that reviewer. Every
 deliverable then needs a valid review, also if the reviewer checked only some
 files. Unlike in Teamwork, several reviewers can share the files. `finish` names the
-files without a review. A successful `finish` also lists the unread mentions.
+files without a review. Unfollowed non-mention posts in side channels do not block
+`finish`; a successful `finish` still lists unread mentions.
+
+`/swarm status` (and `/teamwork status`) separates `Requests`, `Progress posts`,
+`Completion posts ([done])`, and `Verification`, shows unread post/call counts plus
+`/swarm board #name` hints and any active `Scheduled wait`, and pinpoints per-channel
+stalls without masking other working channels.
 
 #### Channels
 
@@ -1815,17 +1892,24 @@ a member can create a channel with a name and a topic, using the tool `swarm_cha
 posts in it go only to its subscribers and to the workers that they mention. The one who
 creates a channel is subscribed to it.
 
-- **Open channel**: everybody in the run can subscribe to it and read its earlier posts.
-- **Restricted channel**: it was created with a list of members. Only they, its creator and
-  the coordinator can see it, and the listed members are subscribed. Its creator and the
+- **Open channel**: omit `members` (or pass `null`). Everybody in the run can subscribe
+  to it and read its earlier posts. Passing explicit `members: []` is refused.
+- **Restricted channel**: created with a non-empty list of members. Only they, its creator
+  and the coordinator can see it, and the listed members are subscribed. Its creator and the
   coordinator can add members later. The list of channels shows it to nobody else, and
   whoever else asks for one of its posts by number is only told that the post is restricted.
 
 A subscription brings the posts from then on. Earlier ones are only shown to a member that
-asks for the history of the channel, which leaves its reading position as it is. After
-`unsubscribe`, no more posts come. The coordinator can read every channel, but gets the new
-posts only of those that it has subscribed to. Subscriptions and reading positions are saved
-with the run, so they are the same after a restart.
+asks for the history of the channel (`swarm_read_board` with `channel`, `since`, or `seq`),
+which returns `lookback: true` and leaves its reading position (`read`) unchanged (`since=next`
+pages through channel or history results). To advance your read cursor so `swarm_wait` (which
+refuses `since > read`) can park cleanly, call `swarm_read_board()` without `since`, `seq`, or
+`channel`. On `unsubscribe`, no further posts arrive, while any unread posts and `@#channel`
+calls from the subscribed `(from, until]` span remain visible across restarts and
+re-subscriptions. Calling `swarm_channel(action="list")` does not count as non-reply work.
+The coordinator can read every channel, gets new posts only for subscribed channels, and can
+wait on a specific channel across restarts with `swarm_wait(channel="#name")`. Subscriptions
+and reading positions are saved with the run, so they survive restarts.
 
 A mention in a channel works as on the main channel, with these differences:
 
@@ -1842,17 +1926,50 @@ who could read it still can. A run has at most 64 channels, archived ones includ
 
 `/swarm status` lists the channels with topic, creator and number of subscribers, and after
 each member the channels that it gets, for example `in #parser`. You see all channels, also
-the restricted ones: `/swarm board` shows the posts of all of them and names the channel of
-each post that is not in the main one. `/swarm board #parser 0 10` shows the first ten posts
-in `#parser`.
+the restricted ones: `/swarm board` shows the posts of all of them, stamps each post with its
+UTC timestamp (`Time: YYYY-MM-DD HH:MM:SS UTC`), and names the channel of each post that is
+not in the main one. `/swarm board #parser 0 10` shows the first ten posts in `#parser`.
 
 A restricted channel decides what Sudo Code sends to a member. It is no protection against
 a member that looks for the text itself. The posts are saved in plain text with the session,
-usually in the workspace. `read_file`, `grep_search`, and `glob_search` leave out the saved
-sessions and agent histories for every member, but a command in its shell can still read
-them. A member that may see a post can also repeat it elsewhere, and channel names can be
-probed (attempting to create, join, post to, or read an existing restricted channel refuses
-with an error that reveals the name exists). So do not put credentials into any channel.
+usually in the workspace. `read_file`, `grep_search`, and `glob_search` withhold the saved
+sessions and agent histories for every member (even when no restricted channel exists,
+canonicalizing symlinks, `..`, backslashes, and case), and `handoff` history/pending redacts
+earlier rounds written by members who know more restricted channels after reassignment, but a
+command in a member's shell can still read workspace files unless sandboxed. A member that
+may see a post can also repeat it elsewhere, and channel names can be probed (attempting to
+create, join, post to, or read an existing restricted channel refuses with an error that
+reveals the name exists). So do not put credentials into any channel.
+
+#### Rate limits and long catch-up
+
+Configure sliding-window Swarm rate limits in `settings.json` under `collaboration.rateLimits`
+(all positive integers; `windowSecs` max `86400`, defaults tuned safely above observed baseline):
+
+```json
+{
+  "collaboration": {
+    "rateLimits": {
+      "windowSecs": 60,
+      "memberPosts": 30,
+      "runPosts": 60,
+      "broadcastRecipients": 48,
+      "wakes": 30
+    }
+  }
+}
+```
+
+- When a post exceeds `memberPosts`, `runPosts`, or `broadcastRecipients`, `swarm_post_message`
+  returns a structured error (`{"throttled": true, "scope", "reason", "retry_at", ...}`)
+  without saving the post. `handoff` actions, `kill`, and idempotent duplicate `event_id`
+  submissions remain exempt.
+- When `wakes` is exhausted, idle workers are queued until `retry_at`, displayed in
+  `Scheduled wait` status, and automatically started once the cooldown expires (or on
+  `/swarm resume` after a restart). Sliding-window counters persist across restarts.
+- Workers reading long board backlogs (>64 read-only catch-up pages) track `catchup_wakes`
+  and preserve their `work_generations()` budget across wakes, `handoff` requests/members,
+  missed-reply reminders, and user takeover continuations.
 
 ### Questions between members
 
@@ -1900,7 +2017,9 @@ not reminded. Asking the same recipient once more before it answered makes neith
 two newer. The note at the worker's result tells the coordinator what was done.
 
 The worker that asked can also give its request to another worker or to the
-coordinator. This begins a new round, and only the new recipient can answer it. What
+coordinator. This begins a new round, and only the new recipient can answer it; earlier
+secret entries authored by a member who knows more restricted channels are hidden/redacted
+in `history` and `pending` from unprivileged recipients. What
 the earlier one still sends is kept in the history as late. The run keeps one late
 answer of a member for each round and refuses more. The coordinator can do
 this with every open request at any time, also after it was answered. That answer
