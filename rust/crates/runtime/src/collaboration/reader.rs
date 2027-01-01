@@ -44,6 +44,7 @@ struct CalledIn<'a> {
     calls: Vec<String>,
     unmatched: Vec<&'a str>,
     ambiguous: Vec<AmbiguousMention<'a>>,
+    broadcast_recipients: usize,
 }
 
 #[derive(Serialize)]
@@ -86,6 +87,8 @@ pub(super) struct Post {
     pub(super) files: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "PostKind::is_progress")]
     pub(super) kind: PostKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) created_at: Option<u64>,
     #[serde(flatten)]
     pub(super) event: EventRef,
 }
@@ -104,6 +107,7 @@ impl Post {
             channel,
             files: Vec::new(),
             kind: PostKind::Brief,
+            created_at: Some(super::limits::now_ms()),
             event,
         }
     }
@@ -299,6 +303,7 @@ impl Run {
         let mut unmatched = Vec::new();
         let mut ambiguous: Vec<AmbiguousMention<'a>> = Vec::new();
         let mut seen_ambiguous = Vec::new();
+        let mut broadcast_recipients = std::collections::BTreeSet::new();
         for target in mentions(text) {
             if let Some(ch_name) = target.strip_prefix('#') {
                 let lower = ch_name.to_ascii_lowercase();
@@ -307,6 +312,7 @@ impl Run {
                     continue;
                 }
                 if self.check_channel_call(actor, &lower, channel)? {
+                    self.collect_channel_broadcast(actor, &lower, &mut broadcast_recipients);
                     calls.push(call);
                 } else if !unmatched.contains(&target) {
                     unmatched.push(target);
@@ -323,6 +329,7 @@ impl Run {
                     if channel != MAIN {
                         return Err(format!("@all is only for the main channel. Use @#{channel} to call everybody who gets the posts of this one. Nothing was saved."));
                     }
+                    self.collect_all_broadcast(actor, &mut broadcast_recipients);
                     if !calls.iter().any(|c| c == "all") {
                         calls.push("all".to_owned());
                     }
@@ -363,6 +370,9 @@ impl Run {
                         if !self.channels.may_read(name, channel) {
                             return Err(channels::cannot_see(name, channel));
                         }
+                        if self.is_active_worker(name) {
+                            broadcast_recipients.insert(name.to_owned());
+                        }
                         if !calls.iter().any(|c| c == name) {
                             calls.push(name.to_owned());
                         }
@@ -388,7 +398,43 @@ impl Run {
             calls,
             unmatched,
             ambiguous,
+            broadcast_recipients: broadcast_recipients.len(),
         })
+    }
+
+    fn is_active_worker(&self, name: &str) -> bool {
+        self.members
+            .get(name)
+            .is_some_and(|m| m.role == "worker" && m.status != "killed")
+    }
+
+    fn collect_all_broadcast(
+        &self,
+        actor: &str,
+        recipients: &mut std::collections::BTreeSet<String>,
+    ) {
+        for (name, m) in &self.members {
+            if name != actor && m.role == "worker" && m.status != "killed" {
+                recipients.insert(name.clone());
+            }
+        }
+    }
+
+    fn collect_channel_broadcast(
+        &self,
+        actor: &str,
+        channel: &str,
+        recipients: &mut std::collections::BTreeSet<String>,
+    ) {
+        for (name, m) in &self.members {
+            if name != actor
+                && m.role == "worker"
+                && m.status != "killed"
+                && self.channels.is_current_subscriber(name, channel)
+            {
+                recipients.insert(name.clone());
+            }
+        }
     }
 
     /// Note `post` for each worker that waits for it.
@@ -502,6 +548,10 @@ impl TaskStore {
                     let _ = write!(page, "\n{indent}{line}");
                 }
             }
+            if let Some(created_at) = post.created_at {
+                let ts = super::limits::format_utc_timestamp(created_at);
+                let _ = write!(page, "\n  Time: {ts}");
+            }
             for file in &post.files {
                 let status = verifier.status(file);
                 let path = exact::reveal(&file.path);
@@ -596,6 +646,17 @@ impl Binding {
         self.store.check_events(&run.record, events)
     }
 
+    fn post_event_body(text: &str, channel: Option<&str>, files: &[Attachment]) -> Value {
+        let mut body = json!({ "text": text });
+        if let Some(channel) = channel {
+            body["channel"] = json!(channel);
+        }
+        if !files.is_empty() {
+            body["files"] = json!(files);
+        }
+        body
+    }
+
     fn post(
         &self,
         pid: Option<&str>,
@@ -620,16 +681,12 @@ impl Binding {
                 raw_files,
             )?
         };
+        let now = super::limits::now_ms();
+        let cfg = super::limits::config_for(self.store.workspace());
         let mut calls_coordinator = false;
         let mut receipt = self.update(|run| {
             let actor = run.participant(pid)?;
-            let mut body = json!({ "text": text });
-            if let Some(channel) = &channel {
-                body["channel"] = json!(channel);
-            }
-            if !files.is_empty() {
-                body["files"] = json!(files);
-            }
+            let body = Self::post_event_body(text, channel.as_deref(), &files);
             let event = run.event(&actor, &call, "post", body);
             let mut posts = run.post_index.iter();
             if let Some(post) = posts.find(|post| post.event.id == event.id) {
@@ -655,7 +712,18 @@ impl Binding {
                 calls,
                 unmatched,
                 ambiguous,
+                broadcast_recipients,
             } = run.called_in(&actor, name, text)?;
+            let kind = if text.contains("[done]") {
+                PostKind::Done
+            } else {
+                PostKind::Progress
+            };
+            run.rate_limits
+                .check_and_record_post(&actor, broadcast_recipients, now, &cfg)?;
+            if let Some(member) = run.members.get_mut(&actor) {
+                member.catchup_eligible = false;
+            }
             let mut receipt = json!({ "seq": seq });
             if !unmatched.is_empty() {
                 receipt["unmatched"] = json!(unmatched);
@@ -667,11 +735,6 @@ impl Binding {
                 receipt["files"] = json!(files);
             }
             let event = run.record.append(event);
-            let kind = if text.contains("[done]") {
-                PostKind::Done
-            } else {
-                PostKind::Progress
-            };
             let post = Post {
                 seq,
                 actor,
@@ -679,6 +742,7 @@ impl Binding {
                 channel,
                 files,
                 kind,
+                created_at: Some(now),
                 event,
             };
             run.call_members(&post);
@@ -696,6 +760,42 @@ impl Binding {
             }
         }
         Ok(receipt.to_string())
+    }
+
+    /// Seed `texts` onto the `#main` Swarm board in one atomic update for large-backlog tests.
+    #[doc(hidden)]
+    pub fn seed_board_posts(&self, texts: &[String]) -> Result<(), String> {
+        if self.mode != Mode::Swarm {
+            return Err("A swarm is required".into());
+        }
+        self.check_record()?;
+        let now = super::limits::now_ms();
+        let cfg = super::limits::config_for(self.store.workspace());
+        self.update(|run| {
+            let actor = run.participant(None)?;
+            for (idx, text) in texts.iter().enumerate() {
+                let seq = run.board_head() + 1;
+                let call_id = format!("seed:{idx}:{seq}");
+                let call = Call::of_runtime(&call_id);
+                let body = Self::post_event_body(text, None, &[]);
+                let event = run.event(&actor, &call, "post", body);
+                let event = run.record.append(event);
+                run.rate_limits
+                    .check_and_record_post(&actor, 0, now, &cfg)?;
+                run.board_seq = seq;
+                run.post_index.push(Post {
+                    seq,
+                    actor: actor.clone(),
+                    calls: Vec::new(),
+                    channel: None,
+                    files: Vec::new(),
+                    kind: PostKind::Progress,
+                    created_at: Some(now),
+                    event,
+                });
+            }
+            run.check_room()
+        })
     }
 
     fn page(&self, pid: Option<&str>, input: &Value, waits: bool) -> Result<Page, String> {

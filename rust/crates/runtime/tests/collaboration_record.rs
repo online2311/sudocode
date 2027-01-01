@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use runtime::background_tasks::BackgroundTasks;
-use runtime::collaboration::{Binding, Handoff, Mode, NewMember};
+use runtime::collaboration::{
+    init_rate_limits, Binding, Handoff, Mode, NewMember, RateLimitConfig,
+};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::{
     FsBackend, FsDirEntry, FsLock, FsMetadata, RecordLog, RecordLogMode, StdFsBackend,
@@ -269,6 +271,16 @@ fn workspace() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
+    init_rate_limits(
+        dir.path(),
+        RateLimitConfig {
+            window_secs: 60,
+            member_posts_per_window: 10_000,
+            run_posts_per_window: 10_000,
+            broadcast_recipients_per_window: 10_000,
+            wakes_per_window: 10_000,
+        },
+    );
     let path = dir.path().join("session.jsonl");
     let session = Session::new().with_workspace_root(dir.path().to_path_buf());
     session.save_to_path(&path).unwrap();
@@ -569,6 +581,16 @@ fn a_record_survives_a_restart_stays_with_its_session_and_is_deleted_with_it() {
     let dir = tempfile::tempdir().unwrap();
     config_home::use_own_config_home();
     init_workspace_flags(dir.path(), BTreeMap::from([("swarm".to_owned(), true)]));
+    init_rate_limits(
+        dir.path(),
+        RateLimitConfig {
+            window_secs: 60,
+            member_posts_per_window: 10_000,
+            run_posts_per_window: 10_000,
+            broadcast_recipients_per_window: 10_000,
+            wakes_per_window: 10_000,
+        },
+    );
     let store = SessionStore::from_cwd(dir.path()).unwrap();
     let mut session = Session::new().with_workspace_root(dir.path().to_path_buf());
     let path = store.create_handle(&session.session_id).path;

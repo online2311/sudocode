@@ -208,6 +208,8 @@ pub struct RuntimeFeatureConfig {
     experiments: BTreeMap<String, bool>,
     /// `goal.defaultBudget` section: optional default caps for new goals.
     goal_default_budget: goal::Budget,
+    /// `collaboration.rateLimits` section: sliding-window rate limits.
+    collaboration_rate_limits: crate::collaboration::RateLimitConfig,
 }
 
 /// Ordered chain of fallback model identifiers used when the primary
@@ -1050,6 +1052,7 @@ impl ConfigLoader {
             )?,
             experiments: parse_optional_experiments(&merged_value)?,
             goal_default_budget: parse_optional_goal_default_budget(&merged_value)?,
+            collaboration_rate_limits: parse_optional_collaboration_rate_limits(&merged_value)?,
         };
 
         Ok(RuntimeConfig {
@@ -1198,6 +1201,12 @@ impl RuntimeConfig {
     #[must_use]
     pub fn goal_default_budget(&self) -> &goal::Budget {
         &self.feature_config.goal_default_budget
+    }
+
+    /// Configured collaboration rate limits from `collaboration.rateLimits`.
+    #[must_use]
+    pub fn collaboration_rate_limits(&self) -> &crate::collaboration::RateLimitConfig {
+        &self.feature_config.collaboration_rate_limits
     }
 
     #[must_use]
@@ -1791,6 +1800,65 @@ fn parse_optional_model(root: &JsonValue) -> Option<String> {
         .and_then(|object| object.get("model"))
         .and_then(JsonValue::as_str)
         .map(ToOwned::to_owned)
+}
+
+fn parse_optional_collaboration_rate_limits(
+    root: &JsonValue,
+) -> Result<crate::collaboration::RateLimitConfig, ConfigError> {
+    let mut cfg = crate::collaboration::RateLimitConfig::default();
+    let Some(collab_val) = root
+        .as_object()
+        .and_then(|object| object.get("collaboration"))
+    else {
+        return Ok(cfg);
+    };
+    let Some(collab_obj) = collab_val.as_object() else {
+        return Err(ConfigError::Parse(String::from(
+            "settings `collaboration` must be an object",
+        )));
+    };
+    let Some(limits_val) = collab_obj.get("rateLimits") else {
+        return Ok(cfg);
+    };
+    let Some(limits_obj) = limits_val.as_object() else {
+        return Err(ConfigError::Parse(String::from(
+            "settings `collaboration.rateLimits` must be an object",
+        )));
+    };
+    for (key, value) in limits_obj {
+        let Some(num) = value.as_i64().filter(|&n| n >= 1) else {
+            return Err(ConfigError::Parse(format!(
+                "settings `collaboration.rateLimits.{key}` must be a positive integer"
+            )));
+        };
+        let num_u64 = u64::try_from(num).expect("positive i64 fits in u64");
+        let num_usize = usize::try_from(num_u64).map_err(|_| {
+            ConfigError::Parse(format!(
+                "settings `collaboration.rateLimits.{key}` exceeds supported integer range"
+            ))
+        })?;
+        match key.as_str() {
+            "windowSecs" => {
+                if num_u64 > crate::collaboration::limits::MAX_WINDOW_SECS {
+                    return Err(ConfigError::Parse(format!(
+                        "settings `collaboration.rateLimits.windowSecs` must be at most {}",
+                        crate::collaboration::limits::MAX_WINDOW_SECS
+                    )));
+                }
+                cfg.window_secs = num_u64;
+            }
+            "memberPosts" => cfg.member_posts_per_window = num_usize,
+            "runPosts" => cfg.run_posts_per_window = num_usize,
+            "broadcastRecipients" => cfg.broadcast_recipients_per_window = num_usize,
+            "wakes" => cfg.wakes_per_window = num_usize,
+            other => {
+                return Err(ConfigError::Parse(format!(
+                    "unknown key `collaboration.rateLimits.{other}`"
+                )));
+            }
+        }
+    }
+    Ok(cfg)
 }
 
 fn parse_optional_goal_default_budget(root: &JsonValue) -> Result<goal::Budget, ConfigError> {

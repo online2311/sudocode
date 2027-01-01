@@ -247,10 +247,16 @@ impl Assignment {
             }
             _ => None,
         };
-        if self.role == "worker" && !only_reads(tool, input) && !only_tests(tool, input) {
-            self.binding
-                .record_work()
-                .map_err(ToolError::policy_denied)?;
+        if self.role == "worker" && !only_reads(tool, input) {
+            if only_tests(tool, input) {
+                self.binding
+                    .clear_catchup(&self.pid)
+                    .map_err(ToolError::policy_denied)?;
+            } else {
+                self.binding
+                    .record_work(&self.pid)
+                    .map_err(ToolError::policy_denied)?;
+            }
         }
         Ok(started)
     }
@@ -1113,9 +1119,12 @@ fn wake(
     // The run itself only refuses a member that conflicts with one at work. A
     // check also has to come after work that is ready but not started yet.
     if !binding.ready_members()?.iter().any(|ready| ready == name) {
+        launch::schedule_pending_wake(binding, &Starter::Coordinator(ctx), fs);
         return Ok(binding.describe(name)?.to_string());
     }
-    start_member(binding, name, ctx, None, fs)
+    let started = start_member(binding, name, ctx, None, fs);
+    launch::schedule_pending_wake(binding, &Starter::Coordinator(ctx), fs);
+    started
 }
 
 fn return_work(

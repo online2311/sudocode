@@ -697,8 +697,8 @@ struct CodexServer {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-fn read_codex_request(socket: &mut std::net::TcpStream) -> Value {
-    use std::io::Read;
+fn read_codex_request(socket: &mut std::net::TcpStream) -> Option<Value> {
+    use std::io::{ErrorKind, Read};
     socket.set_nonblocking(false).unwrap();
     socket
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
@@ -706,8 +706,20 @@ fn read_codex_request(socket: &mut std::net::TcpStream) -> Value {
     let mut bytes = Vec::new();
     let (start, length) = loop {
         let mut buffer = [0_u8; 4096];
-        let size = socket.read(&mut buffer).unwrap();
-        assert_ne!(size, 0, "codex fixture request ended before headers");
+        let size = match socket.read(&mut buffer) {
+            Ok(0) if bytes.is_empty() => return None,
+            Ok(size) => {
+                assert_ne!(size, 0, "codex fixture request ended before headers");
+                size
+            }
+            Err(err)
+                if bytes.is_empty()
+                    && matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                return None;
+            }
+            Err(err) => panic!("codex fixture request read: {err}"),
+        };
         bytes.extend_from_slice(&buffer[..size]);
         if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
             let header = String::from_utf8(bytes[..end].to_vec()).unwrap();
@@ -728,7 +740,7 @@ fn read_codex_request(socket: &mut std::net::TcpStream) -> Value {
         assert_ne!(size, 0, "codex fixture request body truncated");
         bytes.extend_from_slice(&buffer[..size]);
     }
-    serde_json::from_slice(&bytes[start..start + length]).unwrap()
+    Some(serde_json::from_slice(&bytes[start..start + length]).unwrap())
 }
 
 fn next_codex_batch_call(req: &Value) -> Option<Value> {
@@ -822,7 +834,9 @@ impl CodexServer {
                     }
                     Err(error) => panic!("codex fixture accept: {error}"),
                 };
-                let req = read_codex_request(&mut socket);
+                let Some(req) = read_codex_request(&mut socket) else {
+                    continue;
+                };
                 requests_ref.lock().unwrap().push(req.clone());
                 let sse = codex_sse_body(&req);
                 let mut extra = String::new();
@@ -835,7 +849,7 @@ impl CodexServer {
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{sse}",
                     sse.len()
                 );
-                socket.write_all(response.as_bytes()).unwrap();
+                let _ = socket.write_all(response.as_bytes());
             }
         });
         Self {
@@ -863,7 +877,11 @@ impl Drop for CodexServer {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
-            worker.join().unwrap();
+            if std::thread::panicking() {
+                let _ = worker.join();
+            } else {
+                worker.join().unwrap();
+            }
         }
     }
 }

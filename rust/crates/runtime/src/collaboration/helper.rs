@@ -162,6 +162,9 @@ impl Binding {
             };
             member.permission_mode = Some(clamped_perm);
             run.members.insert(spec.name.clone(), member);
+            if let Some(parent) = run.members.get_mut(&parent_name) {
+                parent.catchup_eligible = false;
+            }
             let (subscribed_channels, restricted_channels) = run
                 .channels
                 .inherit_parent_channels(&parent_name, &spec.name, head);
@@ -286,6 +289,9 @@ impl Binding {
                 ));
             }
             run.retire(name)?;
+            if let Some(parent) = run.members.get_mut(&parent_name) {
+                parent.catchup_eligible = false;
+            }
             let status = run
                 .members
                 .get(name)

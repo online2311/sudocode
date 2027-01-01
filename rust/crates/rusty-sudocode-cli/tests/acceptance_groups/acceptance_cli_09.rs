@@ -116,6 +116,9 @@ mod pty_swarm_groups;
 #[path = "../pty_swarm_helper.rs"]
 mod pty_swarm_helper;
 
+#[path = "../pty_swarm_rate_limits.rs"]
+mod pty_swarm_rate_limits;
+
 #[path = "../pty_task_decision_ledger.rs"]
 mod pty_task_decision_ledger;
 

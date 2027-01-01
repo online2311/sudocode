@@ -78,9 +78,14 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         else {
             return Ok(());
         };
-        let Ok(ready) = binding.ready_members() else {
+        let Ok(mut ready) = binding.ready_members() else {
             return Ok(());
         };
+        if ready.is_empty() {
+            if let Ok(Some(cooldown_member)) = binding.pending_cooldown_member() {
+                ready.push(cooldown_member);
+            }
+        }
         let tool = binding.mode.tool();
         if ready.is_empty() {
             return Ok(());

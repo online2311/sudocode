@@ -21,7 +21,8 @@ fn wait_until(team: &Team, context: &str, test: impl Fn() -> bool) {
     while !test() {
         assert!(
             Instant::now() < deadline,
-            "timed out: {context}\n{:#}",
+            "timed out: {context}\n{}\n{:#}",
+            team.cli.render(common::screen_contents),
             team.run()
         );
         std::thread::sleep(Duration::from_millis(25));
@@ -193,11 +194,8 @@ fn helper_permission_ceiling_matches_read_only_parent() {
     );
     cli.set_default_timeout(TIMEOUT);
     common::expect_input_line_cleared(&cli, TIMEOUT, "ready");
-    let before = common::turn_status_marker(&cli);
-    cli.send(&format!("/swarm {START}\r")).unwrap();
-    common::expect_turn_complete_after(&cli, &before, TIMEOUT, "start swarm");
-
     let mut team = Team::attach(env, cli, "swarm");
+    team.turn(&format!("/swarm {START}"));
     let h1_script = root.join("ro-h1.json");
     let h1_brief = script_brief(
         &team.env,
@@ -216,14 +214,28 @@ fn helper_permission_ceiling_matches_read_only_parent() {
         ]),
     );
     team.add("w1", "worker", &w1_brief, "completed");
-    wait_until(&team, "ro helper replied", || {
-        team.run()["requests"]["list"][0]["state"] == "replied"
+    wait_until(&team, "ro helper replied and parent settled", || {
+        let r = team.run();
+        r["requests"]["list"][0]["state"] == "replied"
+            && r["members"]["h1"]["status"] == "waiting"
+            && r["members"]["w1"]["status"] == "waiting"
+            && r["members"]["w1"]["generation"].as_u64().unwrap_or(0) >= 2
     });
+    let w1_tag = format!(
+        "<task-id>{}</task-id>",
+        team.member("w1")["agent_id"].as_str().unwrap()
+    );
+    wait_until(&team, "w1 gen 2 result delivered to coordinator", || {
+        team.env
+            .captured_message_bodies()
+            .iter()
+            .any(|b| b.contains(&w1_tag))
+    });
+    team.turn(SETTLE);
     assert!(!root.join("ro.txt").exists());
     team.cli.send("/swarm status\r").unwrap();
-    wait_until(&team, "ro status shows helper", || {
-        team.shows("helper of w1") >= 1
-    });
+    team.expect("helper of w1", "ro status shows helper");
+    team.expect("Session is read-only", "ro status read-only banner");
     exit(team.cli);
 }
 

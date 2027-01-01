@@ -1,7 +1,10 @@
 //! State of a collaboration run that no terminal journey can hold still.
 use std::collections::BTreeMap;
 
-use runtime::collaboration::{Binding, Handoff, Mode, NewMember, Pause, ResultWaits, Undecided};
+use runtime::collaboration::{
+    init_rate_limits, Binding, Handoff, Mode, NewMember, Pause, RateLimitConfig, ResultWaits,
+    Undecided,
+};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::StdFsBackend;
 use runtime::session_tasks::{TaskStore, TaskTurn};
@@ -1946,7 +1949,17 @@ fn a_command_settles_what_could_not_be_saved() {
 
 #[test]
 fn a_member_that_was_woken_too_often_refuses_a_call() {
-    let (_dir, store, binding) = swarm();
+    let (dir, store, binding) = swarm();
+    init_rate_limits(
+        dir.path(),
+        RateLimitConfig {
+            window_secs: 60,
+            member_posts_per_window: 10_000,
+            run_posts_per_window: 10_000,
+            broadcast_recipients_per_window: 10_000,
+            wakes_per_window: 10_000,
+        },
+    );
     done(&binding, &start(&binding, "idle", "worker", &[]), None);
     let poster = start(&binding, "poster", "worker", &["b.txt"]);
     // The first generation ran, and 63 more may start.

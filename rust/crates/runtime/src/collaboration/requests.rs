@@ -1415,14 +1415,14 @@ impl Run {
     }
 
     /// What the sender of the event `seq` can know now.
-    fn receipt(&self, seq: u64) -> Result<Value, String> {
+    fn receipt_in(&self, seq: u64, root: Option<&std::path::Path>) -> Result<Value, String> {
         let found = self.requests.entry(|entry| entry.seq == seq);
         let (request, entry) = found.ok_or("Unknown event")?;
         let recipient = match entry.kind {
             Kind::Request | Kind::Resolve => request.recipient_of(entry.round),
             Kind::Reply | Kind::Reject | Kind::Waive => &request.from,
         };
-        let (execution, mut reason) = self.execution(request, entry, recipient);
+        let (execution, mut reason) = self.execution_in(request, entry, recipient, root);
         let stuck = request.state == State::Exception || self.responsible(request) != request.to;
         if let Some(why) = reason
             .as_mut()
@@ -1490,6 +1490,16 @@ impl Run {
         request: &Request,
         entry: &Entry,
         recipient: &str,
+    ) -> (&'static str, Option<String>) {
+        self.execution_in(request, entry, recipient, None)
+    }
+
+    fn execution_in(
+        &self,
+        request: &Request,
+        entry: &Entry,
+        recipient: &str,
+        root: Option<&std::path::Path>,
     ) -> (&'static str, Option<String>) {
         if let Some(late) = &entry.late {
             let kept = format!("It is kept, but changes nothing, because {late}.");
@@ -1561,7 +1571,7 @@ impl Run {
                 if let Some(circle) = self.blocks(request) {
                     return ("blocked", Some(circle));
                 }
-                let waiting = self.waiting(recipient, member);
+                let waiting = self.waiting_in(recipient, member, root);
                 let blocked = waiting.refused || matches!(status, "failed" | "killed");
                 let execution = if blocked { "blocked" } else { "queued" };
                 (execution, waiting.reason)
@@ -1871,6 +1881,7 @@ impl Binding {
         // Nobody can read past a damaged event, so do not write behind one.
         self.check_record()?;
         let accepted = Cell::new(false);
+        let root = self.store.workspace();
         let saved = self.update_any(|run| {
             let caller = run.caller(pid)?;
             let key = call.key(self.id, &caller.name);
@@ -1881,12 +1892,15 @@ impl Binding {
                         entry.event.id
                     ));
                 }
-                return Ok((entry.seq, run.receipt(entry.seq)?, true));
+                return Ok((entry.seq, run.receipt_in(entry.seq, root)?, true));
             }
             let seq = run.submit(&caller, self.spec_revision, &new)?;
+            if let Some(member) = run.members.get_mut(&caller.name) {
+                member.catchup_eligible = false;
+            }
             // The receipt has to show what this change does to the members.
             run.settle_requests();
-            let receipt = run.receipt(seq)?;
+            let receipt = run.receipt_in(seq, root)?;
             accepted.set(true);
             Ok((seq, receipt, false))
         });
@@ -1911,7 +1925,8 @@ impl Binding {
     pub fn handoff_receipt(&self, event: u64) -> Result<Option<Value>, String> {
         let run = self.store.collaboration()?;
         let run = run.filter(|run| run.id == self.id);
-        run.map(|run| run.receipt(event)).transpose()
+        let root = self.store.workspace();
+        run.map(|run| run.receipt_in(event, root)).transpose()
     }
 
     /// The requests that go on only if the coordinator acts, as a hint for it.

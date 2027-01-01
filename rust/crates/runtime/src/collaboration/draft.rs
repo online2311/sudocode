@@ -242,7 +242,7 @@ impl Binding {
             };
             run.save_draft(input, open)
                 .map_err(|error| format!("{error}. Correct the draft and submit it again."))?;
-            Ok(Some(run.approval_view()))
+            Ok(Some(run.approval_view_in(self.store.workspace())))
         })
     }
 
@@ -256,10 +256,12 @@ impl Binding {
                 } else {
                     "Your request is unchanged"
                 },
-                run.approval_view()
+                run.approval_view_in(self.store.workspace())
             ),
             // The user cancelled after the draft was saved.
-            Ok(Some(run)) if run.id == self.id && run.unapproved() => run.approval_view(),
+            Ok(Some(run)) if run.id == self.id && run.unapproved() => {
+                run.approval_view_in(self.store.workspace())
+            }
             _ => "The assignment was stopped or changed, so no draft was saved. See /teamwork status."
                 .into(),
         }

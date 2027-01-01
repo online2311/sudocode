@@ -72,9 +72,21 @@ impl Run {
             && self.remote.as_ref().is_none_or(peer::Remote::permits)
     }
 
+    fn active_wake_cooldown_in(&self, root: Option<&std::path::Path>) -> Option<(u64, String)> {
+        if self.phase != Phase::Running || self.cooldown_blocked_member().is_none() {
+            return None;
+        }
+        let cfg = super::limits::config_for(root);
+        self.rate_limits
+            .active_wake_cooldown(super::limits::now_ms(), &cfg)
+    }
+
     /// Whether nothing moves this run. `reporting` tells whether the result of
     /// an agent is still on its way, which starts the next turn by itself.
-    fn stalls(&self, reporting: &dyn Fn(&str) -> bool) -> bool {
+    fn stalls_in(&self, reporting: &dyn Fn(&str) -> bool, root: Option<&std::path::Path>) -> bool {
+        if self.active_wake_cooldown_in(root).is_some() {
+            return false;
+        }
         let run_idle = self.is_idle() && !self.members.values().any(|m| reporting(&m.agent_id));
         let chan_stalled = self.phase == Phase::Running
             && self.limit().is_none()
@@ -85,10 +97,14 @@ impl Run {
     /// Add to the status why nobody works. A result in the queue of the session
     /// starts a turn by itself. The reminder of that turn does not look at this,
     /// because it is written before the turn has the result.
-    pub(super) fn describe_stall(&self, status: &mut String) {
+    pub(super) fn describe_stall_in(&self, root: Option<&std::path::Path>, status: &mut String) {
+        if let Some((_, reason)) = self.active_wake_cooldown_in(root) {
+            let _ = write!(status, "\nScheduled wait: {}", exact::line(&reason));
+            return;
+        }
         let mut members = self.members.values();
         if self.is_idle() && members.all(|m| m.queued_results.is_empty()) {
-            let _ = write!(status, "\nNobody is at work: {}", self.stall_text());
+            let _ = write!(status, "\nNobody is at work: {}", self.stall_text_in(root));
         } else if self.phase == Phase::Running && self.limit().is_none() {
             if let Some((_, reason)) = self.channel_stall() {
                 let _ = write!(status, "\nChannel stalled: {}", format_reason(reason));
@@ -98,9 +114,12 @@ impl Run {
 
     /// The same for the reminder of the coordinator. It does not name members that
     /// start with the turn.
-    pub(super) fn stall_hint(&self) -> String {
-        if self.is_idle() && self.ready().is_empty() {
-            let text = json!(neutralize_untrusted_markup(&self.stall_text()));
+    pub(super) fn stall_hint_in(&self, root: Option<&std::path::Path>) -> String {
+        if self.active_wake_cooldown_in(root).is_some() {
+            return String::new();
+        }
+        if self.is_idle() && self.ready_in(root).is_empty() {
+            let text = json!(neutralize_untrusted_markup(&self.stall_text_in(root)));
             return format!(" Nobody is at work now: {text} Act on that first, unless the user asks for something else. If only the user can decide, say what you need and end your turn.");
         }
         if self.phase == Phase::Running && self.limit().is_none() {
@@ -144,19 +163,19 @@ impl Run {
     }
 
     /// The reason and the next step. A long reason must not hide the step.
-    fn stall_text(&self) -> String {
-        format_reason(self.stall_reason())
+    fn stall_text_in(&self, root: Option<&std::path::Path>) -> String {
+        format_reason(self.stall_reason_in(root))
     }
 
     /// Why nobody works, and what the coordinator can do about it if the reason
     /// does not say that. Whoever can go on without the coordinator comes first.
-    fn stall_reason(&self) -> Reason {
+    fn stall_reason_in(&self, workspace: Option<&std::path::Path>) -> Reason {
         let room = Room::of(self);
         let open = || {
             let request = self.first_request(None, &room)?;
             Some((format!("Open request {request}"), None))
         };
-        self.starting()
+        self.starting_in(workspace)
             .or_else(|| self.stuck_member(&room))
             .or_else(|| self.unread())
             .or_else(open)
@@ -169,7 +188,7 @@ impl Run {
     }
 
     /// Who starts with the next turn.
-    fn starting(&self) -> Option<Reason> {
+    fn starting_in(&self, root: Option<&std::path::Path>) -> Option<Reason> {
         let mut members = self.members.iter();
         if let Some((name, m)) = members.find(|(name, m)| self.can_continue(name, m).is_ok()) {
             // The run does not know whether the user still has control.
@@ -177,7 +196,7 @@ impl Run {
             return Some((stopped(name, m, why), None));
         }
         let ready: Vec<_> = self
-            .ready()
+            .ready_in(root)
             .into_iter()
             .map(|name| {
                 let member = &self.members[&name];
@@ -395,12 +414,13 @@ impl TaskStore {
 
     /// The reminder for the coordinator of `run`, as this session sees the run.
     pub(crate) fn reminder_of(&self, run: &Run) -> String {
+        let root = self.workspace();
         if self.left_by_process(run).unwrap_or(false) {
             let mut shown = run.clone();
             shown.left = true;
-            return shown.reminder();
+            return shown.reminder_in(root);
         }
-        run.reminder()
+        run.reminder_in(root)
     }
 
     /// Why loading the session stopped its run, unless the user already knows.
@@ -436,7 +456,7 @@ impl Binding {
     pub fn stalled(&self, reporting: &dyn Fn(&str) -> bool) -> Result<Option<Stalled>, String> {
         let due = |run: &Run| {
             run.id == self.id
-                && run.stalls(reporting)
+                && run.stalls_in(reporting, self.store.workspace())
                 && run.stall_notice.as_ref() != Some(&run.stall_state())
         };
         // Members that end without a saved change look busy until the next one.
@@ -450,11 +470,11 @@ impl Binding {
             };
             run.stall_notice = Some(run.stall_state());
             let reason = if run.is_idle() {
-                run.stall_text()
+                run.stall_text_in(self.store.workspace())
             } else if let Some((_, chan_reason)) = run.channel_stall_unreported(reporting) {
                 format_reason(chan_reason)
             } else {
-                run.stall_text()
+                run.stall_text_in(self.store.workspace())
             };
             Ok(Some(Stalled {
                 mode: run.mode,

@@ -1,7 +1,7 @@
 //! Which members can start now, and what became of a call.
 use super::{
-    admits, channels::Hears, pause::PAUSED, reader, Binding, DepState, Member, Mode, Pause,
-    ResultWaits, Run, TaskStore, ROLES,
+    admits, channels::Hears, limits, pause::PAUSED, reader, Binding, DepState, Member, Mode, Pause,
+    Phase, ResultWaits, Run, TaskStore, ROLES,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -26,6 +26,8 @@ pub struct Waiting {
     pub refused: bool,
     /// What it waits for. `None` if the run would let it start now.
     pub reason: Option<String>,
+    /// Cooldown expiry timestamp (Unix epoch ms) when queued by wake rate limits.
+    pub retry_at: Option<u64>,
 }
 
 /// Work of a member that no board post shows.
@@ -175,12 +177,17 @@ impl Member {
         Err(format!("Its last {LAUNCHES} launches failed. {again}"))
     }
 
+    /// Generations spent on substantive work (excluding pure board catch-up turns).
+    pub(super) const fn work_generations(&self) -> u32 {
+        self.generation.saturating_sub(self.catchup_wakes)
+    }
+
     /// Whether this waiting worker has new work and may run again.
     pub(super) fn called(&self) -> bool {
         self.role == "worker"
             && self.status == "waiting"
             && self.has_work()
-            && self.generation < GENERATIONS
+            && self.work_generations() < GENERATIONS
             && self.check_launches().is_ok()
     }
 }
@@ -188,10 +195,54 @@ impl Member {
 impl Run {
     /// Members that can all start now, beside each other. Checks come after the
     /// work.
-    pub(super) fn ready(&self) -> Vec<String> {
-        if self.limit().is_some() {
-            return Vec::new();
+    pub(super) fn ready_in(&self, root: Option<&std::path::Path>) -> Vec<String> {
+        let now = limits::now_ms();
+        let cfg = limits::config_for(root);
+        self.ready_with(now, &cfg).0
+    }
+
+    /// Name of the first called worker currently runnable except for an active
+    /// wake rate-limit cooldown.
+    pub(super) fn cooldown_blocked_member(&self) -> Option<String> {
+        if self.limit().is_some() || self.phase != Phase::Running {
+            return None;
         }
+        let active: Vec<_> = self
+            .members
+            .iter()
+            .filter(|(_, m)| m.at_work())
+            .map(|(n, m)| (n.as_str(), m))
+            .collect();
+        let in_order = ROLES
+            .iter()
+            .flat_map(|role| self.members.iter().filter(move |(_, m)| m.role == *role));
+        for (name, m) in in_order {
+            let cand = Some((name.as_str(), m.parent.as_deref()));
+            let can_start = self.can_start(name, m).is_ok() || self.can_continue(name, m).is_ok();
+            let board_wake = !can_start
+                && m.called()
+                && m.pending.is_some()
+                && self.permits().is_ok()
+                && self.check_holds(cand, &m.role, &m.paths()).is_ok();
+            if board_wake && admits(active.iter().copied(), cand, &m.role, &m.paths()).is_ok() {
+                return Some(name.clone());
+            }
+        }
+        None
+    }
+
+    pub(super) fn ready_with(
+        &self,
+        now: u64,
+        cfg: &limits::RateLimitConfig,
+    ) -> (Vec<String>, bool) {
+        if self.limit().is_some() {
+            return (Vec::new(), false);
+        }
+        let cutoff = now.saturating_sub(cfg.window_ms());
+        let active_wakes = self.rate_limits.active_wake_count(cutoff);
+        let mut wake_slots = cfg.wakes_per_window.saturating_sub(active_wakes);
+        let mut wake_blocked = false;
         let mut active: Vec<_> = self
             .members
             .iter()
@@ -204,17 +255,28 @@ impl Run {
             .flat_map(|role| self.members.iter().filter(move |(_, m)| m.role == *role));
         for (name, m) in in_order {
             let cand = Some((name.as_str(), m.parent.as_deref()));
-            let wakes = m.called()
+            let can_start = self.can_start(name, m).is_ok() || self.can_continue(name, m).is_ok();
+            let wants_wake = !can_start
+                && m.called()
                 && self.permits().is_ok()
                 && self.check_holds(cand, &m.role, &m.paths()).is_ok();
-            if (wakes || self.can_start(name, m).is_ok() || self.can_continue(name, m).is_ok())
-                && admits(active.iter().copied(), cand, &m.role, &m.paths()).is_ok()
+            let board_wake = wants_wake && m.pending.is_some();
+            if !(can_start || wants_wake)
+                || admits(active.iter().copied(), cand, &m.role, &m.paths()).is_err()
             {
-                active.push((name.as_str(), m));
-                ready.push(name.clone());
+                continue;
             }
+            if board_wake {
+                if wake_slots == 0 {
+                    wake_blocked = true;
+                    continue;
+                }
+                wake_slots -= 1;
+            }
+            active.push((name.as_str(), m));
+            ready.push(name.clone());
         }
-        ready
+        (ready, wake_blocked)
     }
 
     pub(super) fn has_unsaved(&self) -> bool {
@@ -262,11 +324,16 @@ impl Run {
         member.failed_launches += 1;
         member.staged_read = None;
         member.return_scope = None;
+        member.catchup_eligible = false;
+        let rolled_back_wake = member.wake_recorded_at.take();
         member.work.keep();
         if ended.end == End::Returned {
             member.status = "failed".into();
             member.reason = Some(ended.reason.clone());
             return Ok(());
+        }
+        if let Some(ts) = rolled_back_wake {
+            self.rate_limits.rollback_wake(ts);
         }
         if ended.end == End::Released {
             member.lost_launches += 1;
@@ -359,11 +426,28 @@ impl Run {
         None
     }
 
-    pub(super) fn waiting(&self, name: &str, member: &Member) -> Waiting {
+    pub(super) fn waiting_in(
+        &self,
+        name: &str,
+        member: &Member,
+        root: Option<&std::path::Path>,
+    ) -> Waiting {
+        let now = limits::now_ms();
+        let cfg = limits::config_for(root);
+        self.waiting_with(name, member, now, &cfg)
+    }
+
+    pub(super) fn waiting_with(
+        &self,
+        name: &str,
+        member: &Member,
+        now: u64,
+        cfg: &limits::RateLimitConfig,
+    ) -> Waiting {
         let status = member.status.as_str();
         // It does not start by itself any more, whatever else is in its way.
         let refusal = match status {
-            "waiting" if member.generation >= GENERATIONS => {
+            "waiting" if member.work_generations() >= GENERATIONS => {
                 Some("Its wake budget is exhausted.".into())
             }
             "waiting" => {
@@ -373,34 +457,44 @@ impl Run {
             _ => None,
         };
         let refused = refusal.is_some();
-        let reason = refusal.or_else(|| match status {
-            "working" => Some("It is at work and continues with this afterwards.".into()),
-            "queued" | "blocked" | "waiting" => self.waits_for(name, member).or_else(|| {
-                self.admits(
-                    Some((name, member.parent.as_deref())),
-                    &member.role,
-                    &member.paths(),
-                )
-                .err()
-            }),
-            _ => {
-                let why = member.notes().next().filter(|_| member.paused());
-                let why = why.or_else(|| member.reason.clone());
-                let why = why.map_or_else(String::new, |why| format!(" ({why})"));
-                let way_on = if member.comes_back() {
-                    ""
-                } else {
-                    " Return it to continue."
-                };
-                let held = self.held_back(name, member);
-                let held = held.map_or_else(String::new, |held| format!(" {held}"));
-                Some(format!("It is {status}{why}.{way_on}{held}"))
-            }
-        });
+        let cooldown = (!refused
+            && member.called()
+            && member.pending.is_some()
+            && self.in_the_way(name, member).is_none())
+        .then(|| self.rate_limits.wake_cooldown_hint(now, cfg))
+        .flatten();
+        let retry_at = cooldown.as_ref().map(|(at, _)| *at);
+        let reason = refusal
+            .or_else(|| cooldown.map(|(_, why)| why))
+            .or_else(|| match status {
+                "working" => Some("It is at work and continues with this afterwards.".into()),
+                "queued" | "blocked" | "waiting" => self.waits_for(name, member).or_else(|| {
+                    self.admits(
+                        Some((name, member.parent.as_deref())),
+                        &member.role,
+                        &member.paths(),
+                    )
+                    .err()
+                }),
+                _ => {
+                    let why = member.notes().next().filter(|_| member.paused());
+                    let why = why.or_else(|| member.reason.clone());
+                    let why = why.map_or_else(String::new, |why| format!(" ({why})"));
+                    let way_on = if member.comes_back() {
+                        ""
+                    } else {
+                        " Return it to continue."
+                    };
+                    let held = self.held_back(name, member);
+                    let held = held.map_or_else(String::new, |held| format!(" {held}"));
+                    Some(format!("It is {status}{why}.{way_on}{held}"))
+                }
+            });
         Waiting {
             name: name.to_owned(),
             refused,
             reason,
+            retry_at,
         }
     }
 
@@ -424,12 +518,16 @@ impl Binding {
     /// The workers with a call from post `seq` or a later one, and why each has
     /// not started on it.
     pub fn called_since(&self, seq: u64) -> Result<Vec<Waiting>, String> {
+        let now = limits::now_ms();
+        let cfg = limits::config_for(self.store.workspace());
         self.update(|run| {
             let called = run
                 .members
                 .iter()
                 .filter(|(_, m)| m.pending.is_some_and(|call| call >= seq));
-            Ok(called.map(|(name, m)| run.waiting(name, m)).collect())
+            Ok(called
+                .map(|(name, m)| run.waiting_with(name, m, now, &cfg))
+                .collect())
         })
     }
 
@@ -437,7 +535,17 @@ impl Binding {
     /// woken. Of members that conflict, only the first is here. Checks come after
     /// the work.
     pub fn ready_members(&self) -> Result<Vec<String>, String> {
-        self.update(|run| Ok(run.ready()))
+        let now = limits::now_ms();
+        let cfg = limits::config_for(self.store.workspace());
+        self.update(|run| {
+            let (ready, wake_blocked) = run.ready_with(now, &cfg);
+            if wake_blocked {
+                let _ = run.rate_limits.can_wake(now, &cfg);
+            } else if ready.is_empty() {
+                run.rate_limits.prune(now, &cfg);
+            }
+            Ok(ready)
+        })
     }
 
     /// Undo a claim whose agent never ran. The member goes back to where it was

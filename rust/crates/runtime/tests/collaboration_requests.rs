@@ -4,7 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use runtime::collaboration::{Binding, Handoff, Mode, NewMember, Pause, WaiverQuestion};
+use runtime::collaboration::{
+    init_rate_limits, Binding, Handoff, Mode, NewMember, Pause, RateLimitConfig, WaiverQuestion,
+};
 use runtime::experiments::init_workspace_flags;
 use runtime::fs_backend::{FsBackend, FsDirEntry, FsMetadata, StdFsBackend};
 use runtime::session_tasks::{TaskStore, TaskTurn};
@@ -1087,6 +1089,16 @@ fn a_full_run_keeps_room_for_the_answers() {
 #[test]
 fn a_run_holds_1024_events_of_requests_and_300_posts() {
     let mut team = Team::new(Mode::Swarm);
+    init_rate_limits(
+        team.dir.path(),
+        RateLimitConfig {
+            window_secs: 60,
+            member_posts_per_window: 10_000,
+            run_posts_per_window: 10_000,
+            broadcast_recipients_per_window: 10_000,
+            wakes_per_window: 10_000,
+        },
+    );
     let workers: Vec<_> = (1..=8).map(|number| format!("worker-{number}")).collect();
     for name in &workers {
         team.idle(name, &[&format!("{name}.rs")]);

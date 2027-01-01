@@ -6,8 +6,12 @@ use crate::collaboration::{peer::Remote, Member, Run};
 const NAMED: usize = 10;
 
 impl Run {
-    /// Refuse to finish before work was delivered and every member is settled.
-    pub(in super::super) fn check_settled(&self) -> Result<(), String> {
+    /// Refuse to finish before work was delivered and every member is settled,
+    /// reading workspace-scoped limits from `root` for any stall hint.
+    pub(in super::super) fn check_settled_in(
+        &self,
+        root: Option<&std::path::Path>,
+    ) -> Result<(), String> {
         let open: Vec<_> = self
             .members
             .iter()
@@ -31,7 +35,7 @@ impl Run {
         let step = if self.working() {
             " End your turn. The next result starts a new turn by itself.".to_owned()
         } else if self.is_idle() {
-            match self.stall_reason() {
+            match self.stall_reason_in(root) {
                 (_, Some(step)) => format!(" The next step: {step}."),
                 (reason, None) => format!(" {reason}"),
             }

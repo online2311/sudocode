@@ -669,6 +669,7 @@ impl Binding {
             let added = run.adds_write(pid, path)?;
             if let Some(member) = run.members.values_mut().find(|m| m.agent_id == pid) {
                 member.written.extend(added.then(|| path.to_owned()));
+                member.catchup_eligible = false;
             }
             Ok(added)
         })

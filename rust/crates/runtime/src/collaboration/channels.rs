@@ -74,6 +74,12 @@ impl Channels {
         name == MAIN || self.0.get(name).is_some_and(|c| c.admits(actor))
     }
 
+    pub(super) fn is_current_subscriber(&self, actor: &str, name: &str) -> bool {
+        self.0
+            .get(name)
+            .is_some_and(|c| !c.archived && c.subscribers.contains_key(actor))
+    }
+
     fn is_subscribed(&self, actor: &str, name: &str, seq: u64) -> bool {
         let Some(channel) = self.0.get(name) else {
             return false;
@@ -537,6 +543,9 @@ impl Binding {
             let actor = run.participant(pid)?;
             if action == "list" {
                 return Ok(json!({"channels": run.list_channels(&actor, None)}).to_string());
+            }
+            if let Some(member) = run.members.get_mut(&actor) {
+                member.catchup_eligible = false;
             }
             let name = named(input, "name")?.ok_or("Expected the name of the channel")?;
             match action {

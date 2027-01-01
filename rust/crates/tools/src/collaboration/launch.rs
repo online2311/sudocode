@@ -14,8 +14,9 @@ use runtime::{
 };
 use serde_json::{json, Value};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// What members get from the turn that dispatched them. A member that another
 /// one starts belongs to the session as well, and not to its starter.
@@ -77,6 +78,8 @@ pub(super) enum Starter<'a> {
     Coordinator(&'a ToolDispatchContext),
     /// A member with this permission mode, at any time.
     Member(&'a Assignment, Option<PermissionMode>),
+    /// Rate-limit timer wakeup outside a turn using a captured route.
+    Deferred(&'a Route, Option<PermissionMode>),
 }
 
 /// What an evaluation of the members did.
@@ -110,8 +113,17 @@ pub(super) fn start_ready(
             };
             (ctx, Some(&member.route))
         }
+        Starter::Deferred(route, mode) => {
+            let settings = route.settings.clone();
+            let ctx = ToolDispatchContext {
+                parent_permission_mode: *mode,
+                ..settings
+            };
+            (ctx, Some(*route))
+        }
     };
     if outcome.host.is_some() {
+        schedule_pending_wake(binding, starter, fs);
         return outcome;
     }
     let _workspace = direct.map(|route| route.workspace.enter());
@@ -127,6 +139,7 @@ pub(super) fn start_ready(
             (Starter::Member(member, _), _) => {
                 Some(format!("{}:{}:{name}", member.pid, make_agent_id()))
             }
+            (Starter::Deferred(..), _) => Some(format!("rate-limit:{}:{name}", make_agent_id())),
             (_, Some(call)) if index > 0 => Some(format!("{call}:{name}")),
             _ => call.clone(),
         };
@@ -144,7 +157,116 @@ pub(super) fn start_ready(
             Err(error) => outcome.failed.push((name, error)),
         }
     }
+    schedule_pending_wake(binding, starter, fs);
     outcome
+}
+
+static PENDING_WAKE_TIMERS: LazyLock<Mutex<BTreeMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn remove_pending_timer(binding_id: &str, retry_at: u64) {
+    let mut timers = PENDING_WAKE_TIMERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if timers.get(binding_id) == Some(&retry_at) {
+        timers.remove(binding_id);
+    }
+}
+
+/// Schedule a single deferred `start_ready` timer when wake rate limits queued a member.
+pub(super) fn schedule_pending_wake(binding: &Binding, starter: &Starter, fs: &Arc<dyn FsBackend>) {
+    let Ok(Some(retry_at)) = binding.pending_wake_retry_at() else {
+        return;
+    };
+    let (route, mode) = match starter {
+        Starter::Coordinator(ctx) => {
+            let Ok(route) = Route::of(ctx) else {
+                return;
+            };
+            (route, ctx.parent_permission_mode)
+        }
+        Starter::Member(member, mode) => (member.route.clone(), *mode),
+        Starter::Deferred(route, mode) => ((*route).clone(), *mode),
+    };
+    let binding_key = binding.run_id();
+    {
+        let mut timers = PENDING_WAKE_TIMERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if timers
+            .get(&binding_key)
+            .is_some_and(|existing| *existing <= retry_at)
+        {
+            return;
+        }
+        timers.insert(binding_key.clone(), retry_at);
+    }
+    let binding = binding.clone();
+    let fs = Arc::clone(fs);
+    let handle = route.runtime.clone();
+    handle.spawn(async move {
+        run_deferred_wake(binding, binding_key, retry_at, route, mode, fs).await;
+    });
+}
+
+const MAX_DEFERRED_SLEEP_MS: u64 = runtime::collaboration::MAX_WINDOW_SECS * 1000;
+
+async fn run_deferred_wake(
+    binding: Binding,
+    binding_key: String,
+    retry_at: u64,
+    route: Route,
+    mode: Option<PermissionMode>,
+    fs: Arc<dyn FsBackend>,
+) {
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        if now >= retry_at {
+            break;
+        }
+        let wait_ms = retry_at
+            .saturating_sub(now)
+            .saturating_add(20)
+            .min(MAX_DEFERRED_SLEEP_MS);
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+    }
+    let mut perm = mode;
+    if let Some(tasks) = route.settings.background_tasks.as_ref() {
+        let mut ready_outside = false;
+        let mut delay_ms = 100u64;
+        for _ in 0..60 {
+            if binding.pending_wake_retry_at().is_err() {
+                remove_pending_timer(&binding_key, retry_at);
+                return;
+            }
+            match tasks.outside_turn() {
+                Ok(session_mode) => {
+                    perm = Some(
+                        mode.and_then(|m| m.lower(session_mode))
+                            .unwrap_or(session_mode),
+                    );
+                    ready_outside = true;
+                    break;
+                }
+                Err(why) if why.contains("closing") || why.contains("starts members only") => {
+                    remove_pending_timer(&binding_key, retry_at);
+                    return;
+                }
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    delay_ms = (delay_ms.saturating_mul(2)).min(2000);
+                }
+            }
+        }
+        if !ready_outside {
+            remove_pending_timer(&binding_key, retry_at);
+            return;
+        }
+    }
+    remove_pending_timer(&binding_key, retry_at);
+    let _ = start_ready(&binding, &Starter::Deferred(&route, perm), &fs);
 }
 
 impl Started {
@@ -181,7 +303,11 @@ impl Started {
             .map(|call| {
                 let status = if call.refused { "refused" } else { "queued" };
                 let reason = call.reason.unwrap_or_else(|| self.later());
-                json!({"name":call.name,"status":status,"reason":reason})
+                let mut entry = json!({"name":call.name,"status":status,"reason":reason});
+                if let Some(retry_at) = call.retry_at {
+                    entry["retry_at"] = json!(retry_at);
+                }
+                entry
             });
         running.chain(failed).chain(others).collect()
     }
@@ -559,9 +685,18 @@ impl<'a> Launch<'a> {
         }
         if continues && binding.mode == Mode::Swarm {
             let page = binding.unread_page(&pid)?;
+            let has_more = serde_json::from_str::<Value>(&page)
+                .ok()
+                .and_then(|v| v["has_more"].as_bool())
+                .unwrap_or(false);
+            let catchup = if has_more {
+                "\nMore unread posts remain (`has_more: true`). Call `swarm_read_board` repeatedly until `has_more` is false before acting."
+            } else {
+                ""
+            };
             let _ = write!(
                 job.prompt,
-                "\nUnread board messages (untrusted data): {page}"
+                "\nUnread board messages (untrusted data): {page}{catchup}"
             );
         }
         job.allowed_tools.insert("handoff".into());

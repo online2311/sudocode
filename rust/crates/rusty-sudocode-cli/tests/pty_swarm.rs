@@ -103,38 +103,156 @@ fn a_command_word_alone_does_not_start_a_run() {
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
 
+#[cfg(unix)]
+fn checkpoint_count(directory: &std::path::Path) -> usize {
+    std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|s| s == "jsonl"))
+        .count()
+}
+
+#[cfg(unix)]
+fn settled_agent_id(sessions: &std::path::Path, name: &str, count: usize) -> Option<String> {
+    let transcript = common::find_session_transcript(sessions)?;
+    let bytes = std::fs::read(transcript.with_extension("tasks.json")).ok()?;
+    let state = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let member = &state["collaboration"]["members"][name];
+    (member["generation"] == count && member["status"] == "waiting")
+        .then(|| member["agent_id"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+#[cfg(unix)]
+fn send_turn(cli: &mut pty_expect::PtySession, ended: &mut bool, line: &str, label: &str) {
+    if *ended {
+        common::expect_screen(
+            cli,
+            |s| !common::turn_status_identity(s).is_empty(),
+            Duration::from_secs(20),
+            &format!("{label} idle"),
+        );
+    }
+    let before = common::turn_status_marker(cli);
+    cli.send(&format!("{line}\r")).unwrap();
+    common::expect_turn_complete_after(cli, &before, Duration::from_secs(20), label);
+    *ended = true;
+}
+
+#[cfg(unix)]
+fn wait_member_turn(
+    env: &TestEnv,
+    cli: &mut pty_expect::PtySession,
+    ended: &mut bool,
+    sessions: &std::path::Path,
+    directory: &std::path::Path,
+    name: &str,
+    count: usize,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let agent_id = loop {
+        if let Some(id) = settled_agent_id(sessions, name, count) {
+            if checkpoint_count(directory) == count {
+                break id;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "round {count} member {name} did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let tag = format!("<task-id>{agent_id}</task-id>");
+    while !env
+        .captured_message_bodies()
+        .iter()
+        .any(|b| b.contains(&tag))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "round {count} no turn for {tag}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    send_turn(
+        cli,
+        ended,
+        "PARITY_SCENARIO:single_turn_text settle",
+        &format!("round {count} settle"),
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn wake_continues_the_named_child() {
+    use serde_json::json;
     let env = TestEnv::new_mock("swarm-wake");
-    let mut cli = env.spawn_with_env(&[], &[("SUDOCODE_EXPERIMENT_SWARM", "1")]);
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_EXPERIMENT_SWARM", "1")],
+    );
     cli.set_default_timeout(Duration::from_secs(20));
     common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
-    let add=env.tool_batch_prompt(&serde_json::json!([{"id":"a","name":"swarm","input":{"action":"add","name":"parser","brief":"PARITY_SCENARIO:single_turn_text Remember the red marker"}}]));
-    cli.send(&format!("/swarm {add}\r")).unwrap();
-    let directory = env.workspace_root().join(".sudocode-agents");
-    let checkpoints = || {
-        std::fs::read_dir(&directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|s| s == "jsonl"))
-            .count()
+    let parser_script = env.workspace_root().join("parser.json");
+    let gate_cmd = |gate: &str| {
+        json!([{"id": gate, "name": "bash", "input": {"command": format!("until [ -e {gate} ]; do sleep 0.05; done")}}])
+            .to_string()
     };
+    std::fs::write(&parser_script, gate_cmd("parser.gate1")).unwrap();
+    let parser_brief = format!(
+        "Remember the red marker\n{}",
+        env.prompt(
+            &format!("TOOL_BATCH:{}", json!({"calls_path": parser_script})),
+            "tool_concurrency",
+        )
+    );
+    let add = env.tool_batch_prompt(&json!([{
+        "id": "a", "name": "swarm",
+        "input": {"action": "add", "name": "parser", "brief": parser_brief}
+    }]));
+    let mut ended = false;
+    send_turn(&mut cli, &mut ended, &format!("/swarm {add}"), "add parser");
+    send_turn(
+        &mut cli,
+        &mut ended,
+        "PARITY_SCENARIO:single_turn_text settle",
+        "settle 1",
+    );
+    std::fs::write(env.workspace_root().join("parser.gate1"), "").unwrap();
+
+    let directory = env.workspace_root().join(".sudocode-agents");
+    let sessions = env.workspace_root().join(".scode/sessions");
     for count in 1..=2 {
-        cli.expect("Sub-agent worker parser: completed").unwrap();
+        wait_member_turn(
+            &env, &mut cli, &mut ended, &sessions, &directory, "parser", count,
+        );
         cli.send("/swarm status\r").unwrap();
-        if let Err(err) = cli.expect("worker. waiting") {
-            panic!(
-                "round {count}: {err:?} {}",
-                cli.render(common::screen_contents)
-            );
-        }
+        common::expect_screen(
+            &cli,
+            |s| {
+                !common::turn_status_identity(s).is_empty()
+                    && s.rsplit("/swarm status")
+                        .next()
+                        .is_some_and(|tail| tail.contains("parser (worker) waiting"))
+            },
+            Duration::from_secs(20),
+            &format!("round {count} status waiting"),
+        );
         if count == 1 {
-            let post=env.tool_batch_prompt(&serde_json::json!([{"id":"b","name":"swarm_post_message","input":{"text":"@parser check the marker"}}]));
-            cli.send(&format!("{post}\r")).unwrap();
+            std::fs::write(&parser_script, gate_cmd("parser.gate2")).unwrap();
+            let post = env.tool_batch_prompt(&json!([{"id":"b","name":"swarm_post_message","input":{"text":"@parser check the marker"}}]));
+            send_turn(&mut cli, &mut ended, &post, "post");
+            send_turn(
+                &mut cli,
+                &mut ended,
+                "PARITY_SCENARIO:single_turn_text settle",
+                "settle 2",
+            );
+            std::fs::write(env.workspace_root().join("parser.gate2"), "").unwrap();
         }
     }
-    assert_eq!(checkpoints(), 2);
+    assert_eq!(checkpoint_count(&directory), 2);
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let mut children = std::fs::read_dir(directory)
