@@ -508,6 +508,7 @@ fn exercise_invoice_approval(env: &TestEnv, cli: &mut pty_expect::PtySession, pr
         !env.workspace_root().join("result.txt").exists(),
         "child wrote the result before approval"
     );
+    common::expect_question(cli, "Allow this tool call?", BUDGET);
     cli.send("1\r").unwrap();
     common::expect_turn_complete_after(cli, &marker, BUDGET, "approved child completed");
 }

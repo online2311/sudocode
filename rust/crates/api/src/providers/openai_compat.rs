@@ -151,6 +151,14 @@ impl OpenAiCompatClient {
         self
     }
 
+    pub(crate) fn set_dashscope(&mut self, dashscope: bool) {
+        self.http.set_dashscope(dashscope);
+    }
+
+    pub(crate) const fn dashscope(&self) -> bool {
+        self.http.dashscope()
+    }
+
     pub(crate) fn set_nexus_transport(
         &mut self,
         transport: crate::nexus_transport::NexusTransport,
@@ -249,7 +257,7 @@ impl OpenAiCompatClient {
                     .get("code")
                     .and_then(serde_json::Value::as_u64)
                     .map(|c| c as u16);
-                return Err(ApiError::Api {
+                let error = ApiError::Api {
                     status: reqwest::StatusCode::from_u16(code.unwrap_or(400))
                         .unwrap_or(reqwest::StatusCode::BAD_REQUEST),
                     error_type: ProviderErrorBody::kind_from_json(err_obj),
@@ -262,7 +270,8 @@ impl OpenAiCompatClient {
                             .unwrap_or(reqwest::StatusCode::BAD_REQUEST),
                     ),
                     retry_after: None,
-                });
+                };
+                return Err(crate::quota::classify(error, &raw));
             }
         }
         let payload = serde_json::from_str::<ChatCompletionResponse>(&body).map_err(|error| {
@@ -525,6 +534,7 @@ impl MessageStream {
                             // The preceding usage-only chunk must be consumed
                             // before the final normalized events are emitted.
                             self.done = parser.done;
+                            state.done_marker = parser.done;
                         }
                         (
                             MessageStreamParser::Responses(parser),
@@ -554,6 +564,7 @@ impl MessageStream {
                             self.progress.sse_events_read += 1;
                             self.pending.extend(state.ingest_chunk(parsed)?);
                         }
+                        state.done_marker = parser.done;
                     }
                     self.done = true;
                 }
@@ -607,6 +618,15 @@ impl MessageStream {
                 currency: usage.cost_currency.as_deref(),
             },
         );
+    }
+}
+
+impl Drop for MessageStream {
+    fn drop(&mut self) {
+        // A stream that failed can have reported usage before.
+        if let Some(usage) = self.state.usage() {
+            runtime::compaction_scope::record_usage(usage.token_usage());
+        }
     }
 }
 
@@ -761,7 +781,7 @@ impl OpenAiSseParser {
             // rather than marking it a retryable truncation and re-uploading the
             // conversation to be told the same thing. Reachable for any JSON
             // body now that `push` holds those back for this method.
-            Err(error @ ApiError::Api { .. }) => Err(error),
+            Err(error @ (ApiError::Api { .. } | ApiError::QuotaExhausted { .. })) => Err(error),
             Err(_) => Err(ApiError::incomplete_stream(
                 &self.provider,
                 &self.model,
@@ -834,6 +854,8 @@ struct ChatStreamState {
     text_finished: bool,
     finished: bool,
     stop_reason: Option<String>,
+    /// Whether `[DONE]` came. Some gateways send it without a `finish_reason`.
+    done_marker: bool,
     usage: Option<Usage>,
     tool_calls: BTreeMap<u32, ToolCallState>,
     thinking_started: bool,
@@ -853,6 +875,7 @@ impl ChatStreamState {
             text_finished: false,
             finished: false,
             stop_reason: None,
+            done_marker: false,
             usage: None,
             tool_calls: BTreeMap::new(),
             thinking_started: false,
@@ -1002,11 +1025,14 @@ impl ChatStreamState {
         if self.message_started {
             events.push(StreamEvent::MessageDelta(MessageDeltaEvent {
                 delta: MessageDelta {
-                    stop_reason: Some(
-                        self.stop_reason
-                            .clone()
-                            .unwrap_or_else(|| "end_turn".to_string()),
-                    ),
+                    stop_reason: Some(self.stop_reason.clone().unwrap_or_else(|| {
+                        let reason = if self.done_marker {
+                            "end_turn"
+                        } else {
+                            "incomplete"
+                        };
+                        reason.to_string()
+                    })),
                     stop_sequence: None,
                 },
                 usage: self.usage.clone().unwrap_or_default(),
@@ -1451,18 +1477,24 @@ impl ResponsesStreamState {
                     }
                 }
             }
+            "error" => return Err(crate::sse::stream_error(&json)),
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let resp = json.get("response").unwrap_or(&json);
-                if let Some(u) = resp.get("usage") {
+                if let Some(u) = resp.get("usage").filter(|usage| !usage.is_null()) {
                     let usage: OpenAiUsage =
                         serde_json::from_value(u.clone()).map_err(|error| {
                             ApiError::json_deserialize("OpenAI", &self.model, &u.to_string(), error)
                         })?;
                     self.usage = Some(usage.to_api_usage());
                 }
+                let event_type = frame.event_type.as_str();
+                // A failure is no completed response, like one that has an HTTP
+                // status. Only then can a compaction try its other request.
+                if let Some(error) = crate::sse::failed_response(event_type, resp) {
+                    return Err(error);
+                }
                 runtime::compaction_scope::record_completed_response()
                     .map_err(|error| ApiError::Configuration(error.to_string()))?;
-                let event_type = frame.event_type.as_str();
                 let refusal = responses_refusal(resp);
                 if runtime::compaction_scope::is_active()
                     && (event_type == "response.failed"
@@ -1587,7 +1619,7 @@ impl ResponsesStreamState {
                     stop_reason: Some(
                         self.stop_reason
                             .clone()
-                            .unwrap_or_else(|| "end_turn".to_string()),
+                            .unwrap_or_else(|| "incomplete".to_string()),
                     ),
                     stop_sequence: None,
                 },
@@ -2699,28 +2731,8 @@ fn parse_sse_frame(frame: &str, provider: &str, model: &str) -> Result<ChatSseFr
     // HTTP error status. Surface the error message directly rather than letting
     // ChatCompletionChunk deserialization fail with a cryptic 'missing field' error.
     if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&payload) {
-        if let Some(err_obj) = raw.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("provider returned an error in stream")
-                .to_string();
-            let code = err_obj
-                .get("code")
-                .and_then(serde_json::Value::as_u64)
-                .map(|c| c as u16);
-            let status = reqwest::StatusCode::from_u16(code.unwrap_or(400))
-                .unwrap_or(reqwest::StatusCode::BAD_REQUEST);
-            return Err(ApiError::Api {
-                status,
-                error_type: ProviderErrorBody::kind_from_json(err_obj),
-                message: Some(msg),
-                request_id: None,
-                body: payload.clone(),
-                retryable: false,
-                suggested_action: suggested_action_for_status(status),
-                retry_after: None,
-            });
+        if !raw["error"].is_null() {
+            return Err(crate::sse::stream_error(&raw));
         }
     }
     serde_json::from_str::<ChatCompletionChunk>(&payload)
@@ -2775,13 +2787,14 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     let request_id = request_id_from_headers(response.headers());
     let retry_after = parse_retry_after(response.headers());
     let body = response.text().await.unwrap_or_default();
+    let raw = serde_json::from_str(&body).unwrap_or_default();
     let parsed_error = serde_json::from_str::<ProviderErrorEnvelope>(&body).ok();
     let retryable = crate::error::is_retryable_http_status(status.as_u16())
         || crate::error::is_retryable_masked_400(status, &body);
 
     let suggested_action = suggested_action_for_status(status);
 
-    Err(ApiError::Api {
+    let error = ApiError::Api {
         status,
         error_type: parsed_error.as_ref().and_then(|error| error.error.kind()),
         message: parsed_error
@@ -2792,12 +2805,13 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         retryable,
         suggested_action,
         retry_after,
-    })
+    };
+    Err(crate::quota::classify(error, &raw))
 }
 
 /// Generate a suggested user action based on the HTTP status code and error context.
 /// This provides actionable guidance when API requests fail.
-fn suggested_action_for_status(status: reqwest::StatusCode) -> Option<String> {
+pub(crate) fn suggested_action_for_status(status: reqwest::StatusCode) -> Option<String> {
     match status.as_u16() {
         401 => Some("Check API key is set correctly and has not expired".to_string()),
         403 => Some("Verify API key has required permissions for this operation".to_string()),

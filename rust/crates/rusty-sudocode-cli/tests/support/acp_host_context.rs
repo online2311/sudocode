@@ -425,3 +425,97 @@ async fn acp_host_context_refreshes_queued_turns_and_fails_closed() {
         workspace.cleanup();
     }
 }
+
+async fn load_last_trace(client: &mut AcpTestClient, cwd: &std::path::Path, sid: &str) -> Value {
+    let (_, loaded) = client
+        .send_request(
+            "session/load",
+            json!({
+                "sessionId": sid, "cwd": cwd.to_string_lossy(), "mcpServers": [],
+                "_meta": {"sudocode": {"hostContext": {"version": 1}}},
+            }),
+        )
+        .await;
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    loaded["result"]["_meta"]["sudocode"]["contextRef"]["lastTraceId"].clone()
+}
+
+/// A turn that ends before its input is in the history returns the input, and
+/// the journal of completions must accept each further attempt.
+#[tokio::test]
+async fn acp_an_input_runs_again_after_its_turns_ended_without_it() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("input-attempts");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let mut client = spawn_stdio_client(&workspace);
+    initialize_with_completions(&mut client).await;
+    let meta = json!({"hostContext": {"version": 1}});
+    let response = session_new_with_meta(&mut client, &workspace.root, meta).await;
+    let sid = session_id_of(&response);
+    let method = "_sudocode/session/input";
+
+    client
+        .send_request_no_wait(method, submission(&sid, "first"))
+        .await;
+    let request = context_request(&mut client, &sid).await;
+    answer_context(&mut client, request, A).await;
+    input_finished(&mut client, "turn_complete").await;
+    let trace = load_last_trace(&mut client, &workspace.root, &sid).await;
+    assert_eq!(trace, "first");
+
+    // Every attempt fits into the journal, also with the longest client ID.
+    let (_, refused) = client
+        .send_request(method, submission(&sid, &"x".repeat(501)))
+        .await;
+    let error = refused["error"].to_string();
+    assert!(
+        error.contains("clientId must not exceed 500 bytes"),
+        "{error}"
+    );
+    let again = "again".repeat(100);
+
+    // The first attempt fails and the second is cancelled.
+    client
+        .send_request_no_wait(method, submission(&sid, &again))
+        .await;
+    let denied = context_request(&mut client, &sid).await;
+    client
+        .send_raw(&json!({"jsonrpc": "2.0", "id": denied["id"],
+            "error": {"code": -32603, "message": "not now"}}))
+        .await;
+    input_finished(&mut client, "error").await;
+    let flush = json!({"sessionId": sid, "action": "flush"});
+    client.send_request_no_wait(method, flush).await;
+    context_request(&mut client, &sid).await;
+    client
+        .send_raw(&json!({"jsonrpc": "2.0", "method": "session/cancel",
+            "params": {"sessionId": sid}}))
+        .await;
+    input_finished(&mut client, "error").await;
+    let (_, state) = client.send_request(method, submission(&sid, &again)).await;
+    let pending = state["result"]["state"]["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "one input per client ID: {state}");
+    assert_eq!(server.captured_requests().await.len(), 1);
+    client.shutdown().await;
+
+    // The journal still knows both attempts in the next process.
+    let mut client = spawn_stdio_client(&workspace);
+    initialize_with_completions(&mut client).await;
+    load_last_trace(&mut client, &workspace.root, &sid).await;
+    client
+        .send_request_no_wait(method, submission(&sid, &again))
+        .await;
+    let request = context_request(&mut client, &sid).await;
+    answer_context(&mut client, request, A).await;
+    input_finished(&mut client, "turn_complete").await;
+    let requests = server.captured_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]
+        .raw_body
+        .contains(&format!("streaming_text {again}")));
+    let trace = load_last_trace(&mut client, &workspace.root, &sid).await;
+    assert_eq!(trace, format!("{again}#3"));
+    client.shutdown().await;
+    workspace.cleanup();
+}

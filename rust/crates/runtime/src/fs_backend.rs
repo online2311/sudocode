@@ -71,12 +71,20 @@ impl Drop for BackendLock {
 }
 
 struct HostLock {
-    _file: std::fs::File,
+    file: std::fs::File,
 }
 
 impl FsLock for HostLock {
     fn renew(&self) -> io::Result<bool> {
         Ok(true)
+    }
+}
+
+impl Drop for HostLock {
+    // Closing the file is not enough: a child process that is being started may
+    // still hold a copy of the descriptor, and the lock with it.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -166,6 +174,9 @@ pub enum ManagedRoot {
     /// The session's todo list.
     Todos,
 }
+
+/// Where a standalone session keeps its sub-agents, in its workspace.
+pub const SUB_AGENTS_DIR: &str = ".sudocode-agents";
 
 /// Names of the per-agent subtrees sudocode creates under the agents base.
 ///
@@ -1042,7 +1053,7 @@ impl FsBackend for StdFsBackend {
             .truncate(false)
             .open(path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Arc::new(HostLock { _file: file }))),
+            Ok(()) => Ok(Some(Arc::new(HostLock { file }))),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(error)) => Err(error),
         }

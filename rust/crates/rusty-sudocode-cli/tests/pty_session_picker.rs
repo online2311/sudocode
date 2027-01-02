@@ -233,7 +233,7 @@ fn cancelled_session_picker_does_not_consume_the_next_agent_answer() {
     common::expect_input_line_cleared(&child, env.timeout(), "cancelled picker");
     let prompt = env.prompt("", "ask_user_question_roundtrip");
     child.send(&format!("{prompt}\r")).unwrap();
-    child.expect("Which colour?").unwrap();
+    common::expect_question(&child, "Which colour?", env.timeout());
     child.send("\r").unwrap();
     child.expect("ask_user_question answered:").unwrap();
     common::expect_input_line_cleared(&child, env.timeout(), "answered question");

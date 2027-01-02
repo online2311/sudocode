@@ -327,34 +327,59 @@ fn payload_dirs(transcript: &Path, session_id: &str) -> impl Iterator<Item = Pat
         Session::response_captures_dir_for(transcript, session_id),
         Some(context_dir(transcript)),
         Some(transcript.with_extension("writers")),
+        Some(crate::collaboration::records(transcript)),
     ]
     .into_iter()
     .flatten()
 }
 
-/// Whether reclamation still has anything to delete: a transcript (source or
-/// backup) or one of their payload directories.
+/// What goes with a session: each transcript (source or backup), and its
+/// sidecars and payload directories.
+fn owned_storage(
+    fs: &dyn FsBackend,
+    transcript: &Path,
+    session_id: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut transcripts = crate::session_backup::paths(fs, transcript)?;
+    transcripts.push(transcript.to_owned());
+    let owned = transcripts.into_iter().flat_map(|path| {
+        let beside = sidecars(&path)
+            .into_iter()
+            .chain(payload_dirs(&path, session_id));
+        let beside: Vec<_> = beside.collect();
+        std::iter::once(path).chain(beside)
+    });
+    Ok(owned.collect())
+}
+
+/// Everything that belongs to a session, also the binding that outlives it. A
+/// session opened from a backup ends with the binding of its source as well.
+pub(crate) fn session_storage(
+    fs: &dyn FsBackend,
+    transcript: &Path,
+    session_id: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut owned = owned_storage(fs, transcript, session_id)?;
+    owned.push(binding_path(transcript));
+    let source = crate::session_backup::owner(transcript);
+    if source != transcript {
+        owned.push(binding_path(&source));
+    }
+    Ok(owned)
+}
+
+/// Whether reclamation still has anything to delete.
 fn owned_storage_remains(
     fs: &dyn FsBackend,
     transcript: &Path,
     session_id: &str,
 ) -> Result<bool, String> {
-    let backups = crate::session_backup::paths(fs, transcript)?;
-    for path in backups
-        .iter()
-        .map(PathBuf::as_path)
-        .chain(std::iter::once(transcript))
-    {
-        for owned in std::iter::once(path.to_path_buf())
-            .chain(sidecars(path))
-            .chain(payload_dirs(path, session_id))
+    for owned in owned_storage(fs, transcript, session_id)? {
+        if fs
+            .exists(&owned.to_string_lossy())
+            .map_err(|error| error.to_string())?
         {
-            if fs
-                .exists(&owned.to_string_lossy())
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(true);
-            }
+            return Ok(true);
         }
     }
     Ok(false)

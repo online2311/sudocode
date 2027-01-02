@@ -466,6 +466,18 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                     EngineEvent::GoalStopped(goal) if options.verbose => {
                         eprintln!("{}", goal.notice());
                     }
+                    // A stopped run is reported only once, so always show it.
+                    EngineEvent::CollaborationStalled(stalled)
+                        if options.verbose || !stalled.can_resume =>
+                    {
+                        eprintln!("{}", stalled.notice());
+                    }
+                    // Another model or a pause changes what the user pays and gets.
+                    EngineEvent::Subagent(event) => {
+                        if let Some(notice) = event.update.notice() {
+                            eprintln!("{notice}");
+                        }
+                    }
                     _ => {}
                 }
             }

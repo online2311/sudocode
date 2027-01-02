@@ -142,11 +142,16 @@ pub(crate) fn engine_event_to_session_update(
             subagent_events,
             None,
         ),
-        EngineEvent::Subagent(event) if subagent_events => subagent_update(event),
-        EngineEvent::GoalStopped(goal) => {
-            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(sudocode_meta(
-                Map::from_iter([("goal".into(), json!(goal))]),
-            )))
+        // What the user has to know goes to every client, also to one that
+        // takes no sub-agent stream.
+        EngineEvent::Subagent(event) if subagent_events || event.update.notice().is_some() => {
+            subagent_update(event)
+        }
+        EngineEvent::GoalStopped(goal) => session_info("goal", json!(goal)),
+        EngineEvent::CollaborationStalled(stalled) => collaboration_stalled(&stalled),
+        // Otherwise the call is an input, and the client sees that one.
+        EngineEvent::CoordinatorCalled(called) if !called.starts_turn => {
+            coordinator_called(&called)
         }
         // Usage/ModelResolved/PromptCache/AutoCompaction/ToolProgress/HookProgress/
         // State/TurnStarted/Notice/etc. have no ACP session/update equivalent:
@@ -169,6 +174,41 @@ fn sudocode_meta(entries: Map<String, Value>) -> Option<Map<String, Value>> {
     let mut meta = Map::new();
     meta.insert("sudocode".to_string(), Value::Object(entries));
     Some(meta)
+}
+
+/// An outcome of the session as `_meta.sudocode.<key>`.
+fn session_info(key: &str, value: Value) -> SessionUpdate {
+    SessionUpdate::SessionInfoUpdate(
+        SessionInfoUpdate::new().meta(sudocode_meta(Map::from_iter([(key.into(), value)]))),
+    )
+}
+
+fn collaboration_stalled(stalled: &runtime::collaboration::Stalled) -> SessionUpdate {
+    let mut run = json!({
+        "mode": stalled.mode.tool(),
+        "status": if stalled.can_resume { "stalled" } else { "stopped" },
+        "reason": stalled.reason,
+    });
+    if stalled.can_resume {
+        run["resume"] = json!(format!("{} resume", stalled.mode.slash()));
+    }
+    session_info("collaboration", run)
+}
+
+/// A call that no turn follows. The client learns where it is, not its text.
+fn coordinator_called(called: &engine_core::engine_events::CoordinatorCalled) -> SessionUpdate {
+    let mut run = json!({
+        "mode": called.mode.tool(),
+        "status": "called",
+        "startsTurn": false,
+    });
+    if !called.posts.is_empty() {
+        run["posts"] = json!(called.posts);
+    }
+    if !called.requests.is_empty() {
+        run["requests"] = json!(called.requests);
+    }
+    session_info("collaboration", run)
 }
 
 /// The tools that spawn a sub-agent, under any spelling the model uses.
@@ -341,7 +381,28 @@ fn subagent_update(event: SubagentEvent) -> SessionUpdate {
             failure_kind,
         } => tool_result_update(id, &name, output, is_error, failure_kind, true, stream),
         SubagentUpdate::Lifecycle(lifecycle) => lifecycle_update(*lifecycle, stream),
+        SubagentUpdate::ModelSwitched { agent, switch } => {
+            let switch = json!({
+                "agent": agent,
+                "from": switch.from,
+                "to": switch.to,
+                "reason": switch.reason,
+            });
+            agent_info("modelSwitch", switch, stream)
+        }
+        SubagentUpdate::Paused { reason } => {
+            agent_info("agentPaused", json!({ "reason": reason }), stream)
+        }
     }
+}
+
+/// `value` as `_meta.sudocode.<key>`, beside the agent that it is about.
+fn agent_info(key: &str, value: Value, stream: Option<Value>) -> SessionUpdate {
+    let mut sudocode = Map::from_iter([(key.into(), value)]);
+    if let Some(stream) = stream {
+        sudocode.insert("subagent".into(), stream);
+    }
+    SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(sudocode_meta(sudocode)))
 }
 
 /// `started` / `finished` of a spawned agent: a status-less update of the

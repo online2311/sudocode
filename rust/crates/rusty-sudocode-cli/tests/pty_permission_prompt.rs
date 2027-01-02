@@ -28,8 +28,8 @@ fn permission_prompt_allow_runs_the_tool() {
         return;
     }
 
-    // workspace-write + a bash command → bash requires danger-full-access →
-    // the REPL asks for approval.
+    // workspace-write + a bash command that does more than look → bash requires
+    // danger-full-access → the REPL asks for approval.
     let mut sess = env.spawn(&[
         "--permission-mode",
         "workspace-write",
@@ -38,7 +38,7 @@ fn permission_prompt_allow_runs_the_tool() {
     ]);
     common::expect_input_line_cleared(&sess, LIVE_TIMEOUT, "REPL input ready");
     let marker = common::turn_status_marker(&sess);
-    sess.send("Run the bash command `echo perm_prompt_ok` and report its output.\r")
+    sess.send("Run the bash command `sh -c 'echo perm_prompt_ok'` and report its output.\r")
         .expect("send prompt");
 
     // If the model declines to use bash, skip gracefully: the choice panel is
@@ -56,6 +56,8 @@ fn permission_prompt_allow_runs_the_tool() {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+
+    common::expect_question(&sess, "Allow this tool call?", long);
 
     // Quick-select "1" (Allow once); the command then runs and its output surfaces.
     sess.send("1").expect("allow once");

@@ -6,10 +6,14 @@ use engine_events::{
     ContentBlock, EngineCommand, EngineEvent, InputAction, InputState, PendingInput, PromptContext,
     TurnInput,
 };
-use runtime::turn_input::TurnInputInbox;
+use runtime::turn_input::{Brings, TurnInputInbox};
 use serde_json::{json, Value};
 
 use crate::input_queue::{QueuedInput, TurnInputCoordinator};
+
+/// The journal of completions takes a trace of 512 bytes, and the trace of a
+/// further attempt has a suffix such as `#2`.
+const MAX_CLIENT_ID_BYTES: usize = 500;
 
 #[derive(Debug, Clone)]
 struct Receipt {
@@ -22,7 +26,7 @@ struct State {
     queue: TurnInputCoordinator<Receipt>,
     accepted: HashMap<String, u64>,
     revision: u64,
-    native: bool,
+    used_by: UsedBy,
     background_watched: bool,
     background: crate::background_completion::Completions,
     lifecycle_held: Option<Lifecycle>,
@@ -31,6 +35,18 @@ struct State {
     inbox: Option<TurnInputInbox>,
     interaction_controls: usize,
     interaction_bindings: usize,
+    /// The queue is paused only because the user took control of the tools.
+    paused_by_control: bool,
+}
+
+/// Who has used the queue so far.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum UsedBy {
+    Nobody,
+    /// The engine, for the answer to a request. The client follows the state.
+    Engine,
+    /// The client, so scode also starts turns for results here.
+    Client,
 }
 
 #[derive(Clone, Copy)]
@@ -45,13 +61,14 @@ impl Default for State {
             queue: TurnInputCoordinator::new(),
             accepted: HashMap::new(),
             revision: 0,
-            native: false,
+            used_by: UsedBy::Nobody,
             background_watched: false,
             background: crate::background_completion::Completions::default(),
             lifecycle_held: None,
             active_turn_id: None,
             interaction_controls: 0,
             interaction_bindings: 0,
+            paused_by_control: false,
             inbox: None,
         }
     }
@@ -75,6 +92,14 @@ impl Drop for InteractionControlLease {
 }
 
 impl State {
+    fn is_published(&self) -> bool {
+        self.used_by != UsedBy::Nobody
+    }
+
+    fn is_native(&self) -> bool {
+        self.used_by == UsedBy::Client
+    }
+
     fn recall_human(&mut self) -> Value {
         let items = self.queue.recall_human();
         let mut recalled = Vec::with_capacity(items.len());
@@ -135,6 +160,11 @@ impl State {
         if client_id.is_empty() {
             return Err("clientId must not be empty".into());
         }
+        if client_id.len() > MAX_CLIENT_ID_BYTES {
+            return Err(format!(
+                "clientId must not exceed {MAX_CLIENT_ID_BYTES} bytes"
+            ));
+        }
         if input.text.trim().is_empty() && input.attachments.is_empty() {
             return Err("input must contain text or an attachment".into());
         }
@@ -155,7 +185,7 @@ impl State {
                 is_command,
             };
             if item.input.source == engine_events::InputSource::Human && delivery.is_steer() {
-                self.queue.resume();
+                self.resume();
             }
             let id = if delivery.is_steer() && !item.is_command && self.queue.can_deliver() {
                 let input = self.queue.steer(item);
@@ -172,17 +202,18 @@ impl State {
 
     fn observe_notification(&mut self, event: &EngineEvent) -> bool {
         let notification = match event {
-            EngineEvent::BackgroundTask(event) if self.native => {
+            EngineEvent::BackgroundTask(event) if self.is_native() => {
                 self.background.observe(event).map(|finished| {
                     (
                         format!("background:{}", finished.id),
                         finished.prompt,
                         finished.display,
                         engine_events::InputSource::Background,
+                        None,
                     )
                 })
             }
-            EngineEvent::SubagentCompletionReady(finished) if self.native => {
+            EngineEvent::SubagentCompletionReady(finished) if self.is_native() => {
                 finished.completion_notification.clone().map(|prompt| {
                     (
                         format!("subagent:{}", finished.source_key()),
@@ -193,12 +224,22 @@ impl State {
                             finished.status.as_deref().unwrap_or("finished")
                         ),
                         engine_events::InputSource::Subagent,
+                        Some(Brings::Result(finished.agent.agent_id.clone())),
                     )
                 })
             }
+            EngineEvent::CoordinatorCalled(called) if self.is_native() && called.starts_turn => {
+                Some((
+                    called.id.clone(),
+                    called.prompt.clone(),
+                    called.display.clone(),
+                    engine_events::InputSource::Subagent,
+                    Some(Brings::Calls(called.id.clone())),
+                ))
+            }
             _ => None,
         };
-        if let Some((client_id, text, display, source)) = notification {
+        if let Some((client_id, text, display, source, brings)) = notification {
             if self.accepted.contains_key(&client_id) {
                 return false;
             }
@@ -209,6 +250,7 @@ impl State {
                     display,
                     source,
                     pasted: Vec::new(),
+                    brings,
                     attachments: Vec::new(),
                 },
                 receipt: Some(Receipt {
@@ -235,6 +277,32 @@ impl State {
             return true;
         }
         false
+    }
+
+    fn resume(&mut self) {
+        self.queue.resume();
+        self.paused_by_control = false;
+    }
+
+    fn holds_human(&self) -> bool {
+        let human = |(item, _): (&QueuedInput<Receipt>, _)| {
+            item.input.source == engine_events::InputSource::Human
+        };
+        self.queue.entries().any(human)
+    }
+
+    fn pause(&mut self, by_control: bool) {
+        let paused = self.queue.is_paused();
+        if self.queue.is_running() {
+            self.queue.cancel_turn();
+        } else if self.queue.has_pending_input() {
+            // Cancel can arrive after admission but before the first worker starts.
+            self.queue.cancel_turn();
+            self.queue.finish_turn();
+        }
+        // What the user has paused stays paused.
+        self.paused_by_control = by_control && (self.paused_by_control || !paused);
+        self.revision += 1;
     }
 
     fn admit(&mut self, inputs: Vec<TurnInput>, inbox: Option<&TurnInputInbox>) {
@@ -292,7 +360,13 @@ impl SessionInputs {
             action,
             InputAction::AcquireLifecycle { .. } | InputAction::ReleaseLifecycle { .. }
         ) {
-            state.native = true;
+            let is_answer = matches!(&action, InputAction::Submit { input, .. }
+                if matches!(input.source, engine_events::InputSource::Interaction(_)));
+            state.used_by = state.used_by.max(if is_answer {
+                UsedBy::Engine
+            } else {
+                UsedBy::Client
+            });
         }
         let mut cancel = false;
         let mut receipt = json!({});
@@ -307,7 +381,7 @@ impl SessionInputs {
                 receipt["id"] = json!(state.submit(
                     client_id,
                     draft,
-                    input,
+                    *input,
                     delivery,
                     context.map(|context| *context),
                     inbox
@@ -325,7 +399,7 @@ impl SessionInputs {
                         state.flush_queue(inbox);
                     } else {
                         cancel = true;
-                        state.queue.cancel_turn();
+                        state.pause(false);
                     }
                 } else if state.queue.has_pending_followup() {
                     state.queue.resume();
@@ -369,16 +443,39 @@ impl SessionInputs {
         state.revision += 1;
         let snapshot = state.snapshot();
         receipt["state"] = json!(snapshot);
-        Ok((receipt, state.native.then_some(snapshot), cancel))
+        Ok((receipt, state.is_published().then_some(snapshot), cancel))
     }
 
     pub(crate) async fn changed(&self) {
         self.1.notified().await;
     }
 
+    /// The user does not have control, so a queue that a takeover paused goes on
+    /// once no input of the user waits there.
+    pub(crate) fn return_control(&self) -> Option<InputState> {
+        let mut state = self.lock();
+        if !state.paused_by_control || state.holds_human() {
+            return None;
+        }
+        state.resume();
+        state.revision += 1;
+        state.is_published().then(|| state.snapshot())
+    }
+
+    /// Whether a call of the coordinator waits until the user resumes the queue.
+    pub(crate) fn holds_call(&self) -> bool {
+        let state = self.lock();
+        let call = |(item, _): (&QueuedInput<Receipt>, _)| {
+            matches!(item.input.brings, Some(Brings::Calls(_)))
+        };
+        state.queue.is_paused()
+            && (!state.paused_by_control || state.holds_human())
+            && state.queue.entries().any(call)
+    }
+
     pub(crate) fn can_start_goal(&self) -> bool {
         let state = self.lock();
-        state.native
+        state.is_native()
             && state.lifecycle_held.is_none()
             && state.interaction_controls == 0
             && state.queue.can_start_goal()
@@ -411,7 +508,7 @@ impl SessionInputs {
             state.queue.start_turn();
             state.revision += 1;
         }
-        state.native.then(|| state.snapshot())
+        state.is_published().then(|| state.snapshot())
     }
 
     pub(crate) fn begin_interaction_control(
@@ -483,24 +580,19 @@ impl SessionInputs {
 
     pub(crate) fn watch_background(&self) -> bool {
         let mut state = self.lock();
-        if !state.native || state.background_watched {
+        if !state.is_native() || state.background_watched {
             return false;
         }
         state.background_watched = true;
         true
     }
 
-    pub(crate) fn cancel(&self) -> Option<InputState> {
+    /// Cancel the turn and hold what is queued, because the user wants that or
+    /// takes control of the tools.
+    pub(crate) fn pause(&self, by_control: bool) -> Option<InputState> {
         let mut state = self.lock();
-        if state.queue.is_running() {
-            state.queue.cancel_turn();
-        } else if state.queue.has_pending_input() {
-            // Cancel can arrive after admission but before the first worker starts.
-            state.queue.cancel_turn();
-            state.queue.finish_turn();
-        }
-        state.revision += 1;
-        state.native.then(|| state.snapshot())
+        state.pause(by_control);
+        state.is_published().then(|| state.snapshot())
     }
 
     pub(crate) fn observe(&self, event: &EngineEvent) -> Option<InputState> {
@@ -515,13 +607,16 @@ impl SessionInputs {
                 | EngineEvent::InteractionDeliveryReturned(_)
                 | EngineEvent::BackgroundTask(_)
                 | EngineEvent::SubagentCompletionReady(_)
+                | EngineEvent::CoordinatorCalled(_)
         ) {
             return None;
         }
         let mut state = self.lock();
         if matches!(
             event,
-            EngineEvent::BackgroundTask(_) | EngineEvent::SubagentCompletionReady(_)
+            EngineEvent::BackgroundTask(_)
+                | EngineEvent::SubagentCompletionReady(_)
+                | EngineEvent::CoordinatorCalled(_)
         ) {
             // Output chunks are not queue changes. Publish only a newly admitted completion.
             if !state.observe_notification(event) {
@@ -530,7 +625,9 @@ impl SessionInputs {
             self.1.notify_one();
         }
         match event {
-            EngineEvent::BackgroundTask(_) | EngineEvent::SubagentCompletionReady(_) => {}
+            EngineEvent::BackgroundTask(_)
+            | EngineEvent::SubagentCompletionReady(_)
+            | EngineEvent::CoordinatorCalled(_) => {}
             EngineEvent::TurnStarted { .. } => {
                 if state.queue.can_start() {
                     state.queue.start_turn();
@@ -567,7 +664,7 @@ impl SessionInputs {
             _ => unreachable!(),
         }
         state.revision += 1;
-        state.native.then(|| state.snapshot())
+        state.is_published().then(|| state.snapshot())
     }
 
     /// Lease one FIFO batch; keep ownership until the runtime's durable callback.

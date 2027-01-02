@@ -96,45 +96,163 @@ fn a_command_word_alone_does_not_start_a_run() {
     }
     cli.send("/swarm status\r").unwrap();
     cli.expect("No /swarm run").unwrap();
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), 0);
     cli.send("/teamwork -- deliver\r").unwrap();
-    cli.expect("Review this assignment: deliver").unwrap();
+    cli.expect(r"Review this assignment:\s+deliver").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
 
+#[cfg(unix)]
+fn checkpoint_count(directory: &std::path::Path) -> usize {
+    std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|s| s == "jsonl"))
+        .count()
+}
+
+#[cfg(unix)]
+fn settled_agent_id(sessions: &std::path::Path, name: &str, count: usize) -> Option<String> {
+    let transcript = common::find_session_transcript(sessions)?;
+    let bytes = std::fs::read(transcript.with_extension("tasks.json")).ok()?;
+    let state = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let member = &state["collaboration"]["members"][name];
+    (member["generation"] == count && member["status"] == "waiting")
+        .then(|| member["agent_id"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+#[cfg(unix)]
+fn send_turn(cli: &mut pty_expect::PtySession, ended: &mut bool, line: &str, label: &str) {
+    if *ended {
+        common::expect_screen(
+            cli,
+            |s| !common::turn_status_identity(s).is_empty(),
+            Duration::from_secs(20),
+            &format!("{label} idle"),
+        );
+    }
+    let before = common::turn_status_marker(cli);
+    cli.send(&format!("{line}\r")).unwrap();
+    common::expect_turn_complete_after(cli, &before, Duration::from_secs(20), label);
+    *ended = true;
+}
+
+#[cfg(unix)]
+fn wait_member_turn(
+    env: &TestEnv,
+    cli: &mut pty_expect::PtySession,
+    ended: &mut bool,
+    sessions: &std::path::Path,
+    directory: &std::path::Path,
+    name: &str,
+    count: usize,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let agent_id = loop {
+        if let Some(id) = settled_agent_id(sessions, name, count) {
+            if checkpoint_count(directory) == count {
+                break id;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "round {count} member {name} did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let tag = format!("<task-id>{agent_id}</task-id>");
+    while !env
+        .captured_message_bodies()
+        .iter()
+        .any(|b| b.contains(&tag))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "round {count} no turn for {tag}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    send_turn(
+        cli,
+        ended,
+        "PARITY_SCENARIO:single_turn_text settle",
+        &format!("round {count} settle"),
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn wake_continues_the_named_child() {
+    use serde_json::json;
     let env = TestEnv::new_mock("swarm-wake");
-    let mut cli = env.spawn_with_env(&[], &[("SUDOCODE_EXPERIMENT_SWARM", "1")]);
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_EXPERIMENT_SWARM", "1")],
+    );
     cli.set_default_timeout(Duration::from_secs(20));
     common::expect_input_line_cleared(&cli, Duration::from_secs(15), "ready");
-    let add=env.tool_batch_prompt(&serde_json::json!([{"id":"a","name":"swarm","input":{"action":"add","name":"parser","brief":"PARITY_SCENARIO:single_turn_text Remember the red marker"}}]));
-    cli.send(&format!("/swarm {add}\r")).unwrap();
-    let directory = env.workspace_root().join(".sudocode-agents");
-    let checkpoints = || {
-        std::fs::read_dir(&directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|s| s == "jsonl"))
-            .count()
+    let parser_script = env.workspace_root().join("parser.json");
+    let gate_cmd = |gate: &str| {
+        json!([{"id": gate, "name": "bash", "input": {"command": format!("until [ -e {gate} ]; do sleep 0.05; done")}}])
+            .to_string()
     };
+    std::fs::write(&parser_script, gate_cmd("parser.gate1")).unwrap();
+    let parser_brief = format!(
+        "Remember the red marker\n{}",
+        env.prompt(
+            &format!("TOOL_BATCH:{}", json!({"calls_path": parser_script})),
+            "tool_concurrency",
+        )
+    );
+    let add = env.tool_batch_prompt(&json!([{
+        "id": "a", "name": "swarm",
+        "input": {"action": "add", "name": "parser", "brief": parser_brief}
+    }]));
+    let mut ended = false;
+    send_turn(&mut cli, &mut ended, &format!("/swarm {add}"), "add parser");
+    send_turn(
+        &mut cli,
+        &mut ended,
+        "PARITY_SCENARIO:single_turn_text settle",
+        "settle 1",
+    );
+    std::fs::write(env.workspace_root().join("parser.gate1"), "").unwrap();
+
+    let directory = env.workspace_root().join(".sudocode-agents");
+    let sessions = env.workspace_root().join(".scode/sessions");
     for count in 1..=2 {
-        cli.expect("Sub-agent worker parser: completed").unwrap();
+        wait_member_turn(
+            &env, &mut cli, &mut ended, &sessions, &directory, "parser", count,
+        );
         cli.send("/swarm status\r").unwrap();
-        if let Err(err) = cli.expect("worker. waiting") {
-            panic!(
-                "round {count}: {err:?} {}",
-                cli.render(common::screen_contents)
-            );
-        }
+        common::expect_screen(
+            &cli,
+            |s| {
+                !common::turn_status_identity(s).is_empty()
+                    && s.rsplit("/swarm status")
+                        .next()
+                        .is_some_and(|tail| tail.contains("parser (worker) waiting"))
+            },
+            Duration::from_secs(20),
+            &format!("round {count} status waiting"),
+        );
         if count == 1 {
-            let post=env.tool_batch_prompt(&serde_json::json!([{"id":"b","name":"swarm_post_message","input":{"text":"@parser check the marker"}}]));
-            cli.send(&format!("{post}\r")).unwrap();
+            std::fs::write(&parser_script, gate_cmd("parser.gate2")).unwrap();
+            let post = env.tool_batch_prompt(&json!([{"id":"b","name":"swarm_post_message","input":{"text":"@parser check the marker"}}]));
+            send_turn(&mut cli, &mut ended, &post, "post");
+            send_turn(
+                &mut cli,
+                &mut ended,
+                "PARITY_SCENARIO:single_turn_text settle",
+                "settle 2",
+            );
+            std::fs::write(env.workspace_root().join("parser.gate2"), "").unwrap();
         }
     }
-    assert_eq!(checkpoints(), 2);
+    assert_eq!(checkpoint_count(&directory), 2);
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let mut children = std::fs::read_dir(directory)
@@ -181,7 +299,7 @@ fn member_post_only_resumes_the_addressed_session() {
     }
     cli.expect("Sub-agent worker parser: completed").unwrap();
     cli.send("/swarm board\r").unwrap();
-    cli.expect("#1 sender @parser handle marker").unwrap();
+    cli.expect("#4 sender @parser handle marker").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
     let mut counts = std::collections::BTreeMap::new();
@@ -235,7 +353,7 @@ fn a_killed_worker_hands_its_file_to_the_next_one() {
     cli.send(&format!("{replace}\r")).unwrap();
     cli.expect("Sub-agent worker next: completed").unwrap();
     cli.send("/swarm status\r").unwrap();
-    cli.expect(r"former \(worker\) killed . \S+ . read #0\s")
+    cli.expect(r"former \(worker\) killed . \S+ . read #1\s")
         .unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
@@ -268,8 +386,9 @@ fn mentions_in_punctuation_wake_the_member_and_unknown_names_are_reported() {
         let post = env.tool_batch_prompt(&json!([{
             "id":format!("post-{index}"),"name":"swarm_post_message","input":{"text":text}
         }]));
+        let before = common::turn_status_marker(&cli);
         cli.send(&format!("{post}\r")).unwrap();
-        cli.expect("Sub-agent worker alice: completed").unwrap();
+        common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "mention");
     }
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
@@ -347,11 +466,19 @@ fn calls_while_working_resume_once_after_a_partial_read() {
     let start = env.tool_batch_prompt(&json!([{
         "id":"start", "name":"swarm", "input":{"action":"add","name":"owner","brief":brief}
     }]));
-    let before = common::turn_status_marker(&cli);
-    cli.send(&format!("/swarm {start}\r")).unwrap();
-    common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "launch");
-    // A repeated call posts once. Another call that reuses the id still posts,
-    // as some providers number the calls of each response from zero.
+    // The task itself is no script. The reminder of each later turn repeats it,
+    // and the model would take that for a request to post the last call again. The
+    // reminder quotes it, so the marker must not be its first or last word.
+    for (text, label) in [
+        ("/swarm start PARITY_SCENARIO:single_turn_text now", "task"),
+        (start.as_str(), "launch"),
+    ] {
+        let before = common::turn_status_marker(&cli);
+        cli.send(&format!("{text}\r")).unwrap();
+        common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), label);
+    }
+    // Each of these responses makes a post, even one that repeats the ID and the
+    // text. Some providers number the calls of each response from zero.
     for (id, text) in [
         ("one", "one"),
         ("two", "two"),
@@ -366,16 +493,23 @@ fn calls_while_working_resume_once_after_a_partial_read() {
         common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), text);
     }
     cli.send("/swarm board\r").unwrap();
-    cli.expect("called by #3").unwrap();
-    cli.expect("#3 coordinator @owner three").unwrap();
+    cli.expect("called by #5").unwrap();
+    cli.expect("#5 coordinator @owner three").unwrap();
     std::fs::write(gate, "go").unwrap();
     for _ in 0..2 {
         cli.expect("Sub-agent worker owner: completed").unwrap();
     }
     cli.send("/swarm status\r").unwrap();
-    cli.expect("read #3").unwrap();
+    cli.expect("read #5").unwrap();
+    cli.send("/swarm board\r").unwrap();
+    cli.expect("Board end #5").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
+    let state = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"));
+    let state = std::fs::read(state.unwrap().with_extension("tasks.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+    let owner = &state["collaboration"]["members"]["owner"];
+    assert_eq!(owner["generation"], 2, "{owner:#}");
     let mut sessions = std::fs::read_dir(env.workspace_root().join(".sudocode-agents"))
         .unwrap()
         .flatten()
@@ -387,7 +521,7 @@ fn calls_while_working_resume_once_after_a_partial_read() {
     sessions.sort_by_key(|s| s.messages().len());
     assert_eq!(sessions[0].session_id, sessions[1].session_id);
     assert!(sessions[0].messages().iter().flat_map(|m| &m.blocks).any(|b| {
-        matches!(b, runtime::ContentBlock::ToolResult { output, .. } if output.contains("\"has_more\":true") && output.contains("\"next\":1"))
+        matches!(b, runtime::ContentBlock::ToolResult { output, .. } if output.contains("\"has_more\":true") && output.contains("\"next\":2"))
     }));
     assert!(sessions[1].messages().iter().flat_map(|m| &m.blocks).any(|b| {
         matches!(b, runtime::ContentBlock::Text { text } if text.contains("@owner two") && text.contains("@owner three") && !text.contains("@owner one"))
@@ -420,13 +554,19 @@ fn subscribing_after_ordinary_posts_keeps_the_unread_tail() {
     cli.send(&format!("{post}\r")).unwrap();
     common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "ordinary posts");
     cli.send("/swarm board\r").unwrap();
-    cli.expect("#21 coordinator ordinary").unwrap();
+    cli.expect("#22 coordinator ordinary").unwrap();
+    // The turn that reports the member would run the batch again otherwise, and
+    // its posts would be new ones.
+    let before = common::turn_status_marker(&cli);
+    cli.send("PARITY_SCENARIO:single_turn_text settle\r")
+        .unwrap();
+    common::expect_turn_complete_after(&cli, &before, Duration::from_secs(20), "settle");
     std::fs::write(gate, "go").unwrap();
     for _ in 0..2 {
         cli.expect("Sub-agent worker listener: completed").unwrap();
     }
     cli.send("/swarm status\r").unwrap();
-    cli.expect("read #21").unwrap();
+    cli.expect("read #22").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
@@ -465,8 +605,8 @@ fn failed_checkpoint_preserves_the_pending_call() {
     std::fs::write(gate, "go").unwrap();
     cli.expect("Sub-agent worker owner: failed").unwrap();
     cli.send("/swarm status\r").unwrap();
-    cli.expect("read #0").unwrap();
-    cli.expect("called by #1").unwrap();
+    cli.expect("read #1").unwrap();
+    cli.expect("called by #2").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
@@ -571,7 +711,8 @@ fn board_broadcast_keeps_completed_verifier_evidence_and_killed_members_free_cap
         &mut cli,
         "add-announcer",
         json!({"action": "add", "name": "announcer", "brief": worker_bcast}),
-        "Sub-agent worker announcer: completed",
+        // Its broadcast calls the coordinator too, and its result adds nothing.
+        "Call for the coordinator: #39 from @announcer",
     );
     cli.expect("Sub-agent worker alice: completed").unwrap();
 

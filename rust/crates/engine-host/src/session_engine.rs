@@ -158,6 +158,8 @@ pub struct SessionEngine {
     runtime_observation:
         Option<std::sync::Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     host_context_required: std::sync::atomic::AtomicBool,
+    /// Whether the renderer can ask the user interview questions.
+    asks_questions: std::sync::atomic::AtomicBool,
     background_tasks: runtime::background_tasks::BackgroundTasks,
     /// A cancellation endpoint that stays accessible while compaction holds
     /// the session mutex for its model request and receipt finalization.
@@ -176,7 +178,8 @@ pub struct SessionEngine {
     /// Effective permission mode — the engine's SSOT (the renderer no longer
     /// keeps a copy). Resolved once at build from the CLI override / default;
     /// `/permissions` mutates it in place and every runtime rebuild reads it.
-    permission_mode: std::sync::Mutex<PermissionMode>,
+    /// Shared with `background_tasks`, for members that start outside a turn.
+    permission_mode: Arc<std::sync::Mutex<PermissionMode>>,
     /// Session override; a model switch keeps the user's effort preference.
     reasoning_effort: std::sync::Mutex<Option<String>>,
     /// Auth-mode override — the engine's SSOT. `None` = auto-resolve from the
@@ -196,6 +199,20 @@ impl SessionEngine {
     pub fn require_host_context(&self, is_required: bool) {
         self.host_context_required
             .store(is_required, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Declare that the renderer can ask interview questions. Without it,
+    /// `/teamwork` shows the request for approval as it is.
+    pub fn allow_interview(&self, is_supported: bool) {
+        self.asks_questions
+            .store(is_supported, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn can_interview(&self) -> bool {
+        self.asks_questions
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .allowed_tools
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains("AskUserQuestion"))
     }
     pub(crate) fn with_lifetime_guard(self, guard: impl Send + 'static) -> Self {
         *self
@@ -241,6 +258,10 @@ impl SessionEngine {
             session.host.mailbox.clone().unwrap_or_else(|| {
                 crate::peer::attach(&session.host.resolved_agent_name()).mailbox()
             });
+        let permission_mode = Arc::new(std::sync::Mutex::new(permission_mode));
+        let background_tasks = runtime::background_tasks::BackgroundTasks::default();
+        let rules = session.runtime.permission_policy().agent_rules();
+        background_tasks.bind_permissions(Arc::clone(&permission_mode), rules);
         Ok(Self {
             interaction_journal: std::sync::Mutex::default(),
             collaboration_store: std::sync::Mutex::default(),
@@ -249,14 +270,15 @@ impl SessionEngine {
             runtime_observation: session.host.runtime_observation.clone(),
             runtime_identity: std::sync::Arc::new(std::sync::RwLock::new(runtime_identity)),
             host_context_required: std::sync::atomic::AtomicBool::new(false),
-            background_tasks: runtime::background_tasks::BackgroundTasks::default(),
+            asks_questions: std::sync::atomic::AtomicBool::new(false),
+            background_tasks,
             turn_inputs: runtime::turn_input::TurnInputInbox::default(),
             compaction_abort_signal: session.abort_signal.clone(),
             cwd: session.cwd.clone(),
             session: std::sync::Mutex::new(session),
             tokio_runtime: Some(Self::build_async_runtime()?),
             allowed_tools,
-            permission_mode: std::sync::Mutex::new(permission_mode),
+            permission_mode,
             reasoning_effort: std::sync::Mutex::new(reasoning_effort),
             auth_mode: std::sync::Mutex::new(auth_mode),
             host_prompt_sections,
@@ -616,6 +638,13 @@ impl SessionEngine {
             .agent_directory
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime.agent_directory.clone();
+        if !preserve_file_views {
+            // Before the session opens for writing, which can be the same one.
+            self.background_tasks
+                .enter_session(&runtime.session().session_id);
+        }
+        self.background_tasks
+            .set_permission_rules(runtime.permission_policy().agent_rules());
         session.runtime = runtime;
         session.handle = handle;
         *self
@@ -1288,6 +1317,10 @@ impl engine_core::EngineDelegate for SessionEngine {
         SessionEngine::set_trace_id(self, trace_id);
     }
 
+    fn undrafted(&self, blocks: &[runtime::ContentBlock]) -> Option<String> {
+        runtime::interview::undrafted(blocks, &self.collaboration_tasks().ok()?)
+    }
+
     fn run_turn(
         &self,
         blocks: Vec<runtime::ContentBlock>,
@@ -1510,6 +1543,19 @@ impl engine_core::EngineDelegate for SessionEngine {
             .task_store_if_present()?;
         let Some(store) = store else { return Ok(None) };
         store.continuation()
+    }
+
+    fn collaboration_stalled(
+        &self,
+        due: &dyn Fn(Option<&str>) -> bool,
+    ) -> Option<runtime::collaboration::Stalled> {
+        let store = self.collaboration_tasks();
+        store
+            .and_then(|store| store.collaboration_stalled(&self.background_tasks, due))
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not check the collaboration run");
+                None
+            })
     }
 
     fn retire_goal(&self, source: engine_core::engine_events::InputSource, failed: bool) {
@@ -1754,7 +1800,11 @@ pub trait SessionLifecycle: Send + Sync + 'static {
     ) -> Result<runtime::collaboration::Reply, String>;
     fn goal_command(&self, args: &str) -> Result<String, String>;
     fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String>;
+    /// The notice for a user who opens a session whose run was interrupted.
+    fn interrupted_run(&self) -> Option<String>;
     fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput);
+    /// Whether an input with this belongs to the session before the last switch.
+    fn has_left(&self, brings: &runtime::turn_input::Brings) -> bool;
     /// File-tool root without cloning the conversation history.
     fn workspace_root(&self) -> Result<String, String>;
     /// A clone of the current session (for export / status / read inspection).
@@ -1958,6 +2008,11 @@ impl SessionLifecycle for SessionEngine {
             runtime::collaboration::check_peer(&peer, self.collaboration_mailbox().self_id())?;
         }
         let mut result = store.collaborate_stopping(mode, args)?;
+        if let Some(interview) = result.interview.take().filter(|_| self.can_interview()) {
+            result.message = interview.message;
+            result.prompt = Some(interview.prompt);
+            return Ok(result);
+        }
         if (args == "status" || result.prompt.is_some())
             && self.locked_permission_mode() == PermissionMode::ReadOnly
         {
@@ -2049,12 +2104,25 @@ impl SessionLifecycle for SessionEngine {
             .slash(args)
     }
 
+    fn interrupted_run(&self) -> Option<String> {
+        let store = self.collaboration_tasks();
+        let run = store.and_then(|store| store.collaboration_interrupted());
+        let run = run.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not check the collaboration run");
+            None
+        });
+        run.map(|run| run.notice())
+    }
     fn next_goal_input(&self) -> Result<Option<engine_core::engine_events::TurnInput>, String> {
         engine_core::EngineDelegate::goal_continuation(self)
     }
 
     fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput) {
         engine_core::EngineDelegate::retire_goal(self, input.source, false);
+    }
+
+    fn has_left(&self, brings: &runtime::turn_input::Brings) -> bool {
+        self.background_tasks.has_left(brings)
     }
 
     fn workspace_root(&self) -> Result<String, String> {

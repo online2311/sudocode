@@ -8,7 +8,7 @@ mode and, on Linux, optionally through a user-namespace sandbox.
 | Mode | Behavior |
 |---|---|
 | `read-only` | Read tools and web tools execute. Filesystem and shell mutations are denied. |
-| `workspace-write` | Writes execute inside the current workspace. Ambient shell mutations request approval. |
+| `workspace-write` | Writes execute inside the current workspace. A shell command asks for approval unless it only looks at files of the workspace. |
 | `danger-full-access` | All tool calls execute. |
 
 Select a mode with `--permission-mode <MODE>` or set
@@ -22,6 +22,82 @@ The standalone `--permission-mode` flag accepts the three modes in the table.
 ```bash
 scode --permission-mode workspace-write
 ```
+
+### Shell commands in `workspace-write`
+
+A `bash` command runs without a question when the whole command only looks at files
+inside the workspace:
+
+- Every program in its pipes and lists is one of `basename`, `cat`, `cut`, `diff`,
+  `dirname`, `du`, `echo`, `false`, `find`, `grep`, `head`, `ls`, `pwd`, `readlink`,
+  `realpath`, `rg`, `sort`, `stat`, `tail`, `test`, `tr`, `true`, `uniq`, `wc`,
+  without an option that writes, deletes or starts a program (`find -exec` or `-delete`,
+  `sort -o`, `rg --pre` or `-z`; `uniq` with a file name, `--` or `-`). `test` takes
+  the operators for files and text (`-e`, `-f`, `-d`, `-n`, `-z`, `-nt`, `=` and the
+  like) and not `-v`, `-R`, `-t` or the comparisons of numbers (`-eq`, `-lt`, ...):
+  some shells evaluate their operands, which can run a command.
+  `rg` asks when `RIPGREP_CONFIG_PATH` is set: the file that it names holds options.
+  `grep` asks when `GREP_OPTIONS` is set: BSD `grep` and older GNU `grep` read extra
+  options from it.
+  `tail` asks with `-f`, `-F`, `--follow`, `--retry` or `--pid`, with which it waits
+  until the timeout.
+- It writes to no file: `2>&1`, `>/dev/null` and `2>/dev/null` are the only redirections
+  of output.
+- It has no variable, no `$(...)`, no assignment, no `cd`, no `&`, and does not run in the
+  background.
+- Outside quotes it has no backslash and no `$`, and it has no control character other
+  than a tab and a line break: `find . -name '*.md'` runs, `find . -name \*.md` asks.
+  Between double quotes a `$` is the last character or absent (`grep "end$" a.txt`).
+- No word in it is an absolute path, starts with `~`, has a `..` part (separated by `/`
+  or `\`), uses a Windows `\` root or drive-letter prefix (`C:...`), or names a link
+  that leads out of the workspace, also below a directory that is such a link.
+- A pattern that the shell fills in begins with other text than `-`, `*`, `?` or `[`,
+  because a file can have the name of an option: `cat ./*.md` and `cat docs/*.md` run,
+  `cat *.md` asks. A pattern in quotes, as in `find . -name '*.md'`, is not filled in.
+- `ENV`, `BASH_ENV` and `XDG_CONFIG_HOME` are not set, or name a path outside the
+  workspace: the shell or startup configuration reads them before the command.
+- No entry on `PATH` resolves inside the workspace (including through symlinks or
+  nonexistent directories, because login shell startup runs other helpers by bare name),
+  and no directory on `PATH` holds a file of the workspace (including Windows `.exe` /
+  `PATHEXT` candidates), also through a link, with the name of one of the programs in
+  the command, of the shell (`sh`) or of the launcher of the sandbox (`unshare`). Every
+  entry of `PATH` is an absolute path: an entry that is empty, relative or begins with
+  `~` asks.
+- Its text does not make scode itself start Git before the command: it does not contain
+  `cargo test --workspace`, `cargo test --all`, `cargo nextest run --workspace` or
+  `cargo nextest run --all`, and not `git push` together with `main` or `master`. For
+  these texts scode compares the branch with `main` or notes the push, also when the
+  text is only an argument of `echo` or `grep`.
+
+A command that only looks starts with an empty home directory that scode makes outside
+the workspace (preferring a temporary directory outside the workspace even if `TMPDIR`
+points inside it, and asking if none is outside), in every permission mode and with
+the sandbox on or off. A login shell reads files of the home before the command
+(`.profile`, and on some systems more), and the home that the sandbox sets,
+`.sandbox-home`, lies in the workspace, where file tools write without a question. Every
+other command gets the home as before.
+
+This classification (`looks_inside`) runs as a pre-execution check before the command
+starts. It does not add locking against concurrent filesystem modification or symlink
+replacement between classification and execution (TOCTOU), and it does not widen the
+existing file-tool readable boundary.
+
+Every other command asks as before. `git` always asks, also `git status` and
+`git diff`: git starts the programs that `.git/config` names (a pager, a diff tool, a
+file monitor, a program for a remote), and file tools can write that file. `printf`
+asks: its `%n` sets a variable of the shell, such as `PATH`. `Monitor` and `PowerShell`
+always ask. Deny and ask rules are applied first, so a command that only looks is still
+refused by a deny rule and still asks under an ask rule. The same holds for the agents
+and the members of a team that the session starts. In `read-only`, `bash` is refused as
+before.
+
+A rule for a file tool does not cover shell commands. A `deny` or `ask` rule for
+`read_file` (or `Read`) on a path binds that tool only: `cat` of the same path is a
+`bash` call, which such a rule does not match, and in `workspace-write` it runs
+without a question when the path lies in the workspace. A rule such as
+`Bash(cat secret.txt)` matches that text only and not `head secret.txt` or
+`cat ./secret.txt`. To keep a file of the workspace from the shell, put an `ask` or
+`deny` rule on `Bash` as a whole, or keep the file outside the workspace.
 
 ## What a session can reach
 

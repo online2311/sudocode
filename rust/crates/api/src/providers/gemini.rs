@@ -395,26 +395,18 @@ async fn check_gemini_response(response: reqwest::Response) -> Result<reqwest::R
     }
     let retry_after = parse_retry_after(response.headers());
     let body = response.text().await.unwrap_or_default();
-    let (error_type, message) = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|v| {
-            let e = v.get("error")?;
-            Some((
-                e.get("status").and_then(Value::as_str).map(String::from),
-                e.get("message").and_then(Value::as_str).map(String::from),
-            ))
-        })
-        .unwrap_or((None, None));
-    Err(ApiError::Api {
+    let raw = serde_json::from_str::<Value>(&body).unwrap_or_default();
+    let error = ApiError::Api {
         status,
-        error_type,
-        message,
+        error_type: raw["error"]["status"].as_str().map(String::from),
+        message: raw["error"]["message"].as_str().map(String::from),
         request_id: None,
         body,
         retryable: crate::error::is_retryable_http_status(status.as_u16()),
         suggested_action: None,
         retry_after,
-    })
+    };
+    Err(crate::quota::classify(error, &raw))
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,8 +1057,11 @@ impl StreamState {
                     "max_tokens"
                 } else if self.has_tool_calls {
                     "tool_use"
-                } else {
+                } else if reason == "STOP" {
                     "end_turn"
+                } else {
+                    // Such as SAFETY or RECITATION: the text stops in the middle.
+                    "incomplete"
                 }
                 .into(),
             );
@@ -1108,7 +1103,7 @@ impl StreamState {
             let stop_reason = if self.has_tool_calls {
                 "tool_use"
             } else {
-                "end_turn"
+                "incomplete"
             };
 
             events.push(StreamEvent::MessageDelta(MessageDeltaEvent {
@@ -1347,7 +1342,7 @@ mod tests {
         // Usage in final chunk.
         let events = state
             .ingest_frame(&frame(
-                r#"{"candidates":[{"content":{"parts":[{"text":"!"}],"role":"model"}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}"#,
+                r#"{"candidates":[{"content":{"parts":[{"text":"!"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}"#,
             ))
             .unwrap();
         assert_eq!(events.len(), 1);
@@ -1362,6 +1357,34 @@ mod tests {
             assert_eq!(md.delta.stop_reason.as_deref(), Some("end_turn"));
             assert_eq!(md.usage.input_tokens, 10);
             assert_eq!(md.usage.output_tokens, 5);
+        }
+    }
+
+    /// A filter stops the text anywhere, and so does a stream that only closes.
+    #[test]
+    fn only_stop_is_a_normal_stop_reason() {
+        for (finish, expected) in [
+            (None, "incomplete"),
+            (Some("FINISH_REASON_UNSPECIFIED"), "incomplete"),
+            (Some("SAFETY"), "incomplete"),
+            (Some("RECITATION"), "incomplete"),
+            (Some("MAX_TOKENS"), "max_tokens"),
+            (Some("STOP"), "end_turn"),
+        ] {
+            let mut state = StreamState::new("gemini-3.1-pro-preview".to_string());
+            let data = serde_json::json!({"candidates": [{
+                "content": {"parts": [{"text": "The color is not"}], "role": "model"},
+                "finishReason": finish,
+            }]});
+            let frame = SseFrame {
+                data: data.to_string(),
+            };
+            state.ingest_frame(&frame).unwrap();
+            let events = state.finish();
+            let StreamEvent::MessageDelta(delta) = &events[1] else {
+                panic!("expected MessageDelta");
+            };
+            assert_eq!(delta.delta.stop_reason.as_deref(), Some(expected));
         }
     }
 

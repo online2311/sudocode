@@ -1,12 +1,13 @@
 //! Turn admission, budget checks, streaming recovery and terminal accounting.
 use super::{
     build_assistant_message, estimate_session_tokens, forced_compaction_config,
-    has_pending_tool_uses, merge_auto_compaction, response, runtime_observer_mut, ApiClient,
-    ApiRequest, AssistantEvent, AssistantEventStream, AutoCompactionEvent, BuiltAssistantMessage,
-    CompactionOutcome, CompactionTrigger, ContentBlock, ConversationMessage, ConversationRuntime,
-    MessageRole, PermissionPrompter, PromptCacheEvent, RuntimeError, RuntimeObserver, ToolExecutor,
-    TurnSummary, EMPTY_POST_TOOL_DELIVERABLE_REMINDER, MAX_STREAM_CONTINUATIONS,
-    MAX_TURN_COMPACTIONS, STREAM_INTERRUPTED_REMINDER,
+    has_pending_tool_uses, merge_auto_compaction, response, response::ToolUse,
+    runtime_observer_mut, ApiClient, ApiRequest, AssistantEvent, AssistantEventStream,
+    AutoCompactionEvent, BuiltAssistantMessage, CompactionOutcome, CompactionTrigger, ContentBlock,
+    ConversationMessage, ConversationRuntime, MessageRole, PermissionPrompter, PromptCacheEvent,
+    RuntimeError, RuntimeObserver, ToolExecutor, TurnSummary, EMPTY_POST_TOOL_DELIVERABLE_REMINDER,
+    MAX_STREAM_CONTINUATIONS, MAX_TURN_COMPACTIONS, STREAM_INTERRUPTED_REMINDER,
+    UNANSWERED_USER_REMINDER,
 };
 use crate::session::MaintenanceUsageReceipt;
 
@@ -26,7 +27,7 @@ struct TurnCompactions {
     count: usize,
     recorded_exhausted: bool,
     /// Restore the interview's instructions, which compaction can drop.
-    in_interview: bool,
+    interview: Option<crate::interview::Phase>,
     overflow: Option<AutoCompactionEvent>,
 }
 #[derive(Default)]
@@ -34,11 +35,43 @@ struct TurnProgress {
     assistant_messages: Vec<ConversationMessage>,
     tool_results: Vec<ConversationMessage>,
     prompt_cache_events: Vec<PromptCacheEvent>,
+    /// The last batch returned board posts.
+    posts_due: bool,
+    /// Index in `assistant_messages` from which the coordinator has answered nothing yet.
+    asked_from: Option<usize>,
+    /// The present step is the one more in which the coordinator answers the user.
+    answering: bool,
     iterations: usize,
     response_model: Option<String>,
     steps: StepProgress,
     recovery: TurnRecovery,
     compaction: TurnCompactions,
+}
+impl TurnProgress {
+    fn begin(asked: bool) -> Self {
+        Self {
+            asked_from: asked.then_some(0),
+            ..Self::default()
+        }
+    }
+
+    fn note_inputs(&mut self, any: bool, asked: bool) {
+        self.answering &= !any;
+        if asked {
+            self.asked_from = Some(self.assistant_messages.len());
+        }
+    }
+
+    /// What this step does with the tools the model calls.
+    fn tool_use(&self, final_answer: bool) -> ToolUse {
+        if final_answer {
+            ToolUse::Fail
+        } else if self.answering {
+            ToolUse::Refuse
+        } else {
+            ToolUse::Run
+        }
+    }
 }
 enum TurnStream {
     Ready(AssistantEventStream),
@@ -86,32 +119,31 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         let started = self
             .begin_turn_input(blocks, &mut observer, &mut prompter, turn_id)
             .await?;
-        let Some(started) = started else {
+        let Some((started, asked)) = started else {
             // This context did not consume a new input. Do not call a model,
             // compact, or advance the latest completed conversation projection.
             *input_reconciled = true;
             self.finish_current_turn_tracking();
             return Ok(self.empty_turn_summary());
         };
-        let mut state = TurnProgress::default();
+        let mut state = TurnProgress::begin(asked);
         loop {
-            if self.hook_abort_signal.is_aborted() {
-                self.finalize_cancelled_turn(Vec::new());
-                return Ok(self.cancelled_turn_state(&mut state));
+            if let Some(summary) = self.cancelled_if_aborted(&mut state) {
+                return Ok(summary);
             }
-            self.commit_turn_inputs(&mut observer, &mut prompter)
+            // New input is work again, and the user can ask something with it.
+            let (any, asked) = self
+                .commit_turn_inputs(&mut observer, &mut prompter)
                 .await?;
+            state.note_inputs(any, asked);
             if interview.is_none() {
                 self.dispatch_ready_members(&mut observer, &mut prompter)
                     .await?;
             }
-            if self.hook_abort_signal.is_aborted() {
-                self.finalize_cancelled_turn(Vec::new());
-                return Ok(self.cancelled_turn_state(&mut state));
+            if let Some(summary) = self.cancelled_if_aborted(&mut state) {
+                return Ok(summary);
             }
-            self.api_client
-                .set_interview(interview.as_ref().map(|policy| policy.phase));
-            state.compaction.in_interview = interview.is_some();
+            self.sync_interview(&mut state, interview.as_ref());
             let final_answer = self.prepare_turn_iteration(&mut state)?;
             if !self
                 .enforce_turn_request_budget(&mut state, &mut observer)
@@ -131,12 +163,15 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 .execute_response(
                     stream,
                     state.iterations,
-                    !final_answer,
+                    state.tool_use(final_answer),
                     interview.as_ref(),
                     &mut observer,
                     &mut prompter,
                 )
                 .await;
+            if let Some(policy) = interview {
+                policy.hear(&response.events);
+            }
             let assistant = match self
                 .resolve_turn_assistant(&mut response, final_answer, &mut state, &mut observer)
                 .await?
@@ -175,14 +210,75 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             )? {
                 break;
             }
-            let parked = swarm_parked(&state.tool_results, pending_tool_count);
-            if (pending_tool_count == 0 || parked) && self.turn_inputs.seal_if_empty() {
+            if self.step_ends_turn(&mut state, pending_tool_count)? {
                 break;
             }
-            state.steps.completed = state.steps.completed.saturating_add(1);
         }
         self.finish_turn_state(&mut state, Some(started), &mut observer)
             .await
+    }
+
+    fn cancelled_if_aborted(&mut self, state: &mut TurnProgress) -> Option<TurnSummary> {
+        if !self.hook_abort_signal.is_aborted() {
+            return None;
+        }
+        self.finalize_cancelled_turn(Vec::new());
+        Some(self.cancelled_turn_state(state))
+    }
+
+    fn sync_interview(
+        &mut self,
+        state: &mut TurnProgress,
+        interview: Option<&crate::interview::Interview>,
+    ) {
+        state.compaction.interview = interview.map(|policy| policy.phase);
+        self.api_client.set_interview(state.compaction.interview);
+    }
+
+    /// Whether the turn ends after the step whose tools have run.
+    fn step_ends_turn(
+        &mut self,
+        state: &mut TurnProgress,
+        pending_tool_count: usize,
+    ) -> Result<bool, RuntimeError> {
+        // The posts count as read, so the model must get them in this turn.
+        let answered = std::mem::take(&mut state.answering);
+        let parked =
+            !state.posts_due && (answered || swarm_parked(&state.tool_results, pending_tool_count));
+        if parked && self.ask_for_answer(state)? {
+            return Ok(false);
+        }
+        if (pending_tool_count == 0 || parked) && self.turn_inputs.seal_if_empty() {
+            return Ok(true);
+        }
+        state.steps.completed = state.steps.completed.saturating_add(1);
+        Ok(false)
+    }
+
+    /// A coordinator that waits ends its turn, also if the user asked it something. Then
+    /// it gets one more step for the answer. Returns whether it does.
+    fn ask_for_answer(&mut self, state: &mut TurnProgress) -> Result<bool, RuntimeError> {
+        let Some(asked_from) = state.asked_from else {
+            return Ok(false);
+        };
+        let mut blocks = state
+            .assistant_messages
+            .iter()
+            .skip(asked_from)
+            .flat_map(|m| &m.blocks);
+        let is_silent = !blocks
+            .any(|block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()));
+        // New input continues the turn anyway.
+        if !is_silent || self.turn_inputs.has_pending() || state.iterations >= self.max_iterations {
+            return Ok(false);
+        }
+        self.session
+            .push_user_text(UNANSWERED_USER_REMINDER)
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        state.asked_from = None;
+        state.answering = true;
+        state.steps.completed = state.steps.completed.saturating_add(1);
+        Ok(true)
     }
 
     fn empty_turn_summary(&self) -> TurnSummary {
@@ -224,7 +320,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 self.turn_inputs = std::mem::take(&mut policy.inbox);
                 *interview = None;
             }
-            crate::interview::Transition::Stop(text) => {
+            crate::interview::Transition::Stop(mut text) => {
+                if policy.phase == crate::interview::Phase::Draft {
+                    text.insert_str(0, policy.separator());
+                }
                 let message =
                     ConversationMessage::assistant(vec![ContentBlock::Text { text: text.clone() }]);
                 self.session
@@ -256,11 +355,15 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         });
         let reminder = if self.session.persistence_path().is_some() {
             let store = self.session.task_store().map_err(RuntimeError::new)?;
+            let unapproved = store
+                .unapproved_reminder()
+                .filter(|_| !crate::interview::asks_for_draft(&blocks));
             let (turn, reminder) = crate::session_tasks::TaskTurn::begin_async(store, ticket)
                 .await
                 .map_err(RuntimeError::new)?;
             self.task_turn = Some(turn);
-            reminder
+            let reminders: Vec<_> = reminder.into_iter().chain(unapproved).collect();
+            (!reminders.is_empty()).then(|| reminders.join("\n"))
         } else {
             None
         };
@@ -290,7 +393,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         observer: &mut Option<&mut dyn RuntimeObserver>,
         prompter: &mut Option<&mut dyn PermissionPrompter>,
         turn_id: String,
-    ) -> Result<Option<std::time::Instant>, RuntimeError> {
+    ) -> Result<Option<(std::time::Instant, bool)>, RuntimeError> {
         let echoes = observer
             .as_deref()
             .map_or_else(Vec::new, RuntimeObserver::prompt_echoes);
@@ -315,6 +418,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             })
             .unwrap_or_default();
         let blocks = self.inject_turn_context(blocks, &echoes).await?;
+        // A direct prompt has no echo.
+        let by_user = echoes.is_empty()
+            || echoes
+                .iter()
+                .any(|echo| echo.source == crate::turn_input::InputSource::Human);
+        let asked = by_user && self.asks_coordinator(&label);
 
         if self.session.compaction.is_some() {
             if let Err(error) = self.run_session_health_probe().await {
@@ -385,15 +494,26 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
 
         Ok(
             (committed == super::tool_context::PromptInputCommit::Committed)
-                .then_some(turn_started_at),
+                .then_some((turn_started_at, asked)),
         )
     }
 
+    /// Whether `prompt` of the user asks the coordinator of a run something. The
+    /// command that starts or continues the run does not.
+    fn asks_coordinator(&self, prompt: &str) -> bool {
+        let run = self.task_turn.as_ref();
+        let run = run.and_then(|turn| turn.collaboration.as_ref());
+        run.is_some_and(|run| !run.begins_with(prompt))
+    }
+
+    /// Returns whether there was input, and whether the user asked the coordinator
+    /// of a run something with it.
     async fn commit_turn_inputs(
         &mut self,
         observer: &mut Option<&mut dyn RuntimeObserver>,
         prompter: &mut Option<&mut dyn PermissionPrompter>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(bool, bool), RuntimeError> {
+        let (mut any, mut asked) = (false, false);
         for input in self.turn_inputs.batch() {
             if self.hook_abort_signal.is_aborted() {
                 break;
@@ -415,13 +535,16 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             // The durable journal owns a returned decision. Remove only the
             // transient steering lease; never acknowledge it as a consumed input.
             self.turn_inputs.committed(input.id);
+            any = true;
             if committed.is_consumed() {
+                let by_user = input.source == crate::turn_input::InputSource::Human;
+                asked |= by_user && self.asks_coordinator(&input.text);
                 if let Some(observer) = observer.as_deref_mut() {
                     observer.on_input_committed(&view);
                 }
             }
         }
-        Ok(())
+        Ok((any, asked))
     }
 
     fn prepare_turn_iteration(&mut self, state: &mut TurnProgress) -> Result<bool, RuntimeError> {
@@ -454,9 +577,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         state.compaction.count += 1;
         state.compaction.overflow =
             merge_auto_compaction(state.compaction.overflow.take(), Some(event));
-        if state.compaction.in_interview {
+        if let Some(phase) = state.compaction.interview {
             self.session
-                .push_user_text(crate::interview::INSTRUCTIONS)
+                .push_user_text(phase.instructions())
                 .map_err(|error| RuntimeError::new(error.to_string()))?;
         }
         Ok(())
@@ -494,9 +617,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 {
                     return Ok(false);
                 }
-                if let Some(event) =
-                    attempt.map_err(|error| RuntimeError::new(error.to_string()))?
-                {
+                if let Some(event) = attempt? {
                     self.record_turn_compaction(state, event)?;
                 } else {
                     return Err(RuntimeError::context_window_blocked(
@@ -601,9 +722,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                         {
                             return Ok(TurnStream::Cancelled);
                         }
-                        if let Some(event) =
-                            attempt.map_err(|error| RuntimeError::new(error.to_string()))?
-                        {
+                        if let Some(event) = attempt? {
                             self.record_turn_compaction(state, event)?;
                             return Ok(TurnStream::Yielded);
                         }
@@ -679,8 +798,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     return Ok(std::ops::ControlFlow::Break(TurnDisposition::Retry));
                 }
                 self.record_empty_post_tool_completion(state.iterations);
-                let has_unfinished_deliverable = self
-                    .has_unfinished_requested_deliverable_after_tool_empty(
+                let has_unfinished_deliverable = !state.answering
+                    && self.has_unfinished_requested_deliverable_after_tool_empty(
                         &state.assistant_messages,
                         &state.tool_results,
                     );
@@ -768,7 +887,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         .map_err(|error| RuntimeError::new(error.to_string()))?;
         state.assistant_messages.push(assistant_message.clone());
 
-        for (index, message) in std::mem::take(&mut response.results)
+        state.posts_due = response.results.iter().any(|(_, page)| page.holds_posts());
+        for (index, (message, page)) in std::mem::take(&mut response.results)
             .into_iter()
             .enumerate()
         {
@@ -776,6 +896,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 self.session
                     .push_message(message.clone())
                     .map_err(|error| RuntimeError::new(error.to_string()))?;
+                page.confirm();
             }
             self.record_tool_finished(state.iterations, &message);
             state.tool_results.push(message);

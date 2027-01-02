@@ -155,7 +155,7 @@ Every request includes `sessionId` and an `action`:
 
 | Action | Behavior |
 | --- | --- |
-| `submit` | Supply a unique `clientId`, ACP text/image `content`, and `delivery: "steer"` or `"queue"`. Optional `display` is the queue preview; optional `draft` is opaque editor metadata returned on recall. |
+| `submit` | Supply a unique `clientId` of at most 500 bytes, ACP text/image `content`, and `delivery: "steer"` or `"queue"`. Optional `display` is the queue preview; optional `draft` is opaque editor metadata returned on recall. |
 | `flush` | Make pending input eligible at the next safe model boundary without cancelling the current tool. |
 | `flush_or_cancel` | Flush pending follow-up input; if there is none, cancel the active turn, including while its initial prompt awaits durable admission. |
 | `recall` | Return all still-queued human inputs in FIFO order, including content and draft metadata. Peer and task notifications remain queued. |
@@ -172,6 +172,9 @@ one that arrives while a turn is running is delivered at that turn's next
 model boundary, and otherwise it is queued and starts the next turn, as in
 the CLI. Journaled completions (`taskCompletions`, `subagentCompletions`,
 below) still deliver only after the parent turn commits.
+A client that has only answered a [deferred request](#session-interactions-experimental-v1)
+and never used `_sudocode/session/input` gets a turn for its answer, but no automatic
+turns for such notifications, for calls of the coordinator or for a goal.
 Cancellation through `session/cancel` always remains available and pauses
 unapplied input; an explicit human steer or flush resumes delivery. Delivery
 does not add a mandatory instruction to abandon the model's existing work.
@@ -190,6 +193,16 @@ replies carry `recalled`; flush replies carry `cancelled`.
   Admission alone is not consumption; hosts add user transcript bubbles here.
 - `turn_complete` carries the turn ID, stop reason, usage and cumulative usage.
 - `error` reports a failed automatic turn.
+
+With a [journal of completions](#durable-direct-sub-agent-completions-extension-v1),
+the trace of a turn is the `clientId` of its first input. An input whose turn ended
+before `committed` returns to the queue, and each further attempt has a trace of its
+own: `<clientId>#2`, `<clientId>#3` and so on. So take the trace of a completion from
+`originTraceId`, not from the `clientId`.
+
+A second `submit` with the same `clientId` adds no second input, but only until the
+input is recalled or the session closes. After `session/load` the same `clientId` runs again, so look for the
+input in the loaded history before you send it once more.
 
 Normal ACP streaming, permission and question interactions still apply,
 including turns started by background completion or peer input. Active native
@@ -224,7 +237,9 @@ offering takeover. Both transports expose the same session extension:
    also refused after control changes. A repeated pause retains the same epoch.
 3. Send `_sudocode/session/resume_tools` with the same `sessionId` and
    `pauseEpoch`. A stale epoch or unfinished work is refused. The response is
-   `{}`. Returning control permits a new turn; it does not restart cancelled work.
+   `{}`. Returning control permits a new turn. It does not restart the cancelled
+   turn, shells or ordinary sub-agents. Only `/teamwork` and `/swarm` members
+   [continue](#members-during-a-takeover).
 4. The host starts a new turn that observes the user's changes before taking
    further action. For browser takeover, retain the same browser/profile/tab and
    use the browser service's own lease to fence browser-side operations.
@@ -235,6 +250,43 @@ can repeat the pause request once slow operations have ended. Closing a session
 remains available. This contract covers work owned by this agent session;
 external processes and independently connected clients need their own control
 lease.
+
+#### Members during a takeover
+
+The pause stops the running members of a `/teamwork` or `/swarm` run like
+everything else, but they are paused, not failed. This costs no rework round, and
+a worker keeps its files and unread board posts. The client receives:
+
+- `_meta.sudocode.agentPaused`. Its `reason` says that the user took control of
+  the tools and what comes next.
+- With `subagentEvents`, the `finished` lifecycle update with status `paused`.
+- With `subagentCompletions`, a completion with status `failed`, because that
+  request has no other status for it. Its message says that the member is paused.
+
+The engine starts nobody while the user has control. It also refuses prompts then,
+including `/teamwork stop` and `/swarm stop`, so return the control before you stop
+the run, or close the session. After `resume_tools`:
+
+- The members start again by themselves, each with a new agent ID. A worker
+  continues from its last saved session and learns which of its files changed
+  meanwhile. A reviewer or verifier starts its check over.
+- Members of a client with `subagentCompletions` also start by themselves if the
+  client uses `_sudocode/session/input` and the last coordinator turn has completed.
+  Otherwise they start in the next coordinator turn: a client that starts every turn
+  itself accepts children only in a turn that it admitted, and without a completed
+  turn no trace can own them.
+- If nobody works, no turn is due and the run is not finished,
+  `_meta.sudocode.collaboration` reports `stalled` once, with the reason. This
+  update never comes while the user has control.
+- Completions and calls in the input queue go on by themselves. If an input of the
+  user waits in the queue, it stays paused until the input is recalled or the client
+  resumes the queue. It also stays paused if a cancel or a failed turn had paused it
+  before.
+
+If the process ends before the return, the members do not continue by themselves.
+After `/teamwork resume` or `/swarm resume` the coordinator decides about them.
+
+An ordinary sub-agent is cancelled, and its status is `cancelled`.
 
 The native terminal regression runs in CI on all three platforms:
 
@@ -285,6 +337,26 @@ A client replies with an `answers` array of objects. It can instead reply
 Questions from an [interview](usage.md#interview-mode-experimental) carry
 `"presentation":"interview"`. They also accept `{"outcome":"skipped"}`, which
 leaves that decision unresolved.
+
+The engine also asks this way before the coordinator of a run may drop a
+[request between members](usage.md#questions-between-members), whatever the permission
+mode is. The question has the field `waive` with the values `keep` and `drop`. Its plain
+`description` has one line for each fact. It quotes texts of members, up to 1000
+characters each, so show all of it and do not render it as Markdown. Only an answer with
+the value `drop` drops the request. An error, a cancelled question, no answer or any
+other answer leaves it open.
+
+[`/teamwork <task>`](usage.md#teamwork) asks such questions only if the client
+declares that it answers them. Set
+`clientCapabilities._meta.sudocode.interview` to `{"version": 1}` in `initialize`.
+A non-hosted server repeats the key in its `initialize` response. Without it,
+`/teamwork <task>` shows the request for approval and runs no model turn, and
+`/teamwork revise <text>` leaves the draft unchanged and names the alternatives.
+Then nothing reads the image blocks of `/teamwork <task>`, and they are lost when the
+user approves it. Send them with `/teamwork [skip-interview] <task>`, or in a later prompt.
+The `customInputHint` of these questions offers the answer `skip the rest`. An
+answer with this `value` skips the question and all later ones.
+`/grill-me` does not need this capability.
 
 ### Cancelling a foreground shell tool
 
@@ -902,6 +974,102 @@ When a turn ends the session's goal, scode sends a `session_info_update` with
 `reason` and `budget` are absent when there is nothing to report. No automatic turn
 follows until the goal is resumed.
 
+When a turn ends and nobody works on an unfinished `/teamwork` or `/swarm` run,
+scode sends a `session_info_update` with `_meta.sudocode.collaboration`:
+
+```json
+{"mode": "swarm", "status": "stalled",
+ "reason": "No verifier has approved the work yet. The next step is for coordinator: add a verifier.",
+ "resume": "/swarm resume"}
+```
+
+`reason` is a text for the user with the next step, not a stable code.
+[Status and recovery](usage.md#status-and-recovery) lists the reasons.
+
+It is sent once for each state of the run, but not while the run has no members, after
+a cancelled or failed turn, or once the rework limit stopped the run. A
+prompt with the `resume` command continues the run.
+
+scode checks this when a turn ends, and not while a member still works or its
+result waits for the next turn. With `_sudocode/session/input`, that result starts
+the next turn by itself. With `subagentCompletions` or `taskCompletions`, the client
+receives it and sends the next prompt. A result sent as `_sudocode/subagent/completed`
+or `_sudocode/task/completed` counts as waiting until the client acknowledges it,
+so a client that never does gets no notice. If scode had sent the last result before
+that turn began and the client acknowledges it only after the turn, scode checks again
+at once. The notice then comes between two turns and starts none. scode also checks
+after the user [returned the tools](#members-during-a-takeover), and again if the
+client acknowledges any result only later, before the next turn begins. That can be the
+result of a member that ended before the takeover, and the notice can then come just
+before the prompt for that result. In all other cases, if the client acknowledges a
+result before it sends the next prompt, scode checks at the end of the turn for that
+prompt.
+scode does not know what the client does with a result that it has acknowledged, or
+received without an acknowledgement. If another prompt comes first, the notice can
+appear although the client still holds a result. A client that uses none of these may
+see the notice only after its next prompt, because nothing starts a turn when a member
+ends.
+
+If a client uses none of these, no turn brings the coordinator the result of a member.
+The next prompt tells it which members ended, that it has not read their results, and
+how to read them. This stays until it has read them, also after `session/load`.
+
+With `_sudocode/session/input` and neither `subagentCompletions` nor `taskCompletions`,
+a result waits in the input queue until a turn has it. The queue ends with the session.
+If a result still waits there when the session closes, for example because a cancel paused
+the queue, the next prompt after `session/load` names it as unread in the same way.
+
+When a member [calls the coordinator](usage.md#calls-of-the-coordinator) with a post or
+a request, a session that uses `_sudocode/session/input` gives the call to the running
+turn or starts one. The call is an input with the source `subagent`. In every other
+session no turn starts by itself, and scode sends a `session_info_update` with
+`_meta.sudocode.collaboration`:
+
+```json
+{"mode": "swarm", "status": "called", "posts": [5], "startsTurn": false}
+```
+
+`posts` has the numbers of the board posts. A call by a request has `requests` instead,
+such as `["R1"]`, and an update for several calls can have both. The update has no text of the
+member. It is sent once for each call, not again after `session/load`, and it waits
+while the user has [control of the tools](#members-during-a-takeover). No update comes
+for a call that the coordinator has already dealt with. The caller learns that this
+client starts no turn for its call. The coordinator sees the call in its next turn, so
+send a prompt to let it go on. The behaviour depends on what the client uses:
+
+| Client uses | A call of the coordinator | The result of a member |
+|---|---|---|
+| `_sudocode/session/input` | reaches the running turn or starts one | reaches the running turn or starts one |
+| `_sudocode/session/input` and `subagentCompletions` or `taskCompletions` | the same | an input as soon as no turn runs |
+| only `subagentCompletions` or `taskCompletions` | the update `called` | its own completion request, also after a call |
+| none of these | the update `called` | the next prompt names it as unread |
+
+A run that an earlier version saved can be impossible to continue. The first completed
+turn after loading such a session sends the update once with `status` `stopped` and no `resume`.
+
+When a sub-agent changes to another model, scode sends a `session_info_update`
+with `_meta.sudocode.modelSwitch`. `agent` is its name:
+
+```json
+{"agent": "parser", "from": "claude-sonnet", "to": "claude-opus",
+ "reason": {"kind": "quota_exhausted", "usage": {"used": "100%", "remaining": null}}}
+```
+
+`reason.kind` is `quota_exhausted`, `unavailable` or `recovered`. In `usage`,
+`null` means that the provider did not report the amount; for Codex responses, header
+usage populates `used`/`remaining` percentages and warns once used quota reaches 90%+. If the
+quota of a `/teamwork` or `/swarm` member is used up and no other model can take
+over, the member is paused and the key is `agentPaused`, with
+`{"reason": "…"}`. A member that stops because the user
+[takes control of the tools](#members-during-a-takeover) is reported in the same
+way. Both keys are sent to every client, also without the
+[`subagentEvents`](#sub-agent-events-clientcapabilities_metasudocodesubagentevents)
+opt-in. If a call spawned the agent, `_meta.sudocode.subagent` names its stream
+and the update takes a `seq` there. Note that sliding-window throttling
+(`collaboration.rateLimits`) only queues/delays a wake (`Scheduled wait`) rather
+than emitting `agentPaused`; only quota exhaustion pauses the member until
+`/teamwork resume` or `/swarm resume` (or `return(model=...)`).
+
 ### Slash commands
 
 A `session/prompt` whose text starts with `/` is a slash command, not a model
@@ -942,13 +1110,34 @@ Three experimental commands join this table when enabled in `settings.json` or
   workspace enablement is authoritative via `available_commands_update`.
   Dispatching (`/teamwork [skip-interview] <task>` with literal brackets around
   `skip-interview` to dispatch immediately, `/teamwork approve [N]`,
-  `/swarm <task>`) and `resume` run coordinator model turns and report `usage`;
-  the local preview and management commands — bare `/teamwork <task>`
-  (which enters the review/interview phase and returns a `"Review this assignment"`
-  reply without starting a model turn until `/teamwork approve [N]`) and the
-  subcommands `status`, `stop`, `abandon`, `/swarm board [since [limit]]`, and
-  `/teamwork spec <JSON>` — return 0-usage status replies. Peer delegation
-  (`--peer`) is rejected in ACP with
+  `/swarm <task>`) and `resume` run coordinator model turns and report `usage`.
+  Bare `/teamwork <task>` enters the review/interview phase and returns a
+  `"Review this assignment"` reply without starting a model turn until
+  `/teamwork approve [N]`, while `/teamwork <task>` (in interview mode) and
+  `/teamwork revise <text>` run an interview turn that ends with a task draft, if
+  the client
+  [answers interview questions](#question-descriptions-and-plan-approval).
+  The view of a task to approve arrives as an ordinary `agent_message_chunk` in
+  Markdown, sometimes directly after text of the model. The user decides by what it
+  shows. So a client that renders raw HTML must not do so in this message. The model
+  could open an element such as `<details>` or `<div hidden>`, which the engine does not
+  close.
+  Spec previews and management subcommands (`status`, `stop`, `abandon`,
+  `/swarm board [#channel] [since [limit]]`, `/teamwork spec <JSON>`) return 0-usage status
+  replies. `/swarm status` and `/teamwork status` show structured sections (`Requests`,
+  `Progress posts`, `Completion posts`, `Verification`, `Scheduled wait`, channels, and
+  numbered groups) plus per-channel stall reasons via `session_info_update`
+  (`_meta.sudocode.collaboration`). The status text also counts the
+  [requests between members](usage.md#questions-between-members) and lists the open
+  ones. Coordination tools (`swarm`, `swarm_channel`, `swarm_read_board`,
+  `swarm_post_message`, `swarm_wait`, `handoff`, `helper`), including channel visibility,
+  group `count`/`shards`, `from`/`succeeds`, file attachments, and `collaboration.rateLimits`
+  throttling, execute through the shared runtime and clamp member/helper permission
+  ceilings across wakes and deferred cooldown starts. The coordinator's `handoff` calls
+  are ordinary tool calls. Their JSON result says whether the event was saved
+  (`delivery`) and what the recipient does (`execution`). A worker's request to an idle
+  one stays `queued`, with a `reason`, if the client starts members only in a coordinator
+  turn. Peer delegation (`--peer`) is rejected in ACP with
   `Peer offers require an interactive mailbox receiver`.
 
 **Discovery.** Right after a successful `session/new` or `session/load`
@@ -1233,8 +1422,8 @@ client that wants to show what the sub-agent is doing opts in at
 ```
 
 scode then echoes `result._meta.sudocode.subagentEvents = {"version": 1,
-"cancel": true}`. **Without the opt-in nothing changes — the `initialize`
-result included** (`acp_subagent_events_off_matches_pre_contract_output`
+"cancel": true}`. **Without the opt-in this stream is absent and the `initialize`
+result is unchanged** (`acp_subagent_events_off_matches_pre_contract_output`
 compares the wire against fixtures captured before this existed). The opt-in
 is per connection and applies to the sessions that connection creates or
 loads.
@@ -1255,7 +1444,7 @@ keys under the update's own `_meta.sudocode` tell them apart:
 - Each agent gets two **lifecycle** updates on its spawning call — status-less
   `tool_call_update`s with `agentSpawn.lifecycle.phase` `started` and
   `finished`. `finished` carries `lifecycle.status` (`completed` / `failed` /
-  `cancelled`), `startedAt` / `completedAt` (the manifest's Unix-seconds
+  `paused` / `cancelled`), `startedAt` / `completedAt` (the manifest's Unix-seconds
   strings) and, as `rawOutput`, the final agent manifest with the result text.
   A background agent's stream and `finished` may arrive after the
   `session/prompt` response; they go out on the connection that last prompted
@@ -1265,7 +1454,8 @@ keys under the update's own `_meta.sudocode` tell them apart:
   `SendMessage(shutdown_request)` fires; it does not cascade to agents it
   spawned) and answers `{cancelled}`; its `finished` then says `cancelled`.
   Any other agent id, or a session without the opt-in, is `invalid_params`.
-- Sub-agents inherit the parent's permission mode. A child tool that requires
+- Sub-agents inherit the parent's permission mode and its `deny` and `ask`
+  [rules](usage.md#permission-rules), but no `allow` rule. A child tool that requires
   approval sends `session/request_permission` through the parent's controller
   connection and waits for its answer. A missing approver denies the call.
 
@@ -1311,7 +1501,11 @@ shell/Monitor jobs do not receive an automatic-continuation guarantee.
 
 Each opted-in `session/prompt` supplies `_meta.traceId`. Before starting a child,
 scode durably registers its agent ID, spawning tool call and trace in a journal
-beside the parent transcript. Shared CLI/ACP reduction requires actual
+beside the parent transcript. A `/teamwork` or `/swarm` member can start
+outside a turn if the client uses
+`_sudocode/session/input`. It belongs to the trace of the last committed turn, so its
+`originTraceId` is that trace, also if another turn runs meanwhile.
+Shared CLI/ACP reduction requires actual
 `running`/`backgrounded` handoff, a persisted terminal manifest, and the committed
 parent turn. A canonical `pid_output` read suppresses an unpublished candidate.
 A synthetic abort without terminal evidence cannot publish a completion.
@@ -1328,7 +1522,8 @@ The agent sends a JSON-RPC **request** `_sudocode/subagent/completed`:
  "status":"completed","message":"<task-notification>...</task-notification>"}
 ```
 
-Status is `completed`, `failed`, or `cancelled`. The message uses the existing
+Status is `completed`, `failed`, or `cancelled`. A paused agent is reported as
+`failed`, and its message says that it is paused. The message uses the existing
 XML-escaped tool-result renderer, bounded to 64 KiB UTF-8 before delivery. It is
 untrusted tool output, not a system instruction. Completion identity is derived
 from version/session/tool/agent; payload freezes before the first send. Publication
@@ -1342,7 +1537,8 @@ transcript when available. `pid_output` keeps `result` absent, reports
 `result_status: "empty"`, and exposes `session_file` only after a successful
 save. Tool output and earlier progress text are never relabeled as a final
 answer. Normal results report `result_status: "available"`; unfinished retrieval
-reports `"pending"`.
+reports `"pending"`. For a cancelled agent, `pid_output` returns the `status`
+`cancelled` with whatever result was saved, also when it was stopped before the call.
 
 The controller replies only after committing its durable receipt:
 `{"completionId":"…","disposition":"stored"}`. A previously verified binding
@@ -1365,7 +1561,9 @@ plugins, restart children, scan unrelated cwd results, or run a model. It binds
 pending deliveries and returns `{watermark,waiting,pending,unresolved,settled,
 blocked,contextRef,unsettledByTrace}`. `unsettledByTrace` maps each registered
 origin trace to whether it still owns unsettled, unsuppressed background delivery,
-including blocked sources. Verified synchronous or fully settled traces map to `false`. A blocked source
+including blocked sources. Verified synchronous or fully settled traces map to `false`.
+A member that starts outside a turn joins the last committed trace, so that trace can
+change from `false` back to `true`. A blocked source
 without background-handoff evidence (including an older failed journal) remains
 unknown. An absent key never proves settlement. It is an additive
 field, absent on older agents. Controllers combine it with their own pending
@@ -1375,7 +1573,9 @@ turn cannot erase the child's unsettled ownership or authorize its publication.
 Missing terminal evidence is `execution_unconfirmed`;
 uncommitted parent evidence is `source_context_unconfirmed`. After an interrupted
 parent, a new explicit human turn may proceed, but cannot retroactively publish
-that parent's unproven completions.
+that parent's unproven completions. If the process ended during a turn, a child of an
+earlier turn whose end was not yet in the journal is `source_context_unconfirmed` too,
+and its result comes only when the session is loaded again after a later committed turn.
 
 An opted-in prompt's committed response and `session/load` expose
 `_meta.sudocode.contextRef = {sessionId,revision,digest,lastTraceId}`. The digest
@@ -1532,7 +1732,9 @@ creates a journal. Use that exact reference with subsequent operations:
   ACK is `{disposition:"suppressed",originTraceId,storageRef,watermark}`. Repeating
   a no-op suppression preserves the committed watermark. Suppression closes
   delivery eligibility, including sources without a result; it does not kill
-  execution or remove unknown execution facts.
+  execution or remove unknown execution facts. It covers the sources that the trace
+  has at that time. A member that later starts outside a turn can join the same trace,
+  and its result is delivered.
 - `purge {sessionId,cwd,storageRef,cleanupId}` requires no active prompt. Its ACK
   is `{disposition:"purged",cleanupId,storageRef}` after writing a minimal deleted
   binding. It retires cached results and fences all late protocol writes and

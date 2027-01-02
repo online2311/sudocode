@@ -5,8 +5,19 @@ use super::{
     ConversationRuntime, PermissionPrompter, RuntimeError, RuntimeObserver, ToolDispatchContext,
     ToolExecutor, INTERRUPT_MESSAGE,
 };
+use crate::collaboration::PageSlot;
 use futures::StreamExt;
 use std::sync::Arc;
+
+/// What happens to a tool that the response calls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolUse {
+    Run,
+    /// The turn ends after this response, so no step would see the result.
+    Refuse,
+    /// The request offered no tools.
+    Fail,
+}
 
 impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     pub(super) fn dispatch_context(
@@ -16,7 +27,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     ) -> ToolDispatchContext {
         ToolDispatchContext {
             interview: false,
+            task_draft: None,
             task_turn: self.task_turn.clone(),
+            own_todos: self.session.own_todos(),
             goal_turn: None,
             runtime_observation: None,
             parent_assistant_message: None,
@@ -37,9 +50,13 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             external_a2a: None,
             file_views: Some(self.file_views.clone()),
             parent_permission_mode: Some(self.permission_policy.active_mode()),
+            parent_permission_rules: Arc::new(self.permission_policy.agent_rules()),
             permission_sink: prompter
                 .as_deref()
                 .and_then(PermissionPrompter::delegation_sink),
+            page: PageSlot::default(),
+            withheld: Vec::new(),
+            waiver: None,
         }
     }
 
@@ -64,9 +81,14 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         else {
             return Ok(());
         };
-        let Ok(ready) = binding.ready_members() else {
+        let Ok(mut ready) = binding.ready_members() else {
             return Ok(());
         };
+        if ready.is_empty() {
+            if let Ok(Some(cooldown_member)) = binding.pending_cooldown_member() {
+                ready.push(cooldown_member);
+            }
+        }
         let tool = binding.mode.tool();
         if ready.is_empty() {
             return Ok(());
@@ -157,6 +179,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                                 std::mem::take(output),
                             );
                         }
+                        if scheduler.page(index).settle(output) {
+                            output.push_str("\n\n");
+                            output.push_str(crate::collaboration::CUT_PAGE);
+                        }
                     }
                 }
                 notify_tool_result(runtime_observer_mut(observer), &message);
@@ -190,6 +216,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             self.session
                 .push_message(message.clone())
                 .map_err(|error| RuntimeError::new(error.to_string()))?;
+            scheduler.page(*next).confirm();
             *next += 1;
         }
         Ok(())
@@ -264,7 +291,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         &mut self,
         stream: AssistantEventStream,
         iteration: usize,
-        allow_tools: bool,
+        tools: ToolUse,
         interview: Option<&crate::interview::Interview>,
         observer: &mut Option<&mut dyn RuntimeObserver>,
         prompter: &mut Option<&mut dyn PermissionPrompter>,
@@ -319,18 +346,22 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                         // unfinished tool JSON has caused no external effects.
                         at_boundary = next_response_boundary(&event, at_boundary);
                         if let AssistantEvent::ToolUse { id, name, input, .. } = &event {
-                            if !allow_tools {
+                            if tools == ToolUse::Fail {
                                 error = Some(RuntimeError::new("model requested tools after the computation step limit was reached"));
                                 break;
                             }
                             if assistant_index.is_none() {
                                 let mut context = self.dispatch_context(observer, prompter);
                                 context.interview = interview.is_some();
+                                context.task_draft = interview.and_then(crate::interview::Interview::task_draft);
                                 scheduler.initialize_context(context);
                             }
                             let dispatched = self.checkpoint_tool_parent(&events, event.clone(), &mut assistant_index, observer)
                                 .and_then(|parent| scheduler.enqueue(id.clone(), name.clone(), input.clone(), Some(parent)));
                             if let Err(failure) = dispatched { error = Some(failure); break; }
+                            if tools == ToolUse::Refuse {
+                                scheduler.refuse_latest("Not run: this turn ends with your answer to the user. Make this call in your next turn if it is still needed.");
+                            }
                         }
                         observe_assistant_event(observer, &event);
                         let stopped = matches!(event, AssistantEvent::MessageStop);
@@ -504,7 +535,7 @@ pub(super) struct ExecutedResponse {
     pub(super) assistant_index: Option<usize>,
     pub(super) persisted_results: usize,
     pub(super) events: Vec<AssistantEvent>,
-    pub(super) results: Vec<ConversationMessage>,
+    pub(super) results: Vec<(ConversationMessage, PageSlot)>,
     pub(super) error: Option<RuntimeError>,
     pub(super) cancelled: bool,
     pub(super) yielded: bool,

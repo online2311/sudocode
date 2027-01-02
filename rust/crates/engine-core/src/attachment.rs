@@ -309,6 +309,9 @@ impl EngineDelegate for DeferredDelegate {
             .map_err(RuntimeError::new)?
             .collaboration_input(line)
     }
+    fn undrafted(&self, blocks: &[ContentBlock]) -> Option<String> {
+        self.get().ok()?.undrafted(blocks)
+    }
     fn run_management(
         &self,
         line: &str,
@@ -385,6 +388,12 @@ impl EngineDelegate for DeferredDelegate {
             Some(delegate) => delegate.goal_continuation(),
             None => Ok(None),
         }
+    }
+    fn collaboration_stalled(
+        &self,
+        due: &dyn Fn(Option<&str>) -> bool,
+    ) -> Option<runtime::collaboration::Stalled> {
+        self.get().ok()?.collaboration_stalled(due)
     }
     fn retire_goal(&self, source: engine_events::InputSource, failed: bool) {
         if let Ok(delegate) = self.get() {

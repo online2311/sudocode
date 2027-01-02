@@ -1001,12 +1001,12 @@ fn question_wait_keeps_sibling_output_visible_and_queues_second_question() {
         common::DEFAULT_TIMEOUT,
         "read output while first question is unanswered",
     );
+    common::expect_question(&sess, "FIRST_PARALLEL_QUESTION", common::DEFAULT_TIMEOUT);
     sess.send("first-answer\r").unwrap();
-    common::expect_screen(
+    common::expect_question(
         &sess,
-        |s| s.contains("1/1  SECOND_PARALLEL_QUESTION"),
+        "1/1  SECOND_PARALLEL_QUESTION",
         common::DEFAULT_TIMEOUT,
-        "second queued question",
     );
     sess.send("second-answer\r").unwrap();
     done(&sess);
@@ -1159,24 +1159,19 @@ if p.get('command')=='cat protected.txt':
             && screen.contains("1/1  QUEUE_FIRST_QUESTION")),
         "two input owners"
     );
+    common::expect_question(&sess, "1/1  ", common::DEFAULT_TIMEOUT);
     sess.send(if permission_first {
         "1\r"
     } else {
         "answered\r"
     })
     .unwrap();
-    common::expect_screen(
-        &sess,
-        |s| {
-            if permission_first {
-                s.contains("1/1  QUEUE_FIRST_QUESTION")
-            } else {
-                s.contains("1/1  Allow this tool call?")
-            }
-        },
-        common::DEFAULT_TIMEOUT,
-        "second queued prompt owns input",
-    );
+    let second = if permission_first {
+        "1/1  QUEUE_FIRST_QUESTION"
+    } else {
+        "1/1  Allow this tool call?"
+    };
+    common::expect_question(&sess, second, common::DEFAULT_TIMEOUT);
     sess.send(if permission_first {
         "answered\r"
     } else {
@@ -1228,12 +1223,7 @@ fn cancelling_a_question_preserves_sibling_result_and_releases_input() {
             json!({"id":"fresh", "name":"AskUserQuestion", "input":{"questions":[{"id":"q1","prompt":"NEW_TURN_QUESTION"}]}}),
         ],
     );
-    common::expect_screen(
-        &sess,
-        |s| s.contains("1/1  NEW_TURN_QUESTION"),
-        common::DEFAULT_TIMEOUT,
-        "next turn owns a fresh question",
-    );
+    common::expect_question(&sess, "1/1  NEW_TURN_QUESTION", common::DEFAULT_TIMEOUT);
     sess.send("fresh-answer\r").unwrap();
     done(&sess);
     assert_result_order(&env, &["question", "read", "fresh"]);

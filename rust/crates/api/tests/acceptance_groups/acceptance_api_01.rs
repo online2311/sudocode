@@ -20,5 +20,8 @@ mod provider_client_integration;
 #[path = "../proxy_integration.rs"]
 mod proxy_integration;
 
+#[path = "../quota_integration.rs"]
+mod quota_integration;
+
 #[path = "../reliability_integration.rs"]
 mod reliability_integration;

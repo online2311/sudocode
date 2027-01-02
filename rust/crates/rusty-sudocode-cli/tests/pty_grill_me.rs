@@ -16,6 +16,7 @@ use capture_server::CaptureServer;
 use common::TestEnv;
 use pty_expect::PtySession;
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 const ENABLED: (&str, &str) = ("SUDOCODE_EXPERIMENT_GRILL_ME", "1");
 const INSTRUCTIONS: &str = "For this turn, interview the user";
@@ -35,10 +36,15 @@ fn interview(env: &TestEnv, cli: &mut PtySession, scenario: &str) -> String {
     turn
 }
 
+/// Wait for `text` in the panel, and until the question there takes keys.
 fn panel(env: &TestEnv, cli: &PtySession, text: &str) -> String {
     let screen = common::expect_screen(
         cli,
-        |screen| common::input_and_footer_of(screen).is_some_and(|area| area.contains(text)),
+        |screen| {
+            common::input_and_footer_of(screen).is_some_and(|area| {
+                area.contains(text) && !area.lines().any(|line| line.trim() == "…")
+            })
+        },
         env.timeout(),
         text,
     );
@@ -296,13 +302,11 @@ fn three_invalid_recommendations_stop_the_interview() {
         assert_eq!(errors.len(), attempt);
         let error = errors.last().unwrap();
         assert_eq!(error["is_error"], true, "{error}");
-        assert!(
-            error["content"]
-                .as_str()
-                .unwrap()
-                .contains("exactly one option recommended"),
-            "{error}"
-        );
+        // The text names the field to correct and shows a call that works.
+        let field = ["recommended", "recommended", "description"][attempt - 1];
+        let content = error["content"].as_str().unwrap();
+        assert!(content.contains(&format!("`{field}`")), "{error}");
+        assert!(content.contains("Valid example: {"), "{error}");
     }
     exit(cli);
 }
@@ -436,6 +440,72 @@ fn exiting_plan_review_keeps_the_interview_read_only() {
     cancel_review(false);
 }
 
+/// The interview is over, so the plan review opens like any other question.
+#[test]
+fn a_held_enter_does_not_execute_the_plan_after_an_interview() {
+    let env = TestEnv::new_mock("grill-plan-enter");
+    let mut cli = start(&env, &[ENABLED]);
+    let batch = env.tool_batch_prompt(&json!([
+        {"id":"step","name":"finish_interview","stream_prelude":"Agreed: one-way sync.","input":{"next":"plan","summary":"One-way sync."}},
+        {"id":"step","name":"write_plan","input":{"content":"# Sync plan\n\nCreate the sync marker.","context":"sync", "constraints":"only a marker", "acceptance":"verify contents"}},
+        {"id":"step","name":"write_file","input":{"path":"marker.txt","content":"unexpected"}}
+    ]));
+    let turn = common::turn_status_marker(&cli);
+    cli.send(&format!("/grill-me decide then plan {batch}\r"))
+        .unwrap();
+    common::expect_question(&cli, "Prepare a plan for review", env.timeout());
+    cli.send("2").unwrap();
+    let mut shown = None;
+    let deadline = Instant::now() + env.timeout();
+    while shown.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(1)) {
+        assert!(Instant::now() < deadline, "the plan review");
+        cli.send("\r").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let is_shown = cli
+            .render(common::screen_contents)
+            .contains("Choose an action");
+        if shown.is_none() && is_shown {
+            shown = Some(Instant::now());
+        }
+    }
+    common::expect_question(&cli, "Choose an action", env.timeout());
+    assert!(!env.workspace_root().join("marker.txt").exists());
+    cli.send("4").unwrap();
+    finish(&env, &mut cli, &turn, "Plan review cancelled");
+    exit(cli);
+}
+
+#[test]
+fn text_that_the_user_types_does_not_answer_an_interview() {
+    let env = TestEnv::new_mock("grill-typing");
+    let mut cli = start(&env, &[ENABLED]);
+    let gate = env.workspace_root().join("release-question");
+    let batch = env.tool_batch_prompt(&json!([
+        {"id":"step","name":"finish_interview","stream_prelude":"Agreed: one-way sync.","stream_wait_for":gate,"input":{"next":"plan","summary":"One-way sync."}}
+    ]));
+    cli.send(&format!("/grill-me decide {batch}\r")).unwrap();
+    let ready = gate.with_extension("ready");
+    common::expect_screen(&cli, |_| ready.exists(), env.timeout(), "the interview");
+    std::fs::write(&gate, "release").unwrap();
+    // The line is empty again before each of the last keys.
+    let deadline = Instant::now() + env.timeout();
+    while !cli
+        .render(common::screen_contents)
+        .contains("Prepare a plan for review")
+    {
+        assert!(Instant::now() < deadline, "the question");
+        cli.send("2\x7f").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cli.send("2 more things\r").unwrap();
+    common::expect_question(&cli, "Prepare a plan for review", env.timeout());
+    let screen = cli.render(common::screen_contents);
+    assert!(screen.contains("2 more things"), "{screen}");
+    cli.send("\x1b").unwrap();
+    common::expect_input_line_cleared(&cli, env.timeout(), "the end");
+    exit(cli);
+}
+
 #[test]
 fn escape_cancels_interview_plan_review() {
     cancel_review(true);
@@ -461,7 +531,13 @@ fn cancel_review(escape: bool) {
     cli.send("2").unwrap();
     if escape {
         let ready = gate.with_extension("ready");
-        common::expect_screen(&cli, |_| ready.exists(), env.timeout(), "waiting for plan");
+        // The panel takes the keys until the footer of the running turn is back.
+        common::expect_screen(
+            &cli,
+            |s| ready.exists() && s.contains("Tab queue"),
+            env.timeout(),
+            "waiting for plan",
+        );
         cli.send("NEXT_TASK\t").unwrap();
         common::expect_screen(
             &cli,
@@ -771,6 +847,7 @@ fn resuming_an_acp_interview_shows_only_what_the_user_wrote() {
         "restored interview",
     );
     assert!(!screen.contains("interview the user"), "{screen}");
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready to exit");
     exit(cli);
 }
 
@@ -996,12 +1073,7 @@ fn interview_plan_transition_resets_failure_counter() {
     common::expect_input_line_cleared(&cli, timeout, "ready");
     let before = common::turn_status_marker(&cli);
     cli.send("/grill-me Plan the sync module\r").unwrap();
-    common::expect_screen(
-        &cli,
-        |screen| screen.contains("Interview summary"),
-        timeout,
-        "Interview summary",
-    );
+    common::expect_question(&cli, "How should we proceed?", timeout);
     // Select option 2 to transition into Phase::Plan.
     cli.send("2").unwrap();
     cli.expect("PLAN_PHASE_SURVIVED").unwrap_or_else(|e| {

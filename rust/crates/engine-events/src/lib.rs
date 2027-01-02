@@ -38,6 +38,7 @@ pub use runtime::attention::{AttentionRequest, AttentionState, RequestPhase};
 pub use runtime::background_tasks::{
     BackgroundTask, BackgroundTaskEvent, BackgroundTaskKind, BackgroundTaskStatus,
 };
+pub use runtime::collaboration::{Called as CoordinatorCalled, Stalled as CollaborationStalled};
 pub use runtime::compaction_scope::{CompactionDetail, CompactionPhase};
 pub use runtime::session_interactions::{
     Interaction, InteractionReply, InteractionRequest, InteractionSnapshot, InteractionStatus,
@@ -147,7 +148,7 @@ pub enum InputAction {
     Submit {
         client_id: String,
         draft: Option<serde_json::Value>,
-        input: TurnInput,
+        input: Box<TurnInput>,
         delivery: InputDelivery,
         context: Option<Box<PromptContext>>,
     },
@@ -474,6 +475,12 @@ pub enum EngineEvent {
     /// The turn that just ran ended the session's goal, so no automatic turn
     /// follows.
     GoalStopped(GoalStopped),
+    /// Nobody works on the session's collaboration run after this turn, and
+    /// only the user can continue it.
+    CollaborationStalled(CollaborationStalled),
+    /// Members call the coordinator of the session's run. A host that starts
+    /// turns submits the prompt like the result of a sub-agent.
+    CoordinatorCalled(Box<CoordinatorCalled>),
 }
 
 /// Control of durable requests; approval never changes the session's policy.
@@ -573,6 +580,9 @@ pub enum EngineCommand {
     },
     /// Cancel the in-flight turn (was `abort_signal.abort()`).
     Cancel,
+    /// The same, because the user takes control of the tools. Queued inputs go on
+    /// after the return.
+    TakeControl,
     /// Inspect or stop session-owned background work without interrupting a turn.
     BackgroundTask {
         action: BackgroundTaskAction,

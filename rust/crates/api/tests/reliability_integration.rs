@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use api::{
-    AnthropicClient, InputContentBlock, InputMessage, MessageRequest, OpenAiCompatClient,
+    AnthropicClient, ApiError, InputContentBlock, InputMessage, MessageRequest, OpenAiCompatClient,
     OpenAiCompatConfig, ProxyConfig, SseParser, TimeoutConfig,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -374,6 +374,32 @@ fn sample_request() -> MessageRequest {
             }],
         }],
         ..Default::default()
+    }
+}
+
+/// Logs name only the class of a failure, so it tells a provider that did not
+/// answer from one that reported an error.
+#[tokio::test]
+async fn a_refused_connection_and_a_timeout_are_transport_failures() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refused = closed.local_addr().unwrap();
+    drop(closed);
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    for address in [refused, silent.local_addr().unwrap()] {
+        let request = http.get(format!("http://{address}"));
+        let error = ApiError::from(request.send().await.unwrap_err());
+        assert_eq!(error.safe_failure_class(), "provider_transport", "{error}");
+        assert_eq!(error.http_status(), None);
+        let error = ApiError::RetriesExhausted {
+            attempts: 2,
+            last_error: Box::new(error),
+        };
+        assert_eq!(error.safe_failure_class(), "provider_transport", "{error}");
     }
 }
 

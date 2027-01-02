@@ -62,7 +62,9 @@ impl CaptureServer {
                             all.len()
                         };
                         let content = responder_bg(&request, number);
-                        let is_tool = content["type"] == "tool_use";
+                        let is_tool = blocks_of(&content)
+                            .iter()
+                            .any(|block| block["type"] == "tool_use");
                         let stop_reason = if is_tool { "tool_use" } else { "end_turn" };
                         let sse = build_sse(&format!("msg_{number}"), &content, stop_reason);
                         write_http(&mut socket, "text/event-stream", &sse);
@@ -151,21 +153,37 @@ fn write_http(socket: &mut TcpStream, content_type: &str, body: &str) {
     }
 }
 
+/// A responder answers with one block, or with an array of them. An error ends the
+/// response after the blocks before it.
+fn blocks_of(content: &Value) -> &[Value] {
+    content
+        .as_array()
+        .map_or(std::slice::from_ref(content), Vec::as_slice)
+}
+
+fn content_block(index: usize, block: &Value) -> String {
+    let (start, delta) = if block["type"] == "tool_use" {
+        (
+            json!({"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}),
+            json!({"type": "input_json_delta", "partial_json": serde_json::to_string(&block["input"]).unwrap()}),
+        )
+    } else {
+        (
+            json!({"type": "text", "text": ""}),
+            json!({"type": "text_delta", "text": block["text"]}),
+        )
+    };
+    let start = json!({"type": "content_block_start", "index": index, "content_block": start});
+    let delta = json!({"type": "content_block_delta", "index": index, "delta": delta});
+    let stop = json!({"type": "content_block_stop", "index": index});
+    format!(
+        "event: content_block_start\ndata: {start}\n\n\
+         event: content_block_delta\ndata: {delta}\n\n\
+         event: content_block_stop\ndata: {stop}\n\n"
+    )
+}
+
 fn build_sse(id: &str, content: &Value, stop_reason: &str) -> String {
-    if content["type"] == "error" {
-        return format!("event: error\ndata: {content}\n\n");
-    }
-    let is_tool = content["type"] == "tool_use";
-    let start_block = if is_tool {
-        json!({"type": "tool_use", "id": content["id"], "name": content["name"], "input": {}})
-    } else {
-        json!({"type": "text", "text": ""})
-    };
-    let delta = if is_tool {
-        json!({"type": "input_json_delta", "partial_json": serde_json::to_string(&content["input"]).unwrap()})
-    } else {
-        json!({"type": "text_delta", "text": content["text"]})
-    };
     let msg_start = json!({
         "type": "message_start",
         "message": {
@@ -174,9 +192,22 @@ fn build_sse(id: &str, content: &Value, stop_reason: &str) -> String {
             "usage": {"input_tokens": 100, "output_tokens": 1}
         }
     });
-    let cb_start = json!({"type": "content_block_start", "index": 0, "content_block": start_block});
-    let cb_delta = json!({"type": "content_block_delta", "index": 0, "delta": delta});
-    let cb_stop = json!({"type": "content_block_stop", "index": 0});
+    let all = blocks_of(content);
+    let error = all.iter().position(|block| block["type"] == "error");
+    if error == Some(0) {
+        return format!("event: error\ndata: {}\n\n", all[0]);
+    }
+    let blocks: String = all[..error.unwrap_or(all.len())]
+        .iter()
+        .enumerate()
+        .map(|(index, block)| content_block(index, block))
+        .collect();
+    if let Some(error) = error {
+        return format!(
+            "event: message_start\ndata: {msg_start}\n\n{blocks}event: error\ndata: {}\n\n",
+            all[error]
+        );
+    }
     let msg_delta = json!({
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": null},
@@ -185,9 +216,7 @@ fn build_sse(id: &str, content: &Value, stop_reason: &str) -> String {
     let msg_stop = json!({"type": "message_stop"});
     format!(
         "event: message_start\ndata: {msg_start}\n\n\
-         event: content_block_start\ndata: {cb_start}\n\n\
-         event: content_block_delta\ndata: {cb_delta}\n\n\
-         event: content_block_stop\ndata: {cb_stop}\n\n\
+         {blocks}\
          event: message_delta\ndata: {msg_delta}\n\n\
          event: message_stop\ndata: {msg_stop}\n\n"
     )

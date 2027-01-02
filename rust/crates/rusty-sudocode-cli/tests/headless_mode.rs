@@ -677,3 +677,47 @@ fn input_that_starts_but_never_closes_is_rejected() {
         [] as [mock_anthropic_service::CapturedRequest; 0]
     );
 }
+
+/// The line about another model must not end up in the result on stdout.
+#[test]
+fn a_model_switch_leaves_the_json_result_intact() {
+    let f = Fixture::new();
+    let fallbacks = r#"{"providerFallbacks":{"fallbacks":["claude-opus"]}}"#;
+    fs::write(f.dir.path().join("config/settings.json"), fallbacks).unwrap();
+    let errors = f.dir.path().join("errors.json");
+    let billing = serde_json::json!({"claude-sonnet-4-6": {
+        "status": "402 Payment Required",
+        "body": {"type": "error", "error": {"type": "billing_error", "message": "No."}}
+    }});
+    fs::write(&errors, billing.to_string()).unwrap();
+    let calls = serde_json::json!([{"id": "spawn", "name": "agent_spawn", "input": {
+        "description": "read", "subagent_type": "general-purpose", "model": "inherit",
+        "run_in_background": false,
+        "prompt": format!(
+            "MODEL_ERRORS_FILE:{} {SCENARIO_PREFIX}single_turn_text",
+            serde_json::json!(errors)
+        )
+    }}]);
+    let batch = f.dir.path().join("batch.json");
+    fs::write(&batch, calls.to_string()).unwrap();
+    let batch = serde_json::json!({ "calls_path": batch });
+    let out = f.run(
+        &[
+            "--print",
+            &format!("TOOL_BATCH:{batch} {SCENARIO_PREFIX}tool_concurrency"),
+            "--model",
+            "sonnet",
+            "--permission-mode",
+            "danger-full-access",
+            "--output-format=json",
+        ],
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let result = json_output(&out);
+    assert!(result["error"].is_null(), "{result}");
+    let switch = "model claude-sonnet-4-6 → claude-opus-4-6: quota exhausted";
+    assert_eq!(stderr.matches(switch).count(), 1, "{stderr}");
+    assert!(!result.to_string().contains(" → "), "{result}");
+}

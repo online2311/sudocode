@@ -305,6 +305,21 @@ where
     expect_screen_settled_view(sess, pred, budget, context, screen_contents)
 }
 
+/// Wait until the question with this text takes keys. One that opened by itself
+/// leaves them to the input line at first and shows "…" as its last row.
+pub fn expect_question(sess: &PtySession, question: &str, budget: Duration) {
+    expect_screen(
+        sess,
+        |screen| {
+            screen.contains(question)
+                && (screen.contains("navigate") || screen.contains('\u{1f50d}'))
+                && !screen.lines().any(|line| line.trim() == "…")
+        },
+        budget,
+        "the question takes keys",
+    );
+}
+
 /// Wait for stable physical rows with the same deadline and settling contract.
 pub fn expect_screen_rows_settled<F>(
     sess: &PtySession,
@@ -1271,6 +1286,23 @@ impl TestEnv {
                 .map(|r| r.raw_body.clone())
                 .collect(),
             Backend::Live { .. } => panic!("captured_message_bodies is mock-only"),
+        }
+    }
+
+    /// How many `/v1/messages` requests reached the mock, including those that
+    /// it rejected for lack of a scenario marker. Panics in live mode.
+    pub fn model_request_count(&self) -> usize {
+        match &self.backend {
+            Backend::Mock {
+                _runtime: runtime,
+                server,
+                ..
+            } => {
+                let rejected = runtime.block_on(server.rejected_requests());
+                let rejected = rejected.iter().filter(|r| r.path == "/v1/messages");
+                self.captured_message_count() + rejected.count()
+            }
+            Backend::Live { .. } => panic!("model_request_count is mock-only"),
         }
     }
 

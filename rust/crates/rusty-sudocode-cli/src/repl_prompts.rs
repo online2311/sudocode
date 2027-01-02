@@ -2,21 +2,28 @@
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
+use crate::cli::format::describe_tool_progress;
 use crate::cli::interactions::{answers_for_field, permission_question, question_field};
+use crate::render::{DIM, RESET};
 use crate::repl_ui;
 use engine_core::{EngineCommand, EngineEvent};
+use runtime::collaboration::one_line;
 use runtime::{PermissionPrompter, QuestionPrompter};
 
-pub(crate) type PendingQuestionAnswer = Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>;
+pub(crate) type PendingQuestionAnswer =
+    Arc<Mutex<Option<(repl_ui::QuestionId, tokio::sync::oneshot::Sender<String>)>>>;
 
+/// Answer the question `id`. Another one can wait by now, if the engine took
+/// back the one that was on screen.
 pub(crate) fn consume_pending_question_answer(
     pending: &PendingQuestionAnswer,
+    id: repl_ui::QuestionId,
     text: String,
 ) -> bool {
-    let Some(tx) = pending
+    let Some((_, tx)) = pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
+        .take_if(|(waiting, _)| *waiting == id)
     else {
         return false;
     };
@@ -46,18 +53,30 @@ fn relay_prompt_reply<T: Send + 'static>(
 #[derive(Clone)]
 struct IocraftQuestionPrompter {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
+    /// Set if the engine took the request back before the user answered or left it.
+    withdrawn: Arc<std::sync::atomic::AtomicBool>,
     ui: repl_ui::UiCommandSender,
+    output: repl_ui::OutputSender,
     pending_answer: PendingQuestionAnswer,
+    request: engine_core::RequestId,
     agent: Option<String>,
 }
 
 impl IocraftQuestionPrompter {
-    fn new(ui: repl_ui::UiCommandSender, pending_answer: PendingQuestionAnswer) -> Self {
+    fn new(
+        ui: repl_ui::UiCommandSender,
+        output: repl_ui::OutputSender,
+        pending_answer: PendingQuestionAnswer,
+        request: engine_core::RequestId,
+    ) -> Self {
         Self {
             ui,
+            output,
             pending_answer,
+            request,
             agent: None,
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: Arc::default(),
+            withdrawn: Arc::default(),
         }
     }
 
@@ -73,10 +92,13 @@ impl IocraftQuestionPrompter {
             (Some(agent), None) => Some(agent.clone()),
             (None, title) => title.clone(),
         };
-        self.ui.show_turn_question(field);
+        self.ui.show_turn_question(field, (self.request, index));
     }
 
-    fn prepare_answer_receiver(&self) -> Result<tokio::sync::oneshot::Receiver<String>, String> {
+    fn prepare_answer_receiver(
+        &self,
+        index: usize,
+    ) -> Result<tokio::sync::oneshot::Receiver<String>, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut pending = self
@@ -89,7 +111,7 @@ impl IocraftQuestionPrompter {
             if pending.is_some() {
                 return Err("question prompt already pending".to_string());
             }
-            *pending = Some(tx);
+            *pending = Some(((self.request, index), tx));
         }
         Ok(rx)
     }
@@ -99,7 +121,15 @@ impl runtime::QuestionPrompter for IocraftQuestionPrompter {
     fn cancel_pending(&mut self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        cancel_pending_question_answer(&self.pending_answer);
+        let open = self
+            .pending_answer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Dropping it wakes the waiting reply, which reads this.
+        self.withdrawn
+            .store(open.is_some(), std::sync::atomic::Ordering::SeqCst);
+        drop(open);
         self.ui.clear_turn_question();
     }
 
@@ -123,7 +153,7 @@ impl runtime::QuestionPrompter for IocraftQuestionPrompter {
                 vec![None; request.fields.len()];
             let mut index = 0;
             while index < request.fields.len() {
-                let rx = this.prepare_answer_receiver()?;
+                let rx = this.prepare_answer_receiver(index)?;
                 this.show_field(&request, index, answers[index].as_deref());
                 let Ok(raw) = rx.await else {
                     this.ui.clear_turn_question();
@@ -156,15 +186,34 @@ impl runtime::PermissionPrompter for IocraftQuestionPrompter {
         _shown: Option<runtime::PromptShown>,
     ) -> runtime::PromptReply<runtime::PermissionPromptDecision> {
         let question = permission_question(request);
+        // The turn shows what became of its own calls, but not of those of an agent.
+        let notice = self.agent.as_ref().map(|agent| {
+            let call = describe_tool_progress(&request.tool_name, &request.input);
+            one_line(&format!("Not approved · {agent} · {call}"))
+        });
+        let output = self.output.clone();
+        let withdrawn = self.withdrawn.clone();
         let reply = runtime::QuestionPrompter::begin_question(self, &question, None);
         Box::pin(async move {
             match reply.await {
                 Ok(answers) if answers.first().is_some_and(|a| a.value == "allow") => {
                     runtime::PermissionPromptDecision::Allow
                 }
-                _ => runtime::PermissionPromptDecision::Deny {
-                    reason: "tool permission denied or cancelled".into(),
-                },
+                _ => {
+                    let reason = if let Some(notice) = notice {
+                        // The engine withdraws the request of an agent that
+                        // ended. Then the user refused nothing.
+                        if !withdrawn.load(std::sync::atomic::Ordering::SeqCst) {
+                            output.println(&format!("{DIM}{notice}{RESET}"));
+                        }
+                        runtime::AGENT_CALL_NOT_APPROVED
+                    } else {
+                        runtime::CALL_NOT_APPROVED
+                    };
+                    runtime::PermissionPromptDecision::Deny {
+                        reason: reason.into(),
+                    }
+                }
             }
         })
     }
@@ -178,6 +227,7 @@ struct ActivePrompt {
 
 pub(crate) struct SessionPrompts {
     ui: repl_ui::UiCommandSender,
+    output: repl_ui::OutputSender,
     pending: PendingQuestionAnswer,
     commands: mpsc::Sender<EngineCommand>,
     attention: Arc<engine_events::AttentionState>,
@@ -187,11 +237,13 @@ pub(crate) struct SessionPrompts {
 impl SessionPrompts {
     pub(crate) fn new(
         ui: repl_ui::UiCommandSender,
+        output: repl_ui::OutputSender,
         pending: PendingQuestionAnswer,
         commands: mpsc::Sender<EngineCommand>,
     ) -> Self {
         Self {
             ui,
+            output,
             pending,
             commands,
             attention: Arc::default(),
@@ -227,7 +279,12 @@ impl SessionPrompts {
             _ => return false,
         };
         self.clear();
-        let mut prompter = IocraftQuestionPrompter::new(self.ui.clone(), self.pending.clone());
+        let mut prompter = IocraftQuestionPrompter::new(
+            self.ui.clone(),
+            self.output.clone(),
+            self.pending.clone(),
+            id,
+        );
         // Provenance comes from the request owner, never from generated text.
         prompter.agent = self
             .attention

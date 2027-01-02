@@ -2,7 +2,7 @@
 //! A transport receipt advances the mailbox only after durable intake. It
 //! never grants permission to run tools, verify work, or stop a peer.
 use super::evidence::{Artifacts, Deliverables};
-use super::{workspace, Mode, Phase, Run, TaskStore};
+use super::{exact, workspace, Member, Mode, Phase, Run, TaskStore};
 use crate::fs_backend::FsBackend;
 use crate::session_tasks::Intake;
 use crate::{
@@ -165,8 +165,8 @@ impl Remote {
         }
         Ok(&self.files)
     }
-    pub(super) fn permits(&self, role: &str) -> bool {
-        self.state == State::Executing || (self.confirmed() && role != "worker")
+    pub(super) fn permits(&self) -> bool {
+        self.state == State::Executing || self.confirmed()
     }
     pub(super) fn status(&self) -> String {
         let mut label = format!("{:?}", self.state);
@@ -178,11 +178,11 @@ impl Remote {
         }
         if let Some(text) = &self.result {
             label.push_str(" · ");
-            label.push_str(text);
+            label.push_str(&goal::code_span(&exact::line(text)));
         }
         for path in self.files.keys() {
             label.push_str("\nArtifact: ");
-            label.push_str(path);
+            label.push_str(&exact::line(path));
         }
         label
     }
@@ -350,9 +350,10 @@ impl TaskStore {
         {
             return Ok("Unsupported teamwork offer".into());
         }
-        let Ok(payload) = serde_json::from_str::<Payload>(&envelope.body) else {
+        let Ok(mut payload) = serde_json::from_str::<Payload>(&envelope.body) else {
             return Ok("Invalid teamwork event".into());
         };
+        payload.text = exact::without_tags(&payload.text);
         if envelope.request_id.as_deref() != Some(&payload.run.to_string())
             || payload.assignment_id != payload.run
             || payload.spec_revision != 1
@@ -408,7 +409,9 @@ impl TaskStore {
                 }
                 return Ok(None);
             };
-            run.receive_response(payload, verified).map(Some)
+            let message = run.receive_response(payload, verified)?;
+            // The status has texts and file names of the peer.
+            Ok(Some(exact::reveal(&message)))
         })?;
         if let Some(message) = reply {
             return Ok(message);
@@ -481,11 +484,7 @@ impl TaskStore {
                 verified_sender: verified,
                 ..Remote::outgoing()
             });
-            let message = format!(
-                "{}\n{}\nUse /teamwork accept or /teamwork decline",
-                run.status(),
-                run.request
-            );
+            let message = run.approval_view();
             *slot = Some(run);
             Ok(Intake::Settled(message))
         })?;
@@ -635,13 +634,7 @@ impl Run {
                 workspace: remote.workspace.clone(),
             }));
         }
-        if self
-            .members
-            .values()
-            .any(|m| m.role == "worker" && !matches!(m.status.as_str(), "killed" | "delivered"))
-        {
-            return Err("Resolve unfinished workers before delivering".into());
-        }
+        self.check_workers_done()?;
         let files =
             Artifacts::capture_files(fs, self.revision, self.deliverables(), None)?.into_files();
         if files.is_empty() {
@@ -659,6 +652,21 @@ impl Run {
         }))
     }
 
+    /// A result goes to the peer only when no worker has anything left to do. One
+    /// that `finish` goes without does not count here either.
+    fn check_workers_done(&self) -> Result<(), String> {
+        let given_up = |m: &Member| !m.delivered() && !m.unresolved() && !m.holding();
+        let done = |name: &str, m: &Member| given_up(m) || self.is_done(name, m, None);
+        if self
+            .members
+            .iter()
+            .any(|(name, m)| m.role == "worker" && !done(name, m))
+        {
+            return Err("Resolve unfinished workers before delivering".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn accept_delivery(
         &mut self,
         args: &str,
@@ -671,6 +679,10 @@ impl Run {
         let delivery = delivery?
             .filter(|delivery| delivery.basis == basis)
             .ok_or("The run changed while its files were checked. Repeat the command")?;
+        // Work for a delivered worker does not change what was checked above.
+        if remote.state == State::Executing {
+            self.check_workers_done()?;
+        }
         if let Some(remote) = &mut self.remote {
             remote.files = delivery.files;
             remote.workspace = delivery.workspace;

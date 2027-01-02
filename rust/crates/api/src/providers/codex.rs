@@ -192,12 +192,14 @@ impl CodexClient {
             )
             .await?;
 
+        let quota_usage = crate::quota::usage(result.response.headers());
         Ok(MessageStream {
             response: result.response,
             parser: SseParser::new(),
             pending: VecDeque::new(),
             done: false,
             state: StreamState::new(request.model.clone()),
+            quota_usage: quota_usage.is_known().then_some(quota_usage),
         })
     }
 }
@@ -208,27 +210,23 @@ async fn check_codex_response(response: reqwest::Response) -> Result<reqwest::Re
         return Ok(response);
     }
     let retry_after = parse_retry_after(response.headers());
+    let usage = crate::quota::usage(response.headers());
     let body = response.text().await.unwrap_or_default();
-    let (error_type, message) = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|v| {
-            let e = v.get("error")?;
-            Some((
-                e.get("type").and_then(Value::as_str).map(String::from),
-                e.get("message").and_then(Value::as_str).map(String::from),
-            ))
-        })
-        .unwrap_or((None, None));
-    Err(ApiError::Api {
+    let raw = serde_json::from_str::<Value>(&body).unwrap_or_default();
+    let error = ApiError::Api {
         status,
-        error_type,
-        message,
+        error_type: raw["error"]["type"].as_str().map(String::from),
+        message: raw["error"]["message"].as_str().map(String::from),
         request_id: None,
         body,
         retryable: crate::error::is_retryable_http_status(status.as_u16()),
         suggested_action: None,
         retry_after,
-    })
+    };
+    Err(crate::quota::with_usage(
+        crate::quota::classify(error, &raw),
+        usage,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -468,6 +466,7 @@ pub struct MessageStream {
     pending: VecDeque<StreamEvent>,
     done: bool,
     state: StreamState,
+    quota_usage: Option<runtime::QuotaUsage>,
 }
 
 impl MessageStream {
@@ -475,6 +474,11 @@ impl MessageStream {
     #[must_use]
     pub fn request_id(&self) -> Option<&str> {
         None
+    }
+
+    #[must_use]
+    pub const fn quota_usage(&self) -> Option<&runtime::QuotaUsage> {
+        self.quota_usage.as_ref()
     }
 
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {
@@ -501,7 +505,13 @@ impl MessageStream {
             match self.response.chunk().await? {
                 Some(chunk) => {
                     for frame in self.parser.push(&chunk) {
-                        self.pending.extend(self.state.ingest_frame(&frame)?);
+                        let events = self.state.ingest_frame(&frame).map_err(|error| {
+                            crate::quota::with_usage(
+                                error,
+                                crate::quota::usage(self.response.headers()),
+                            )
+                        })?;
+                        self.pending.extend(events);
                     }
                 }
                 None => {
@@ -688,9 +698,11 @@ impl StreamState {
                 }
             }
 
+            "error" => return Err(crate::sse::stream_error(&json)),
+
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let resp = json.get("response").unwrap_or(&json);
-                if let Some(u) = resp.get("usage") {
+                if let Some(u) = resp.get("usage").filter(|usage| !usage.is_null()) {
                     self.usage = Some(Usage {
                         input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
                             as u32,
@@ -701,9 +713,14 @@ impl StreamState {
                         ..Usage::default()
                     });
                 }
+                let event_type = frame.event_type.as_str();
+                // A failure is no completed response, like one that has an HTTP
+                // status. Only then can a compaction try its other request.
+                if let Some(error) = crate::sse::failed_response(event_type, resp) {
+                    return Err(error);
+                }
                 runtime::compaction_scope::record_completed_response()
                     .map_err(|error| ApiError::Configuration(error.to_string()))?;
-                let event_type = frame.event_type.as_str();
                 let refusal = resp
                     .get("output")
                     .and_then(Value::as_array)
@@ -790,7 +807,7 @@ impl StreamState {
                     stop_reason: Some(
                         self.stop_reason
                             .clone()
-                            .unwrap_or_else(|| "end_turn".to_string()),
+                            .unwrap_or_else(|| "incomplete".to_string()),
                     ),
                     stop_sequence: None,
                 },
@@ -984,6 +1001,30 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(matches!(&events[0], StreamEvent::MessageDelta(_)));
         assert!(matches!(&events[1], StreamEvent::MessageStop(_)));
+    }
+
+    /// The text of a stream without an end event can be cut off anywhere.
+    #[test]
+    fn a_stream_that_only_closes_has_no_normal_stop_reason() {
+        for (end, expected) in [
+            (None, "incomplete"),
+            (Some("response.completed"), "end_turn"),
+        ] {
+            let mut state = StreamState::new("gpt-5.4".to_string());
+            let created = ("response.created", r#"{"id":"cut","model":"gpt-5.4"}"#);
+            for (event_type, data) in std::iter::once(created).chain(end.map(|end| (end, "{}"))) {
+                let frame = SseFrame {
+                    event_type: event_type.to_string(),
+                    data: data.to_string(),
+                };
+                state.ingest_frame(&frame).unwrap();
+            }
+            let events = state.finish();
+            let StreamEvent::MessageDelta(delta) = &events[0] else {
+                panic!("expected MessageDelta");
+            };
+            assert_eq!(delta.delta.stop_reason.as_deref(), Some(expected));
+        }
     }
 
     #[test]

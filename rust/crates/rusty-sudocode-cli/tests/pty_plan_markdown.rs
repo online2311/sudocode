@@ -77,6 +77,7 @@ fn submit_plan(env: &TestEnv, sess: &mut PtySession) {
         LIVE_TURN_BUDGET,
         "full Markdown approval document",
     );
+    common::expect_question(sess, "Choose an action", env.timeout());
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -461,6 +462,7 @@ fn fuzzy_questions_share_markdown_and_remain_responsive() {
         &[("Verify bold", "strong"), ("src/main.rs", "inline")],
         false,
     );
+    common::expect_question(&sess, "12 items", env.timeout());
     sess.send("Option 12").unwrap();
     common::expect_screen(
         &sess,

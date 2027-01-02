@@ -241,7 +241,7 @@ impl Work {
 }
 
 /// Refuse required checks whose exit code can hide a failure.
-pub(super) fn check_required(spec: &TaskSpec) -> Result<(), String> {
+pub(crate) fn check_required(spec: &TaskSpec) -> Result<(), String> {
     for command in spec.required_checks() {
         if let Some(reason) = hidden_failure(&command) {
             return Err(format!(

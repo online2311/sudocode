@@ -34,3 +34,4 @@ sudocode.json
 # Agent-to-agent mailbox: per-workspace runtime state (JSONL inboxes + `.cursor-*`
 # presence markers written by the local poller). Runtime, never source.
 .sudocode-inbox/
+.sandbox-tmp/

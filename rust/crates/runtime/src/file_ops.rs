@@ -469,6 +469,17 @@ pub fn glob_search(
     pattern: &str,
     path: Option<&str>,
 ) -> io::Result<GlobSearchOutput> {
+    glob_search_with_withheld(fs, pattern, path, &[])
+}
+
+/// Expands a glob pattern while pruning `withheld` files and directories
+/// (including symlinks that resolve into them).
+pub fn glob_search_with_withheld(
+    fs: &dyn FsBackend,
+    pattern: &str,
+    path: Option<&str>,
+    withheld: &[PathBuf],
+) -> io::Result<GlobSearchOutput> {
     let started = Instant::now();
     // Base directory for relative patterns. Resolve *without* host
     // canonicalisation: on Windows `canonicalize()` yields a verbatim
@@ -502,6 +513,7 @@ pub fn glob_search(
     // into multiple patterns so `Assets/**/*.{cs,uxml,uss}` works.
     let expanded = expand_braces(&search_pattern);
 
+    let withheld_keys = withheld_match_keys(withheld);
     let mut seen = HashSet::new();
     let mut matches = Vec::new();
     for pat in &expanded {
@@ -513,6 +525,7 @@ pub fn glob_search(
             fs,
             &walk_root,
             &|name| GLOB_SEARCH_IGNORED_DIRS.contains(&name),
+            &withheld_keys,
             &mut candidates,
         )?;
         for candidate in candidates {
@@ -582,7 +595,7 @@ fn append_grep_context(
 
 /// Runs a regex search over workspace files with optional context lines.
 pub fn grep_search(fs: &dyn FsBackend, input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
-    grep_search_with_abort(fs, input, None)
+    grep_search_with_abort(fs, input, None, &[])
 }
 
 fn compile_grep_pattern(input: &GrepSearchInput) -> io::Result<regex::Regex> {
@@ -593,11 +606,13 @@ fn compile_grep_pattern(input: &GrepSearchInput) -> io::Result<regex::Regex> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
 }
 
-/// Runs [`grep_search`] while observing the turn's cancellation signal.
+/// Runs [`grep_search`] while observing the turn's cancellation signal. It leaves out
+/// everything in the `withheld` files and directories.
 pub fn grep_search_with_abort(
     fs: &dyn FsBackend,
     input: &GrepSearchInput,
     abort_signal: Option<&crate::HookAbortSignal>,
+    withheld: &[PathBuf],
 ) -> io::Result<GrepSearchOutput> {
     let base_path = match input.path.as_deref() {
         Some(p) => fs.normalize(p)?,
@@ -622,7 +637,7 @@ pub fn grep_search_with_abort(
     let mut content_lines = Vec::new();
     let mut total_matches = 0usize;
 
-    for file_path in collect_search_files_via_backend(fs, &base_path, abort_signal)? {
+    for file_path in collect_search_files_via_backend(fs, &base_path, abort_signal, withheld)? {
         check_abort(abort_signal)?;
         if !matches_optional_filters(Path::new(&file_path), glob_filter.as_ref(), file_type) {
             continue;
@@ -712,14 +727,22 @@ pub fn grep_search_with_abort(
 
 /// Recursively collect absolute file paths under `root` via the backend's
 /// single-level `readdir`, skipping directories for which `skip_dir`
-/// returns true. Composed in-process from `readdir` calls — no host
-/// `WalkDir` — so a co-hosted agent descends the VFS trie.
+/// returns true or that fall inside `withheld`. Composed in-process from
+/// `readdir` calls — no host `WalkDir` — so a co-hosted agent descends the VFS
+/// trie.
 fn walk_files_via_backend(
     fs: &dyn FsBackend,
     root: &str,
     skip_dir: &dyn Fn(&str) -> bool,
+    withheld: &[String],
     out: &mut Vec<String>,
 ) -> io::Result<()> {
+    let canon_root = (!withheld.is_empty())
+        .then(|| canonical_for_withheld(fs, root))
+        .flatten();
+    if is_withheld_path(fs, root, canon_root.as_deref(), withheld) {
+        return Ok(());
+    }
     // The entries of `root`, or why it could not be listed.
     let (entries, refusal) = match fs.readdir(root) {
         Ok(entries) => (entries, None),
@@ -747,12 +770,18 @@ fn walk_files_via_backend(
         };
     }
     for entry in entries {
+        if entry.is_dir && skip_dir(&entry.name) {
+            continue;
+        }
         let child = fs.join_path(root, &entry.name);
+        let canon_child = canon_root
+            .as_deref()
+            .map(|dir| fs.join_path(dir, &entry.name));
+        if is_withheld_path(fs, &child, canon_child.as_deref(), withheld) {
+            continue;
+        }
         if entry.is_dir {
-            if skip_dir(&entry.name) {
-                continue;
-            }
-            walk_files_via_backend(fs, &child, skip_dir, out)?;
+            walk_files_via_backend(fs, &child, skip_dir, withheld, out)?;
         } else {
             out.push(child);
         }
@@ -794,23 +823,37 @@ fn is_absolute_path(p: &str) -> bool {
     p.starts_with('/') || Path::new(p).is_absolute()
 }
 
+/// Whether a search for this pattern looks only below its base directory.
+pub(crate) fn stays_below_its_base(pattern: &str) -> bool {
+    let below = |pattern: String| !is_absolute_path(&pattern) && !pattern.contains("..");
+    expand_braces(pattern).into_iter().all(below)
+}
+
 /// Collect the files `grep_search` scans under `base`, walking the backend.
 /// Unlike `glob_search` this does NOT prune heavy directories — grep over an
 /// explicit path searches everything the caller pointed at (parity with the
-/// prior `WalkDir`-over-everything behaviour).
+/// prior `WalkDir`-over-everything behaviour), except `withheld` histories
+/// which are pruned before recursing.
 fn collect_search_files_via_backend(
     fs: &dyn FsBackend,
     base: &str,
     abort_signal: Option<&crate::HookAbortSignal>,
+    withheld: &[PathBuf],
 ) -> io::Result<Vec<String>> {
-    match fs.stat(base) {
-        Ok(meta) if meta.is_file => return Ok(vec![base.to_string()]),
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+    let withheld_keys = withheld_match_keys(withheld);
+    let canon_base = (!withheld_keys.is_empty())
+        .then(|| canonical_for_withheld(fs, base))
+        .flatten();
+    if is_withheld_path(fs, base, canon_base.as_deref(), &withheld_keys) {
+        return Ok(Vec::new());
     }
     let mut files = Vec::new();
-    walk_search_files_via_backend(fs, base, abort_signal, &mut files)?;
+    match fs.stat(base) {
+        Ok(meta) if meta.is_file => files.push(base.to_string()),
+        Ok(_) => walk_search_files_via_backend(fs, base, abort_signal, &withheld_keys, &mut files)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     Ok(files)
 }
 
@@ -818,9 +861,16 @@ fn walk_search_files_via_backend(
     fs: &dyn FsBackend,
     root: &str,
     abort_signal: Option<&crate::HookAbortSignal>,
+    withheld: &[String],
     out: &mut Vec<String>,
 ) -> io::Result<()> {
     check_abort(abort_signal)?;
+    let canon_root = (!withheld.is_empty())
+        .then(|| canonical_for_withheld(fs, root))
+        .flatten();
+    if is_withheld_path(fs, root, canon_root.as_deref(), withheld) {
+        return Ok(());
+    }
     let entries = match fs.readdir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -828,13 +878,114 @@ fn walk_search_files_via_backend(
     };
     for entry in entries {
         let child = fs.join_path(root, &entry.name);
+        let canon_child = canon_root
+            .as_deref()
+            .map(|dir| fs.join_path(dir, &entry.name));
+        if is_withheld_path(fs, &child, canon_child.as_deref(), withheld) {
+            continue;
+        }
         if entry.is_dir {
-            walk_search_files_via_backend(fs, &child, abort_signal, out)?;
-        } else {
+            walk_search_files_via_backend(fs, &child, abort_signal, withheld, out)?;
+        } else if !is_dir_symlink(fs, &child) {
             out.push(child);
         }
     }
     Ok(())
+}
+
+fn clean_match_path(path: &str) -> String {
+    let normalized = native_path_for_matching(Path::new(path))
+        .to_string_lossy()
+        .replace('\\', "/");
+    let absolute = normalized.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    let joined = if absolute {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    };
+    joined.to_lowercase()
+}
+
+fn withheld_match_keys(withheld: &[PathBuf]) -> Vec<String> {
+    withheld
+        .iter()
+        .map(|place| clean_match_path(&place.to_string_lossy()))
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+fn matches_withheld_key(candidate: &str, withheld: &[String]) -> bool {
+    let key = clean_match_path(candidate);
+    withheld.iter().any(|place| {
+        place == &key
+            || (place == "/" && key.starts_with('/'))
+            || key
+                .strip_prefix(place.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn canonical_for_withheld(fs: &dyn FsBackend, path: &str) -> Option<String> {
+    if fs.host_workspace_root().is_some() {
+        if let Ok(real) = std::fs::canonicalize(path) {
+            return Some(real.to_string_lossy().into_owned());
+        }
+    }
+    fs.canonicalize(path).ok()
+}
+
+fn is_dir_symlink(fs: &dyn FsBackend, path: &str) -> bool {
+    if fs.host_workspace_root().is_some()
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+        && std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+    {
+        return true;
+    }
+    fs.symlink_metadata(path).is_ok_and(|meta| meta.is_symlink)
+        && fs.stat(path).is_ok_and(|meta| meta.is_dir)
+}
+
+fn is_withheld_path(
+    fs: &dyn FsBackend,
+    path: &str,
+    canon_path: Option<&str>,
+    withheld: &[String],
+) -> bool {
+    if withheld.is_empty() {
+        return false;
+    }
+    if matches_withheld_key(path, withheld)
+        || canon_path.is_some_and(|canon| matches_withheld_key(canon, withheld))
+    {
+        return true;
+    }
+    if fs.host_workspace_root().is_some()
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        if let Ok(real) = std::fs::canonicalize(path) {
+            return matches_withheld_key(&real.to_string_lossy(), withheld);
+        }
+    }
+    if fs.symlink_metadata(path).is_ok_and(|meta| meta.is_symlink) {
+        if let Ok(real) = fs.canonicalize(path) {
+            return matches_withheld_key(&real, withheld);
+        }
+    }
+    false
 }
 
 fn check_abort(abort_signal: Option<&crate::HookAbortSignal>) -> io::Result<()> {

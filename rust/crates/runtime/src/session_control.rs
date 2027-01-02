@@ -609,10 +609,19 @@ pub const LATEST_SESSION_REFERENCE: &str = "latest";
 pub const TRANSCRIPT_FILE: &str = "transcript.jsonl";
 
 pub(crate) fn default_sessions_root(workspace: &Path) -> PathBuf {
-    workspace
-        .join(".scode")
-        .join("sessions")
-        .join(workspace_fingerprint(workspace))
+    local_sessions(workspace).join(workspace_fingerprint(workspace))
+}
+
+/// All sessions saved in `workspace`, also those from before it was moved.
+fn local_sessions(workspace: &Path) -> PathBuf {
+    workspace.join(".scode").join("sessions")
+}
+
+/// The directory with all sessions of `workspace` on `fs`.
+#[must_use]
+pub fn saved_sessions(workspace: &Path, fs: &dyn FsBackend) -> PathBuf {
+    fs.managed_root(crate::fs_backend::ManagedRoot::Sessions)
+        .map_or_else(|| local_sessions(workspace), PathBuf::from)
 }
 
 /// Join the LEGACY flat on-disk name `<sessions_root>/<session_id>.<ext>`.

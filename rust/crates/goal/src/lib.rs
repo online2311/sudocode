@@ -50,7 +50,8 @@ impl TaskSpec {
         if checks.is_empty() {
             return "Required checks · none".into();
         }
-        format!("Required checks · `{}`", checks.join("`, `"))
+        let checks: Vec<_> = checks.iter().map(|check| code_span(check)).collect();
+        format!("Required checks · {}", checks.join(", "))
     }
 
     #[must_use]
@@ -87,21 +88,41 @@ impl TaskSpec {
     }
 }
 
-/// Commands as one short line for a person, each named once.
+/// `text` as one Markdown code span, which shows it exactly. No run of backticks
+/// in the text is as long as the mark around it, so nothing in it ends the span.
+#[must_use]
+pub fn code_span(text: &str) -> String {
+    let text = text.replace(['\n', '\r'], " ");
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let mark = "`".repeat(longest + 1);
+    // Markdown drops one space on both sides.
+    let edge = [' ', '`'];
+    let pads = text.is_empty() || text.starts_with(edge) || text.ends_with(edge);
+    let pad = if pads { " " } else { "" };
+    format!("{mark}{pad}{text}{pad}{mark}")
+}
+
+/// Commands as one line for a person, each named once. A long one is cut inside its
+/// code span, and the line says how many it leaves out.
 pub fn quote_commands<'a>(commands: impl IntoIterator<Item = &'a str>) -> String {
-    const LIMIT: usize = 200;
+    const LENGTH: usize = 200;
+    const NAMED: usize = 8;
     let mut names: Vec<String> = Vec::new();
     for command in commands {
-        let command = command.replace(char::is_control, " ");
-        let name = format!("`{}`", command.trim());
+        let name = command.replace(char::is_control, " ").trim().to_owned();
         if !names.contains(&name) {
             names.push(name);
         }
     }
-    let line = names.join(", ");
-    match line.char_indices().nth(LIMIT) {
-        Some((end, _)) => format!("{}…", &line[..end]),
-        None => line,
+    let quote = |name: &String| match name.char_indices().nth(LENGTH) {
+        Some((end, _)) => code_span(&format!("{}…", &name[..end])),
+        None => code_span(name),
+    };
+    let line = names.iter().take(NAMED).map(quote);
+    let line = line.collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(NAMED) {
+        0 => line,
+        more => format!("{line} and {more} more"),
     }
 }
 

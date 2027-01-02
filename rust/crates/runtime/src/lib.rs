@@ -11,6 +11,7 @@ pub mod agent_types;
 pub mod attention;
 pub mod background_tasks;
 mod bash;
+mod bash_looks;
 pub mod bash_validation;
 mod bootstrap;
 pub mod branch_lock;
@@ -98,6 +99,7 @@ pub mod cron_schedule;
 pub mod cron_scheduler;
 pub mod cron_service;
 pub mod plan_store;
+mod quota;
 pub mod shell_check;
 pub mod spawn_task;
 mod sse;
@@ -124,9 +126,9 @@ pub mod zone_context;
 
 pub use bash::{
     clear_bash_progress_callback, execute_bash, execute_bash_with_abort,
-    execute_bash_with_progress, execute_bash_with_tasks, launch_background_command,
+    execute_bash_with_progress, execute_bash_with_tasks, launch_background_command, own_programs,
     set_bash_progress_callback, shell_command_in, shell_process_group, BashCommandInput,
-    BashCommandOutput, BashProgress, BashProgressCallback, ShellStatus,
+    BashCommandOutput, BashProgress, BashProgressCallback, OwnProgram, ShellStatus,
     DEFAULT_TOOL_SUBPROCESS_TIMEOUT_MS,
 };
 pub use bootstrap::{BootstrapPhase, BootstrapPlan};
@@ -167,10 +169,10 @@ pub use conversation::{
 };
 pub use file_intent::{detect_file_intent, FileIntent, FileOpKind, UserRequestIntent};
 pub use file_ops::{
-    edit_file, edit_file_with_intent, glob_search, grep_search, grep_search_with_abort, read_file,
-    write_file, write_file_with_intent, EditFileOutput, FileOpResult, GlobSearchOutput,
-    GrepSearchInput, GrepSearchOutput, ReadFileOutput, StructuredPatchHunk, TextFilePayload,
-    WriteFileOutput,
+    edit_file, edit_file_with_intent, glob_search, glob_search_with_withheld, grep_search,
+    grep_search_with_abort, read_file, write_file, write_file_with_intent, EditFileOutput,
+    FileOpResult, GlobSearchOutput, GrepSearchInput, GrepSearchOutput, ReadFileOutput,
+    StructuredPatchHunk, TextFilePayload, WriteFileOutput,
 };
 pub use file_redirect::{
     get_drafts_dir, is_in_drafts, is_in_drafts_with, redirect_to_drafts, DRAFTS_DIR_NAME,
@@ -235,7 +237,7 @@ pub use permissions::{
     PermissionPromptDecision, PermissionPromptOrigin, PermissionPromptSink, PermissionPrompter,
     PermissionRequest, PromptQueue, PromptReply, PromptShown, PromptText, QuestionField,
     QuestionKind, QuestionOption, QuestionPresentation, QuestionPromptAnswer,
-    QuestionPromptRequest, QuestionPrompter,
+    QuestionPromptRequest, QuestionPrompter, AGENT_CALL_NOT_APPROVED, CALL_NOT_APPROVED,
 };
 pub use plugin_lifecycle::{
     DegradedMode, DiscoveryResult, PluginHealthcheck, PluginLifecycle, PluginLifecycleEvent,
@@ -252,6 +254,7 @@ pub use prompt::{
     SystemPrompt, SystemPromptBuilder, SystemPromptOverrides, NEXUS_FILESYSTEM_PLATFORM,
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
+pub use quota::{ExhaustedQuota, ModelRoute, ModelSwitch, QuotaUsage, SwitchReason};
 pub use recovery_recipes::{
     attempt_recovery, recipe_for, EscalationPolicy, FailureScenario, RecoveryContext,
     RecoveryEvent, RecoveryRecipe, RecoveryResult, RecoveryStep,

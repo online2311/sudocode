@@ -51,6 +51,12 @@ pub struct TodoStore {
     inner: Arc<Mutex<StoreInner>>,
 }
 
+impl std::fmt::Debug for TodoStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TodoStore").finish_non_exhaustive()
+    }
+}
+
 #[derive(Default)]
 struct StoreInner {
     todos: Vec<Todo>,
@@ -64,7 +70,7 @@ struct StoreInner {
 ///
 /// One name for both hosts; only the directory differs, which is the whole
 /// difference between a CLI session and a co-hosted one.
-const TODO_FILE: &str = ".sudocode-todos.json";
+pub(crate) const TODO_FILE: &str = ".sudocode-todos.json";
 
 /// Where the list is persisted, and the filesystem that path is spelled for.
 ///

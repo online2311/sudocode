@@ -154,6 +154,8 @@ fn write_plan_comment_row_is_reachable_and_revises() {
         return;
     }
 
+    common::expect_question(&sess, "Choose an action", LIVE_TURN_BUDGET);
+
     // Arrow down past the 4 options onto the `[+]` custom-input row, then Enter
     // to open free-text entry (the previously-broken path).
     for _ in 0..4 {

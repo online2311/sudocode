@@ -51,7 +51,7 @@ fn disabled_collaboration_rejects_swarm_abandon_and_preserves_archived_controls(
 
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), 0);
 }
 
 #[test]
@@ -299,7 +299,7 @@ fn double_slash_collaboration_and_piped_prompt_subcommand_validation() {
     }
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), 0);
 
     // 2. Piping `/teamwork` or `/grill-me` into `scode --dangerously-skip-permissions prompt ""` or `"   "`
     //    must be rejected after merging stdin without starting a non-interactive session turn.
@@ -353,5 +353,5 @@ fn double_slash_collaboration_and_piped_prompt_subcommand_validation() {
             );
         }
     }
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), 0);
 }

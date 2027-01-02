@@ -354,6 +354,63 @@ async fn azure_annotation_terminal_preserves_content_filter_stop_reason() {
     }
 }
 
+/// The text of a stream without an end event can be cut off anywhere.
+#[tokio::test]
+async fn a_stream_that_only_closes_has_no_normal_stop_reason() {
+    let text = "data: {\"id\":\"cut\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"The color is not\"}}]}\n\n";
+    let marked = format!("{text}data: [DONE]\n\n");
+    // Without the blank line, the marker is only read when the stream closes.
+    let marked_last = format!("{text}data: [DONE]");
+    let stopped = format!(
+        "{text}data: {{\"id\":\"cut\",\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n"
+    );
+    let responses = concat!(
+        "event: response.created\ndata: {\"id\":\"cut\",\"model\":\"m\"}\n\n",
+        "event: response.content_part.added\ndata: {}\n\n",
+        "event: response.output_text.delta\ndata: {\"delta\":\"The color is not\"}\n\n",
+    );
+    let completed =
+        format!("{responses}event: response.completed\ndata: {{\"response\":{{}}}}\n\n");
+    let chat = ApiFormat::OpenAiCompletions;
+    for (format, sse, expected) in [
+        (chat, text, "incomplete"),
+        (chat, &marked, "end_turn"),
+        (chat, &marked_last, "end_turn"),
+        (chat, &stopped, "end_turn"),
+        (ApiFormat::OpenAiResponses, responses, "incomplete"),
+        (ApiFormat::OpenAiResponses, &completed, "end_turn"),
+    ] {
+        let server = spawn_server(
+            Arc::default(),
+            vec![http_response("200 OK", "text/event-stream", sse)],
+        )
+        .await;
+        let mut stream = OpenAiCompatClient::new("openai-test-key", OpenAiCompatConfig::openai())
+            .with_api_format(format)
+            .with_base_url(server.base_url())
+            .stream_message(&sample_request(false), None)
+            .await
+            .expect("stream should start");
+        let mut reason = None;
+        let mut received = String::new();
+        let mut stops = 0;
+        // It is still no error: the user keeps the text that came.
+        while let Some(event) = stream.next_event().await.expect("event should parse") {
+            match event {
+                StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                    delta: ContentBlockDelta::TextDelta { text },
+                    ..
+                }) => received.push_str(&text),
+                StreamEvent::MessageDelta(event) => reason = event.delta.stop_reason,
+                StreamEvent::MessageStop(_) => stops += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(reason.as_deref(), Some(expected), "{sse}");
+        assert_eq!((received.as_str(), stops), ("The color is not", 1), "{sse}");
+    }
+}
+
 #[tokio::test]
 async fn send_message_uses_responses_endpoint_when_configured() {
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
@@ -540,6 +597,7 @@ async fn provider_client_dispatches_xai_requests() {
     )
     .await;
     let resolved = ResolvedProvider {
+        account: "api-key/test".into(),
         kind: ProviderKind::Xai,
         api_format: ApiFormat::OpenAiCompletions,
         base_url: server.base_url(),
@@ -762,6 +820,7 @@ async fn capture_chat_completion_body(
     .await;
 
     let resolved = ResolvedProvider {
+        account: "api-key/test".into(),
         kind: ProviderKind::Xai,
         api_format: ApiFormat::OpenAiCompletions,
         base_url: server.base_url(),

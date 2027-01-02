@@ -336,6 +336,11 @@ pub const SETTINGS_SCHEMA: &[FieldSchema] = &[
         "Experimental feature flags (off by default)",
     ),
     FieldSchema::object("goal", GOAL_CHILDREN, "Defaults for session goals"),
+    FieldSchema::object(
+        "collaboration",
+        COLLABORATION_CHILDREN,
+        "Collaboration (/teamwork and /swarm) runtime settings",
+    ),
     // Everything `scode config set` can write MUST be listed here. An unknown
     // key is a validation ERROR, and one error fails the whole file: a single
     // key the schema does not know takes permissions, hooks and plugin
@@ -395,6 +400,40 @@ const GOAL_CHILDREN: &[FieldSchema] = &[FieldSchema::object(
     GOAL_BUDGET_CHILDREN,
     "Default budget applied when creating a /goal without explicit limits",
 )];
+
+const COLLABORATION_CHILDREN: &[FieldSchema] = &[FieldSchema::object(
+    "rateLimits",
+    RATE_LIMITS_CHILDREN,
+    "Sliding-window board post, broadcast, and wake rate limits",
+)];
+
+const RATE_LIMITS_CHILDREN: &[FieldSchema] = &[
+    FieldSchema::leaf(
+        "windowSecs",
+        FieldType::Number,
+        "Sliding window duration in seconds (default: 60)",
+    ),
+    FieldSchema::leaf(
+        "memberPosts",
+        FieldType::Number,
+        "Maximum board posts per participant per window (default: 30)",
+    ),
+    FieldSchema::leaf(
+        "runPosts",
+        FieldType::Number,
+        "Maximum board posts across the run per window (default: 60)",
+    ),
+    FieldSchema::leaf(
+        "broadcastRecipients",
+        FieldType::Number,
+        "Maximum deduplicated broadcast recipients per window (default: 48)",
+    ),
+    FieldSchema::leaf(
+        "wakes",
+        FieldType::Number,
+        "Maximum worker wakes launched per window (default: 30)",
+    ),
+];
 
 const GOAL_BUDGET_CHILDREN: &[FieldSchema] = &[
     FieldSchema::leaf("maxTurns", FieldType::Number, "Maximum turns per goal"),

@@ -21,12 +21,55 @@ pub(super) struct StorageBinding {
 
 #[derive(Default)]
 pub(super) struct DeliveryState {
-    connected: bool,
+    pub(super) connected: bool,
     tasks: bool,
     sequence: u64,
     flight: Option<(u64, String, Instant)>,
     retry_at: Option<Instant>,
     failures: u32,
+    pub(super) stall: StallCheck,
+}
+
+/// The stall check at the end of a turn trusts that an unacknowledged result
+/// starts the next one. When the client already had its turn with that result,
+/// nothing follows the acknowledgement, so the check has to be repeated. The
+/// check after the user returned the tools does not trust it, because a member
+/// that the takeover stopped has no result to start a turn with.
+#[derive(Default)]
+pub(super) struct StallCheck {
+    /// The result that the client was offered last, and whether a turn has begun
+    /// since then.
+    offered: Option<(String, bool)>,
+    /// The user returned the tools since the last turn began.
+    pub(super) returned: bool,
+    /// The last check counted on a result.
+    pub(super) withheld: bool,
+    pub(super) repeat: bool,
+}
+
+impl StallCheck {
+    /// The end of this turn checks again.
+    pub(super) fn begin_turn(&mut self) {
+        if let Some((_, prompted)) = &mut self.offered {
+            *prompted = true;
+        }
+        self.returned = false;
+        self.withheld = false;
+        self.repeat = false;
+    }
+
+    fn offer(&mut self, id: &str) {
+        if self.offered.as_ref().is_none_or(|(known, _)| known != id) {
+            self.offered = Some((id.to_owned(), false));
+        }
+    }
+
+    /// The offered result no longer counts. Without a turn since it was offered,
+    /// the client still prompts with it, unless it only tells of the takeover.
+    fn settle(&mut self) {
+        let prompted = self.offered.take().is_some_and(|(_, prompted)| prompted);
+        self.repeat |= self.withheld && (prompted || self.returned);
+    }
 }
 
 impl CompletionState {
@@ -315,6 +358,7 @@ impl CompletionState {
         if settled.is_ok() {
             delivery.failures = 0;
             delivery.retry_at = None;
+            delivery.stall.settle();
         } else {
             delivery.defer(&id);
         }
@@ -413,6 +457,7 @@ impl CompletionState {
             .expect("completion attempt exhausted");
         let attempt = delivery.sequence;
         delivery.flight = Some((attempt, payload.id().into(), now + Duration::from_secs(30)));
+        delivery.stall.offer(payload.id());
         let _ = sink.send(EngineEvent::CompletionRequest {
             attempt,
             tasks: delivery.tasks,

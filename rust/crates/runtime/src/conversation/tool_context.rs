@@ -176,9 +176,14 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         prompter: &mut Option<&mut dyn PermissionPrompter>,
     ) -> Result<(), RuntimeError> {
         let action = Self::validated_input_action(&inputs, observer.as_deref())?;
-        self.continue_interactions(&mut blocks, &inputs, observer, prompter)
+        let pages = self
+            .continue_interactions(&mut blocks, &inputs, observer, prompter)
             .await?;
-        self.store_prompt_input(blocks, inputs, action, observer)
+        self.store_prompt_input(blocks, inputs, action, observer)?;
+        for page in pages {
+            page.confirm();
+        }
+        Ok(())
     }
 
     fn validated_input_action(

@@ -232,6 +232,8 @@ fn mcp_echo_tool_round_trips_through_ndjson_stdio() {
             "the model must receive a native MCP image attachment"
         );
         for body in requests {
+            // A second way to call the server's tools would pass the rules for them.
+            assert!(!body.contains("MCPTool"), "{body}");
             let request: serde_json::Value =
                 serde_json::from_str(&body).expect("model request JSON");
             for message in request["messages"].as_array().expect("messages") {

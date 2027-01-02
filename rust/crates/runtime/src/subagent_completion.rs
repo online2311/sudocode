@@ -16,6 +16,7 @@ mod terminal;
 pub(crate) use storage::{
     check_response_storage, check_shared_storage, deleted_storage,
     is_binding_file as is_completion_binding_file, prepare_shared_storage, reclaim_deleted,
+    session_storage,
 };
 use terminal::TerminalSource;
 pub use terminal::{ShellKind, TaskCompletion, TerminalCompletion, TerminalSnapshot};
@@ -25,6 +26,10 @@ struct Worker {
     agent_id: String,
     background: bool,
     finished: Option<SubagentLifecycle>,
+    /// It ended, but its result could not be saved, so no turn follows. Only
+    /// `reconcile` can still find one.
+    #[serde(skip)]
+    lost: bool,
 }
 
 /// Shared qualification rules for volatile and durable engine sessions.
@@ -48,12 +53,14 @@ impl Completions {
                     .entry(event.source_key())
                     .or_insert_with(|| Worker {
                         agent_id: event.agent.agent_id.clone(),
+                        background: event.outside_turn,
                         ..Worker::default()
                     });
             }
             SubagentPhase::Finished => {
                 if let Some(worker) = self.workers.get_mut(&event.source_key()) {
                     worker.finished = Some(event.clone());
+                    worker.lost = event.completion_notification.is_none();
                 }
                 self.suppress_collected();
             }
@@ -63,9 +70,9 @@ impl Completions {
     pub fn tool_result(&mut self, assistant: Option<&str>, id: &str, name: &str, output: &str) {
         let key = crate::session_history::tool_source_key(assistant, id);
         let value = serde_json::from_str::<serde_json::Value>(output).ok();
-        // One board post can start several independent jobs. Match each
+        // One board post or request can start several independent jobs. Match each
         // additional source to its own registered PID before admitting it.
-        if name == "swarm_post_message" {
+        if matches!(name, "swarm_post_message" | "handoff") {
             if let Some(wakes) = value.as_ref().and_then(|v| v["wakes"].as_array()) {
                 for wake in wakes {
                     if let (Some(name), Some(pid)) = (wake["name"].as_str(), wake["pid"].as_str()) {
@@ -98,7 +105,7 @@ impl Completions {
             if let Some(value) = value {
                 if matches!(
                     value["status"].as_str(),
-                    Some("completed" | "failed" | "killed" | "cancelled")
+                    Some("completed" | "failed" | "paused" | "killed" | "cancelled")
                 ) {
                     if let Some(agent_id) = value["agentId"]
                         .as_str()
@@ -122,6 +129,17 @@ impl Completions {
                 .and_then(|event| event.completion_notification.as_ref())
                 .is_some_and(|text| self.collected.contains(text))
         });
+    }
+
+    /// Whether the result of a finished background agent waits for `close`. The
+    /// result of the agent `started` counts even before it arrives.
+    #[must_use]
+    pub fn due(&self, started: Option<&str>) -> bool {
+        self.workers.values().any(|worker| {
+            worker.background
+                && !worker.lost
+                && (worker.finished.is_some() || started == Some(worker.agent_id.as_str()))
+        })
     }
 
     pub fn close(&mut self) {
@@ -188,6 +206,12 @@ struct Source {
     blocked: Option<String>,
 }
 
+impl Source {
+    fn undelivered(&self) -> bool {
+        !self.settled && self.ack.is_none() && self.blocked.is_none()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Journal {
     version: u32,
@@ -206,6 +230,16 @@ struct Journal {
     head_id: Option<String>,
     reducer: Completions,
     sources: BTreeMap<String, Source>,
+}
+
+impl Journal {
+    /// The trace that owns a child which starts outside a turn.
+    fn committed_trace(&self) -> Result<&str, &'static str> {
+        self.context
+            .as_ref()
+            .map(|context| context.last_trace_id.as_str())
+            .ok_or("No completed coordinator turn can take the result yet")
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -427,6 +461,21 @@ impl CompletionJournal {
         session.adopt_completion_writer(Arc::clone(&self.writer))
     }
 
+    /// `trace`, or `trace#2` and so on when earlier turns have used it.
+    pub fn unused_trace(&self, trace: &str) -> String {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut name = trace.to_owned();
+        let mut attempt = 1;
+        while state.closed_traces.contains(&name) {
+            attempt += 1;
+            name = format!("{trace}#{attempt}");
+        }
+        name
+    }
+
     pub fn begin(&self, trace: &str, expected: Option<&ContextRef>) -> Result<(), String> {
         if trace.is_empty() {
             return Err("completion prompt requires traceId".into());
@@ -482,10 +531,16 @@ impl CompletionJournal {
             return Err("completion_registration_capacity".into());
         }
         self.change(|state| {
-            let trace_id = state
-                .active_trace
-                .clone()
-                .ok_or("no active completion source")?;
+            // A turn that runs meanwhile did not start this child, so its failure
+            // must not hold the result back.
+            let trace_id = if lifecycle.outside_turn {
+                state.committed_trace()?.to_owned()
+            } else {
+                state
+                    .active_trace
+                    .clone()
+                    .ok_or("no active completion source")?
+            };
             if state.sources.len() >= 10000 {
                 return Err(
                     "completion_journal_capacity: session has 10000 registered children".into(),
@@ -496,6 +551,7 @@ impl CompletionJournal {
                 return Err("duplicate spawn tool id".into());
             }
             state.reducer.lifecycle(&lifecycle);
+            let closed = lifecycle.outside_turn;
             state.sources.insert(
                 key,
                 Source {
@@ -505,7 +561,7 @@ impl CompletionJournal {
                     suppressed: false,
                     trace_id,
                     manifest_path,
-                    closed: false,
+                    closed,
                     settled: false,
                     payload: None,
                     ack: None,
@@ -516,16 +572,34 @@ impl CompletionJournal {
         })
     }
 
+    /// Whether a child can start outside a turn now, or why not.
+    pub fn check_outside_turn(&self) -> Result<(), &'static str> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.committed_trace().map(|_| ())
+    }
+
     pub fn lifecycle(&self, event: &SubagentLifecycle) -> Result<(), String> {
+        if event.phase == SubagentPhase::Started {
+            return Ok(()); // registration is already durable
+        }
         if event.completion_notification.is_none()
-            || event.phase == SubagentPhase::Started
             || !matches!(
                 event.status.as_deref(),
-                Some("completed" | "failed" | "killed" | "cancelled")
+                Some("completed" | "failed" | "paused" | "killed" | "cancelled")
             )
         {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "completion journal poisoned")?;
+            if let Some(worker) = state.reducer.workers.get_mut(&event.source_key()) {
+                worker.lost = true;
+            }
             return Ok(());
-        } // registration is already durable
+        }
         self.change(|state| {
             let key = event.source_key();
             if !state.sources.contains_key(&key) {
@@ -640,6 +714,8 @@ impl CompletionJournal {
                     .reducer
                     .workers
                     .retain(|tool, _| state.sources.get(tool).is_none_or(|s| s.trace_id != trace));
+                // What ended meanwhile and belongs to an earlier turn is due now.
+                Self::publish(state)?;
             }
             Ok(())
         })
@@ -729,6 +805,22 @@ impl CompletionJournal {
         Ok(state.context.clone())
     }
 
+    /// See [`Completions::due`]. While a client is `connected`, a published result
+    /// counts until it acknowledges it, because it is delivered one at a time.
+    #[must_use]
+    pub fn due(&self, started: Option<&str>, connected: bool) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.reducer.due(started)
+            || (connected
+                && state.sources.values().any(|source| {
+                    source.undelivered()
+                        && matches!(source.payload, Some(TaskCompletion::Subagent(_)))
+                }))
+    }
+
     pub fn pending(&self) -> Vec<Completion> {
         self.pending_tasks()
             .into_iter()
@@ -744,11 +836,7 @@ impl CompletionJournal {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut sources: Vec<_> = state
-            .sources
-            .values()
-            .filter(|s| !s.settled && s.ack.is_none() && s.blocked.is_none())
-            .collect();
+        let mut sources: Vec<_> = state.sources.values().filter(|s| s.undelivered()).collect();
         sources.sort_by_key(|s| s.ordinal);
         sources
             .into_iter()

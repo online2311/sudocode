@@ -169,6 +169,8 @@ enum BodyFailure {
     #[default]
     Reset,
     PrematureEof,
+    /// The provider ends its stream with an `error` event.
+    ErrorEvent,
 }
 
 #[derive(Default)]
@@ -1981,6 +1983,14 @@ fn hold_stream_open(
                     .set_linger(Some(Duration::ZERO))
                     .unwrap();
             }
+            if matches!(disconnect.failure, BodyFailure::ErrorEvent) {
+                // Who misses the error takes the text for a complete answer.
+                let error = json!({"type":"error","code":null,"message":"Try again."});
+                let _ = write!(
+                    socket,
+                    "event: error\ndata: {error}\n\nevent: response.completed\ndata: {{}}\n\n"
+                );
+            }
             disconnect.fired.store(true, Ordering::SeqCst);
             break;
         }
@@ -2210,6 +2220,30 @@ fn http_body_disconnects_continue_saved_output_without_reexecuting_completed_too
             let provider = StreamProvider::disconnecting(kind, failure);
             check_liveness_with_provider(kind, "8", 2, true, &env, &provider);
         }
+    }
+}
+
+/// Text on the screen is not sent again when the stream ends with an error.
+#[test]
+fn an_error_event_after_visible_text_continues_the_reply() {
+    let kind = ResponseKind::ResponsesDropThenContinue;
+    let env = TestEnv::new_mock("stream-error-event");
+    let provider = StreamProvider::disconnecting(kind, BodyFailure::ErrorEvent);
+    check_liveness_with_provider(kind, "8", 2, true, &env, &provider);
+    let sessions = runtime::SessionStore::from_cwd(env.workspace_root()).unwrap();
+    let saved = sessions.load_session("latest").unwrap().session;
+    let text: String = saved
+        .messages()
+        .iter()
+        .filter(|message| message.role == runtime::MessageRole::Assistant)
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| match block {
+            runtime::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    for part in ["STREAM_BODY_VERIFIED", "CONTINUED_AFTER_DROP"] {
+        assert_eq!(text.matches(part).count(), 1, "{text}");
     }
 }
 

@@ -465,6 +465,9 @@ pub struct Session {
     /// [`Session::ensure_context_persisted`].
     restored_digest: Option<[u8; 32]>,
     view_revision: u64,
+    /// The todo list of a sub-agent, which only this session holds. Without it the
+    /// list is in the task state of a saved session or in the file of the workspace.
+    todos: Option<crate::todo_store::TodoStore>,
 }
 
 impl PartialEq for Session {
@@ -570,6 +573,7 @@ impl Session {
             restored_history_head: None,
             restored_digest: None,
             view_revision: 0,
+            todos: None,
         }
     }
 
@@ -634,6 +638,20 @@ impl Session {
     pub fn with_mode(mut self, mode: SessionMode) -> Self {
         self.mode = mode;
         self
+    }
+
+    /// Keep the todo list in this session alone, as a sub-agent does. Its list then
+    /// neither goes to the file that the workspace shares nor comes from it.
+    #[must_use]
+    pub fn with_own_todos(mut self) -> Self {
+        self.todos = Some(crate::todo_store::TodoStore::new());
+        self
+    }
+
+    /// The list that only this session holds, if it keeps one.
+    #[must_use]
+    pub fn own_todos(&self) -> Option<crate::todo_store::TodoStore> {
+        self.todos.clone()
     }
 
     /// Attach a custom filesystem backend to the session's persistence
@@ -2019,6 +2037,7 @@ impl Session {
             restored_history_head: None,
             restored_digest: None,
             view_revision: 0,
+            todos: None,
         };
         crate::session_history::rebase(&mut fork.messages);
 
@@ -2166,6 +2185,7 @@ impl Session {
             restored_history_head: None,
             restored_digest: None,
             view_revision: 0,
+            todos: None,
         })
     }
 
@@ -2369,6 +2389,7 @@ impl Session {
             restored_history_head: None,
             restored_digest: None,
             view_revision: 0,
+            todos: None,
         })
     }
 

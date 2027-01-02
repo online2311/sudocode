@@ -16,9 +16,9 @@
 //!
 //! 1. `pid_status()` (no filter) returns ALL 3 under `agents`
 //!    plus a `count == 3`.
-//! 2. `pid_status(backgrounded_only=true)` returns exactly
-//!    `agent-alpha` and `agent-beta` — the running + backgrounded
-//!    pair — and drops the completed one.
+//! 2. `pid_status(backgrounded_only=true)` leaves out saved agents that
+//!    this process does not run. `pty_collaboration_interrupted.rs` covers
+//!    the ones that it runs.
 //! 3. Each snapshot carries `agent_id`, `status`, `color`,
 //!    `subagent_type`, and `created_at` — the fields a switcher UI
 //!    needs to render its labels.
@@ -82,22 +82,32 @@ fn pid_status_no_filter_returns_every_agent() {
         .iter()
         .map(|a| a["agent_id"].as_str().unwrap())
         .collect();
-    assert!(ids.contains(&"agent-alpha"));
-    assert!(ids.contains(&"agent-beta"));
-    assert!(ids.contains(&"agent-gamma"));
+    // Newest first.
+    assert_eq!(ids, ["agent-alpha", "agent-beta", "agent-gamma"]);
+    // Nobody runs the first two in this process.
+    for agent in &agents[..2] {
+        assert_eq!(agent["status"], "not running in this process");
+    }
+    assert_eq!(agents[2]["status"], "completed");
+
+    // Snapshot shape carries the fields a switcher UI needs.
+    let alpha = &agents[0];
+    assert_eq!(alpha["subagent_type"].as_str(), Some("general-purpose"));
+    assert_eq!(alpha["color"].as_str(), Some("cyan"));
+    assert_eq!(alpha["created_at"].as_str(), Some("3000"));
 
     std::env::remove_var("SUDOCODE_AGENT_STORE");
     let _ = std::fs::remove_dir_all(&store);
 }
 
+/// The saved agents belong to no process here, so none of them is at work.
 #[test]
-fn pid_status_backgrounded_only_narrows_to_running_and_backgrounded() {
+fn pid_status_backgrounded_only_leaves_out_agents_that_do_not_run_here() {
     let _g = env_lock();
     let store = unique_store("bg-only");
     seed_manifest(&store, "agent-alpha", "running", "3000");
     seed_manifest(&store, "agent-beta", "backgrounded", "2000");
     seed_manifest(&store, "agent-gamma", "completed", "1000");
-    seed_manifest(&store, "agent-delta", "failed", "500");
     std::env::set_var("SUDOCODE_AGENT_STORE", &store);
 
     let out = tools::execute_tool(
@@ -106,28 +116,7 @@ fn pid_status_backgrounded_only_narrows_to_running_and_backgrounded() {
     )
     .expect("pid_status Ok");
     let json: serde_json::Value = serde_json::from_str(&out).expect("valid json");
-    let agents = json["agents"].as_array().expect("array");
-
-    assert_eq!(
-        json["count"].as_u64(),
-        Some(2),
-        "backgrounded_only must drop completed+failed"
-    );
-    let ids: Vec<&str> = agents
-        .iter()
-        .map(|a| a["agent_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, vec!["agent-alpha", "agent-beta"]);
-
-    // Order proof: newest first (created_at 3000 > 2000).
-    assert_eq!(agents[0]["agent_id"].as_str(), Some("agent-alpha"));
-
-    // Snapshot shape carries the fields a switcher UI needs.
-    let alpha = &agents[0];
-    assert_eq!(alpha["status"].as_str(), Some("running"));
-    assert_eq!(alpha["subagent_type"].as_str(), Some("general-purpose"));
-    assert_eq!(alpha["color"].as_str(), Some("cyan"));
-    assert_eq!(alpha["created_at"].as_str(), Some("3000"));
+    assert_eq!(json["count"].as_u64(), Some(0), "{json}");
 
     std::env::remove_var("SUDOCODE_AGENT_STORE");
     let _ = std::fs::remove_dir_all(&store);

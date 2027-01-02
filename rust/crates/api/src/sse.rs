@@ -278,7 +278,11 @@ impl SseParser {
             // re-upload the whole conversation eight times to be told the same
             // thing. Reachable for any JSON body now that `push` holds those
             // back for this method rather than frame-splitting them.
-            Err(error @ (ApiError::Api { .. } | ApiError::ProviderRefusal { .. })) => Err(error),
+            Err(
+                error @ (ApiError::Api { .. }
+                | ApiError::QuotaExhausted { .. }
+                | ApiError::ProviderRefusal { .. }),
+            ) => Err(error),
             // The tail did not parse. If it is the *start* of a terminal frame
             // (a `message_stop` — the last event Anthropic emits), the stream
             // reached its logical end and only the closing `}\n\n` bytes were
@@ -710,7 +714,7 @@ fn decode_error(raw: &serde_json::Value, body: &str, anthropic_stream: bool) -> 
     } else {
         None
     };
-    Some(ApiError::Api {
+    let error = ApiError::Api {
         status,
         error_type: error_type.map(str::to_owned),
         message: Some(message),
@@ -719,7 +723,94 @@ fn decode_error(raw: &serde_json::Value, body: &str, anthropic_stream: bool) -> 
         retryable,
         suggested_action: None,
         retry_after,
-    })
+    };
+    Some(crate::quota::classify(error, raw))
+}
+
+/// The error that a stream of an `OpenAI` format reports after its HTTP status
+/// was sent. A Responses stream over HTTP puts its `code` and `message` at the top
+/// level. Its `WebSocket` form, which gateways also send, and a chat stream nest
+/// them in `error`. The HTTP status can be beside them or be the `code`, as a
+/// number or as text. Without one, the documented codes and types give it. An
+/// error that names neither is not known to come from the request, so it counts as
+/// temporary, unless its text says that the context is too long.
+pub(crate) fn stream_error(event: &serde_json::Value) -> ApiError {
+    let error = match &event["error"] {
+        error if error.is_object() => error.clone(),
+        // Some gateways send only a text.
+        text if text.is_string() => serde_json::json!({ "message": text }),
+        _ => serde_json::json!({"code": event["code"], "message": event["message"]}),
+    };
+    let raw = serde_json::json!({ "error": error });
+    let error = &raw["error"];
+    let text = |field: &str| error[field].as_str().map(str::to_owned);
+    let http_status = |value: &serde_json::Value| {
+        let number = value.as_u64().or_else(|| value.as_str()?.parse().ok())?;
+        let status = reqwest::StatusCode::from_u16(u16::try_from(number).ok()?).ok()?;
+        (status.is_client_error() || status.is_server_error()).then_some(status)
+    };
+    let code_status = http_status(&error["code"]);
+    let code = text("code").filter(|_| code_status.is_none());
+    let kind = code.or_else(|| text("type"));
+    let message = text("message");
+    let status = http_status(&event["status"])
+        .or(code_status)
+        .unwrap_or_else(|| {
+            let is = |names: &[&str]| {
+                let fields = [&error["code"], &error["type"]];
+                let mut names_given = fields.iter().filter_map(|field| field.as_str());
+                names_given.any(|name| names.contains(&name))
+            };
+            if crate::quota::is_reported(&raw)
+                || is(&[
+                    "rate_limit_exceeded",
+                    "rate_limit_error",
+                    "slow_down",
+                    "ThrottlingException",
+                    "throttling_error",
+                ])
+            {
+                reqwest::StatusCode::TOO_MANY_REQUESTS
+            } else if is(&["server_is_overloaded", "overloaded_error"]) {
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            } else if kind.is_none()
+                && message
+                    .as_deref()
+                    .is_some_and(crate::error::says_context_is_full)
+            {
+                reqwest::StatusCode::BAD_REQUEST
+            } else if kind.is_none() || is(&["server_error"]) {
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                reqwest::StatusCode::BAD_REQUEST
+            }
+        });
+    let error = ApiError::Api {
+        status,
+        error_type: kind,
+        message,
+        request_id: None,
+        body: crate::error::truncate_body_snippet(&event.to_string(), 500),
+        retryable: crate::error::is_retryable_http_status(status.as_u16()),
+        suggested_action: crate::providers::openai_compat::suggested_action_for_status(status),
+        retry_after: None,
+    };
+    crate::quota::classify(error, &raw)
+}
+
+/// The error of a Responses stream whose final `response` failed. A compaction
+/// reports a failure as its own refusal instead, unless trying again, a smaller
+/// request or another model can help.
+pub(crate) fn failed_response(event_type: &str, response: &serde_json::Value) -> Option<ApiError> {
+    if event_type != "response.failed" && !response["error"].is_object() {
+        return None;
+    }
+    let error = stream_error(response);
+    let refusal = runtime::compaction_scope::is_active()
+        && !error.is_retryable()
+        && !error.is_context_window_failure()
+        && error.exhausted_quota().is_none();
+    (!refusal).then_some(error)
 }
 
 #[cfg(test)]

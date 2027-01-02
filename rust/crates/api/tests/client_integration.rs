@@ -634,6 +634,7 @@ async fn provider_client_dispatches_anthropic_requests() {
     .await;
 
     let resolved = ResolvedProvider {
+        account: "api-key/test".into(),
         kind: ProviderKind::Anthropic,
         api_format: ApiFormat::AnthropicMessages,
         base_url: server.base_url(),
@@ -1647,6 +1648,7 @@ async fn gemini_preserves_nullable_enum_on_the_http_wire() {
     )
     .await;
     let client = api::GeminiClient::from_resolved(&ResolvedProvider {
+        account: "api-key/test".into(),
         kind: ProviderKind::Gemini,
         api_format: ApiFormat::GeminiGenerateContent,
         base_url: server.base_url(),

@@ -563,6 +563,13 @@ impl EngineEventRenderer {
             EngineEvent::GoalStopped(goal) => {
                 self.render(EngineEvent::Notice { text: goal.notice() })
             }
+            EngineEvent::CollaborationStalled(stalled) => {
+                self.render(EngineEvent::Notice { text: stalled.notice() })
+            }
+            EngineEvent::Subagent(event) => {
+                let text = event.update.notice().unwrap_or_default();
+                self.render(EngineEvent::Notice { text })
+            }
             EngineEvent::Notice { text } => {
                 if !text.is_empty() {
                     self.write_block(&text, OutputBlock::Notice);
@@ -643,13 +650,13 @@ impl EngineEventRenderer {
             | EngineEvent::AutoCompaction(_)
             | EngineEvent::ModelChanged { .. }
             | EngineEvent::PermissionModeChanged { .. }
-            // Background completions are scheduled by the REPL event bridge.
+            // Background completions and calls are scheduled by the REPL event bridge.
             | EngineEvent::SubagentCompletionReady(_)
+            | EngineEvent::CoordinatorCalled(_)
             | EngineEvent::ContextCommitted(_)
             | EngineEvent::CommandResult { .. }
             | EngineEvent::CompletionRequest { .. }
             | EngineEvent::CompletionIdle
-            | EngineEvent::Subagent(_)
             | EngineEvent::BackgroundTask(_)
             | EngineEvent::BackgroundTaskError { .. } => RenderOutcome::Continue,
         }

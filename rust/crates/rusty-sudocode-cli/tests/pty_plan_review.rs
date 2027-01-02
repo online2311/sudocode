@@ -73,6 +73,7 @@ fn long_plan_is_fully_reviewable_with_visible_controls() {
         );
     }
 
+    common::expect_question(&sess, "Exit plan (don't execute)", env.timeout());
     // Existing selection keys still belong to the picker, not the review body.
     sess.send("\x1b[B\x1b[B\x1b[B\x1b[BReviewedWholePlan")
         .unwrap();

@@ -190,7 +190,7 @@ pub fn acp_slash_commands() -> &'static [AcpSlashCommandSpec] {
             .filter(|s| matches!(s.name, "teamwork" | "swarm" | "grill-me"))
         {
             let input_hint = if spec.name == "teamwork" {
-                Some("[skip-interview] <task> | spec <JSON> | approve [N] | abandon | status | resume | stop")
+                Some("[skip-interview] <task> | revise <text> | spec <JSON> | approve [N] | abandon | status | resume | stop")
             } else {
                 spec.argument_hint
             };
@@ -2375,7 +2375,7 @@ fn slash_command_specs_for(flags: usize) -> &'static [SlashCommandSpec] {
                 1,
                 Mode::Teamwork,
                 "Delegate, review and verify a task",
-                "[skip-interview] [--peer name] <task> | spec <JSON> | approve [N] | accept | decline | progress <update> | blocked <reason> | deliver <summary> | confirm | retry | abandon | status | resume | stop",
+                "[skip-interview] [--peer name] <task> | revise <text> | spec <JSON> | approve [N] | accept | decline | progress <update> | blocked <reason> | deliver <summary> | confirm | retry | abandon | status | resume | stop",
             ),
             (
                 2,

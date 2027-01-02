@@ -14,6 +14,7 @@ use super::{
     SinkHookReporter, ToolDispatchContext, ToolError, ToolExecutor, ToolFailureKind,
 };
 use crate::{
+    collaboration::PageSlot,
     hooks::HookEvent,
     image_input::{ToolContextAction, ToolOutput},
     permissions::{ToolApproval, ToolAuthorization},
@@ -43,6 +44,7 @@ struct Invocation {
     output: Option<ToolOutput>,
     is_error: bool,
     result: Option<ConversationMessage>,
+    page: PageSlot,
 }
 
 enum Stage {
@@ -180,12 +182,19 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             output: None,
             is_error: false,
             result: None,
+            page: PageSlot::default(),
         });
         Ok(())
     }
 
+    /// No model step follows that could see what the latest call did.
+    pub(super) fn refuse_latest(&mut self, reason: &str) {
+        self.complete(self.calls.len() - 1, denied(reason.into()), true, None);
+    }
+
     /// Called once, after the provider closes the stream and before admission.
     pub(super) fn check_interview(&mut self, policy: &crate::interview::Interview) {
+        use crate::interview::Outcome;
         // Only one permission prompt may own input. Keep later reads queued
         // until the current read, including its permission decision, settles.
         self.limit = 1;
@@ -193,24 +202,44 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         for index in 0..count {
             let call = &self.calls[index];
             let canonical = crate::tool_names::canonicalize_tool_name(&call.name);
-            let reason = if !policy.phase.allows(&call.name) {
-                "Interview is read-only. Explore with read_file, glob_search or grep_search and ask one decision at a time."
+            let (reason, outcome) = if !policy.phase.allows(&call.name) {
+                let reason = format!("Interview is read-only, so `{}` is not available. Explore with read_file, glob_search or grep_search and ask one decision at a time.", call.name);
+                (reason, Outcome::RefusedTool)
             } else if count > 1
                 && matches!(
                     canonical.as_str(),
-                    "AskUserQuestion" | crate::interview::FINISH | "write_plan"
+                    "AskUserQuestion"
+                        | crate::interview::FINISH
+                        | crate::interview::DRAFT
+                        | "write_plan"
                 )
             {
-                "Submit a single question or handoff in its own response."
+                (
+                    "Submit a single question, draft or handoff in its own response.".into(),
+                    Outcome::Rejected,
+                )
+            } else if canonical == "AskUserQuestion" && !policy.can_ask() {
+                (
+                    crate::interview::NO_MORE_QUESTIONS.into(),
+                    Outcome::Rejected,
+                )
             } else if matches!(canonical.as_str(), crate::interview::FINISH | "write_plan")
                 && !policy.can_finish()
             {
-                "Summarize the skipped decisions and stop, or ask them again with the same id and question text before handoff."
+                (
+                    "Summarize the skipped decisions and stop, or ask them again with the same id and question text before handoff.".into(),
+                    Outcome::Rejected,
+                )
             } else {
                 continue;
             };
-            self.interview = Some(crate::interview::Outcome::Rejected);
-            self.complete(index, denied(reason.into()), true, None);
+            // A response counts once, as malformed if any of its calls is.
+            let outcome = match self.interview {
+                Some(Outcome::Rejected) => Outcome::Rejected,
+                _ => outcome,
+            };
+            self.complete(index, denied(reason), true, None);
+            self.interview = Some(outcome);
         }
     }
 
@@ -314,6 +343,14 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                     }
                 }
                 if call.phase == Phase::Prepared {
+                    let context = self.context.as_ref().expect("context before first call");
+                    if let Err(error) = self.executor.check_call(&call.name, &call.input, context) {
+                        let text =
+                            merge_hook_feedback(call.pre_hook.messages(), error.to_string(), false);
+                        let output = ToolOutput::text(text).with_failure_kind(Some(error.kind()));
+                        self.complete(index, output, true, None);
+                        continue;
+                    }
                     self.authorize(index, prompter);
                 } else if call.phase == Phase::Authorized {
                     if let Some(approval) = &self.approval {
@@ -408,6 +445,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
             .expect("context before first call")
             .clone();
         context.tool_use_id = Some(call.id.clone());
+        context.page = call.page.clone();
         // A call the host made directly has no assistant message:
         // its tool sees the session as it is, not a model turn.
         if let Some(parent) = call.parent.take() {
@@ -579,12 +617,17 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         if self.context.as_ref().is_some_and(|ctx| ctx.interview)
             && matches!(
                 crate::tool_names::canonicalize_tool_name(&call.name).as_str(),
-                "AskUserQuestion" | crate::interview::FINISH | "write_plan"
+                "AskUserQuestion"
+                    | crate::interview::FINISH
+                    | crate::interview::DRAFT
+                    | "write_plan"
             )
         {
             use crate::interview::Outcome;
             self.interview = match output.interview.take() {
-                Some(event @ (Outcome::Stop(_) | Outcome::Skipped(_))) => Some(event),
+                Some(
+                    event @ (Outcome::Stop(_) | Outcome::Skipped(_) | Outcome::SkippedRest(_)),
+                ) => Some(event),
                 _ if is_error => Some(Outcome::Rejected),
                 other => other,
             };
@@ -641,6 +684,11 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         self.calls.get(index).and_then(|call| call.result.as_ref())
     }
 
+    /// The board page that a call returned, if any.
+    pub(super) fn page(&self, index: usize) -> &PageSlot {
+        &self.calls[index].page
+    }
+
     pub(super) fn store_result(&mut self, index: usize, message: ConversationMessage) {
         self.calls[index].result = Some(message);
     }
@@ -670,10 +718,10 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
     pub(super) fn context_action(&self) -> Option<ToolContextAction> {
         self.context_action
     }
-    pub(super) fn into_results(mut self) -> Vec<ConversationMessage> {
+    pub(super) fn into_results(mut self) -> Vec<(ConversationMessage, PageSlot)> {
         std::mem::take(&mut self.calls)
             .into_iter()
-            .map(|call| call.result.expect("every tool id has a result"))
+            .map(|call| (call.result.expect("every tool id has a result"), call.page))
             .collect()
     }
 }

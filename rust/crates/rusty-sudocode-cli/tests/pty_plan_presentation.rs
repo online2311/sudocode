@@ -11,6 +11,7 @@ const FEEDBACK: &str = "Reuse the existing reader. Preserve ReaderReuseMarker.";
 /// A digit answers the choice panel directly; feedback goes through its
 /// `[+]` free-text row, below the four options.
 fn choose(sess: &mut PtySession, value: &str, budget: std::time::Duration) {
+    common::expect_question(sess, "Choose an action", budget);
     if value != FEEDBACK {
         sess.send(value).unwrap();
         return;

@@ -137,6 +137,12 @@ pub trait EngineDelegate: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// What the user can still do when a turn with these blocks ended before the
+    /// `/teamwork` interview that it asks for began.
+    fn undrafted(&self, _blocks: &[ContentBlock]) -> Option<String> {
+        None
+    }
+
     /// Execute session management under the same admission and commit boundary.
     fn run_management(
         &self,
@@ -220,7 +226,7 @@ pub trait EngineDelegate: Send + Sync + 'static {
     /// the turn and actual workers before acknowledging human ownership.
     fn begin_tool_pause(&self) -> Result<u64, String> {
         self.background_tasks()
-            .map(|tasks| tasks.begin_pause())
+            .map(|tasks| tasks.begin_pause(|| self.abort_signal().abort()))
             .ok_or_else(|| "This engine does not support tool pause".to_string())
     }
 
@@ -259,6 +265,15 @@ pub trait EngineDelegate: Send + Sync + 'static {
     }
 
     fn retire_goal(&self, _source: engine_events::InputSource, _failed: bool) {}
+
+    /// Why the collaboration run stands still between two turns, unless the user
+    /// already knows. `due` is [`RuntimeObserver::completion_due`].
+    fn collaboration_stalled(
+        &self,
+        _due: &dyn Fn(Option<&str>) -> bool,
+    ) -> Option<runtime::collaboration::Stalled> {
+        None
+    }
 
     /// Tear the session down (persist, drop). Called on [`EngineCommand::Close`].
     fn close(&self);
@@ -359,6 +374,8 @@ struct SessionCommands {
     /// A direct prompt that arrived while an interaction binding was in flight.
     /// The idle pump dispatches it once the binding is done.
     waiting: Option<EngineCommand>,
+    /// Look once more whether the session's run stands still.
+    check_stall: bool,
 }
 
 impl SessionCommands {
@@ -393,7 +410,7 @@ impl SessionCommands {
                     let released = matches!(&cmd, Some(EngineCommand::Input {
                         action: InputAction::ReleaseLifecycle { token: released }, ..
                     }) if *released == token);
-                    if released || matches!(cmd, None | Some(EngineCommand::Cancel | EngineCommand::Close)) {
+                    if released || matches!(cmd, None | Some(EngineCommand::Cancel | EngineCommand::TakeControl | EngineCommand::Close)) {
                         let _ = sink.send(EngineEvent::CommandResult {
                             id, result: Err("Session operation cancelled before admission".into()),
                         });
@@ -447,6 +464,7 @@ fn forward_engine_commands(cmd_rx: std_mpsc::Receiver<EngineCommand>) -> Session
         receiver: tcmd_rx,
         pending: None,
         waiting: None,
+        check_stall: false,
     }
 }
 
@@ -465,6 +483,26 @@ fn cancel_waiting(commands: &mut SessionCommands, sink: &EventSink) {
     if commands.waiting.take().is_some() {
         let _ = sink.reject_prompt("Cancelled before it started; nothing was run".into());
     }
+}
+
+fn pause_inputs(sink: &EventSink, by_control: bool) {
+    if let Some(state) = sink.inputs.pause(by_control) {
+        let _ = sink.send(EngineEvent::InputState(state));
+    }
+}
+
+/// Turn the calls for the coordinator into one input. Returns whether there were
+/// some and none of them starts or reaches a turn.
+fn deliver_call(tasks: &runtime::background_tasks::BackgroundTasks, sink: &EventSink) -> bool {
+    if !tasks.has_call() {
+        return false;
+    }
+    let called = tasks.take_call();
+    let starts_turn = called.as_ref().is_some_and(|called| called.starts_turn);
+    if let Some(called) = called {
+        let _ = sink.send(EngineEvent::CoordinatorCalled(Box::new(called)));
+    }
+    !starts_turn
 }
 
 async fn next_session_command(
@@ -492,11 +530,38 @@ async fn next_session_command(
         if controls.binding_blocked() && tcmd_rx.waiting.take().is_some() {
             let _ = evt_tx.reject_prompt(CONTROL_BUSY.into());
         }
-        if let Some((command, state)) = evt_tx.inputs.next_prompt() {
+        if tasks.take_returned() {
+            evt_tx.completions.tools_returned();
+            tcmd_rx.check_stall = true;
+        }
+        if !tasks.withholds_tools() {
+            if let Some(state) = evt_tx.inputs.return_control() {
+                let _ = evt_tx.send(EngineEvent::InputState(state));
+            }
+        }
+        // The end of a turn can have withheld its stall check for a call.
+        tcmd_rx.check_stall |= deliver_call(&tasks, evt_tx);
+        // Nobody else moves a queue that the user paused, so the user has to know
+        // when the work stands still.
+        if evt_tx.inputs.holds_call() {
+            tasks.hold_calls();
+            tcmd_rx.check_stall = true;
+        }
+        // A prompt is refused while the user has control, so its input waits.
+        let paused = delegate.tool_control().1;
+        if let Some((mut command, state)) = (!paused).then(|| evt_tx.inputs.next_prompt()).flatten()
+        {
+            if let EngineCommand::Prompt {
+                context: Some(context),
+                ..
+            } = &mut command
+            {
+                evt_tx.completions.name_attempt(&mut context.trace_id);
+            }
             let _ = evt_tx.send(EngineEvent::InputState(state));
             return Some(command);
         }
-        if !delegate.tool_control().1 && evt_tx.inputs.can_start_direct() {
+        if !paused && evt_tx.inputs.can_start_direct() {
             if let Some(receipt) = controls.take_direct() {
                 return Some(EngineCommand::ResumeDirectInteraction { receipt });
             }
@@ -522,6 +587,16 @@ async fn next_session_command(
                 Err(error) => {
                     let _ = evt_tx.reject_prompt(format!("Goal admission failed: {error}"));
                 }
+            }
+        }
+        // Both are asked, because one look answers both.
+        if !controls.is_active()
+            && tcmd_rx.waiting.is_none()
+            && (evt_tx.completions.take_stall_check() | std::mem::take(&mut tcmd_rx.check_stall))
+        {
+            let due = |started: Option<&str>| evt_tx.completions.due(started);
+            if let Some(stalled) = delegate.collaboration_stalled(&due) {
+                let _ = evt_tx.send(EngineEvent::CollaborationStalled(stalled));
             }
         }
         tokio::select! {
@@ -622,11 +697,9 @@ async fn drive(
             }
             // Cancellation also reaches a lifecycle operation, such as manual
             // compaction, that holds the session's shared abort signal.
-            EngineCommand::Cancel => {
+            command @ (EngineCommand::Cancel | EngineCommand::TakeControl) => {
                 cancel_waiting(&mut tcmd_rx, &evt_tx);
-                if let Some(state) = evt_tx.inputs.cancel() {
-                    let _ = evt_tx.send(EngineEvent::InputState(state));
-                }
+                pause_inputs(&evt_tx, matches!(command, EngineCommand::TakeControl));
                 delegate.abort_signal().abort();
             }
             command @ (EngineCommand::PermissionAnswer { .. }
@@ -1015,34 +1088,18 @@ fn execute_turn_worker(
                 }
             }
         }
-        if input.management.is_none() && worker.requires_host_context() {
-            let (answer_tx, answer_rx) = oneshot::channel();
-            let _lease = prompter.table.begin_request(
-                &prompter.tx,
-                PendingAnswer::HostContext(answer_tx),
-                |id| EngineEvent::HostContextRequest { id },
-            );
-            let context = futures::executor::block_on(answer_rx)
-                .map_err(|_| RuntimeError::new("host context resolution was cancelled"))?
-                .map_err(RuntimeError::new)?;
-            worker.apply_host_context(context)?;
+        let prompt = input
+            .blocks
+            .iter()
+            .find(|b| matches!(b, ContentBlock::Text { .. }));
+        let prompt = prompt.cloned();
+        let result = prepare_and_execute(worker, input, &mut observer, &mut prompter);
+        if !observer.interviewed && !result.as_ref().is_ok_and(|turn| !turn.cancelled) {
+            if let Some(text) = worker.undrafted(prompt.as_slice()) {
+                observer.on_text_delta(&format!("\n\n{text}"));
+            }
         }
-        if let Some(context) = input
-            .context
-            .as_mut()
-            .filter(|c| c.managed_mcp.is_some() || c.knowledge.is_some())
-        {
-            let turn = runtime::managed_tools::Turn::start(
-                context.managed_mcp.take(),
-                context.knowledge.take(),
-                Arc::new(PrompterAdapter {
-                    tx: turn_tx.clone(),
-                    table: turn_table.clone(),
-                }),
-            );
-            observer.managed_mcp = Some(turn);
-        }
-        execute_input(worker, input, &mut observer, &mut prompter)
+        result
     })();
     TurnOutcome::Finished(result.map(Box::new))
 }
@@ -1070,7 +1127,7 @@ fn spawn_turn_worker(
                 input,
                 &sink,
                 &table,
-                tasks,
+                tasks.clone(),
                 &mut admitted,
             )
         }))
@@ -1094,11 +1151,16 @@ fn spawn_turn_worker(
             }
         }
         table.close_turn(&sink);
+        tasks.set_turn_running(false);
         if let Some(inbox) = inbox {
             let unapplied = inbox.finish();
             if !unapplied.is_empty() {
                 let _ = sink.send(EngineEvent::InputDeferred(unapplied));
             }
+        }
+        // The turn can see the abort before the engine gets to the command.
+        if tasks.is_paused() {
+            pause_inputs(&sink, true);
         }
         report_turn_worker_result(&sink, result);
         let _ = sink.send(EngineEvent::State(EngineState::Idle));
@@ -1137,6 +1199,8 @@ async fn run_one_turn(
     if let Some(inbox) = &inbox {
         inbox.begin();
     }
+    evt_tx.completions.reserve_turn();
+    tasks.set_turn_running(true);
     if let Some(state) = evt_tx.inputs.reserve_turn() {
         let _ = evt_tx.send(EngineEvent::InputState(state));
     }
@@ -1156,6 +1220,7 @@ async fn run_one_turn(
     loop {
         if shutdown.is_none() {
             controls.start_next(delegate, evt_tx);
+            tcmd_rx.check_stall |= deliver_call(tasks, evt_tx);
         }
         tokio::select! {
             biased;
@@ -1208,10 +1273,8 @@ async fn run_one_turn(
                 }
                 // Cancel aborts the in-flight turn; it then
                 // finishes (cancelled) and we fall through to the `result` arm.
-                Some(EngineCommand::Cancel) => {
-                    if let Some(state) = evt_tx.inputs.cancel() {
-                        let _ = evt_tx.send(EngineEvent::InputState(state));
-                    }
+                Some(command @ (EngineCommand::Cancel | EngineCommand::TakeControl)) => {
+                    pause_inputs(evt_tx, matches!(command, EngineCommand::TakeControl));
                     abort.abort();
                     table.close_turn(evt_tx);
                 }
@@ -1441,10 +1504,8 @@ async fn run_direct_tool(
                     abort.abort();
                     table.close_turn(evt_tx);
                 }
-                Some(EngineCommand::Cancel) => {
-                    if let Some(state) = evt_tx.inputs.cancel() {
-                        let _ = evt_tx.send(EngineEvent::InputState(state));
-                    }
+                Some(command @ (EngineCommand::Cancel | EngineCommand::TakeControl)) => {
+                    pause_inputs(evt_tx, matches!(command, EngineCommand::TakeControl));
                     abort.abort();
                     table.close_turn(evt_tx);
                 }
@@ -1475,6 +1536,43 @@ async fn run_direct_tool(
         }
     }
     shutdown
+}
+
+/// Resolve what the host adds to an admitted input, then execute it.
+fn prepare_and_execute(
+    delegate: &dyn EngineDelegate,
+    mut input: TurnInput,
+    observer: &mut ObserverAdapter,
+    prompter: &mut PrompterAdapter,
+) -> Result<TurnComplete, RuntimeError> {
+    if input.management.is_none() && delegate.requires_host_context() {
+        let (answer_tx, answer_rx) = oneshot::channel();
+        let _lease = prompter.table.begin_request(
+            &prompter.tx,
+            PendingAnswer::HostContext(answer_tx),
+            |id| EngineEvent::HostContextRequest { id },
+        );
+        let context = futures::executor::block_on(answer_rx)
+            .map_err(|_| RuntimeError::new("host context resolution was cancelled"))?
+            .map_err(RuntimeError::new)?;
+        delegate.apply_host_context(context)?;
+    }
+    if let Some(context) = input
+        .context
+        .as_mut()
+        .filter(|c| c.managed_mcp.is_some() || c.knowledge.is_some())
+    {
+        let turn = runtime::managed_tools::Turn::start(
+            context.managed_mcp.take(),
+            context.knowledge.take(),
+            Arc::new(PrompterAdapter {
+                tx: prompter.tx.clone(),
+                table: prompter.table.clone(),
+            }),
+        );
+        observer.managed_mcp = Some(turn);
+    }
+    execute_input(delegate, input, observer, prompter)
 }
 
 fn execute_input(
@@ -1537,6 +1635,8 @@ struct ObserverAdapter {
     initial_inputs: Vec<engine_events::InputView>,
     /// Drawn by the host already: saved with the prompt, never announced.
     shown: Vec<engine_events::InputEcho>,
+    /// Whether the runtime ran an interview and so reported how it ended.
+    interviewed: bool,
 }
 
 #[async_trait::async_trait]
@@ -1561,6 +1661,12 @@ impl runtime::managed_tools::Host for PrompterAdapter {
 }
 
 impl ObserverAdapter {
+    fn taken(&self, brings: Option<&runtime::turn_input::Brings>) {
+        if let Some(brings) = brings {
+            self.tasks.taken(brings);
+        }
+    }
+
     fn with_sink(tx: EventSink) -> Self {
         Self {
             tasks: runtime::background_tasks::BackgroundTasks::default(),
@@ -1570,6 +1676,7 @@ impl ObserverAdapter {
             subagents: None,
             initial_inputs: Vec::new(),
             shown: Vec::new(),
+            interviewed: false,
         }
     }
 
@@ -1645,15 +1752,18 @@ impl RuntimeObserver for ObserverAdapter {
         // Host-owned input queues have already echoed these inputs. Their
         // interaction receipts still retire only after this durable commit.
         for echo in &self.shown {
+            self.taken(echo.brings.as_ref());
             if matches!(echo.source, engine_events::InputSource::Interaction(_)) {
                 let _ = self.tx.commit_interaction(echo.source);
             }
         }
         for input in std::mem::take(&mut self.initial_inputs) {
+            self.taken(input.brings.as_ref());
             let _ = self.tx.send(EngineEvent::InputCommitted(input));
         }
     }
     fn on_input_committed(&mut self, input: &runtime::turn_input::InputView) {
+        self.taken(input.brings.as_ref());
         let _ = self.tx.send(EngineEvent::InputCommitted(input.clone()));
     }
     fn on_interaction_delivery_returned(&mut self, receipt: engine_events::InteractionReceipt) {
@@ -1682,6 +1792,20 @@ impl RuntimeObserver for ObserverAdapter {
 
     fn on_goal_stopped(&mut self, goal: &runtime::session_tasks::GoalStopped) {
         let _ = self.tx.send(EngineEvent::GoalStopped(goal.clone()));
+    }
+
+    fn on_interview(&mut self) {
+        self.interviewed = true;
+    }
+
+    fn on_collaboration_stalled(&mut self, stalled: &runtime::collaboration::Stalled) {
+        let _ = self
+            .tx
+            .send(EngineEvent::CollaborationStalled(stalled.clone()));
+    }
+
+    fn completion_due(&self, started: Option<&str>) -> bool {
+        self.tx.completions.due(started)
     }
 
     fn redact_assistant_history(&self, blocks: &mut [ContentBlock]) {

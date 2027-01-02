@@ -174,7 +174,7 @@ pub struct MailboxEnvelope {
     clippy::trivially_copy_pass_by_ref,
     reason = "Serde's skip_serializing_if callback borrows the field."
 )]
-fn is_zero(v: &u64) -> bool {
+pub(crate) fn is_zero(v: &u64) -> bool {
     *v == 0
 }
 
@@ -302,6 +302,13 @@ pub fn neutralize_untrusted_markup(body: &str) -> String {
     TAG_RE
         .replace_all(body, "&lt;${1}${2}${3}&gt;")
         .into_owned()
+}
+
+/// `text` as JSON that is safe in a prompt. JSON writes a line break inside a tag
+/// as `\n`, where [`neutralize_untrusted_markup`] no longer finds the tag, so this
+/// replaces it before.
+pub(crate) fn untrusted_json(text: &str) -> serde_json::Value {
+    neutralize_untrusted_markup(text).into()
 }
 
 /// Default `DT_STREAM` capacity for mailbox streams (matches

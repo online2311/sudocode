@@ -75,7 +75,7 @@ fn peer_cancelled_before_accept_blocks_approve_and_stops_cleanly() {
             .expect("Peer requested cancellation. Use /teamwork stop to acknowledge.")
             .unwrap_or_else(|e| panic!("{cmd}: {e:?} {}", author.render(common::screen_contents)));
     }
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), 0);
 
     author.send("/teamwork stop\r").unwrap();
     lead.expect("Cancelled").unwrap();

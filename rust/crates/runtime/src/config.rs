@@ -208,6 +208,8 @@ pub struct RuntimeFeatureConfig {
     experiments: BTreeMap<String, bool>,
     /// `goal.defaultBudget` section: optional default caps for new goals.
     goal_default_budget: goal::Budget,
+    /// `collaboration.rateLimits` section: sliding-window rate limits.
+    collaboration_rate_limits: crate::collaboration::RateLimitConfig,
 }
 
 /// Ordered chain of fallback model identifiers used when the primary
@@ -999,7 +1001,7 @@ impl ConfigLoader {
             all_warnings.extend(validation.warnings);
             validate_optional_hooks_config(&parsed.object, &entry.path)?;
             merge_mcp_servers(&mut mcp_servers, entry.source, &parsed.object, &entry.path)?;
-            deep_merge_objects(&mut merged, &parsed.object);
+            merge_settings(&mut merged, &parsed.object);
             loaded_entries.push(entry);
         }
 
@@ -1050,6 +1052,7 @@ impl ConfigLoader {
             )?,
             experiments: parse_optional_experiments(&merged_value)?,
             goal_default_budget: parse_optional_goal_default_budget(&merged_value)?,
+            collaboration_rate_limits: parse_optional_collaboration_rate_limits(&merged_value)?,
         };
 
         Ok(RuntimeConfig {
@@ -1198,6 +1201,12 @@ impl RuntimeConfig {
     #[must_use]
     pub fn goal_default_budget(&self) -> &goal::Budget {
         &self.feature_config.goal_default_budget
+    }
+
+    /// Configured collaboration rate limits from `collaboration.rateLimits`.
+    #[must_use]
+    pub fn collaboration_rate_limits(&self) -> &crate::collaboration::RateLimitConfig {
+        &self.feature_config.collaboration_rate_limits
     }
 
     #[must_use]
@@ -1791,6 +1800,65 @@ fn parse_optional_model(root: &JsonValue) -> Option<String> {
         .and_then(|object| object.get("model"))
         .and_then(JsonValue::as_str)
         .map(ToOwned::to_owned)
+}
+
+fn parse_optional_collaboration_rate_limits(
+    root: &JsonValue,
+) -> Result<crate::collaboration::RateLimitConfig, ConfigError> {
+    let mut cfg = crate::collaboration::RateLimitConfig::default();
+    let Some(collab_val) = root
+        .as_object()
+        .and_then(|object| object.get("collaboration"))
+    else {
+        return Ok(cfg);
+    };
+    let Some(collab_obj) = collab_val.as_object() else {
+        return Err(ConfigError::Parse(String::from(
+            "settings `collaboration` must be an object",
+        )));
+    };
+    let Some(limits_val) = collab_obj.get("rateLimits") else {
+        return Ok(cfg);
+    };
+    let Some(limits_obj) = limits_val.as_object() else {
+        return Err(ConfigError::Parse(String::from(
+            "settings `collaboration.rateLimits` must be an object",
+        )));
+    };
+    for (key, value) in limits_obj {
+        let Some(num) = value.as_i64().filter(|&n| n >= 1) else {
+            return Err(ConfigError::Parse(format!(
+                "settings `collaboration.rateLimits.{key}` must be a positive integer"
+            )));
+        };
+        let num_u64 = u64::try_from(num).expect("positive i64 fits in u64");
+        let num_usize = usize::try_from(num_u64).map_err(|_| {
+            ConfigError::Parse(format!(
+                "settings `collaboration.rateLimits.{key}` exceeds supported integer range"
+            ))
+        })?;
+        match key.as_str() {
+            "windowSecs" => {
+                if num_u64 > crate::collaboration::limits::MAX_WINDOW_SECS {
+                    return Err(ConfigError::Parse(format!(
+                        "settings `collaboration.rateLimits.windowSecs` must be at most {}",
+                        crate::collaboration::limits::MAX_WINDOW_SECS
+                    )));
+                }
+                cfg.window_secs = num_u64;
+            }
+            "memberPosts" => cfg.member_posts_per_window = num_usize,
+            "runPosts" => cfg.run_posts_per_window = num_usize,
+            "broadcastRecipients" => cfg.broadcast_recipients_per_window = num_usize,
+            "wakes" => cfg.wakes_per_window = num_usize,
+            other => {
+                return Err(ConfigError::Parse(format!(
+                    "unknown key `collaboration.rateLimits.{other}`"
+                )));
+            }
+        }
+    }
+    Ok(cfg)
 }
 
 fn parse_optional_goal_default_budget(root: &JsonValue) -> Result<goal::Budget, ConfigError> {
@@ -2752,6 +2820,42 @@ fn optional_string_map(
     }
 }
 
+/// The lists of `permissions` that add up over the settings files.
+const ADDED_RULES: [&str; 2] = ["deny", "ask"];
+
+/// Put one settings file over the earlier ones. A later file replaces what an earlier
+/// one says, except for the deny and ask rules: those add up, so that the settings of
+/// a project cannot lift a rule of the user.
+fn merge_settings(merged: &mut BTreeMap<String, JsonValue>, file: &BTreeMap<String, JsonValue>) {
+    let earlier = ADDED_RULES.map(|list| match rule_list(merged, list) {
+        Some(JsonValue::Array(rules)) => std::mem::take(rules),
+        _ => Vec::new(),
+    });
+    deep_merge_objects(merged, file);
+    for (list, mut rules) in ADDED_RULES.into_iter().zip(earlier) {
+        // Every file was checked: `permissions` is an object and its lists are arrays.
+        let Some(JsonValue::Array(later)) = rule_list(merged, list) else {
+            continue;
+        };
+        for rule in std::mem::take(later) {
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        *later = rules;
+    }
+}
+
+fn rule_list<'a>(
+    settings: &'a mut BTreeMap<String, JsonValue>,
+    list: &str,
+) -> Option<&'a mut JsonValue> {
+    match settings.get_mut("permissions")? {
+        JsonValue::Object(permissions) => permissions.get_mut(list),
+        _ => None,
+    }
+}
+
 fn deep_merge_objects(
     target: &mut BTreeMap<String, JsonValue>,
     source: &BTreeMap<String, JsonValue>,
@@ -3121,14 +3225,14 @@ mod tests {
         .expect("write project compat config");
         fs::write(
             cwd.join(".nexus").join("sudocode").join("settings.json"),
-            r#"{"env":{"C":"3"},"hooks":{"PostToolUse":["project"],"PostToolUseFailure":["project-failure"]},"permissions":{"ask":["Edit"]},"mcpServers":{"project":{"command":"uvx","args":["project"]}}}"#,
+            r#"{"env":{"C":"3"},"hooks":{"PostToolUse":["project"],"PostToolUseFailure":["project-failure"]},"permissions":{"ask":["Edit"],"deny":["Bash(git push:*)"]},"mcpServers":{"project":{"command":"uvx","args":["project"]}}}"#,
         )
         .expect("write project settings");
         fs::write(
             cwd.join(".nexus")
                 .join("sudocode")
                 .join("settings.local.json"),
-            r#"{"model":"opus","permissionMode":"acceptEdits"}"#,
+            r#"{"model":"opus","permissionMode":"acceptEdits","permissions":{"ask":["WebFetch","Edit"],"allow":["Write"]}}"#,
         )
         .expect("write local settings");
 
@@ -3172,12 +3276,16 @@ mod tests {
             loaded.hooks().post_tool_use_failure(),
             &["project-failure".to_string()]
         );
-        assert_eq!(loaded.permission_rules().allow(), &["Read".to_string()]);
+        // A later file replaces the allow list, and adds to the deny and ask lists.
+        assert_eq!(loaded.permission_rules().allow(), &["Write".to_string()]);
         assert_eq!(
             loaded.permission_rules().deny(),
-            &["Bash(rm -rf)".to_string()]
+            &["Bash(rm -rf)".to_string(), "Bash(git push:*)".to_string()]
         );
-        assert_eq!(loaded.permission_rules().ask(), &["Edit".to_string()]);
+        assert_eq!(
+            loaded.permission_rules().ask(),
+            &["Edit".to_string(), "WebFetch".to_string()]
+        );
         assert!(loaded.mcp().get("home").is_some());
         assert!(loaded.mcp().get("project").is_some());
 

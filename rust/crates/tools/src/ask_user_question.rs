@@ -39,11 +39,14 @@ pub(crate) fn input_schema() -> Value {
                                 "type": "object",
                                 "properties": {
                                     "label": { "type": "string" },
-                                    "value": { "type": "string" },
+                                    "value": {
+                                        "type": "string",
+                                        "description": "What the answer returns for this option. Defaults to the label."
+                                    },
                                     "description": { "type": "string" },
                                     "recommended": { "type": "boolean" }
                                 },
-                                "required": ["label", "value"], "additionalProperties": false
+                                "required": ["label"], "additionalProperties": false
                             }
                         }
                     },
@@ -80,7 +83,7 @@ struct FieldInput {
 #[serde(deny_unknown_fields)]
 struct OptionInput {
     label: String,
-    value: String,
+    value: Option<String>,
     description: Option<String>,
     #[serde(default)]
     recommended: bool,
@@ -112,7 +115,7 @@ pub fn parse_request(input: Value) -> Result<QuestionPromptRequest, String> {
                 field.options = [("Yes", "true"), ("No", "false")]
                     .map(|(label, value)| OptionInput {
                         label: label.to_string(),
-                        value: value.to_string(),
+                        value: Some(value.to_string()),
                         description: None,
                         recommended: false,
                     })
@@ -133,8 +136,8 @@ pub fn parse_request(input: Value) -> Result<QuestionPromptRequest, String> {
                     .options
                     .into_iter()
                     .map(|option| QuestionOption {
+                        value: option.value.unwrap_or_else(|| option.label.clone()),
                         label: option.label,
-                        value: option.value,
                         description: option.description,
                         recommended: option.recommended,
                     })

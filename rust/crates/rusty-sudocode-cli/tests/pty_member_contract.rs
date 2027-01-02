@@ -71,7 +71,7 @@ fn members_receive_the_approved_task() {
     // Another command does not stand in for the required one.
     let other = team.runs("true");
     team.add("other", "verifier", &other, "completed");
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     let results = team.env.captured_message_bodies().join("");
     assert!(results.contains("`test -f a.txt` did not run by itself"));
     // Models often move to the workspace first, where every call starts.
@@ -96,6 +96,33 @@ fn a_condition_in_words_does_not_block_the_finish() {
     );
     team.check("", "true");
     team.finish("/teamwork Verified");
+    exit(team.cli);
+}
+
+/// The todo list of a member is its own. It was written to the file of the project,
+/// where it stayed and showed as the list of the user after a restart.
+#[test]
+fn the_todo_list_of_a_member_stays_in_its_session() {
+    const DOING: &str = "Verifying wrap.py";
+    let env = TestEnv::new_mock("member-contract-todos");
+    let root = env.workspace_root().to_path_buf();
+    let mut team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    let todos = json!([
+        {"content": "Verify wrap.py", "status": "in_progress", "activeForm": DOING},
+        {"content": "Report", "status": "pending", "activeForm": "Reporting"}
+    ]);
+    let list = json!([{"id": "todo", "name": "TodoWrite", "input": {"todos": todos}}]);
+    let list = team.env.tool_batch_prompt(&list);
+    team.add("builder", "worker", &list, "completed");
+    // The member got its list back as the result of the call.
+    let told = team.env.captured_message_bodies().join("");
+    assert!(told.contains(DOING), "{told}");
+
+    let mut team = team.killed_and_resumed();
+    team.turn("PARITY_SCENARIO:single_turn_text again");
+    let screen = team.cli.render(common::screen_contents);
+    assert!(!screen.contains(DOING), "{screen}");
+    assert!(!root.join(".sudocode-todos.json").exists());
     exit(team.cli);
 }
 
@@ -125,11 +152,11 @@ fn a_check_that_hides_its_exit_code_is_no_evidence() {
     let report = "PARITY_SCENARIO:single_turn_text report";
     team.add("builder", "worker", report, "completed");
     team.check("", "false; echo exit=$?");
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     let bodies = team.env.captured_message_bodies();
     for part in [
         "can hide a failure: a later command",
-        "Next, kill this check and add another",
+        "Next, add this check again under the same name",
     ] {
         assert!(bodies.join("").contains(part), "{part}");
     }
@@ -167,8 +194,12 @@ fn a_reviewer_receives_the_changes_it_judges() {
     sh(
         env.workspace_root(),
         "printf 'OLD_LINE\\n' > a.txt; printf 'x\\n' > notes.txt; git init -q; git add a.txt notes.txt
+         printf 'tool-batch-*\\nconfig-home\\n.nexus\\n' > .git/info/exclude; printf 'UNTRACKED_TEXT\\n' > conftest.py
          git -c user.name=t -c user.email=t@example.org -c commit.gpgsign=false commit -qm base
-         printf 'MY_PRIVATE_NOTE\\n' > notes.txt",
+         printf 'MY_PRIVATE_NOTE\\n' > notes.txt
+         mkdir -p .sandbox-home/.npm .sandbox-tmp .sudocode
+         for n in $(seq 30); do touch .sandbox-home/.npm/$n .sandbox-tmp/$n .sudocode/$n.plan.md; done
+         touch .sudocode/project.md .sandbox-home/.profile",
     );
     let mut team = Team::start(
         env,
@@ -194,9 +225,14 @@ fn a_reviewer_receives_the_changes_it_judges() {
         "notes.txt",
         "not run commands",
         "no diff here, so read them: [\\\"new.txt\\\"]",
+        // Not the files that Sudo Code itself keeps in the workspace.
+        "which can be older than this task (3): [\\\".sandbox-home/.profile\\\",\\\".sudocode/project.md\\\",\\\"conftest.py\\\"]",
+        "Files that Git ignores are not in this list.",
+        ".sandbox-home and .sandbox-tmp, which can influence the checks too",
     ] {
         assert!(reviewer.contains(part), "{part}: {reviewer}");
     }
+    assert!(!reviewer.contains("UNTRACKED_TEXT"), "{reviewer}");
     // Other work can be the user's own.
     assert!(!reviewer.contains("MY_PRIVATE_NOTE"), "{reviewer}");
     // Every tool of a member is loaded, so a search only names ones it lacks.
@@ -250,9 +286,9 @@ fn a_required_check_can_start_with_cd_and_stand_beside_others() {
     team.add("review", "reviewer", APPROVE, "completed");
     let failing = team.runs("false");
     team.add("verify", "verifier", &failing, "completed");
-    team.finish("failed verifier evidence");
+    team.finish("reported no failure");
     let results = team.env.captured_message_bodies().join("");
-    let advice = "return it to its worker, then add a check with a new name";
+    let advice = "return it to its worker, then add this check again under the same name";
     assert!(results.contains(advice), "{results}");
     let brief = team.env.tool_batch_prompt(&json!([
         {"id": "look", "name": "bash", "input": {"command": "test -d / | head -3"}},
@@ -260,7 +296,8 @@ fn a_required_check_can_start_with_cd_and_stand_beside_others() {
     ]));
     team.add("verify", "verifier", &brief, "completed");
     team.finish("/teamwork Verified");
-    assert_eq!(team.member("verify")["evidence"], "`test -d .`");
+    let evidence = "`test -d .` · Can hide a failure, so not counted: `test -d / | head -3`.";
+    assert_eq!(team.member("verify")["evidence"], evidence);
     exit(team.cli);
 }
 
@@ -274,13 +311,27 @@ fn returned_work_is_checked_under_a_new_name() {
     ]));
     team.add("builder", "worker", &write, "completed");
     team.check("", "test -f b.txt");
-    team.finish("failed verifier evidence");
-    team.call(
-        &json!({"action": "return", "name": "builder", "reason": "wrong", "scope": ["a.txt"]}),
-        "Sub-agent return worker builder: completed",
-    );
-    team.check("-again", "test -f a.txt");
-    team.finish("/teamwork Verified");
+    team.finish("reported no failure");
+    let correction = team.env.tool_batch_prompt(&json!([
+        {"id": "r", "name": "read_file", "input": {"path": "a.txt"}},
+        {"id": "w", "name": "write_file", "input": {"path": "a.txt", "content": "b"}}
+    ]));
+    // A delivery without a change leaves the failed check open.
+    for (suffix, reason, shown) in [
+        (
+            "-unchanged",
+            "PARITY_SCENARIO:single_turn_text report",
+            "reported no failure",
+        ),
+        ("-again", correction.as_str(), "/teamwork Verified"),
+    ] {
+        team.call(
+            &json!({"action": "return", "name": "builder", "reason": reason, "scope": ["a.txt"]}),
+            "Sub-agent return worker builder: completed",
+        );
+        team.check(suffix, "test -f a.txt");
+        team.finish(shown);
+    }
     exit(team.cli);
 }
 
@@ -551,14 +602,14 @@ fn a_verifier_that_reports_failure_gives_no_evidence() {
         .map(|body| body.to_string())
         .collect();
     assert!(
-        joined.contains("Missing or failed verifier evidence"),
+        joined.contains("Verifier verify has open findings on all deliverables. Return the work"),
         "{joined}"
     );
     assert!(
         joined.contains("the verifier reported a failure"),
         "{joined}"
     );
-    assert!(!joined.contains("a shell call was refused"), "{joined}");
+    assert!(!joined.contains("a shell call did not end"), "{joined}");
     let sessions = env.workspace_root().join(".scode/sessions");
     let tasks_path = common::find_session_transcript(&sessions)
         .unwrap()
@@ -644,11 +695,7 @@ fn unapproved_powershell_check_is_no_evidence() {
             json!({"action": "add", "name": "verify", "role": "verifier", "brief": ps_check}),
             "Sub-agent verifier verify: completed",
         ),
-        (
-            "c3",
-            json!({"action": "finish"}),
-            "failed verifier evidence",
-        ),
+        ("c3", json!({"action": "finish"}), "reported no failure"),
     ] {
         let prompt = env.tool_batch_prompt(&json!([{"id": id, "name": "swarm", "input": input}]));
         cli.send(&format!("{prompt}\r")).unwrap();

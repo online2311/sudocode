@@ -3,12 +3,15 @@
 //! One registry, cancellation contract and bounded output view for shells and
 //! child agents. Producers publish changes; renderers never scan task stores.
 
-use crate::HookAbortSignal;
+use crate::{HookAbortSignal, PermissionMode, RuntimePermissionRuleConfig};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+mod calls;
+pub(crate) use calls::Event;
 
 pub const TASK_OUTPUT_TAIL_BYTES: usize = 24 * 1024;
 const COMPLETED_TASK_LIMIT: usize = 50;
@@ -26,6 +29,8 @@ pub enum BackgroundTaskStatus {
     ExecutionUnconfirmed,
     Completed,
     Failed,
+    /// The agent ended, but its work waits for the user, for example for quota.
+    Paused,
     Cancelled,
 }
 
@@ -44,6 +49,7 @@ impl BackgroundTaskStatus {
             Self::ExecutionUnconfirmed => "execution_unconfirmed",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Paused => "paused",
             Self::Cancelled => "cancelled",
         }
     }
@@ -108,7 +114,31 @@ struct Record {
     abort: HookAbortSignal,
     started: Instant,
     last_emit: Instant,
+    /// Stopped only because the user took control of the tools.
+    taken_over: bool,
 }
+
+type OnReturn = Box<dyn FnOnce(Returning) + Send>;
+
+/// Held while something that waited for the return of the tools still decides
+/// who continues. Do not drop it under the lock of the registry.
+pub struct Returning(Arc<Mutex<Registry>>);
+
+impl Drop for Returning {
+    fn drop(&mut self) {
+        let mut registry = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.returning -= 1;
+        // Otherwise the next return looks.
+        if registry.returning == 0 && !registry.paused {
+            registry.returned = true;
+            registry.control_changed.notify_one();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Registry {
     tasks: BTreeMap<String, Record>,
@@ -120,7 +150,19 @@ struct Registry {
     closing: bool,
     paused: bool,
     pause_epoch: u64,
+    /// What has to run once the user returns the tools.
+    on_return: Vec<OnReturn>,
+    /// How many [`Returning`] exist.
+    returning: usize,
+    /// See [`BackgroundTasks::take_returned`].
+    returned: bool,
+    calls: calls::Calls,
     operations: usize,
+    /// The session's own setting, not a copy. The user can change it while
+    /// children run.
+    permission_mode: Option<Arc<Mutex<PermissionMode>>>,
+    /// See [`BackgroundTasks::set_permission_rules`].
+    permission_rules: Option<Arc<RuntimePermissionRuleConfig>>,
 }
 
 impl Registry {
@@ -265,7 +307,9 @@ impl BackgroundTasks {
     }
 
     /// Fence admission before signalling every current child, including late producers.
-    pub fn begin_pause(&self) -> u64 {
+    /// A child that something else already stops was not taken over. The turn stops
+    /// before the children, or it could go on with the result of one.
+    pub fn begin_pause(&self, stop_turn: impl FnOnce()) -> u64 {
         let ids = {
             let mut registry = self
                 .registry
@@ -278,11 +322,15 @@ impl BackgroundTasks {
                     .expect("tool pause epoch exhausted");
                 registry.paused = true;
             }
+            for record in registry.tasks.values_mut() {
+                record.taken_over |= record.task.status == BackgroundTaskStatus::Running;
+            }
             (
                 registry.pause_epoch,
                 registry.tasks.keys().cloned().collect::<Vec<_>>(),
             )
         };
+        stop_turn();
         for id in ids.1 {
             let _ = self.stop(&id);
         }
@@ -339,8 +387,80 @@ impl BackgroundTasks {
             return Err("Tool operations are still stopping; control remains fenced".to_string());
         }
         registry.paused = false;
+        let on_return = std::mem::take(&mut registry.on_return);
+        registry.returning += on_return.len() + 1;
         registry.control_changed.notify_one();
+        drop(registry);
+        let returning = || Returning(Arc::clone(&self.registry));
+        let last = returning();
+        for (run, returning) in on_return.into_iter().map(|run| (run, returning())) {
+            run(returning);
+        }
+        drop(last);
         Ok(())
+    }
+
+    /// Whether the user has control, what waited for the return still decides who
+    /// continues, or a call is on its way to the coordinator. Until then nobody
+    /// can say that work stands still.
+    #[must_use]
+    pub fn is_unsettled(&self) -> bool {
+        let registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.paused || registry.returning > 0 || registry.calls.is_due()
+    }
+
+    /// Whether the user has control, or not everybody who can continue after the
+    /// return has started.
+    #[must_use]
+    pub fn withholds_tools(&self) -> bool {
+        let registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.paused || registry.returning > 0
+    }
+
+    /// Whether the tools were returned, and everybody who could continue has
+    /// started, since the last call.
+    #[must_use]
+    pub fn take_returned(&self) -> bool {
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut registry.returned)
+    }
+
+    /// Run `then` once the user returns the tools. It keeps what it is given
+    /// until it has decided who continues. Returns false, without
+    /// running it, if the user does not have control now. A closing session
+    /// drops it.
+    pub fn on_return(&self, then: impl FnOnce(Returning) + Send + 'static) -> bool {
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registry.closing {
+            return true;
+        }
+        if registry.paused {
+            registry.on_return.push(Box::new(then));
+        }
+        registry.paused
+    }
+
+    /// Whether this task stopped only because the user took control.
+    #[must_use]
+    pub fn taken_over(&self, id: &str) -> bool {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tasks
+            .get(id)
+            .is_some_and(|record| record.taken_over)
     }
 
     /// Wake the owning engine after tool admission reopens. This is a stored
@@ -369,6 +489,83 @@ impl BackgroundTasks {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (registry.pause_epoch, registry.paused)
+    }
+
+    /// Share the session's permission setting and its rules for agents with work that
+    /// starts outside a turn.
+    pub fn bind_permissions(
+        &self,
+        mode: Arc<Mutex<PermissionMode>>,
+        rules: RuntimePermissionRuleConfig,
+    ) {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permission_mode = Some(mode);
+        self.set_permission_rules(rules);
+    }
+
+    /// The session read its settings again.
+    pub fn set_permission_rules(&self, rules: RuntimePermissionRuleConfig) {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permission_rules = Some(Arc::new(rules));
+    }
+
+    /// The deny and ask rules of the session now, or `None` if no session bound any.
+    #[must_use]
+    pub fn permission_rules(&self) -> Option<Arc<RuntimePermissionRuleConfig>> {
+        let registry = self.registry.lock();
+        let registry = registry.unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.permission_rules.clone()
+    }
+
+    /// The session's permission mode now, or `None` if no session bound one.
+    #[must_use]
+    pub fn permission_mode(&self) -> Option<PermissionMode> {
+        let mode = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permission_mode
+            .clone()?;
+        let mode = *mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(mode)
+    }
+
+    /// The session's permission mode for a child that starts now although no
+    /// turn runs, or why this host cannot start one.
+    pub fn outside_turn(&self) -> Result<PermissionMode, &'static str> {
+        {
+            let registry = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if registry.closing {
+                return Err("The session is closing");
+            }
+            if registry.paused {
+                return Err("The user controls the tools now");
+            }
+        }
+        let journal = self
+            .completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(journal) = journal {
+            // A client that starts every turn itself only accepts children of
+            // an admitted one.
+            if !self.starts_turns() {
+                return Err("This client starts members only in a coordinator turn");
+            }
+            journal.check_outside_turn()?;
+        }
+        self.permission_mode()
+            .ok_or("The session has no permission mode for it")
     }
 
     #[must_use]
@@ -463,16 +660,17 @@ impl BackgroundTasks {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A producer may register just as its parent is being stopped. Inherit
         // cancellation while holding the same lock used by recursive stop.
-        let should_stop = registry.closing
-            || registry.paused
-            || task.parent_id.as_ref().is_some_and(|id| {
-                registry.tasks.get(id).is_some_and(|parent| {
-                    matches!(
-                        parent.task.status,
-                        BackgroundTaskStatus::Stopping | BackgroundTaskStatus::Cancelled
-                    )
-                })
-            });
+        let parent = task.parent_id.as_ref().and_then(|id| {
+            registry.tasks.get(id).filter(|parent| {
+                matches!(
+                    parent.task.status,
+                    BackgroundTaskStatus::Stopping | BackgroundTaskStatus::Cancelled
+                )
+            })
+        });
+        let should_stop = registry.closing || registry.paused || parent.is_some();
+        let taken_over =
+            registry.paused && !registry.closing && parent.is_none_or(|parent| parent.taken_over);
         if should_stop {
             task.status = BackgroundTaskStatus::Stopping;
         }
@@ -482,6 +680,7 @@ impl BackgroundTasks {
             abort,
             started: Instant::now(),
             last_emit: Instant::now(),
+            taken_over,
         });
         registry.changed.notify_all();
         drop(registry);
@@ -674,7 +873,15 @@ impl BackgroundTasks {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             registry.closing = true;
-            registry.tasks.keys().cloned().collect::<Vec<_>>()
+            // They can own this registry, so drop them without its lock.
+            let dropped = (
+                std::mem::take(&mut registry.on_return),
+                std::mem::take(&mut registry.calls),
+            );
+            let ids = registry.tasks.keys().cloned().collect::<Vec<_>>();
+            drop(registry);
+            drop(dropped);
+            ids
         };
         for id in ids {
             let _ = self.stop(&id);

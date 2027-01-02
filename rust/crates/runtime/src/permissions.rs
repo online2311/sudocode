@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::config::RuntimePermissionRuleConfig;
+use crate::tool_names::canonicalize_tool_name;
 
 /// Permission level assigned to a tool invocation or runtime session.
 #[derive(
@@ -26,6 +27,16 @@ impl PermissionMode {
             Self::Prompt => "prompt",
             Self::Allow => "allow",
         }
+    }
+
+    /// The mode with less authority. `None` if neither contains the other:
+    /// `Prompt` asks the user about calls that another mode decides by itself.
+    #[must_use]
+    pub fn lower(self, other: Self) -> Option<Self> {
+        if self == other {
+            return Some(self);
+        }
+        (self != Self::Prompt && other != Self::Prompt).then(|| self.min(other))
     }
 }
 
@@ -76,6 +87,13 @@ pub struct PermissionRequest {
     pub required_mode: PermissionMode,
     pub reason: Option<String>,
 }
+
+/// Why a call that the user did not approve has no result.
+pub const CALL_NOT_APPROVED: &str = "The user did not approve this call, so it did not run.";
+
+/// What an agent learns if the user did not approve its call. Its session can go
+/// on without the user, so it must not wait for another answer.
+pub const AGENT_CALL_NOT_APPROVED: &str = "The user did not approve this call, so it did not run. Do not try it again. Do something else, or report in your result what you could not do.";
 
 /// User-facing decision returned by a [`PermissionPrompter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,7 +407,7 @@ impl PermissionPrompter for PermissionPromptSink {
                     PermissionPromptDecision::Allow
                 }
                 InteractionReply::Permission { reason, .. } => PermissionPromptDecision::Deny {
-                    reason: reason.unwrap_or_else(|| "permission denied".into()),
+                    reason: reason.unwrap_or_else(|| AGENT_CALL_NOT_APPROVED.into()),
                 },
                 InteractionReply::Cancelled { reason } => PermissionPromptDecision::Deny { reason },
                 InteractionReply::Answers { .. } => PermissionPromptDecision::Deny {
@@ -524,7 +542,9 @@ impl std::str::FromStr for QuestionKind {
             "multi_select" => Ok(Self::MultiSelect),
             "text" => Ok(Self::Text),
             "boolean" => Ok(Self::Boolean),
-            _ => Err(format!("unknown question kind: {value}")),
+            _ => Err(format!(
+                "unknown `kind` {value:?}; use single_select, multi_select, text or boolean"
+            )),
         }
     }
 }
@@ -763,6 +783,14 @@ impl PermissionPolicy {
         self
     }
 
+    /// The rules that also bind the agents this session starts. An allow rule
+    /// stays here, because it would lift an agent above its own mode.
+    #[must_use]
+    pub fn agent_rules(&self) -> RuntimePermissionRuleConfig {
+        let raw = |rules: &[PermissionRule]| rules.iter().map(|rule| rule.raw.clone()).collect();
+        RuntimePermissionRuleConfig::new(Vec::new(), raw(&self.deny_rules), raw(&self.ask_rules))
+    }
+
     /// Inject synthetic allow rules for the auto-memory directory.
     /// Writes to configured memory roots are auto-allowed regardless of
     /// permission mode (except `ReadOnly` and deny rules).
@@ -813,7 +841,7 @@ impl PermissionPolicy {
             .get(tool_name)
             .or_else(|| {
                 self.tool_requirements
-                    .get(&crate::tool_names::canonicalize_tool_name(tool_name))
+                    .get(&canonicalize_tool_name(tool_name))
             })
             .copied()
             .unwrap_or(PermissionMode::DangerFullAccess)
@@ -908,8 +936,26 @@ impl PermissionPolicy {
     /// A managed tool cannot use interactive approval. An explicit local
     /// refusal or mandatory human review disallows automatic dispatch.
     pub(crate) fn blocks_automatic_tool(&self, name: &str, input: &str) -> bool {
-        Self::find_matching_rule(&self.deny_rules, name, input).is_some()
-            || Self::find_matching_rule(&self.ask_rules, name, input).is_some()
+        Self::find_restricting_rule(&self.deny_rules, name, input).is_some()
+            || Self::find_restricting_rule(&self.ask_rules, name, input).is_some()
+    }
+
+    /// The mode that this call needs. In `workspace-write`, a `bash` command that as a
+    /// whole only looks at files inside the workspace needs no more than that mode, so
+    /// it runs without a question. Deny rules, ask rules and hooks decide as for any
+    /// other call.
+    fn required_mode_of(&self, tool_name: &str, input: &str) -> PermissionMode {
+        let required = self.required_mode_for(tool_name);
+        let only_looks = self.active_mode == PermissionMode::WorkspaceWrite
+            && required == PermissionMode::DangerFullAccess
+            && canonicalize_tool_name(tool_name) == "bash"
+            && crate::workspace_root::current_workspace_root()
+                .is_ok_and(|root| crate::bash_looks::looks_inside(input, &root));
+        if only_looks {
+            PermissionMode::WorkspaceWrite
+        } else {
+            required
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -919,7 +965,7 @@ impl PermissionPolicy {
         input: &str,
         context: &PermissionContext,
     ) -> PermissionEvaluation {
-        if let Some(rule) = Self::find_matching_rule(&self.deny_rules, tool_name, input) {
+        if let Some(rule) = Self::find_restricting_rule(&self.deny_rules, tool_name, input) {
             return PermissionEvaluation::Deny {
                 reason: format!(
                     "Permission to use {tool_name} has been denied by rule '{}'",
@@ -929,16 +975,16 @@ impl PermissionPolicy {
         }
 
         let current_mode = self.active_mode();
-        let required_mode = self.required_mode_for(tool_name);
-        let ask_rule = Self::find_matching_rule(&self.ask_rules, tool_name, input);
+        let required_mode = self.required_mode_of(tool_name, input);
+        let ask_rule = Self::find_restricting_rule(&self.ask_rules, tool_name, input);
         let allow_rule =
-            Self::find_matching_rule(&self.allow_rules, tool_name, input).or_else(|| {
+            Self::find_allowing_rule(&self.allow_rules, tool_name, input).or_else(|| {
                 // Synthetic memory access must follow live mode switches; user rules
                 // retain their explicit semantics and deny/ask still take precedence.
                 if current_mode == PermissionMode::ReadOnly {
                     None
                 } else {
-                    Self::find_matching_rule(&self.memory_allow_rules, tool_name, input)
+                    Self::find_allowing_rule(&self.memory_allow_rules, tool_name, input)
                 }
             });
 
@@ -1036,12 +1082,20 @@ impl PermissionPolicy {
         }
     }
 
-    fn find_matching_rule<'a>(
+    fn find_restricting_rule<'a>(
         rules: &'a [PermissionRule],
         tool_name: &str,
         input: &str,
     ) -> Option<&'a PermissionRule> {
-        rules.iter().find(|rule| rule.matches(tool_name, input))
+        rules.iter().find(|rule| rule.restricts(tool_name, input))
+    }
+
+    fn find_allowing_rule<'a>(
+        rules: &'a [PermissionRule],
+        tool_name: &str,
+        input: &str,
+    ) -> Option<&'a PermissionRule> {
+        rules.iter().find(|rule| rule.allows(tool_name, input))
     }
 }
 
@@ -1087,18 +1141,54 @@ impl PermissionRule {
         }
     }
 
-    fn matches(&self, tool_name: &str, input: &str) -> bool {
-        if self.tool_name != tool_name {
-            return false;
+    /// Whether a deny or ask rule covers this call. The model writes the input, and
+    /// tools ignore fields that they do not know, so no field can hide another one.
+    fn restricts(&self, tool_name: &str, input: &str) -> bool {
+        if !self.names(tool_name) || self.matcher == PermissionRuleMatcher::Any {
+            return self.names(tool_name);
         }
+        match call_input(input) {
+            Some(Value::Object(fields)) => subjects(&fields, input)
+                .iter()
+                .any(|(_, text)| text.is_some_and(|text| self.matcher.matches(text))),
+            // A tool can read its fields from a list too.
+            Some(_) => true,
+            // It names nothing, or no tool can read it.
+            None => false,
+        }
+    }
 
-        match &self.matcher {
-            PermissionRuleMatcher::Any => true,
-            PermissionRuleMatcher::Exact(expected) => {
-                extract_permission_subject(input).is_some_and(|candidate| candidate == *expected)
-            }
-            PermissionRuleMatcher::Prefix(prefix) => extract_permission_subject(input)
-                .is_some_and(|candidate| candidate.starts_with(prefix)),
+    /// Whether an allow rule covers all that this call names. A search is limited by its
+    /// path, if its pattern stays there.
+    fn allows(&self, tool_name: &str, input: &str) -> bool {
+        if !self.names(tool_name) || self.matcher == PermissionRuleMatcher::Any {
+            return self.names(tool_name);
+        }
+        let Some(Value::Object(fields)) = call_input(input) else {
+            return false;
+        };
+        let has_path = fields.get("path").is_some_and(Value::is_string);
+        let inside = |text: Option<&str>| {
+            has_path && text.is_some_and(crate::file_ops::stays_below_its_base)
+        };
+        subjects(&fields, input)
+            .into_iter()
+            .filter(|(field, text)| *field != "pattern" || !inside(*text))
+            .all(|(_, text)| text.is_some_and(|text| self.matcher.matches(text)))
+    }
+
+    /// Dispatch runs `Bash` as `bash`, so a rule for one is for both.
+    fn names(&self, tool_name: &str) -> bool {
+        canonicalize_tool_name(&self.tool_name) == canonicalize_tool_name(tool_name)
+    }
+}
+
+impl PermissionRuleMatcher {
+    fn matches(&self, subject: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(expected) => subject == expected,
+            Self::Prefix(prefix) => subject.starts_with(prefix),
         }
     }
 }
@@ -1157,28 +1247,41 @@ fn find_last_unescaped(value: &str, needle: char) -> Option<usize> {
     None
 }
 
-fn extract_permission_subject(input: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<Value>(input).ok();
-    if let Some(Value::Object(object)) = parsed {
-        for key in [
-            "command",
-            "path",
-            "file_path",
-            "filePath",
-            "notebook_path",
-            "notebookPath",
-            "url",
-            "pattern",
-            "code",
-            "message",
-        ] {
-            if let Some(value) = object.get(key).and_then(Value::as_str) {
-                return Some(value.to_string());
-            }
-        }
-    }
+/// What a tool gets to read, or `None` if that holds no field.
+fn call_input(input: &str) -> Option<Value> {
+    let input = serde_json::from_str(input.trim()).ok()?;
+    (input != Value::Null).then_some(input)
+}
 
-    (!input.trim().is_empty()).then(|| input.to_string())
+/// What a rule can limit: the command, path, URL or message of a call, or else its whole
+/// input. A field without a text is `None`.
+fn subjects<'a>(
+    fields: &'a serde_json::Map<String, Value>,
+    input: &'a str,
+) -> Vec<(&'static str, Option<&'a str>)> {
+    let known = [
+        "command",
+        "path",
+        "file_path",
+        "filePath",
+        "notebook_path",
+        "notebookPath",
+        "url",
+        "uri",
+        "pattern",
+        "code",
+        "message",
+        "body",
+    ];
+    let named = known.into_iter().filter_map(|field| {
+        let value = fields.get(field).filter(|value| !value.is_null())?;
+        Some((field, value.as_str()))
+    });
+    let mut subjects: Vec<_> = named.collect();
+    if subjects.is_empty() {
+        subjects.push(("input", Some(input)));
+    }
+    subjects
 }
 
 #[cfg(test)]

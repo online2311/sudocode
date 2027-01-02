@@ -9,6 +9,7 @@ use super::{
     ApiClient, ContentBlock, ConversationMessage, ConversationRuntime, PermissionPrompter,
     RuntimeError, RuntimeObserver, ToolExecutor,
 };
+use crate::collaboration::PageSlot;
 use crate::session_interactions::{InteractionJournal, PermissionExecution};
 use crate::turn_input::{InputEcho, InputSource, InteractionReceipt};
 
@@ -19,13 +20,14 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         inputs: &[InputEcho],
         observer: &mut Option<&mut dyn RuntimeObserver>,
         prompter: &mut Option<&mut dyn PermissionPrompter>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Vec<PageSlot>, RuntimeError> {
         if !inputs
             .iter()
             .any(|input| matches!(input.source, InputSource::Interaction(_)))
         {
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let mut pages = Vec::new();
         let journal = observer
             .as_deref()
             .ok_or_else(|| RuntimeError::new("interaction continuation requires its engine"))?
@@ -58,8 +60,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     )
                 }
                 None => {
-                    let result = self.run_approved_operation(ApprovedInvocation { receipt, request, journal: journal.clone() }, observer, prompter, None).await?;
+                    let (result, page) = self.run_approved_operation(ApprovedInvocation { receipt, request, journal: journal.clone() }, observer, prompter, None).await?;
                     self.save_interaction_result(receipt, &journal, &result, None)?;
+                    pages.push(page);
                     result
                 }
             };
@@ -95,7 +98,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 }
             }
         }
-        Ok(())
+        Ok(pages)
     }
 
     fn save_interaction_result(
@@ -201,6 +204,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     Some((call.clone(), tasks)),
                 )
                 .await?
+                .0
             };
             let (content, is_error) = message
                 .blocks
@@ -239,7 +243,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             crate::external_a2a::ExternalA2aCall,
             crate::background_tasks::BackgroundTasks,
         )>,
-    ) -> Result<ConversationMessage, RuntimeError> {
+    ) -> Result<(ConversationMessage, PageSlot), RuntimeError> {
         let receipt = approval.receipt;
         let request = approval.request.clone();
         let abort = self.hook_abort_signal.for_current_turn();
@@ -259,8 +263,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 || executor.external_a2a_binding().as_ref() != Some(&call.identity.binding)
                 || call.identity.tool != request.tool_name
         }) {
-            return Ok(ConversationMessage::tool_result(format!("deferred-{}", receipt.id), request.tool_name,
-                "The direct call's session, tool or executor binding changed after approval; nothing was executed.", true));
+            return Ok((ConversationMessage::tool_result(format!("deferred-{}", receipt.id), request.tool_name,
+                "The direct call's session, tool or executor binding changed after approval; nothing was executed.", true), PageSlot::default()));
         }
         let mut scheduler = self
             .new_response_scheduler(&*executor, abort.clone())
@@ -288,6 +292,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                         self.observe_tool_update(update, &mut scheduler, 0, observer);
                     }
                     return scheduler.result(0).cloned()
+                        .map(|message| (message, scheduler.page(0).clone()))
                         .ok_or_else(|| RuntimeError::new("cancelled approved operation produced no result"));
                 }
                 update = scheduler.next(prompter) => {
@@ -295,6 +300,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     self.observe_tool_update(update, &mut scheduler, 0, observer);
                     if completed {
                         return scheduler.result(0).cloned()
+                            .map(|message| (message, scheduler.page(0).clone()))
                             .ok_or_else(|| RuntimeError::new("approved operation completed without a result"));
                     }
                 }

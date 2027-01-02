@@ -62,14 +62,14 @@ fn retry_only_resolves_the_named_check() {
         &mut cli,
         "retire",
         &json!({"action":"kill","name":"second"}),
-        "Retry the unresolved check",
+        "Verifier second needs no retiring",
     );
     call(
         &env,
         &mut cli,
         "blocked",
         &json!({"action":"finish"}),
-        "failed verifier evidence",
+        "reported no failure",
     );
     add(&env, &mut cli, "second", "verifier", &verify, "retry2");
     cli.send("/teamwork status\r").unwrap();
@@ -157,7 +157,10 @@ fn every_written_file_is_tracked_where_it_landed() {
             .map(|path| json!({"id":path.trim().replace('.', "_"),"name":"write_file","input":{"path":path,"content":"x"}}))
             .collect(),
     ));
+    // Each of the 64 writes is synced to disk, which takes longer on a busy machine.
+    cli.set_default_timeout(TIMEOUT * 3);
     add(&env, &mut cli, "writer", "worker", &work, "work");
+    cli.set_default_timeout(TIMEOUT);
     assert!(env.workspace_root().join(".drafts/temp_last.rs").exists());
     assert!(env.workspace_root().join("spaced.rs ").exists());
     add(&env, &mut cli, "review", "reviewer", APPROVE, "review");
@@ -272,7 +275,7 @@ fn a_declared_file_must_exist_before_review() {
 }
 
 #[test]
-fn retry_cannot_change_role_files_or_revision() {
+fn retry_cannot_change_role_or_files() {
     let env = TestEnv::new_mock("teamwork-retry-scope");
     let mut cli = start(&env);
     add(&env, &mut cli, "writer", "worker", TEXT, "writer");
@@ -289,16 +292,26 @@ fn retry_cannot_change_role_files_or_revision() {
         &mut cli,
         "change-files",
         &json!({"action":"add","name":"audit","role":"reviewer","brief":APPROVE,"files":["other.txt"]}),
-        "retry only the same failed",
+        "A repeated check keeps its files",
     );
+    let failing =
+        env.tool_batch_prompt(&json!([{"id":"fails","name":"bash","input":{"command":"false"}}]));
+    add(&env, &mut cli, "smoke", "verifier", &failing, "smoke");
+    add(&env, &mut cli, "passed", "verifier", &check(&env), "passed");
     add(&env, &mut cli, "repair", "worker", TEXT, "repair");
-    call(
+    // The approval was for other work, and findings stay open after it.
+    let verify = check(&env);
+    add(
         &env,
         &mut cli,
-        "change-revision",
-        &json!({"action":"add","name":"audit","role":"reviewer","brief":APPROVE}),
-        "Member name already reserved",
+        "passed",
+        "verifier",
+        &verify,
+        "passed-again",
     );
+    add(&env, &mut cli, "audit", "reviewer", APPROVE, "audit-again");
+    let verify = check(&env);
+    add(&env, &mut cli, "smoke", "verifier", &verify, "smoke-again");
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }

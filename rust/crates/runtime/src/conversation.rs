@@ -79,6 +79,11 @@ const EMPTY_POST_TOOL_DELIVERABLE_REMINDER: &str = "\
 The previous model response was empty after a tool completed. The user requested a file deliverable, but the current turn has not produced a matching final file yet. Continue the same task now: create or execute whatever is needed to produce the requested file, then verify it exists before ending the turn.
 </system-reminder>";
 
+const UNANSWERED_USER_REMINDER: &str = "\
+<system-reminder>
+This turn ends now, and the user has got no answer to their last message. Answer it in a few sentences, without another tool call. If it asked nothing, say where the work stands.
+</system-reminder>";
+
 const STREAM_INTERRUPTED_REMINDER: &str = "\
 <system-reminder>
 Your previous response was cut off by a connection error before it finished. Continue from where it stopped. Do not repeat what you already wrote.
@@ -617,6 +622,20 @@ pub trait RuntimeObserver {
     /// This turn ended the session's goal.
     fn on_goal_stopped(&mut self, _goal: &crate::session_tasks::GoalStopped) {}
 
+    /// An interview begins. From here on the runtime tells the user how it ended.
+    fn on_interview(&mut self) {}
+
+    /// Nobody works on the session's collaboration run after this turn.
+    fn on_collaboration_stalled(&mut self, _stalled: &crate::collaboration::Stalled) {}
+
+    /// Whether a sub-agent's result still waits for the end of this turn. It
+    /// starts the next one. The task of an agent ends before its result arrives
+    /// here, so `started` names an agent that this session ran, and its result
+    /// counts from its start on.
+    fn completion_due(&self, _started: Option<&str>) -> bool {
+        false
+    }
+
     /// Context maintenance lifecycle, including failures before a model request.
     fn on_compaction(&mut self, _event: &CompactionProgress) {}
 
@@ -865,6 +884,25 @@ impl crate::hooks::HookProgressReporter for SinkHookReporter {
     }
 }
 
+/// Why the turn's collaboration run stands still, if the user has to know.
+fn collaboration_stalled(
+    turn: &crate::session_tasks::TaskTurn,
+    observer: &dyn RuntimeObserver,
+) -> Option<crate::collaboration::Stalled> {
+    let tasks = observer.background_tasks();
+    let due = |started: Option<&str>| observer.completion_due(started);
+    let reporting = crate::collaboration::reporting(tasks.as_ref(), &due);
+    let stalled = if turn.stopped_run {
+        turn.store.report_stop()
+    } else {
+        turn.collaboration.as_ref()?.stalled(&reporting)
+    };
+    stalled.unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not check the collaboration run");
+        None
+    })
+}
+
 /// XML tag identifying a fork subagent's inherited directive message.
 /// Populated by `tools::build_fork_child_message` (writer) and consumed
 /// by [`ToolDispatchContext::is_inside_fork_child`] (reader). Living
@@ -889,8 +927,12 @@ pub const FORK_BOILERPLATE_TAG: &str = "fork-boilerplate";
 pub struct ToolDispatchContext {
     /// Only the foreground interview uses blocking, single-decision questions.
     pub interview: bool,
+    /// The assignment that this interview has to draft.
+    pub task_draft: Option<crate::interview::TaskDraft>,
     /// Same SID binding for Goal, `WritePlan` and `TodoWrite`.
     pub task_turn: Option<crate::session_tasks::TaskTurn>,
+    /// Where `TodoWrite` keeps the list of a sub-agent: in its session alone.
+    pub own_todos: Option<crate::todo_store::TodoStore>,
     /// In a sub-agent, the turn whose goal its work counts toward. It grants no
     /// access to that goal.
     pub goal_turn: Option<crate::session_tasks::TaskTurn>,
@@ -948,9 +990,19 @@ pub struct ToolDispatchContext {
     /// inside a parent tool loop (test harnesses, direct executor calls); the
     /// spawn path then falls back to a conservative default.
     pub parent_permission_mode: Option<crate::permissions::PermissionMode>,
+    /// The deny and ask rules of the parent session, which bind every agent it
+    /// starts. The session read them, so no agent can change them in the files.
+    pub parent_permission_rules: Arc<crate::config::RuntimePermissionRuleConfig>,
     /// The parent's approval route. Workers keep their inherited policy and
     /// send only approval requests through this shared input queue.
     pub permission_sink: Option<crate::permissions::PermissionPromptSink>,
+    /// The board page that this call returns, until its result is saved.
+    pub page: crate::collaboration::PageSlot,
+    /// Files and directories whose text a search must not return to this agent.
+    pub withheld: Vec<std::path::PathBuf>,
+    /// The consent of the user that this call needs, from the host that asked.
+    /// Nothing in the input of a tool leads to one.
+    pub waiver: Option<Arc<crate::collaboration::Waiver>>,
 }
 
 impl ToolDispatchContext {
@@ -1012,6 +1064,19 @@ pub trait ToolExecutor: Send {
     /// Tool selection only; this does not grant dispatch-time permission.
     fn is_tool_enabled(&self, _tool_name: &str) -> bool {
         true
+    }
+
+    /// Refuse a call that this agent may not make at all, whatever the user says,
+    /// such as one that its role or its team rules out. The scheduler checks this
+    /// before it asks the user. An executor with such rules calls this again when it
+    /// runs the call, because the state that decides can change in between.
+    fn check_call(
+        &self,
+        _tool_name: &str,
+        _input: &str,
+        _ctx: &ToolDispatchContext,
+    ) -> Result<(), ToolError> {
+        Ok(())
     }
 
     /// The mailbox actually installed in this executor. A direct A2A call
@@ -1164,14 +1229,17 @@ pub struct RuntimeError {
 
 /// Coarse classification of a [`RuntimeError`], for the few failures the
 /// runtime can recover from itself rather than surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RuntimeErrorKind {
     Generic,
     ThinkingReplayRejected,
     /// This completion shape is unsupported; another compaction shape may work.
     CompactionPathNotSupported,
     /// A provider completed its response, but its summary cannot be installed.
-    InvalidCompactionSummary,
+    InvalidCompactionSummary {
+        /// The response stopped before the summary was complete.
+        cut_off: bool,
+    },
     /// The provider stream failed after delivering events. The partial reply
     /// and every tool result are saved, so the turn can continue from them.
     StreamInterrupted {
@@ -1180,6 +1248,8 @@ enum RuntimeErrorKind {
     /// The request was rejected — locally by the API client's preflight or
     /// by the provider — because it does not fit the model's context window.
     ContextWindowBlocked,
+    /// The provider reported that the model has no quota left.
+    QuotaExhausted(crate::ExhaustedQuota),
 }
 
 impl RuntimeError {
@@ -1211,14 +1281,29 @@ impl RuntimeError {
     pub fn invalid_compaction_summary(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            kind: RuntimeErrorKind::InvalidCompactionSummary,
+            kind: RuntimeErrorKind::InvalidCompactionSummary { cut_off: false },
+            retryable: false,
+        }
+    }
+
+    /// An invalid summary because the response did not end normally.
+    #[must_use]
+    pub fn cut_off_compaction_summary(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: RuntimeErrorKind::InvalidCompactionSummary { cut_off: true },
             retryable: false,
         }
     }
 
     #[must_use]
     pub fn is_invalid_compaction_summary(&self) -> bool {
-        self.kind == RuntimeErrorKind::InvalidCompactionSummary
+        matches!(self.kind, RuntimeErrorKind::InvalidCompactionSummary { .. })
+    }
+
+    #[must_use]
+    pub fn is_cut_off_compaction_summary(&self) -> bool {
+        self.kind == RuntimeErrorKind::InvalidCompactionSummary { cut_off: true }
     }
 
     #[must_use]
@@ -1243,6 +1328,31 @@ impl RuntimeError {
             message: message.into(),
             kind: RuntimeErrorKind::ContextWindowBlocked,
             retryable: false,
+        }
+    }
+
+    /// The quota of `model` is used up. Another attempt cannot succeed.
+    #[must_use]
+    pub fn quota_exhausted(
+        message: impl Into<String>,
+        model: impl Into<String>,
+        usage: crate::QuotaUsage,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            kind: RuntimeErrorKind::QuotaExhausted(crate::ExhaustedQuota {
+                model: model.into(),
+                usage,
+            }),
+            retryable: false,
+        }
+    }
+
+    #[must_use]
+    pub fn exhausted_quota(&self) -> Option<&crate::ExhaustedQuota> {
+        match &self.kind {
+            RuntimeErrorKind::QuotaExhausted(quota) => Some(quota),
+            _ => None,
         }
     }
 
@@ -1305,6 +1415,19 @@ impl Display for RuntimeError {
 }
 
 impl std::error::Error for RuntimeError {}
+
+impl From<CompactionError> for RuntimeError {
+    fn from(error: CompactionError) -> Self {
+        let message = error.to_string();
+        match error {
+            CompactionError::QuotaExhausted { quota, .. } => Self {
+                kind: RuntimeErrorKind::QuotaExhausted(quota),
+                ..Self::new(message)
+            },
+            _ => Self::new(message),
+        }
+    }
+}
 
 /// Summary of one completed (or cancelled) runtime turn, including tool
 /// results and usage.
@@ -2397,7 +2520,11 @@ where
         let mut interview = self
             .api_client
             .supports_interview()
-            .then(|| crate::interview::Interview::begin(&blocks, observer.as_deref()))
+            .then(|| {
+                crate::interview::Interview::begin(&blocks, observer.as_deref(), &self.session)
+            })
+            .transpose()
+            .map_err(RuntimeError::new)?
             .flatten();
         let (mut blocks, pending_notifications) = Self::prepend_pending_task_notifications(blocks)?;
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
@@ -2407,9 +2534,12 @@ where
         // returns them through InputDeferred, including arrivals during streaming.
         if let Some(policy) = &mut interview {
             blocks.push(ContentBlock::Text {
-                text: crate::interview::INSTRUCTIONS.into(),
+                text: policy.phase.instructions().into(),
             });
             policy.inbox = std::mem::take(&mut self.turn_inputs);
+            if let Some(observer) = observer.as_deref_mut() {
+                observer.on_interview();
+            }
         }
         let turn = self.run_turn_with_blocks_inner(
             blocks,
@@ -2425,8 +2555,15 @@ where
         } else {
             turn.await
         };
+        let interviewed = interview.is_some();
         if let Some(policy) = interview {
+            let separator = policy.separator();
             self.turn_inputs = policy.inbox;
+            // Cancelled, failed or ended without a draft.
+            if let (Some(assignment), Some(observer)) = (policy.assignment, observer.as_deref_mut())
+            {
+                observer.on_text_delta(&format!("{separator}{}", assignment.undrafted()));
+            }
         }
         self.api_client.set_interview(None);
         self.api_client.set_collaboration(None);
@@ -2470,8 +2607,16 @@ where
                 )
                 .await
                 .map_err(RuntimeError::new)?;
-            if let (Some(goal), Some(observer)) = (stopped, observer) {
-                observer.on_goal_stopped(&goal);
+            if let Some(observer) = observer {
+                if let Some(goal) = stopped {
+                    observer.on_goal_stopped(&goal);
+                }
+                let completed = summary.as_ref().is_ok_and(|summary| !summary.cancelled);
+                if completed && !input_reconciled && !interviewed {
+                    if let Some(stalled) = collaboration_stalled(&turn, observer) {
+                        observer.on_collaboration_stalled(&stalled);
+                    }
+                }
             }
         }
         summary
@@ -2909,6 +3054,31 @@ where
         result
     }
 
+    /// Give board pages that leave no room for a summary back to the board. The
+    /// posts become unread first. If the compaction then fails, the coordinator
+    /// gets them twice, but never misses them.
+    fn return_unseen_pages(&self, session: &mut Session) -> bool {
+        if self.session.persistence_path().is_none() {
+            return false;
+        }
+        let mut without = session.clone();
+        let Some(first) = crate::compact::drop_unseen_pages(&mut without) else {
+            return false;
+        };
+        let store = self.session.task_store();
+        match store.and_then(|store| store.unread_from(first)) {
+            Ok(true) => {
+                *session = without;
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(%error, "board pages stay in the history");
+                false
+            }
+        }
+    }
+
     // One run owns pruning, quality attempts and fallback; none may reset its quotas.
     #[allow(clippy::too_many_lines)]
     async fn run_compaction_attempts(
@@ -2947,24 +3117,34 @@ where
             return Ok(unchanged_compaction(source));
         }
         let mut frozen = source.clone();
-        if options.allow_pruning && prune_tool_results(&mut frozen) > 0 {
-            let after = estimate_session_tokens(&frozen);
-            let (current_budget, current_safe) = self.safe_history_budget(&frozen);
-            if after < before && after <= target.min(current_safe) {
-                report.outcome = CompactionOutcome::TargetMet;
-                report.method = Some("tool_pruning".into());
-                report.after_history = after;
-                report.safe_history_budget = current_safe;
-                report.target_history = Some((before / 2).min(current_safe));
-                report.ideal_history =
-                    Some((before * 30 / 100).min(report.target_history.unwrap_or_default()));
-                report.actual_fixed_overhead = current_budget.overhead_tokens;
-                let mut result = unchanged_compaction(&frozen);
-                result.summary_source = CompactionSummarySource::ToolPruning;
-                return Ok(result);
+        let mut pruned = options.allow_pruning && prune_tool_results(&mut frozen) > 0;
+        let prepared = loop {
+            if pruned {
+                let after = estimate_session_tokens(&frozen);
+                let (current_budget, current_safe) = self.safe_history_budget(&frozen);
+                if after < before && after <= target.min(current_safe) {
+                    report.outcome = CompactionOutcome::TargetMet;
+                    report.method = Some("tool_pruning".into());
+                    report.after_history = after;
+                    report.safe_history_budget = current_safe;
+                    report.target_history = Some((before / 2).min(current_safe));
+                    report.ideal_history =
+                        Some((before * 30 / 100).min(report.target_history.unwrap_or_default()));
+                    report.actual_fixed_overhead = current_budget.overhead_tokens;
+                    let mut result = unchanged_compaction(&frozen);
+                    result.summary_source = CompactionSummarySource::ToolPruning;
+                    return Ok(result);
+                }
             }
-        }
-        let config = self.compaction_retention(&frozen, config);
+            let config = self.compaction_retention(&frozen, config);
+            let prepared = PreparedCompaction::new(&frozen, config, target, ideal);
+            // Without its board pages, the history can be small enough.
+            if prepared.is_cramped(target) && self.return_unseen_pages(&mut frozen) {
+                pruned = true;
+                continue;
+            }
+            break prepared;
+        };
         let description = self.agent_description_store.as_ref().and_then(|store| {
             match store.snapshot(&source.session_id) {
                 Ok(snapshot) => Some(snapshot),
@@ -2974,8 +3154,7 @@ where
                 }
             }
         });
-        let prepared =
-            PreparedCompaction::new(&frozen, config, target, ideal).with_description(description);
+        let prepared = prepared.with_description(description);
         if !prepared.has_source() {
             if options.allow_repeat_skip && before <= report.safe_history_budget {
                 report.outcome = CompactionOutcome::Skipped;
@@ -3083,7 +3262,7 @@ where
                     }
                     if completed && error.is_invalid_compaction_summary() {
                         if cache_safe
-                            && (message.contains("truncated")
+                            && (error.is_cut_off_compaction_summary()
                                 || message.contains("visible output ceiling"))
                         {
                             cache_safe = false;
@@ -3091,17 +3270,23 @@ where
                         if quality_responses >= 2 || snapshot.completed_responses >= 2 {
                             return Err(CompactionError::InvalidSummary(message));
                         }
-                        // Retrying a truncated checkpoint with fewer output
+                        // Retrying a cut off checkpoint with fewer output
                         // tokens only makes the next response more likely to
                         // truncate. Keep the cap when switching to the
                         // text-only request shape; tighten only complete but
                         // invalid checkpoints.
-                        if !message.contains("truncated") {
+                        if !error.is_cut_off_compaction_summary() {
                             cap = cap * 3 / 4;
                         }
                         continue;
                     }
-                    return Err(CompactionError::ApiError(message));
+                    return Err(match error.exhausted_quota() {
+                        Some(quota) => CompactionError::QuotaExhausted {
+                            message,
+                            quota: quota.clone(),
+                        },
+                        None => CompactionError::ApiError(message),
+                    });
                 }
             }
         }
@@ -3141,6 +3326,11 @@ where
 
     pub fn api_client_mut(&mut self) -> &mut C {
         &mut self.api_client
+    }
+
+    #[must_use]
+    pub fn permission_policy(&self) -> &PermissionPolicy {
+        &self.permission_policy
     }
 
     pub fn permission_policy_mut(&mut self) -> &mut PermissionPolicy {
@@ -3320,8 +3510,7 @@ where
                 CompactionTrigger::PostTurnUsage,
                 observer,
             )
-            .await
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+            .await?;
         if event.is_some() {
             // Success → reset the noop counter so the breaker only trips on
             // SUSTAINED inability to shrink, not on transient threshold dance.

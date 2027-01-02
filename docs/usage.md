@@ -338,6 +338,12 @@ A relative project override resolves against the session working directory.
 A relative global override retains the existing process-cwd-relative behavior;
 use an absolute path for a global root shared across projects.
 
+The local log is `~/.nexus/logs/scode.log`. With an override of the global directory
+it is `logs/scode.log` in that directory instead, so an isolated run does not write
+to your log. When Sudowork starts `scode`, the log is always
+`~/.nexus/logs/sudoclaw.log`. `SCODE_LOG_PATH` names the file itself and takes
+priority over all of these.
+
 Within each root, `settings.json` contains runtime settings and `sudocode.json`
 contains model/provider configuration. The global `sudocode.json` supplies the
 base; the project file deep-merges on top. Project `settings.local.json` adds
@@ -590,8 +596,38 @@ under [Background tasks](#background-tasks-in-the-repl).
 Press **Left** with an empty input to open **Subagents**. **Left/Right** cycles
 between background terminals, subagents, peers and scheduled jobs in the existing
 inline task browser. With text in the editor, Left still moves the cursor.
-Questions and approvals keep keyboard ownership; navigation never submits input
-or cancels the current turn.
+Navigation never submits input or cancels the current turn.
+
+A key belongs to whatever had the last one, until you press no key for half a
+second. So a question or an approval that opens while you type leaves the keys
+to your message, and takes them once the input is empty and you paused. To
+answer first, press **Shift+Left** or **Alt+Q**; your unfinished message returns
+after the answer. Enter does nothing within half a second of the previous key if
+that key was for something else, such as the question before this one. That does
+not hold for a question that you go back to, nor for menus and panels that you
+open yourself.
+
+Once a question has the keys:
+
+- Its options take the arrow keys, Enter and digits. A digit selects at once, so
+  a message that starts with one would answer. You can paste such a message.
+- Other text starts a message, except where the question takes text: a question
+  that you answer in your own words, and a list with more than nine options,
+  which uses it as a filter.
+- **Esc** and **Ctrl+C** cancel the question and a running turn. While your
+  message still has the keys, they stop only the turn, and Ctrl+C clears the
+  message; a subagent's request stays open. If a sent message still waits for the
+  turn, the first Esc delivers it instead.
+
+If you deny the call of a subagent or a team member, or leave its approval with
+**Esc** or **Ctrl+C**, the call does not run. A line such as
+`Not approved · builder · command cargo publish` stays in the transcript, and the
+agent is told that you did not approve the call and must not try it again. In the
+separate panel of the experiment `nonblockingInteractions` there is no such line, and
+**Esc** only closes the panel; the request stays open.
+
+You are not asked about a call that a team or the role of an agent rules out, such
+as a command of the coordinator. The agent is told why.
 
 Subagent rows and the footer show **Waiting on you** from outstanding engine
 requests. Details identify the requesting child and include a bounded preview;
@@ -714,7 +750,8 @@ selected `gh` queries, literal globs, and file input redirects; unknown or
 mutating flags remain serial.
 
 `AskUserQuestion` accepts a nonempty `questions[]`, with `id` and `prompt` on
-each question. Answers outside the suggested options are allowed by default;
+each question. An option needs a `label`; its `value`, which the answer returns,
+defaults to the label. Answers outside the suggested options are allowed by default;
 `allowCustomInput: false` requests a closed choice. Questions without options
 and text questions always accept typed answers. The terminal shows a `[+]` row
 for short lists. Searchable lists use Enter to select a match, or submit the
@@ -874,7 +911,9 @@ the next launch.
 Markdown uses Codex's typographic hierarchy: headings and emphasis keep the
 terminal foreground, inline code and file links use the syntax theme's green,
 and web links are blue and underlined. Inline code omits literal backticks;
-fenced code has no extra frame or background. Amber remains the UI brand accent.
+fenced code has no extra frame or background. An indented code block keeps its
+indentation of four spaces, and its long lines wrap between words. Amber remains
+the UI brand accent.
 Tables follow Codex's column allocation: paths and long tokens surrender width
 before prose and compact values. Cells wrap with their styles and links;
 tables that cannot remain readable become labeled key/value records. Layout
@@ -920,6 +959,9 @@ remains visible, and failures or unrecognized results retain their detailed
 tool cards. The saved session and model still receive the complete result.
 Terminal rendering without a live todo panel retains the full checklist card;
 structured output retains the complete tool result.
+The list of a sub-agent, such as a member of a `/teamwork` or `/swarm` run, stays in
+the session of that agent. It is not written to `.sudocode-todos.json` in the project
+and never shows as the list of your session.
 
 The choice controls stay visible while the document is read in native history
 or the pager. If the terminal is too small to show those controls
@@ -1156,9 +1198,14 @@ your answer even with `nonblockingInteractions` enabled.
 Each question times out 300 seconds after it appears; time spent waiting behind
 another prompt does not count. Set `SUDOCODE_GRILL_ME_TIMEOUT_SECONDS` to a value
 from 1 through 86400 to change the limit. Earlier answers stay in the
-conversation. The interview stops after three rejected requests without an
-answered or skipped question between them. These are malformed questions, calls
-to tools outside the interview, and refused handoffs. Refusing a permission
+conversation. The interview stops after three malformed requests without an
+answered or skipped question between them. These are malformed questions, a
+question together with other calls, and refused handoffs. The agent is told what is
+wrong and sees a valid example. The error names the field if its value is missing or
+not allowed, but not if it has the wrong type. An option without a `value` gets its
+label as the value. Calls to tools that the interview does not offer are refused
+and counted apart: three responses with such a call, also with reads between
+them, stop the interview too. Refusing a permission
 prompt also stops it. A permission rule only blocks the matching call.
 
 The agent summarizes the decisions, constraints, open issues and acceptance
@@ -1190,68 +1237,493 @@ assignment awaiting approval.
 
 ### Teamwork
 
-Enter `/teamwork Fix the inventory count after an order is cancelled`. Review
-the displayed assignment and enter `/teamwork approve` to dispatch it. To edit
-an idle local assignment, enter a patch such as
+Enter `/teamwork Fix the inventory count after an order is cancelled`. The agent
+first clarifies the task with you. It reads the repository and asks only questions
+whose answers change the scope or the acceptance, one at a time. If the task is
+already clear, it asks nothing. Press **Left** to skip a question, or type
+`skip the rest` as your answer to skip this question and all later ones. The phrase
+is the same in every language. The agent then submits the draft and can ask nothing
+more. Skipped questions are listed in the draft as left to the team.
+
+The interview ends with a draft of the task and its `Required checks`. It is saved
+as the next version of the assignment and also holds your original request. The
+draft starts nothing. Review it and enter the displayed command, for example
+`/teamwork approve 2`, to dispatch it. The last `Required checks` line, directly
+above the choices, is the one that the run enforces. The task is shown exactly as it
+is, without rendering Markdown. In the REPL, every row of it is indented by four spaces,
+and the choices are not. A long line of checks also continues indented.
+The title and the checks are shown exactly as well. Characters that would hide or reorder
+text are removed from the draft. In what you or a peer wrote, the view shows them as codes
+such as `\u{202e}`, but the members receive the characters themselves. Only Unicode tag
+characters outside a flag emoji are removed there too, so they reach no member.
+During the interview the agent can only read and search files, ask you and submit the
+draft.
+
+To correct the draft in words, enter `/teamwork revise Use CSV instead`. This runs
+an interview turn with the same limits, which applies your correction and saves a
+new draft as the next version. The draft keeps your original request and all your
+corrections. If the correction is cancelled or fails, the earlier draft still waits
+for approval. The command works only for a local assignment that awaits approval.
+To start a task that begins with this word, use `/teamwork -- revise …`.
+
+An image that you name with `@path` in a `/teamwork` or `/swarm` command is attached
+to the turn that the command starts. If the file cannot be read, its path stays text and
+one line names it and the reason. Paths in a draft or in a peer's task stay text. If your
+request was not interviewed, the REPL attaches the images that the approved task names when
+you approve it. Elsewhere such an approval attaches none. Images of an earlier prompt are
+lost if no interview ran, both the image blocks of an [ACP client](acp.md) and the images of
+a headless run that starts and approves the task in two calls. Name the files again in a
+later prompt, or start with `[skip-interview]`.
+
+Press **Esc** to end the interview. If it is cancelled, times out, fails, cannot
+begin or ends without a draft, your original request still waits for approval, also
+after a restart. A draft that arrives after you stopped or changed the assignment is
+refused. The interview needs only `experimental.teamwork`. Its questions follow the
+time limit and the limits on malformed requests and refused tools of the
+[interview mode](#interview-mode-experimental). A task for a peer (`--peer`) is not
+interviewed. If the client cannot ask questions, or `--allowedTools` leaves out
+`AskUserQuestion`, you review your request as you typed it. `/teamwork revise` then
+changes nothing and names the alternatives.
+
+To edit an idle local assignment, enter a patch such as
 ``/teamwork spec {"how_to_verify":"`cargo test --locked`"}``. Review the revised
 spec and approve the displayed version, for example `/teamwork approve 2`.
 Earlier approvals and verification results no longer apply, and members that
 have not started are removed. Until you approve an assignment or accept an
-offer, other prompts run as ordinary turns. A leading `[skip-interview]` skips
-this initial review. Tool permissions still apply. The coordinator delegates
+offer, other prompts run as ordinary turns. While a local assignment awaits your
+approval, these turns remind the agent not to start on it. A leading `[skip-interview]` skips
+the interview and the review, and starts at once. If the brackets also contain names that Teamwork does not
+know, it ignores them and tells you which. Brackets without a known name, such as
+`[WIP]`, stay part of the task. Tool permissions still apply. The coordinator delegates
 implementation and requests independent review and verification before
 finishing.
+
+A Teamwork run finishes only once one reviewer approved all deliverables together. A
+reviewer without a file list does that, and compares the work with every acceptance
+condition. One whose list contains every deliverable counts as well. Files that a peer
+delivered are deliverables too. The coordinator can also add reviewers of single files
+to find problems early, and their findings block `finish`, but several of them do not
+replace the review of the whole. When a deliverable changes, `finish` needs a new one.
 
 Commands in backticks in `how_to_verify` are required checks. A verifier must run
 each one exactly as written, and the run cannot finish until they pass. As for
 [goals](#what-completes-a-goal), a verifier's Bash command does not count if its
 exit code can hide a failure, and its result says which command gave no evidence.
-A server can run in the background while another command checks it. Beside the
-required checks, such a command may only show text. Without required checks, or if
-a command fails, the whole check gives no evidence. Write other conditions in plain
-words, for example `The title is centred`. The reviewer judges them. The assignment
-and `/teamwork status` list the `Required checks`, or `none`. A passing verifier's
-evidence in the status is the commands that passed.
-This proves that they passed, not that they test the right thing.
+The verifier learns that at once. The result of such a command, for example
+`pytest | tail` or `pytest; echo $?`, has a `check_note` that says why and how to run the
+check by itself. If that passes later in the same check, the first command counts for
+nothing. The two are the same check only if they run the same commands in the same order.
+If the check is several runs of a test tool that only `&&` joins, as in
+`pytest tests/unit && cargo test`, it also counts for nothing once each of them passed by
+itself later in the same check, in any order. With any other command in it, as in
+`cd app && pytest`, `python3 app.py && pytest` or `npm run build && npm test`, only the
+whole check settles it, because that command can prepare what the next one needs.
+Commands that only show text, such as `echo`, `cat`, `tail` or `ls` without a file, do
+not matter for that. A file that a command writes does, so `pytest > log` and `pytest`
+differ.
+If the command has to fail, `command; test $? -eq 2` with its exact exit code settles it
+as well. Tests cannot be expected to fail. A program from a virtual environment runs by
+itself with its path, as in `.venv/bin/python -m pytest`, not after `source`.
+A server can run in the background while another command checks it. Write other
+conditions in plain words, for example `The title is centred`. The reviewer judges
+them. The assignment and `/teamwork status` list the `Required checks`, or `none`. A
+passing verifier's evidence in the status is the commands that passed. This proves that
+they passed, not that they test the right thing.
+
+A check gives evidence if every required command passed by itself. Without required
+checks, tests have to pass by themselves. scode knows `ctest`, `jest`, `mocha`,
+`phpunit`, `pytest`, `rspec`, `tox`, `unittest`, `vitest`, and `test` of the usual build
+tools, such as `cargo test`, `go test`, `make test`, `npm run test:unit` or
+`npx playwright test`. A command that only lists or builds tests, such as `make -n test`
+or `pytest --fixtures`, does not count. scode does not see how many tests ran, or who wrote
+them: one that the verifier wrote itself outside the project counts too, so name the
+commands that matter as required checks, also a script of your own. A check without any of
+these gives evidence only if all its commands passed by themselves, none had to fail and
+none was refused.
+
+Verifiers also write small probes, and these can be wrong themselves. Beside the evidence,
+the coordinator's result and the status list these other commands, up to 8 of each kind:
+
+- `Failed, but the verifier accepts the work`: decide whether the failure matters.
+- `Can hide a failure, so not counted`: for example `git log | head`.
+- `Expected to fail`: commands in a form that passes only then, which is
+  `command; test $? -eq 2` with its exact exit code, or `! command`. Only text can follow,
+  for example `&& echo ok`. Before a pipe, only `echo` and the like can come, as in
+  `printf 'a' | command; test $? -eq 2`. The verifier alone decides what has to fail.
+- `Refused, so not run`: commands that you or a rule refused, and who did.
+
+There is still no evidence if the verifier's reply has `VERIFICATION_FAILED` anywhere in
+it or begins with `fail`, `failed` or `verification failed` in any case. The same holds if
+a required check in any form fails, or if another command that may run tests fails or
+hides its exit code. scode decides that by the words of a command:
+
+- `test` or the name of a test tool in any word, or `spec` as a part of one, means that it
+  may run tests, for example in `python3 tests/run_all.py`, but also in `contest`. So do
+  `t`, `check` and `verify` behind a build tool, as in `npm t` or `make check`. The path of
+  the workspace itself does not matter.
+- Tests that run under another name, such as `./run_all.sh`, are only listed when they fail.
+  Name them as required checks.
+- Commands that only look at files, such as `ls`, `grep`, `jq` or `git log`, run no tests.
+  Neither does Python code in the command itself if `test` is only in its strings and it
+  starts no programs. scode does not read other code, so `node -e` with `test` in it counts
+  as a test.
+- A test tool that is not installed tests nothing. If the shell does not find `pytest` or
+  Python has `No module named pytest`, that is only listed, unless it is a required check.
+  A test run such as `npm test` that misses a program stops the check until its
+  environment is repaired. Only listed, too, are
+  questions about a tool, such as `pytest --version` or `pip show pytest`.
+
+The `check_note` in the result of a command tells the verifier what a failure means.
 
 Every member receives the approved task beside the coordinator's brief, and
 follows the task where the two conflict. Reviewers and verifiers also get the
 list of files to check. A reviewer can read files but not run commands, so it also
 gets the uncommitted diff of those files, the names of those without one, such as
-new files, and the names of other changed files. Swarm members get the original
-request the same way.
+new files, and the names of other changed files. It also gets the names of new files
+that Git does not track, because such a file can change how the checks run. This list
+leaves out only the files that this reviewer checks, not those that other members
+declared. Both lists give the number of files and name the first 20. Files that Git
+ignores and those that Sudo Code itself writes, such as sessions and plans, are not
+listed. The home and temporary directory of the sandboxed shell, `.sandbox-home` and
+`.sandbox-tmp`, can influence the checks but are not listed in full: only files
+directly in the home are, such as `.sandbox-home/.profile`. If Git cannot list the
+changes, the reviewer is told so. Swarm members get the original request the same way.
+
+The file tools of a member write only inside the workspace. They refuse three places
+in it, and the member is told why:
+
+- The saved sessions in `.scode/sessions`. They hold the state and the evidence of the
+  run, which no member may change by itself. A session that you opened by its path is
+  protected where it is.
+- The agent store, by default `.sudocode-agents`. A member that continues loads its
+  history from there.
+- Git's own data, which is everything named `.git`, at any depth. Its settings can name
+  programs that the next Git command starts. Files such as `.gitignore` stay writable.
+
+Outside Windows, a path of a member must use `/` between folders. One with `\` is
+refused, because it would be a second name for the same file.
+
+This does not limit shell commands. They follow the permission mode of the session and
+your [permission rules](#permission-rules).
 
 The coordinator can add members before their turn comes. A member stays `queued`
 until the members in its `depends_on` list finish and no active member owns the
-same files. A check that reports problems has also finished. Reviews and checks
-also wait for active work to end. The next coordinator turn then starts the
-member with the session's current permissions and model. A finished member
-starts such a turn in the REPL. If a required member fails or is retired, its
+same files. A finished worker that got new work since has to finish that first. A
+check that reports problems has also finished. Reviews and checks also wait for
+active work to end. Then several reviewers and one verifier can run at the same
+time. A second verifier waits, and no worker starts while a check runs. Work cannot
+go back to its worker during that time either. If it has to change anyway, the result
+of a running check is worth nothing: the refusal names the running checks, and the
+coordinator can stop one with `kill`, return the work, and add that check again under
+its name once the work is corrected. Any retired check can be added again under its
+name, and then runs as a new attempt. scode stops no check by itself. Once the
+result of a member is saved, every member that can run now starts, also while the
+coordinator does something else. If the coordinator calls `finish` before all members
+are settled, the reply names each of them with what holds it up, such as `verify (verifier) is
+still working`, and what to do next. A member gets the lower of two permission modes: that
+of the finished member and the session's current mode. A member that another one
+started, directly or through a chain of members, also uses the model and effort of
+the coordinator turn that began the chain. If the result cannot be saved, the
+member has failed and starts nobody. A coordinator turn starts ready members too,
+with the session's current permissions and model.
+
+An ACP client that records sub-agent completions and starts every turn itself starts
+members only in a coordinator turn. If it uses the input queue of scode instead,
+members also start between two turns, unless the last coordinator turn failed or none
+has completed yet. A session that is paused or closing starts nobody, and neither does
+a finished member if one of the two modes is `prompt` and the other is not. The
+members then stay `queued` until a later coordinator turn.
+
+A member whose agent cannot start goes back to its place, and `/teamwork status`
+shows the reason. The next start is tried when something else happens, not in a
+loop. After three failed starts in a row, the member waits until the coordinator
+returns it. A start that the session refuses, for example because it was paused,
+does not count. A finished Teamwork worker keeps its session and can get new work.
+`/teamwork status` still shows it as `delivered`.
+
+If a required member fails or is retired, its
 dependents become `blocked`, and `/teamwork status` names the cause. They wait
 again when that member is returned or its check is retried. A worker added with
-`required: false` can fail without holding up its dependents or the finish.
+`required: false` can fail without blocking its dependents.
+
+A worker that fails after it started keeps its files, because they may be
+incomplete. This includes workers with `required: false`. Workers with the same
+files and all checks wait until the coordinator returns or retires the failed
+worker. Workers with other files start as usual. `/teamwork status` shows which
+worker holds its files.
+
+A member uses the model of the coordinator turn that starts it. If the result or a call
+of another member starts it, that is the turn that began this chain, so a later change of
+the session's model applies only once a coordinator turn starts the member. The status
+lists the model of every member, or `inherited` for one that only gets its model with its
+next start.
+
+To choose another model for a member, say so, for example `let a reviewer with claude-opus
+check this`. You can also ask for another model for a worker that has not started yet,
+waits after its result, failed or is paused because its model has no quota left. It applies
+from its next start or return, and the worker keeps its session.
+
+A model that you chose stays until you choose again, also after a restart, a return, a
+new call or a repeated check. `providerFallbacks` never replaces it. If scode cannot use
+the model, or an earlier member of the run found its quota used up, the coordinator is
+told why, and no member is added or changed. The model counts as used up until it
+answers a member again, or until you confirm with `/teamwork resume` or `/swarm resume`
+that there is quota.
+
+If a provider reports that the quota of a model is used up, scode does not ask
+that model again. The member becomes `paused`. The status names the model and the
+used and remaining quota, or `unknown` for an amount that the provider did not
+report. For Codex responses, scode tracks quota usage from response headers on
+successful turns; once remaining quota drops to 10% or less (used >= 90%),
+member start prompts and status display a quota warning. A paused worker keeps its
+files and its unread calls. A pause is not a failure and does not count as rework,
+but the run cannot finish while a member is paused, whether or not the member is
+required. When quota is available again, or after you switch the session to another
+model, send `/teamwork resume` or `/swarm resume`. That confirms it to the
+coordinator, which then returns the worker or adds the same check again. A switch of
+the session does not change a model that you chose for a member. To go on with
+another one, name it for this member or use `return(model=...)` on a paused or
+failed worker: it switches the worker's model cleanly while preserving its saved
+checkpoint and session, or adds the check again with it. The coordinator can also
+retire the member. Nothing else starts a member that is paused for its quota.
+Members that depend on a paused one, directly or through other queued members, say
+in the status that they wait for it. Ordinary rate limiting only delays a member.
+
+#### Worker fork and succession
+
+- **Fork (`add(from=...)`)**: starts a new worker from an existing worker's saved
+  checkpoint (`from`). Only worker-to-worker forks are allowed, and the source worker
+  must have a saved checkpoint and no restricted-channel knowledge unreadable by the
+  new worker. The fork gets a new agent ID, starts its board cursor at the current
+  head (`board_head`), preserves its own `brief`, and carries over zero open
+  requests.
+- **Succession (`add(succeeds=...)`)**: atomically replaces an inactive (`!working`)
+  top-level member of the same role (`worker`, `reviewer`, or `verifier`). It
+  transfers the predecessor's `files`, recorded writes (`written` and `held`),
+  open `handoff` requests (as requester or recipient), and downstream `depends_on`
+  edges, checks that no `depends_on` cycle or restricted-channel leak is introduced,
+  and retires the predecessor. A local helper (`parent != None`) cannot be target of
+  `succeeds`.
+
+#### Local helpers
+
+In both `/teamwork` and `/swarm`, a top-level `worker` can invoke the `helper` tool
+(`add`, `status`, `kill`) to delegate a subset of its own `files` to up to 4 active
+depth-1 local helpers (helpers count toward the run's 32 active members and cannot
+spawn further helpers).
+
+- While a helper is working or holds unconfirmed writes, it owns exclusive write
+  access to its delegated paths; write access returns to the parent worker once the
+  helper finishes or is killed.
+- `helper(action="add")` automatically opens a `parent -> helper` `handoff` request,
+  inherits only shareable channels (no restricted channel unseen by the parent or
+  helper), and clamps the helper's permission mode to the parent's ceiling (including
+  `ReadOnly`) across adds and subsequent wakes.
+- Killing or retiring the parent freezes `helper(action="add")`, tags surviving
+  helpers as `(orphaned)` in status, and transfers responsibility for `parent -> helper`
+  open requests to the coordinator.
+
+#### File attachments
+
+`swarm_post_message(..., files=[...])` and `handoff` (`request`, `reply`, `reject`)
+accept optional workspace-relative non-symlink `files` (up to 64 files per call, not
+withheld in `.scode/sessions` or `.sudocode-agents`, within a 64 MiB digest and page
+budget; invalid paths refuse before saving). On read and across restarts, each
+attached path reports its verified digest status (`unchanged`, `changed`, `missing`,
+or `unreadable`) while the post or reply text stays readable.
+
+In an editor or another ACP client you can take control of the tools, for example
+to change files yourself. This stops every running member and pauses it. The status
+says that you took control. Nobody starts until you return the tools. Then the
+members continue by themselves, so do not return or add them again. A worker
+continues from its last saved session, learns which of its files you changed, and
+is told to keep your changes unless its task requires otherwise. A reviewer or
+verifier starts its check over. In a client that records sub-agent completions, the
+members start in the next coordinator turn if the client starts every turn itself or
+the last turn failed. A member that cannot start says in the
+status what it waits for. For example, a failed worker may have been returned with
+the same file, and only one of them works on it at a time. A worker or check
+can start by itself until it has started 64 times, and starts by the coordinator
+count too. If you take control after that, it stays paused until the coordinator
+returns or adds it again. An ordinary sub-agent is not part of a run. It
+is stopped and does not continue.
+
+If scode ends while you have control, a loaded session starts nobody. Send
+`/teamwork resume` or `/swarm resume`, and the coordinator decides how the
+interrupted members go on. A worker that it returns, then or after a failure, learns
+which of its files you changed.
+
+A pause does not answer what a Teamwork check found before it. A reviewer or verifier
+that ended without an approval cannot be retired until its findings end, and it does
+not matter how often work was assigned since. To go on without the paused check, the
+coordinator returns the work to its worker. A check of the same role with a new name
+then has to approve the corrected work. A reviewer gets no file list for that, because
+the run needs a review of all deliverables anyway. A verifier needs every file that
+the paused check covers, also those that were not corrected, or no file list if the
+paused check has none. If every file was corrected, several verifiers can share them.
+After that the coordinator retires the paused check. A check whose earlier attempt
+broke off without a result has no findings. It can be retired once the work was
+returned to its worker. `finish` names these steps.
+
+To let another model take over instead, configure `providerFallbacks` in
+`settings.json`:
+
+```json
+{"providerFallbacks": {"fallbacks": ["claude-opus"]}}
+```
+
+A line in the terminal and the status name both models and the reason for every
+switch, also when a model is only unavailable for a moment. `scode --print` writes
+that line and the notice of a pause to stderr, also without `--verbose`. A
+fallback can be the same model on another account. The line then also names the
+accounts, for example `claude-sonnet-4-6 (proxy/second)`. This needs one alias for
+each account in `sudocode.json`. If `auth_profile` selects a proxy account, that
+account pays for every alias, so such a fallback stays on the same account and
+cannot take over.
+Two aliases that differ only in their `api` format draw on one quota. scode treats
+them as one model and shows no switch between them.
+
+A fallback only takes over from the model of the session. A member with a model that
+you chose has none, and pauses without quota. `providerFallbacks.primary` replaces the
+model of ordinary sub-agents, but not that of a member. No member moves to it unless
+`fallbacks` also lists it.
+
+scode reads used up quota only from the status and the error codes of a provider,
+never from the text of a message. Some providers give no separate signal, so their
+used up quota is treated as ordinary rate limiting:
+
+- The Gemini API for its daily limits.
+- Alibaba Cloud DashScope, which sends `insufficient_quota` both for too many
+  tokens per minute and for a used up free quota. Behind a gateway, this holds for
+  every model whose name starts with `qwen` or `qwq`.
+- A new-api gateway that reports its own used up balance on the Anthropic protocol
+  only as `new_api_error`.
 
 To correct one result, the coordinator returns it to its worker with a reason
-and a list of files. The worker cannot use file tools outside that list. Reviews
+and a list of files. The worker continues its last saved session, so it still
+knows its earlier work. It also gets the current task, and it must read a file
+again before it replaces it. If its latest attempt failed, the worker is told
+that its saved session does not show that attempt. Without a saved session it
+starts a new one. The returned worker cannot use file tools outside the list. Reviews
 of other files remain valid. When a required check cannot run, for example
 because a command is missing, it becomes `environment_blocked`. The coordinator
 cannot return work to a worker until you repair the environment and the check
-runs again. If the work itself is at fault, such as a test that never ends, ask
+runs again. The coordinator adds it again under the same name. It can leave out
+the file list, which then stays the same, but it cannot change it. If the work
+itself is at fault, such as a test that never ends, ask
 the coordinator to retire the check first. Swarm members follow the same rules.
 
-A verdict covers the files and the Git commit that the check started with. If a
-file or the commit changes during the check, the check fails. If one changes
-afterwards, `finish` says what changed and the coordinator adds a new check.
+To repeat a review or a verification, the coordinator adds it again under the same
+name. The check keeps its name, role and file list, and always starts a new session.
+It gets its own last result, up to 4,096 bytes, as a quote and not as proof, and has to
+look at everything again. An approval that it gave before stops counting at once. If a worker is at work,
+the check is `queued`, the status shows what it waits for, and it starts by itself
+afterwards. It judges the files as they are when it starts. A check that already gave
+its verdict on the present work needs a changed brief, so that the same call twice
+does not repeat it. A mention or `@all` never starts a check. A run can repeat 64
+checks. Beyond that the coordinator adds checks with new names.
+
+A reviewer ends its reply with a line that is only `APPROVED` or only
+`CHANGES_REQUESTED`. Markup around the word and a full stop behind it do not matter,
+and `Changes requested` counts as well, in upper or lower case. Only the last line of
+the reply counts, and only if no other line is the opposite verdict. Other wordings,
+such as `Verdict: APPROVED`, are no verdict, and neither is a quoted line or an
+approval that is marked as code. If the reply does not
+end with a clear verdict, scode asks the reviewer for it once, in the same session,
+and the first or last line of the answer decides. The reviewer cannot use tools for
+that. A review that reached the step limit or was cut off is not finished, so it is
+not asked and has no verdict, whatever it says.
+
+Without a verdict the check is `failed`, and the status says why. That is neither an
+approval nor a finding, and it counts against no worker. Its earlier findings stay
+open. The run cannot finish until the coordinator has added the same check again, for
+which the same brief is enough. It can also retire the check, in Teamwork only after
+the work changed and without open findings.
+
+Findings of a reviewer stay open for the content that it judged. An approval of the
+same content by another reviewer does not outweigh them, whichever came first.
+They end when the same check is repeated and passes. After the work changed, they
+also end when one other reviewer approves all files that the findings cover. If every one of these files changed, separate approvals that together
+cover them are enough. A reviewer without a file list covers all deliverables, so its
+findings need one later approval of all deliverables. scode cannot tell which file
+such findings mean. If a worker creates, changes or deletes any other file after them
+and delivers, a new approval of all deliverables ends them, although the file that
+they mean may be unchanged. scode compares that file with what it was when the worker
+started. A worker that failed or changed nothing, a corrected spec or a new commit ends no
+findings, and neither does a member that joins or leaves with files of its own.
+scode also does not see a correction in a file that no member declared or edited
+with a file tool. Then repeat the same check.
+Content that was corrected must not come back. In Swarm the coordinator can instead retire
+the reviewer. In Teamwork it never retires a reviewer that has findings, because
+the run must remember the rejected content. Such a reviewer does not block `finish`
+once the work is corrected and approved. If a repeated check waits, hangs or cannot
+run, the coordinator can stop it. The check is then `failed`, its earlier findings still
+count and it can be repeated. `finish` names each check with open findings and its
+files.
+
+The same rules apply to a verifier that failed or gave no evidence, except that only
+another verifier can end its findings. A worker that is returned and changes nothing,
+or that cannot start, does not end them. A command can also fail for a reason that is
+no deliverable, such as an undeclared file or a service. Then no change ends the
+findings, and the coordinator adds the same verifier again with a revised brief. They
+end when it passes. A verifier that only lacks its environment gives no verdict.
+`finish` and the status speak of findings or problems only if the verifier reported a
+failure. Otherwise they say that it gave no evidence, and the next step is to add it
+again instead of returning the work.
+
+Rework has a limit. A round is a check that failed, changed work, and a check that
+failed again. Here a check is a review or a verification, and several failed
+checks of the same work are one round. The run stops when the same check failed in
+4 rounds in a row, or after 32 rounds in total. Checks with the same role and file
+list are the same check. When it passes, its count starts again, unless another
+check with that role and file list failed on the same work. A check that could
+not run, was interrupted or gave no verdict is not part of a round. But the run also
+stops when the same check ends without a verdict twice in a row, with or without
+changed work in between. A reviewer whose model has no quota left when scode asks
+for the verdict is not counted for that, and its reply is kept. After the stop,
+running members finish, but nothing new starts and the run cannot become `Verified`.
+File changes stay. The coordinator reports the open findings as unverified, and
+`/teamwork status` names the reason and the open checks. Only you can continue, with
+`/teamwork resume` or `/swarm resume`, or by approving a revised Teamwork task. This
+starts the count again.
+
+A verdict covers the files and the Git commit that the check started with. If one of
+these files or the commit is different at the end of the check, the check fails. A
+file that was rewritten during the check but has the same content at its end does not
+end it, because installers, generators and builds do that. The evidence in the status
+and the result that the coordinator gets then name such files. A command of a check
+can have rewritten them, or a background command of a worker, which can still run
+during a check. If no check explains it, the coordinator can repeat the check. The run
+recognizes a rewrite by the change time of the file, or on Windows by its modification
+time, so changed permissions or a new hard link count too. It cannot do this on a
+virtual file system. It also does not notice a folder that is moved away and back, a
+file that exists only in between, or a commit that is left and restored during the
+check. After the check only the content counts. A member that
+joins meanwhile with other files does not end it. But the verifier and reviewers
+without a file list judge all deliverables, so before `finish` they must run again
+in full, not only for the new files. If a file or the commit changes
+afterwards, `finish` says what changed and the coordinator repeats the check. New or
+returned work always needs a new check. A worker that only goes on because of a call or
+a request needs none if it only reads, posts and runs tests again, as in
+`ls -la && python3 -m unittest test_store 2>&1 | tail -3`. That holds only for a tool that
+runs tests itself, such as `pytest`, `python3 -m unittest`, `cargo test`, `go test`,
+`jest` or `node --test`, and only with options that choose tests or how they are shown. As
+soon as the worker uses anything else, such as a file tool, its to-do list, an agent of its
+own or another shell command, the work needs a new check, whether or not anything changed.
+That includes tests that run in the background, write their output to a file or update
+snapshots (`jest -u`), and everything whose commands the project decides: `npm test`,
+`make test`, `tox`, `gradle test`, and scripts such as `python3 tests/run_all.py`,
+`npm run test:unit` or a tool in a folder of the project (`tests/bin/pytest`).
 Committing only the checked files keeps the verdict. A review of named files
 covers only those file digests, but it is still invalidated if Git `HEAD` moves
 to a commit that changes files outside the captured deliverables snapshot. In a
 Git work tree, full reviews and verifier checks also notice uncommitted or
 untracked changes to other workspace files (excluding internal runtime state
-directories); scoped reviews do not check those unrelated dirty files. On local
-workspaces, worker `bash` and `PowerShell` calls also record files they modify.
-Outside Git, or if Git refuses to read the repository, only the captured files
-count (worker shell diffs fall back to a bounded directory walk). This also
-applies to Swarm.
+directories); scoped reviews do not check those unrelated dirty files. A reviewer
+is told of such files as described above. On local workspaces, worker `bash` and
+`PowerShell` calls also record files they modify. Outside Git, or if Git refuses
+to read the repository, only the captured files count (worker shell diffs fall
+back to a bounded directory walk). This also applies to Swarm.
 
 To send an assignment to a configured peer, use `/teamwork --peer author
 Check the inventory fix` and approve it. Both sessions need Teamwork enabled.
@@ -1262,6 +1734,12 @@ automatically. After accepting, use `/teamwork progress <update>` or
 `/teamwork blocked <reason>`. After the work finishes, the recipient can send
 a result with `/teamwork deliver <summary>`.
 Inspect the result and use `/teamwork confirm` to begin local verification.
+If a local check finds a problem, the coordinator can let local workers fix it.
+The digests described below then no longer apply to the files that these workers
+edited, were assigned or were returned for. All other delivered files must still match.
+A returned worker may also delete such a file. A review must then cover the deletion.
+If a worker has that file in its own file list, the file must exist, and all checks
+fail without it until that worker is retired.
 For file deliveries, both peers need access to the same contents at the same
 workspace-relative paths. The sender includes SHA-256 digests for recorded
 worker files. The receiving session checks them at confirmation, during
@@ -1275,9 +1753,8 @@ use the same Git common directory. Outside Git, use the same local directory.
 This comparison includes the commit, so do not commit between `deliver` and the
 end of the run, not even the delivered files.
 Virtual backends without a local workspace identity cannot verify peer files.
-To retry a failed local review or verification, ask the coordinator to reuse
-the check's name, role and file list with a revised brief. Other failed
-checks remain open.
+To repeat a failed local review or verification, ask the coordinator to add it again
+under its name. Other failed checks remain open.
 Use `/teamwork retry` if the session reports pending delivery. A cancellation
 request needs the other peer to acknowledge it with `/teamwork stop`. If the
 peer cannot answer, use `/teamwork abandon` after stopping to release this
@@ -1296,22 +1773,392 @@ immediately. Give workers separate files to limit conflicting edits. The
 coordinator can post follow-ups for named members with `@name` on a shared
 board. Use `/swarm board` to see up to 50 recent posts in sequence order.
 Use `/swarm board 0 10` for the first ten posts, then follow the displayed
-next command. Reading history leaves member cursors unchanged.
+next command. `/swarm board #name` shows only one [channel](#channels). A post has at
+most 4,096 bytes. The number of posts has no fixed limit, see
+[Room in a long run](#room-in-a-long-run). Reading history leaves member cursors unchanged.
+Each post starts with
+`- #` and its number at the margin. The further lines of a post are indented, and
+hidden characters are written out, such as `\u{200b}`.
+
+Members can also call each other with `@name` or `@all`. When a member starts or
+continues, it gets a short list of the other members with their roles and files.
+It is told to mention only the member that has to act next, and `@coordinator` only
+for the final delivery, a blocker, a decision, or if no other member has to act. Such
+a post starts a
+waiting worker at once, even while the caller goes on working. The started worker
+belongs to the session. It keeps running if its caller is stopped, and
+`/swarm stop` ends it. It gets the lower of two permission modes: the caller's
+mode and the session's current mode. If you switch the session to read-only, a
+worker that is called afterwards cannot change files. It uses the caller's model
+and effort, even if you selected another one with `/model` after the caller started.
+
+The caller learns what became of its call. `running` means that the worker
+started. `queued` names what it waits for, for example its own current work, a
+check, or a failed worker that holds its files. It keeps the call and starts with
+the next saved result or coordinator turn that finds it ready. `refused` means
+that its agent could not start or that it was woken too often, with the reason.
+After a failed start it keeps the call as well. A call is also `queued` if one of
+the two permission modes is `prompt` and the other is not, and for ACP clients
+that start members only in a coordinator turn.
+
+#### Calls of the coordinator
+
+A post of a member with `@coordinator` or `@all` gets the coordinator a turn. If one
+is running, the call reaches it before its next model request. Otherwise a new turn
+starts. Several calls that wait become one input, and it only names the posts, so the
+coordinator reads them on the board. While you control the tools, the call waits for
+their return. If you cancel a turn while other inputs wait, a call waits behind them
+until you go on. Nobody is called once the run is stopped, finished or at its rework
+limit.
+
+Other posts of members start no turn, unless the coordinator waits for any post with
+`swarm_wait(mentions_only=false)`. Then every post of a member is such a call, until the
+coordinator has read a new post or waits again without this.
+
+A coordinator that waits ends its turn. If you asked it something and it said nothing in
+that turn, it is told once to answer you first. It can run no tool in that answer.
+
+If the caller delivers its result before the coordinator has read the post or taken up
+the request, and others are still at work, that starts no second turn. The coordinator
+is told in its next turn that it has not read this result. An answer still waits for the
+coordinator after it has read it, until it confirms the answer or asks again. If nobody
+else is at work and no turn has the call yet, for example because a tool of the
+coordinator still runs, the same turn gets the call and a note that names this result. If
+a member still writes its result, for example a summary of it, the note comes once no
+member does. In all other cases the result starts a turn as usual, for example if the
+coordinator has dealt with the call, if a turn has it and nobody else is at work, or if
+the caller failed.
+
+If the coordinator then reads the last result by itself, for example because its turn
+waited for that member, no result follows any more. It gets one more input that names
+the results that it has not read.
+
+A result can still wait for a turn when the session ends, for example because you
+interrupted the turn that would have got it. After a restart, the coordinator is told in
+its next turn that it has not read this result. The same applies if you resume the same
+session in place, which only a shared session history allows, or change to another
+session, for example with `/clear`: that one gets no results or calls of the run, and the
+coordinator is told once you resume the session of the run. If members still worked
+there meanwhile, it can be told only once the last of them has ended.
+
+In terminals and in ACP clients that use the session's input queue, the turn starts by
+itself. In other clients the coordinator sees the call in its next turn, and the caller
+is told so. `/swarm status` shows how far the coordinator has read the board and which
+calls it has not read, for example `coordinator read #2 · unread calls #5, #7`. It names
+the first three and counts the others. This
+stays until it has read those posts, also after a restart.
+
+The coordinator and the members follow the same rules for posts:
+
+- Mention only who has to act next, and say what to do and what you expect.
+- Mention `@coordinator` only for the final delivery, a blocker, a decision, or if no
+  worker has to act next.
+- Write a name without `@` if nobody has to act, and use `@all` only for rules,
+  decisions or interface changes that concern everyone.
+- Refer to a post with `#seq` instead of repeating it, and do not answer thanks.
+- End the final post with `[done]` and one sentence.
+- A mention never starts a reviewer or verifier.
+
+The coordinator can also add a worker with `swarm(action="add", ..., from=...)` or
+`succeeds=...`, or assign a member to a `channel` (defaults to the main channel).
+Adding a Swarm member atomically posts its public assignment `brief` (up to 16,384
+bytes and `PAGE_BYTES`-bounded; deduplicated on retry) to that channel so all eligible
+readers share context; never place credentials or private data in a `brief`. A member's
+starting read cursor skips its own brief post, and if launch fails, both the channel
+grant and tail brief are rolled back cleanly.
+
+#### Numbered groups and mention rules
+
+- **Numbered groups**: `swarm(action="add", name="mod", count=N, ...)` creates
+  homogeneous workers `mod-1..mod-N` (omit `files` on `count > 1` or use `shards`),
+  and `add(name="mod", shards=[...])` creates heterogeneous shards registered under
+  `Run.groups`, with a shared or per-shard brief post. Partial launch failures roll
+  back cleanly, and re-running fills only missing shards. `wake` and `kill` also
+  accept a group name, and intra-group `depends_on` handles killed/failed upstream
+  shards cleanly.
+- **Mention resolution**: `@mentions` resolve in strict order: exact member name >
+  `@all` / `@coordinator` > case-insensitive unique member > registered group name
+  (ambiguous names are refused; retired members are not shadowed by a same-named
+  group; fenced code and emails are ignored; each recipient wakes at most once per
+  post). Mentioning an already-delivered verifier does not wake it or trigger
+  `unmatched`; to re-run a verifier, add a fresh check with
+  `swarm(action="add", role="verifier", name=..., ...)`.
+
 The coordinator requests a verifier to run a shell check before finishing.
+A reviewer is optional. If there is one, its findings block the finish until the
+corrected work is approved or the coordinator retires that reviewer. Every
+deliverable then needs a valid review, also if the reviewer checked only some
+files. Unlike in Teamwork, several reviewers can share the files. `finish` names the
+files without a review. Unfollowed non-mention posts in side channels do not block
+`finish`; a successful `finish` still lists unread mentions.
+
+`/swarm status` (and `/teamwork status`) separates `Requests`, `Progress posts`,
+`Completion posts ([done])`, and `Verification`, shows unread post/call counts plus
+`/swarm board #name` hints and any active `Scheduled wait`, and pinpoints per-channel
+stalls without masking other working channels.
+
+#### Channels
+
+Every member gets the posts of the main channel. For a side discussion, the coordinator or
+a member can create a channel with a name and a topic, using the tool `swarm_channel`. The
+posts in it go only to its subscribers and to the workers that they mention. The one who
+creates a channel is subscribed to it.
+
+- **Open channel**: omit `members` (or pass `null`). Everybody in the run can subscribe
+  to it and read its earlier posts. Passing explicit `members: []` is refused.
+- **Restricted channel**: created with a non-empty list of members. Only they, its creator
+  and the coordinator can see it, and the listed members are subscribed. Its creator and the
+  coordinator can add members later. The list of channels shows it to nobody else, and
+  whoever else asks for one of its posts by number is only told that the post is restricted.
+
+A subscription brings the posts from then on. Earlier ones are only shown to a member that
+asks for the history of the channel (`swarm_read_board` with `channel`, `since`, or `seq`),
+which returns `lookback: true` and leaves its reading position (`read`) unchanged (`since=next`
+pages through channel or history results). To advance your read cursor so `swarm_wait` (which
+refuses `since > read`) can park cleanly, call `swarm_read_board()` without `since`, `seq`, or
+`channel`. On `unsubscribe`, no further posts arrive, while any unread posts and `@#channel`
+calls from the subscribed `(from, until]` span remain visible across restarts and
+re-subscriptions. Calling `swarm_channel(action="list")` does not count as non-reply work.
+The coordinator can read every channel, gets new posts only for subscribed channels, and can
+wait on a specific channel across restarts with `swarm_wait(channel="#name")`. Subscriptions
+and reading positions are saved with the run, so they survive restarts.
+
+A mention in a channel works as on the main channel, with these differences:
+
+- `@#name` calls all subscribers of that channel, from any channel.
+- `@all` only works in the main channel. In another one, and for `@#main`, the post is
+  refused and its sender is told what to use instead.
+- A worker without a subscription still gets a post that mentions it, if it may see the
+  channel. If it may not, the post is refused, and its sender is told who cannot see it.
+- A name of no channel or of an archived one calls nobody. The receipt lists it as
+  `unmatched`.
+
+Its creator or the coordinator can archive a channel. It then takes no more posts, and those
+who could read it still can. A run has at most 64 channels, archived ones included.
+
+`/swarm status` lists the channels with topic, creator and number of subscribers, and after
+each member the channels that it gets, for example `in #parser`. You see all channels, also
+the restricted ones: `/swarm board` shows the posts of all of them, stamps each post with its
+UTC timestamp (`Time: YYYY-MM-DD HH:MM:SS UTC`), and names the channel of each post that is
+not in the main one. `/swarm board #parser 0 10` shows the first ten posts in `#parser`.
+
+A restricted channel decides what Sudo Code sends to a member. It is no protection against
+a member that looks for the text itself. The posts are saved in plain text with the session,
+usually in the workspace. `read_file`, `grep_search`, and `glob_search` withhold the saved
+sessions and agent histories for every member (even when no restricted channel exists,
+canonicalizing symlinks, `..`, backslashes, and case), and `handoff` history/pending redacts
+earlier rounds written by members who know more restricted channels after reassignment, but a
+command in a member's shell can still read workspace files unless sandboxed. A member that
+may see a post can also repeat it elsewhere, and channel names can be probed (attempting to
+create, join, post to, or read an existing restricted channel refuses with an error that
+reveals the name exists). So do not put credentials into any channel.
+
+#### Rate limits and long catch-up
+
+Configure sliding-window Swarm rate limits in `settings.json` under `collaboration.rateLimits`
+(all positive integers; `windowSecs` max `86400`, defaults tuned safely above observed baseline):
+
+```json
+{
+  "collaboration": {
+    "rateLimits": {
+      "windowSecs": 60,
+      "memberPosts": 30,
+      "runPosts": 60,
+      "broadcastRecipients": 48,
+      "wakes": 30
+    }
+  }
+}
+```
+
+- When a post exceeds `memberPosts`, `runPosts`, or `broadcastRecipients`, `swarm_post_message`
+  returns a structured error (`{"throttled": true, "scope", "reason", "retry_at", ...}`)
+  without saving the post. `handoff` actions, `kill`, and idempotent duplicate `event_id`
+  submissions remain exempt.
+- When `wakes` is exhausted, idle workers are queued until `retry_at`, displayed in
+  `Scheduled wait` status, and automatically started once the cooldown expires (or on
+  `/swarm resume` after a restart). Sliding-window counters persist across restarts.
+- Workers reading long board backlogs (>64 read-only catch-up pages) track `catchup_wakes`
+  and preserve their `work_generations()` budget across wakes, `handoff` requests/members,
+  missed-reply reminders, and user takeover continuations.
+
+### Questions between members
+
+In both modes, the workers and the coordinator can ask each other something that
+has to be answered. They use the tool `handoff` for this. A post on the Swarm board
+only informs or calls somebody, but a request holds the run open: `finish` refuses
+while one is not settled, and names its number, who waits and who has to act.
+
+In Teamwork, which has no board, both are told to ask only who has to act, to ask the
+coordinator only about a blocker or a decision, and to send no request for progress or
+thanks.
+
+A request goes to one worker or to the coordinator. A worker that has delivered
+continues its own session with the question, as described for `@name` above. A busy
+worker gets what came in after its current work. A run starts with at most one page
+of requests, and the worker runs again for the rest. The answer continues the worker
+that asked in the same way. That worker then confirms the answer, or asks again in the
+same request. If it was retired, is paused for its quota or does nothing more by
+itself, the coordinator takes its place. A confirmation starts nobody.
+
+A worker can end its run without an answer and report its result only to the
+coordinator. What happens then is saved together with the end of that run:
+
+- If it was started again only for this request and did nothing else that its final text
+  could be about, that text is passed on as its answer. It is marked with `passed_on`,
+  also in the history. The one that asked still has to confirm it or ask again.
+  This does not happen if it can read a restricted channel that the other one may not see.
+- Otherwise it is reminded once in each round. It runs again and is told that only
+  `reply` or `reject` reaches the one that asked. The same happens if the text is empty
+  or has more than 4096 bytes.
+- If it ends again without an answer, the coordinator decides about the request at once,
+  also while the one that asked still works. A final text after a reminder is never
+  passed on.
+
+Its first run, a return, a post, a wait or a call on the board, another use of `handoff`,
+also if it was refused, a command in the background, even if it ended first, a message
+from another session and control by you all count as something else. So does a question of
+its own that was still open when the run began, and a text that was cut off or that the
+worker wrote because it reached its step limit. Looking with the actions `members`,
+`pending` or `history` of `handoff` does not count. Only commands that were started with
+`run_in_background` are recognised, not what the shell puts in the background with `&`.
+
+A worker that waits for the answer to a question that it asked after this request came is
+not reminded. Asking the same recipient once more before it answered makes neither of the
+two newer. The note at the worker's result tells the coordinator what was done.
+
+The worker that asked can also give its request to another worker or to the
+coordinator. This begins a new round, and only the new recipient can answer it; earlier
+secret entries authored by a member who knows more restricted channels are hidden/redacted
+in `history` and `pending` from unprivileged recipients. What
+the earlier one still sends is kept in the history as late. The run keeps one late
+answer of a member for each round and refuses more. The coordinator can do
+this with every open request at any time, also after it was answered. That answer
+then no longer counts, and the result of the tool names it. The coordinator can take
+the request itself, answer it and, if the worker that asked cannot go on, confirm
+that. So a request never keeps a run from going on for good.
+
+A worker with an open request of its own is not done. Members that depend on it and
+checks of its files wait until the request is settled, and the status names it. Only
+the worker that it asked can start before that, because it has to answer. A request
+is refused if the worker that it asks could start only after the one that asks is done,
+because then nobody could go on. The error names who waits for whom. This can also
+happen later, for example when a worker changes other files. The status, `finish` and
+the notice of a run that stands still then name who waits for whom and what the
+coordinator can do.
+
+Workers that have started can also end while each of them waits for the answer of the
+next one. Nobody starts any more then. The same places name all these requests and who
+waits for whom, for example `R1, R2, R3 wait for each other: a waits for b, b waits for
+c, c waits for a.` The coordinator takes one of the requests and answers it, or gives it
+to a worker outside of the circle.
+
+Members find each other by name, role or file. A request to an unknown or retired
+name, or to a reviewer or verifier, is refused with its own reason. Checks also send
+no requests. If a worker fails or is retired with an open question, the question
+goes back to the one that asked, or to the coordinator. The same happens to open
+questions and answers if you change the task. If the coordinator retires a
+worker, the result of the tool names the requests that wait for the coordinator then.
+
+A request has at most 8 rounds, and a run has at most 64 unsettled requests. Beyond
+that, new questions are refused with the reason. The existing ones can still be
+answered and confirmed. After the last round, only the coordinator can go on with a
+request. It gives it to somebody else as a new request, and the old one counts as
+replaced. In a [run that has almost no room left](#room-in-a-long-run), the coordinator
+can still take each request and settle it.
+
+A request that is not needed any more, for example after you changed the task, can also
+be dropped. Only the coordinator can propose this, and only you decide. You are asked in
+every permission mode, also with full access. The question shows:
+
+- who asked whom, and the state of the request
+- the latest question of the one that asked, and the one of the coordinator if it asked
+  something else since
+- the latest answer or refusal of a member, also one that no longer counts, and the one
+  of the coordinator if it answered later
+- how many other answers there are
+- the reason of the coordinator, and the members that can start once the request is gone
+
+A long text is cut, with the number of characters that are left out. The request is
+dropped only if you choose "Drop it". It stays open if you keep it, skip or cancel the
+question, or if the client cannot ask you. It also stays open if somebody answered it,
+gave it away or asked again while you were deciding. A headless run cannot continue the
+run of a session, so it drops nothing. The history of the request keeps the question
+that you saw and your answer. A dropped request no longer holds up `finish`, but every
+review and check is still required. The member that asked is not told, and the result
+of the tool says so to the coordinator.
+
+`/teamwork status` and `/swarm status` count the requests and list the open ones. The
+open ones of a stopped run count as cancelled. A
+question or an answer to the coordinator gets it a turn, like a
+[call on the board](#calls-of-the-coordinator).
+
+### Room in a long run
+
+A run saves its members with their briefs and the state of each post and request in one
+file, and takes new text until this has about 1.5 MiB. The texts of posts and requests are saved
+beside it and do not count. So 300 posts and 64 requests with 8 rounds each take less than
+a fifth of the room. Long briefs of members take more.
+
+The status shows what is left, for example `Room left for new posts, requests and
+members: 82%`. What the open requests still need is already taken off. Once a post, a
+request, a member or a changed task does not fit any more, it is refused and nothing of
+it is saved. The error and the status say what goes on: open requests can still be
+answered and confirmed, members can still deliver their results, and the run can finish
+or stop. A check that is missing for `finish` is a new member, so add the checks while
+there is room for them. Otherwise stop the run and start a new one.
+
+### Status and recovery
 
 Use `/teamwork status` or `/swarm status` to inspect the phase and members.
-If a coordinator turn ends with work outstanding, use `/teamwork resume` or
-`/swarm resume` to continue a running assignment. `/teamwork stop` and
-`/swarm stop` end the run and request cancellation of working members.
+If a coordinator turn ends, nobody is at work and the run is not finished, one line
+names the reason and the next step. It appears again only after the state of the run
+changed. It does not appear
+while the run has no members, after a cancelled or failed turn, or once the rework
+limit stopped the run. Use
+`/teamwork resume` or `/swarm resume` to continue. `/teamwork stop` and
+`/swarm stop` end the run and request cancellation of working members. Their end starts
+no turn, but a client that records completions still gets them. The next turn tells the
+coordinator that you stopped the run and whether its work was verified, unless you
+start a new run first.
 
-If `scode` was killed while members were working, reopen the session and use the
-same `resume` command. Those members become `failed` with the reason
+If there are several reasons, the line names the first of these:
+
+1. Members that the next turn starts.
+2. A check that could not run, or a member that failed or is blocked, unless an open
+   request has to be settled first.
+3. Results that the coordinator has not read.
+4. Calls on the board that the coordinator has not read.
+5. An open request, with who has to act on it. This includes one that was read and not
+   answered, and members that wait for each other.
+6. A worker that is paused because its model has no quota left. Only you can change that.
+7. A check that found problems, or if there is none, one that gave no evidence.
+8. A check that is paused because its model has no quota left.
+9. What else is missing until the run can finish, for example a worker, a review or a
+   check.
+
+The run accepts the next step as it is now, with one exception. The line does not look at
+the files. If they or the commit changed after a check, `finish` refuses and names the
+check that has to run again. If the run has no place left for
+the work that it still needs, only a new run leads on.
+
+The status shows the same line as `Nobody is at work`, unless a result still waits for
+its turn. The coordinator gets it at the start of its next turn, except for members
+that this turn starts. The line starts no turn by itself.
+
+If `scode` was killed while members were working, reopen the session. In the
+terminal, one line tells you that the run was interrupted. The members that were at
+work ended with the process. Until you resume the run, `/teamwork status` shows each of
+them as `ended with its process` and not as `working`, and the coordinator is told the
+same with every turn and with every call that is refused, so that it does not wait for
+them. A member whose tools you had taken over still shows as `paused`. Use the same `resume`
+command. Those members become `failed` with the reason
 `interrupted`, and nothing runs again by itself. The coordinator inspects their
 files first, since an edit may be incomplete and a command that they started may
-still be running. It then returns an interrupted worker. An interrupted Teamwork
-check runs again under the same name with a revised brief, or is retired once the
-work was revised. In Swarm, the coordinator retires the check and adds one with a
-new name. `resume` is refused while the earlier process may still be alive.
+still be running. It then returns an interrupted worker, and adds an interrupted check
+again under its name. `resume` is refused while the earlier process may still be alive.
+Until the run is resumed, new messages are refused and the saved ones stay.
 
 Start a new assignment after stopping. Existing file edits remain in place.
 
@@ -1541,6 +2388,56 @@ See [`authentication.md`](./authentication.md).
 ## Permissions and sandbox
 
 See [`permissions-and-sandbox.md`](./permissions-and-sandbox.md).
+
+### Permission rules
+
+`permissions` in the settings can name calls that need special treatment, in every
+permission mode:
+
+```json
+{
+  "permissions": {
+    "deny": ["Bash(git push:*)", "write_file(notes.txt)"],
+    "ask": ["WebFetch"],
+    "allow": ["Bash(cargo test:*)"]
+  }
+}
+```
+
+A rule names a tool, under its own name or as `Bash`, `Read`, `Write`, `Edit`, `Glob`,
+`Grep`, `Agent` or `SendMessage`. Text in parentheses limits it to one command, path, URL
+or message, and `:*` at the end to everything that begins with that text. `deny` refuses
+the call, `ask` asks you each time, and `allow` runs it although the permission mode would
+not. `allow` for a path covers a search there only if its pattern does not lead out of it.
+
+The text has to match as it is written in the call, so a rule for `git push` does not catch
+`cd app && git push`, and one for `notes.txt` does not catch `./notes.txt`. `Monitor` and
+`PowerShell` run commands too and need rules of their own.
+
+In `workspace-write`, a `bash` command that only looks at files inside the workspace runs
+without a question; see
+[Shell commands in `workspace-write`](./permissions-and-sandbox.md#shell-commands-in-workspace-write).
+A `deny` or `ask` rule for such a command still holds. A rule for a file tool, such as
+`Read(secret.txt)`, does not cover `cat secret.txt`.
+
+The `deny` and `ask` lists of all settings files hold together: the settings of a project
+and `settings.local.json` add rules to those of the user and cannot lift one. For `allow`,
+the list of the project replaces the one of the user, and `settings.local.json` replaces
+both.
+
+The `deny` and `ask` rules of the session also bind every agent it starts: sub-agents and
+those they start, forks, and the members of a team, also when another member wakes them
+or when they continue an earlier session. The question names the agent, and your approval
+holds for that one call. If nobody can answer, as with `-p` or an ACP client without
+permission requests, the call is refused and the agent learns why. A call that the role
+of a member rules out is refused without a question.
+
+A session reads the rules when it starts and again when it is rebuilt, for example by
+`/model`. Agents that start after that follow the new rules. One that already runs keeps
+the rules it started with.
+
+`allow` rules hold only for the session itself. An agent needs your approval, or gets a
+refusal, wherever its own permission mode does not cover a call.
 
 ## Inspecting context usage
 

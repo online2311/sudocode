@@ -9,7 +9,9 @@ impl Completions {
     fn observe(&mut self, event: &EngineEvent) -> Vec<SubagentLifecycle> {
         match event {
             EngineEvent::TurnStarted { .. } => self.0.begin(),
-            EngineEvent::TurnComplete(_) | EngineEvent::TurnFailed { .. } => self.0.close(),
+            EngineEvent::TurnComplete(_)
+            | EngineEvent::TurnFailed { .. }
+            | EngineEvent::PromptRejected { .. } => self.0.close(),
             EngineEvent::Subagent(event) if event.stream.is_none() => {
                 if let SubagentUpdate::Lifecycle(lifecycle) = &event.update {
                     self.0.lifecycle(lifecycle);
@@ -75,6 +77,68 @@ impl CompletionState {
             .clone()
     }
 
+    /// See [`runtime::subagent_completion::Completions::due`].
+    pub(crate) fn due(&self, started: Option<&str>) -> bool {
+        if let Some(journal) = self.journal() {
+            let mut delivery = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let due = journal.due(started, delivery.connected);
+            delivery.stall.withheld |= due;
+            return due;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .volatile
+            .0
+            .due(started)
+    }
+
+    /// The user returned the tools. No turn follows for the results of the members
+    /// that the takeover stopped.
+    pub(crate) fn tools_returned(&self) {
+        self.delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stall
+            .returned = true;
+    }
+
+    /// Whether to repeat the stall check that was withheld for a result which the
+    /// client has acknowledged since. It is asked for once.
+    pub(crate) fn take_stall_check(&self) -> bool {
+        let mut delivery = self
+            .delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut delivery.stall.repeat)
+    }
+
+    /// A result that arrives from here on waits for the end of the turn, also if
+    /// the turn has not started yet. A journal keeps results until they are
+    /// acknowledged, and its writes must not delay the next command here.
+    pub(crate) fn reserve_turn(&self) {
+        if self.journal().is_some() {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .volatile
+            .0
+            .begin();
+    }
+
+    /// An input that returned to the queue from an ended turn runs again, and a
+    /// journal accepts each trace once.
+    pub(crate) fn name_attempt(&self, trace: &mut String) {
+        if let Some(journal) = self.journal() {
+            *trace = journal.unused_trace(trace);
+        }
+    }
+
     pub(crate) fn begin(&self, context: Option<&PromptContext>) -> Result<(), String> {
         let mut turn = self
             .inner
@@ -83,6 +147,11 @@ impl CompletionState {
         if let Some(journal) = self.journal() {
             let context = context.ok_or("completion prompt requires traceId")?;
             journal.begin(&context.trace_id, context.expected_context.as_ref())?;
+            self.delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stall
+                .begin_turn();
             turn.trace = Some(context.trace_id.clone());
         }
         turn.failure = None;
@@ -349,6 +418,7 @@ impl EventSink {
                 | EngineEvent::InputDeferred(_)
                 | EngineEvent::InteractionDeliveryReturned(_)
                 | EngineEvent::BackgroundTask(_)
+                | EngineEvent::CoordinatorCalled(_)
                 | EngineEvent::ToolResult { .. }
         ) || matches!(&event, EngineEvent::Subagent(event) if matches!(event.update, SubagentUpdate::Lifecycle(_)))
         {

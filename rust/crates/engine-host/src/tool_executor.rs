@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use runtime::image_input::{ToolContextAction, ToolOutput};
-use runtime::interview::{Outcome, FINISH};
+use runtime::interview::{
+    skips_rest, Outcome, TaskDraft, DRAFT, FINISH, NO_MORE_QUESTIONS, SKIP_REST,
+};
 use runtime::{
     PermissionMode, PermissionPolicy, QuestionField, QuestionKind, QuestionOption,
     QuestionPromptRequest, QuestionPrompter, ToolError, ToolExecutor, WorkspaceRootHandoff,
@@ -16,14 +18,6 @@ use crate::mcp::RuntimeMcpState;
 pub(crate) struct ToolSearchRequest {
     pub(crate) query: String,
     pub(crate) max_results: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct McpToolRequest {
-    #[serde(rename = "qualifiedName")]
-    pub(crate) qualified_name: Option<String>,
-    pub(crate) tool: Option<String>,
-    pub(crate) arguments: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,28 +169,14 @@ fn execute_runtime_tool_with_state(
             "runtime tool `{tool_name}` is unavailable without configured MCP servers"
         )));
     };
-    let routed = if tool_name == "MCPTool" {
-        let input: McpToolRequest = serde_json::from_value(value.clone())
-            .map_err(|e| ToolError::invalid_input(e.to_string()))?;
-        Some((
-            input.qualified_name.or(input.tool).ok_or_else(|| {
-                ToolError::invalid_input("missing required field `qualifiedName`")
-            })?,
-            input.arguments,
-        ))
-    } else if !matches!(
+    if !matches!(
         tool_name,
         "ListMcpResourcesTool" | "ReadMcpResourceTool" | "ListMcpPromptsTool" | "GetMcpPromptTool"
     ) {
-        Some((tool_name.to_string(), Some(value.clone())))
-    } else {
-        None
-    };
-    if let Some((name, arguments)) = routed {
         let prepared = mcp_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prepare_shared_call(&name, arguments)?;
+            .prepare_shared_call(tool_name, Some(value.clone()))?;
         if let Some((handle, mut call)) = prepared {
             let result = handle.block_on(async {
                 if let Some(abort) = abort {
@@ -216,7 +196,7 @@ fn execute_runtime_tool_with_state(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .finish_shared_call(call, &result)?;
             return RuntimeMcpState::format_tool_response(
-                &name,
+                tool_name,
                 result.map_err(|error| crate::mcp::classify_mcp_error(&error))?,
             );
         }
@@ -226,15 +206,6 @@ fn execute_runtime_tool_with_state(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     match tool_name {
-        "MCPTool" => {
-            let input: McpToolRequest = serde_json::from_value(value).map_err(|error| {
-                ToolError::invalid_input(format!("invalid tool input JSON: {error}"))
-            })?;
-            let qualified_name = input.qualified_name.or(input.tool).ok_or_else(|| {
-                ToolError::invalid_input("missing required field `qualifiedName`")
-            })?;
-            mcp_state.call_tool(&qualified_name, input.arguments)
-        }
         "ListMcpResourcesTool" => {
             let input: ListMcpResourcesRequest =
                 serde_json::from_value(value).map_err(|error| {
@@ -317,25 +288,30 @@ impl ToolExecutor for CliToolExecutor {
         }
         let name = tools::canonicalize_tool_name(name);
         if self.tool_registry.has_runtime_tool(&name) {
-            let target = if name == "MCPTool" {
-                serde_json::from_str::<serde_json::Value>(input)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("qualifiedName")
-                            .or_else(|| v.get("tool"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned)
-                    })
-            } else {
-                Some(name)
-            };
             // Discovery captured transport capability once. Classification
             // never waits on a reconnecting server's manager lock.
-            return target.is_some_and(|target| {
-                self.tool_registry.runtime_tool_is_concurrency_safe(&target)
-            });
+            return self.tool_registry.runtime_tool_is_concurrency_safe(&name);
         }
         runtime::tool_concurrency::builtin_is_concurrency_safe(&name, input)
+    }
+
+    fn check_call(
+        &self,
+        tool_name: &str,
+        _input: &str,
+        ctx: &runtime::ToolDispatchContext,
+    ) -> Result<(), ToolError> {
+        // The team's coordinator cannot use the interview's handoff tool.
+        let team = ctx
+            .task_turn
+            .as_ref()
+            .and_then(|turn| turn.collaboration.as_ref())
+            .filter(|_| !(ctx.interview && tool_name == FINISH));
+        team.map_or(Ok(()), |binding| {
+            binding
+                .authorize(&tools::canonicalize_tool_name(tool_name))
+                .map_err(ToolError::policy_denied)
+        })
     }
 
     async fn execute(&self, tool_name: &str, input: &str) -> Result<String, ToolError> {
@@ -360,17 +336,7 @@ impl ToolExecutor for CliToolExecutor {
         input: &str,
         ctx: &runtime::ToolDispatchContext,
     ) -> Result<ToolOutput, ToolError> {
-        // The team's coordinator cannot use the interview's handoff tool.
-        if let Some(binding) = ctx
-            .task_turn
-            .as_ref()
-            .and_then(|turn| turn.collaboration.as_ref())
-            .filter(|_| !(ctx.interview && tool_name == FINISH))
-        {
-            binding
-                .authorize(&tools::canonicalize_tool_name(tool_name))
-                .map_err(ToolError::policy_denied)?;
-        }
+        self.check_call(tool_name, input, ctx)?;
         let operation = ctx
             .background_tasks
             .as_ref()
@@ -380,6 +346,9 @@ impl ToolExecutor for CliToolExecutor {
         if ctx.interview && tool_name == FINISH {
             self.check_allowed_tool("AskUserQuestion")?;
             return self.confirm_interview(input, ctx).await;
+        }
+        if let Some(draft) = ctx.task_draft.as_ref().filter(|_| tool_name == DRAFT) {
+            return save_task_draft(draft, input);
         }
         if let Some(turn) = self.managed_mcp(tool_name, input) {
             let blocked = || ToolError::policy_denied("policy_denied");
@@ -437,10 +406,7 @@ impl CliToolExecutor {
         self.check_external_tool_dispatch(&tool_name, &value, ctx)?;
 
         if ctx.interview && tool_name == "AskUserQuestion" {
-            let mut request =
-                tools::parse_question_request(value).map_err(ToolError::invalid_input)?;
-            runtime::interview::prepare_question(&mut request).map_err(ToolError::invalid_input)?;
-            return self.interview_question(&request, None).await;
+            return self.ask_in_interview(value, ctx).await;
         }
         if tool_name == "AskUserQuestion"
             && self
@@ -470,6 +436,9 @@ impl CliToolExecutor {
             return self.handle_write_plan(&value, ctx).await;
         }
 
+        // Whatever the input says, only this answer of the user lets a request go.
+        let waiver = self.ask_to_waive(&tool_name, &value, ctx).await?;
+
         let is_mcp_tool = self.tool_registry.has_runtime_tool(&tool_name);
         let output_name = tool_name.clone();
         let output = if tool_name == "ToolSearch" {
@@ -484,6 +453,7 @@ impl CliToolExecutor {
             let abort_signal = self.abort_signal.clone();
             let mut ctx = ctx.clone();
             ctx.runtime_observation = self.runtime_observation.clone();
+            ctx.waiver = waiver;
             let workspace = WorkspaceRootHandoff::capture();
             let work_operation = operation.clone();
             tokio::task::spawn_blocking(move || {
@@ -607,6 +577,35 @@ impl CliToolExecutor {
         Ok(prompter.begin_question(request, shown))
     }
 
+    /// Ask the user to drop a request of the run, in every permission mode. The
+    /// question blocks the call, because the answer is for the runtime and not
+    /// for the model. `None` leaves it to the dispatch to refuse or repeat.
+    async fn ask_to_waive(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        ctx: &runtime::ToolDispatchContext,
+    ) -> Result<Option<Arc<runtime::collaboration::Waiver>>, ToolError> {
+        let turn = ctx.task_turn.as_ref();
+        let waives = tool_name == "handoff" && input["action"] == "waive";
+        let turn = turn.filter(|_| waives);
+        let Some(binding) = turn.and_then(|turn| turn.collaboration.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(question) = binding.waiver(input, ctx).map_err(ToolError::new)? else {
+            return Ok(None);
+        };
+        let answers = match self.begin_question(question.request(), None) {
+            Ok(reply) => reply.await,
+            Err(error) => Err(error.to_string()),
+        };
+        let chosen = answers.as_ref().ok();
+        chosen
+            .and_then(|answers| question.answered(answers))
+            .map(|waiver| Some(Arc::new(waiver)))
+            .ok_or_else(|| ToolError::new(binding.not_waived(&question, &answers)))
+    }
+
     async fn confirm_interview(
         &self,
         input: &str,
@@ -666,14 +665,38 @@ impl CliToolExecutor {
                 ],
             }],
         };
-        self.interview_question(&request, Some((action, decision, summary)))
+        self.interview_question(&request, Some((action, decision, summary)), false)
             .await
+    }
+
+    async fn ask_in_interview(
+        &self,
+        value: serde_json::Value,
+        ctx: &runtime::ToolDispatchContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let invalid =
+            |error: String| ToolError::invalid_input(runtime::interview::with_example(&error));
+        let mut request = tools::parse_question_request(value).map_err(invalid)?;
+        runtime::interview::prepare_question(&mut request).map_err(invalid)?;
+        if let Some(draft) = &ctx.task_draft {
+            if !draft.assignment.draftable() {
+                return Ok(superseded_draft());
+            }
+            runtime::collaboration::check_question(&request.fields[0].prompt)
+                .map_err(ToolError::invalid_input)?;
+            request.fields[0].custom_input_hint = Some(format!(
+                "type your own answer, or \"{SKIP_REST}\" to see the draft now"
+            ));
+        }
+        let can_skip_rest = ctx.task_draft.is_some();
+        self.interview_question(&request, None, can_skip_rest).await
     }
 
     async fn interview_question(
         &self,
         request: &QuestionPromptRequest,
         handoff: Option<(&str, Outcome, &str)>,
+        can_skip_rest: bool,
     ) -> Result<ToolOutput, ToolError> {
         let (shown, on_shown) = tokio::sync::oneshot::channel();
         let wait = self.begin_question(request, Some(shown))?;
@@ -711,6 +734,19 @@ impl CliToolExecutor {
                 serde_json::json!({"status":"skipped","id":field.id,"answers":[]}).to_string(),
                 Outcome::Skipped(identity),
             ),
+            (Some(Ok(answers)), None)
+                if can_skip_rest
+                    && answers.iter().any(|answer| {
+                        // An option with these words is an answer to this question.
+                        let mut options = field.options.iter();
+                        skips_rest(&answer.value) && options.all(|o| o.value != answer.value)
+                    }) =>
+            {
+                (
+                    serde_json::json!({"status":"skipped","id":field.id,"answers":[],"next":NO_MORE_QUESTIONS}).to_string(),
+                    Outcome::SkippedRest(identity),
+                )
+            }
             (Some(Ok(answers)), None) => {
                 if (field.kind == QuestionKind::SingleSelect && answers.len() != 1)
                     || answers
@@ -924,6 +960,28 @@ impl CliToolExecutor {
     }
 }
 
+fn save_task_draft(draft: &TaskDraft, input: &str) -> Result<ToolOutput, ToolError> {
+    let input = parse_tool_call_input(input)?;
+    let saved = draft.assignment.draft(&input, &draft.open);
+    let Some(view) = saved.map_err(ToolError::invalid_input)? else {
+        return Ok(superseded_draft());
+    };
+    let mut output = ToolOutput::text(
+        "The draft is saved and shown to the user, who decides whether it starts.".into(),
+    );
+    output.interview = Some(Outcome::Drafted(view));
+    Ok(output)
+}
+
+/// End an interview whose assignment the user stopped or changed.
+fn superseded_draft() -> ToolOutput {
+    let mut output = ToolOutput::text(
+        "Refused. The user stopped or changed this assignment after the interview began.".into(),
+    );
+    output.interview = Some(Outcome::Stop("Interview ended.".into()));
+    output
+}
+
 /// Identifies the tool call that asked, for session-owned interactions.
 fn question_source(ctx: &runtime::ToolDispatchContext) -> Option<String> {
     let call_id = ctx.tool_use_id.as_deref()?;
@@ -1049,7 +1107,8 @@ pub fn permission_policy(
 ) -> Result<PermissionPolicy, String> {
     let base = PermissionPolicy::new(mode)
         .with_permission_rules(feature_config.permission_rules())
-        .with_tool_requirement(FINISH, PermissionMode::ReadOnly);
+        .with_tool_requirement(FINISH, PermissionMode::ReadOnly)
+        .with_tool_requirement(DRAFT, PermissionMode::ReadOnly);
     let base = if memory.is_enabled() {
         let context = runtime::memory::MemoryContext::resolve(
             None,

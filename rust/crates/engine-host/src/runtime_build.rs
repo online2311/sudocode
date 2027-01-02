@@ -569,6 +569,7 @@ pub fn plugin_load_outcome_for_cwd(
 pub fn install_workspace_settings(root: &Path, settings: &runtime::RuntimeConfig) {
     runtime::experiments::init_workspace_flags(root, settings.experiments().clone());
     runtime::session_tasks::init_default_goal_budget(root, settings.goal_default_budget().clone());
+    runtime::collaboration::init_rate_limits(root, settings.collaboration_rate_limits().clone());
 }
 
 pub fn build_runtime_plugin_state_with_loader(

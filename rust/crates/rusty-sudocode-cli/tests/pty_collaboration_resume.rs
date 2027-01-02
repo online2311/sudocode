@@ -68,6 +68,8 @@ fn disabled_teamwork_cannot_approve_an_open_interview() {
     cli.expect("Review this assignment").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
+    // The interview asked the model. Nothing after it does.
+    let asked = env.model_request_count();
 
     let mut cli = env.spawn_with_env(&["--resume", "latest"], OFF);
     cli.set_default_timeout(TIMEOUT);
@@ -77,12 +79,13 @@ fn disabled_teamwork_cannot_approve_an_open_interview() {
         cli.expect("Unknown slash command: /teamwork").unwrap();
     }
     cli.send("/teamwork status\r").unwrap();
-    cli.expect("Review this assignment: review parser").unwrap();
+    cli.expect(r"Review this assignment:\s+review parser")
+        .unwrap();
     cli.send("/teamwork stop\r").unwrap();
     cli.expect("/teamwork Stopped").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), asked);
 }
 
 #[test]
@@ -95,6 +98,7 @@ fn unknown_task_version_preserves_the_collaboration_snapshot() {
     cli.expect("Review this assignment").unwrap();
     cli.send("/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
+    let asked = env.model_request_count();
     let path = common::find_session_transcript(&env.workspace_root().join(".scode/sessions"))
         .unwrap()
         .with_extension("tasks.json");
@@ -112,7 +116,7 @@ fn unknown_task_version_preserves_the_collaboration_snapshot() {
         .unwrap();
     assert_ne!(resumed.expect_eof().unwrap(), 0);
     assert_eq!(std::fs::read(path).unwrap(), snapshot);
-    assert_eq!(env.captured_message_bodies(), Vec::<String>::new());
+    assert_eq!(env.model_request_count(), asked);
 }
 
 #[test]

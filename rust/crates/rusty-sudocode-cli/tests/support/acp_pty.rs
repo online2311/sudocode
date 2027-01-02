@@ -16,6 +16,8 @@ pub(crate) struct Host {
     trace: PathBuf,
     responses: std::collections::VecDeque<Value>,
     incoming: Vec<Value>,
+    /// Every `session_info_update` read so far.
+    pub(crate) infos: Vec<Value>,
 }
 
 impl Host {
@@ -56,7 +58,17 @@ impl Host {
         if !variables.iter().any(|(key, _)| *key == "SCODE_LOG_PATH") {
             variables.push(("SCODE_LOG_PATH", trace_text.as_ref()));
         }
-        let mut terminal = env.spawn_protocol_with_env(args, &variables);
+        let terminal = env.spawn_protocol_with_env(args, &variables);
+        Self::attach(env, terminal, trace, capabilities)
+    }
+
+    /// Open a session in an ACP process that already runs.
+    pub(crate) fn attach(
+        env: &TestEnv,
+        mut terminal: PtySession,
+        trace: PathBuf,
+        capabilities: &Value,
+    ) -> Self {
         terminal.resize(40, 4096).unwrap();
         terminal.set_default_timeout(common::LIVE_TURN_BUDGET);
         let mut host = Self {
@@ -67,6 +79,7 @@ impl Host {
             trace,
             responses: std::collections::VecDeque::new(),
             incoming: Vec::new(),
+            infos: Vec::new(),
         };
         let init = host.request(
             "initialize",
@@ -166,18 +179,23 @@ impl Host {
                 && (value.get("result").is_some() || value.get("error").is_some())
             {
                 self.responses.push_back(value);
+            } else if value["params"]["update"]["sessionUpdate"] == "session_info_update" {
+                self.infos.push(value["params"]["update"].clone());
             }
         }
     }
 
+    /// A request that was already read, if any.
+    pub(crate) fn take_incoming(&mut self, method: &str) -> Option<Value> {
+        let mut incoming = self.incoming.iter();
+        let index = incoming.position(|value| value["method"] == method)?;
+        Some(self.incoming.remove(index))
+    }
+
     #[track_caller]
     pub(crate) fn incoming_request(&mut self, method: &str) -> Value {
-        if let Some(index) = self
-            .incoming
-            .iter()
-            .position(|value| value["method"] == method)
-        {
-            return self.incoming.remove(index);
+        if let Some(request) = self.take_incoming(method) {
+            return request;
         }
         let message = self
             .expect_line(&format!(
@@ -193,13 +211,17 @@ impl Host {
     }
 
     pub(crate) fn respond(&mut self, request: &Value, result: &Value) {
+        self.reply(&json!({"jsonrpc":"2.0","id":request["id"],"result":result}));
+    }
+
+    pub(crate) fn respond_error(&mut self, request: &Value, code: i32) {
+        let error = json!({"code":code,"message":"refused"});
+        self.reply(&json!({"jsonrpc":"2.0","id":request["id"],"error":error}));
+    }
+
+    fn reply(&mut self, message: &Value) {
         let newline = if cfg!(windows) { "\r" } else { "\n" };
-        self.terminal
-            .send(&format!(
-                "{}{newline}",
-                json!({"jsonrpc":"2.0","id":request["id"],"result":result})
-            ))
-            .unwrap();
+        self.terminal.send(&format!("{message}{newline}")).unwrap();
     }
 
     pub(crate) fn submit(&mut self, client: &str, text: &str, delivery: &str) -> Value {

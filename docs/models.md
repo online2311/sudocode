@@ -123,6 +123,17 @@ reported usage, and never retries that refusal. The live compatibility report
 lists these outcomes as `REFUSED`, separately from successful answers and outages.
 See [Anthropic's refusal protocol](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback).
 
+## Used up quota and broken streams
+
+When a provider reports a used up quota, the turn ends at once instead of
+retrying ([which signals count](usage.md#teamwork)). An OpenAI-format stream
+can also report an error after it started with HTTP 200. A temporary one is
+retried like a dropped connection; any other fails the turn. An error that has
+only a text counts as temporary, unless the text says that the context is too
+long. A stream that closes without an end event keeps its text and has the stop
+reason `incomplete`. Compaction never installs a summary that ended that way or
+at the output limit.
+
 ## Provider-specific handling
 
 Anthropic SSE `error` events stop the response with the provider's error

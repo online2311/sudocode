@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 mod goal_work;
 use goal::{Command, Status, TaskSpec, Tasks};
+pub(crate) use goal_work::check_required;
 use goal_work::Work;
 pub use goal_work::{AddedEdit, StartedCheck};
 use serde::{Deserialize, Serialize};
@@ -504,7 +505,7 @@ impl State {
                 workspace_cleared: false,
             });
         };
-        let state: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut state: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if !matches!(state.version, 1 | 2) {
             return Err(format!(
                 "Unsupported session task version {}. Upgrade scode before editing this session.",
@@ -521,6 +522,9 @@ impl State {
             .is_some_and(|p| p.goal_id != state.goal_id())
         {
             return Err("Session progress refers to a different goal".into());
+        }
+        if let Some(run) = &mut state.collaboration {
+            run.stop_unreadable();
         }
         Ok(state)
     }
@@ -662,6 +666,9 @@ impl Session {
     /// Explicit operator overrides and pre-session lists remain readable.
     #[must_use]
     pub fn current_todos(&self) -> Vec<Todo> {
+        if let Some(own) = self.own_todos() {
+            return own.list();
+        }
         if let Some(path) = self.persistence_path().filter(|_| !todo_override()) {
             let fs = self.fs_handle();
             let path = storage_path(path);
@@ -721,6 +728,10 @@ impl TaskStore {
         self.fs.as_ref()
     }
 
+    pub(crate) fn transcript(&self) -> &Path {
+        Path::new(&self.transcript)
+    }
+
     pub(crate) fn collaboration_sid(&self) -> &str {
         &self.sid
     }
@@ -772,6 +783,11 @@ impl TaskStore {
         Err("Another session owns this collaboration or its execution is unconfirmed".into())
     }
 
+    /// Whether `owner` is another session that still runs.
+    pub(crate) fn is_live(&self, owner: &ExecutionOwner) -> bool {
+        self.writer.execution_owner_state(Some(owner)) == Ok(ExecutionOwnerState::Live)
+    }
+
     pub(crate) fn collaboration_owner_retired(
         &self,
         owner: Option<&ExecutionOwner>,
@@ -799,6 +815,11 @@ impl TaskStore {
         let mut state = State::decode(bytes.as_deref(), &self.sid)?;
         let value = apply(&mut state)?;
         state.tasks.validate()?;
+        // An event without a snapshot that refers to it has no effect. The other
+        // way round, the snapshot would refer to an event that does not exist.
+        if let Some(run) = &mut state.collaboration {
+            run.save_events(self.fs.as_ref(), self.transcript())?;
+        }
         // A v1 writer would silently drop the run and its delivery receipts.
         if state.collaboration.is_some() || !state.teamwork_receipts.is_empty() {
             state.version = 2;
@@ -884,7 +905,11 @@ impl TaskStore {
         &self,
         f: impl FnOnce(&mut Option<crate::collaboration::Run>) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.change(|state| {
+        let mut unsaved = Vec::new();
+        let result = self.change(|state| {
+            if let Some(run) = &mut state.collaboration {
+                unsaved = run.settle_unsaved();
+            }
             let result = f(&mut state.collaboration)?;
             if state.tasks.ready()
                 && state
@@ -895,7 +920,11 @@ impl TaskStore {
                 return Err("Pause the active goal before starting collaboration".into());
             }
             Ok(result)
-        })
+        });
+        if result.is_err() {
+            crate::collaboration::remember(self, unsaved);
+        }
+        result
     }
 
     pub fn collaboration(&self) -> Result<Option<crate::collaboration::Run>, String> {
@@ -960,6 +989,7 @@ impl TaskStore {
             display: String::new(),
             source: crate::turn_input::InputSource::Goal(ticket),
             pasted: Vec::new(),
+            brings: None,
             attachments: Vec::new(),
         }))
     }
@@ -1060,12 +1090,19 @@ pub struct TaskTurn {
     /// The model ended the goal during this turn. `finish` reports it once the
     /// turn's usage is counted.
     ended: Arc<AtomicBool>,
+    /// Loading the session stopped its run, and the user has to know.
+    pub(crate) stopped_run: bool,
+    /// The run of which this turn tells the model that the user stopped it.
+    stop_told: Option<Uuid>,
 }
 
 impl TaskTurn {
     pub fn begin(store: TaskStore, ticket: Option<Uuid>) -> Result<(Self, Option<String>), String> {
         let mut state = store.read()?;
         let owner = store.writer.execution_owner()?;
+        if let Some(run) = &mut state.collaboration {
+            run.recover_ended(&owner, &store);
+        }
         if let Some(ticket) = ticket {
             if !state.tasks.ready()
                 || !state.claim.as_ref().is_some_and(|claim| {
@@ -1097,6 +1134,8 @@ impl TaskTurn {
             .filter(|run| run.running_in(store.workspace()));
         let root = store.fs.host_workspace_root();
         let workspace = root.as_deref().and_then(Mark::capture);
+        let run = state.collaboration.as_ref();
+        let stop = run.and_then(crate::collaboration::Run::stop_notice);
         let turn = Self {
             collaboration: collaboration.map(|run| run.bind(store.clone())),
             store,
@@ -1107,6 +1146,11 @@ impl TaskTurn {
             workspace: workspace.clone(),
             active: state.tasks.ready(),
             ended: Arc::default(),
+            stop_told: stop.as_ref().map(|(id, _)| *id),
+            stopped_run: state
+                .collaboration
+                .as_ref()
+                .is_some_and(crate::collaboration::Run::stop_unreported),
         };
         let context = state.tasks.spec().filter(|_| state.tasks.ready()).map(|spec| {
             let mut message = format!("<system-reminder>\nCurrent session goal\n{}\n{}\n", spec.markdown(), spec.required_checks_line());
@@ -1125,7 +1169,7 @@ impl TaskTurn {
             message.push_str("\nRespect new user direction. Keep TodoWrite concise for multi-step work, skip it for a simple step. Verify the outcome before update_goal complete. After file changes it requires checks, the exact commands that passed on the final files, or unverified with a reason if no command can check the result. Propose corrections with update_goal proposed and wait for the user's decision.\n</system-reminder>");
             message
         });
-        let context = context.or_else(|| collaboration.map(crate::collaboration::Run::reminder));
+        let context = context.or_else(|| collaboration.map(|run| turn.store.reminder_of(run)));
         let moved = match (state.workspace.as_ref(), workspace.as_ref()) {
             (Some(before), Some(now)) if before != now => {
                 root.as_deref().map(|root| before.notice(now, root))
@@ -1134,7 +1178,8 @@ impl TaskTurn {
             (None, Some(now)) if state.workspace_cleared => Some(now.entered_notice()),
             _ => None,
         };
-        let reminders: Vec<_> = moved.into_iter().chain(context).collect();
+        let stop = stop.map(|(_, text)| format!("<system-reminder>\n{text}\n</system-reminder>"));
+        let reminders: Vec<_> = moved.into_iter().chain(stop).chain(context).collect();
         Ok((turn, (!reminders.is_empty()).then(|| reminders.join("\n"))))
     }
 
@@ -1209,7 +1254,7 @@ impl TaskTurn {
         }
         // Nobody reviews this text, unlike a task that the user writes or accepts.
         if let Command::Create(spec, _) = &command {
-            goal_work::check_required(spec)?;
+            check_required(spec)?;
         }
         let command = self.store.with_default_budget(command);
         let proof = match &command {
@@ -1406,6 +1451,10 @@ impl TaskTurn {
             if let Err(error) = self.record_workspace(!summary.tool_results.is_empty()) {
                 tracing::warn!(%error, "could not record the workspace commit");
             }
+            let told = self.stop_told.map(|run| self.store.stop_told(run));
+            if let Some(Err(error)) = told {
+                tracing::warn!(%error, "the model learns again that the run was stopped");
+            }
         }
         self.finish_goal(id, summary, elapsed_ms)
     }
@@ -1428,6 +1477,10 @@ impl TaskTurn {
             .unwrap_or_else(|error| Err(format!("workspace mark worker failed: {error}")));
             if let Err(error) = recorded {
                 tracing::warn!(%error, "could not record the workspace commit");
+            }
+            let told = self.stop_told.map(|run| self.store.stop_told(run));
+            if let Some(Err(error)) = told {
+                tracing::warn!(%error, "the model learns again that the run was stopped");
             }
         }
         self.finish_goal(id, summary, elapsed_ms)

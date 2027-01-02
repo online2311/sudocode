@@ -108,6 +108,7 @@ pub struct CapturedRequest {
 pub struct MockAnthropicService {
     base_url: String,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    rejected: Arc<Mutex<Vec<CapturedRequest>>>,
     model_catalog: Arc<Mutex<Option<Value>>>,
     shutdown: Option<oneshot::Sender<()>>,
     join_handle: JoinHandle<()>,
@@ -126,6 +127,8 @@ impl MockAnthropicService {
         let catalog_state = Arc::clone(&model_catalog);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         let request_state = Arc::clone(&requests);
+        let rejected = Arc::new(Mutex::new(Vec::new()));
+        let rejected_state = Arc::clone(&rejected);
 
         let join_handle = tokio::spawn(async move {
             loop {
@@ -136,9 +139,16 @@ impl MockAnthropicService {
                             break;
                         };
                         let request_state = Arc::clone(&request_state);
+                        let rejected_state = Arc::clone(&rejected_state);
                         let catalog_state = Arc::clone(&catalog_state);
                         tokio::spawn(async move {
-                            let _ = handle_connection(socket, request_state, catalog_state).await;
+                            let _ = handle_connection(
+                                socket,
+                                request_state,
+                                rejected_state,
+                                catalog_state,
+                            )
+                            .await;
                         });
                     }
                 }
@@ -148,6 +158,7 @@ impl MockAnthropicService {
         Ok(Self {
             base_url: format!("http://{address}"),
             requests,
+            rejected,
             model_catalog,
             shutdown: Some(shutdown_tx),
             join_handle,
@@ -166,6 +177,12 @@ impl MockAnthropicService {
 
     pub async fn captured_requests(&self) -> Vec<CapturedRequest> {
         self.requests.lock().await.clone()
+    }
+
+    /// Inference requests without a scenario marker, which got an error. A test
+    /// that expects no request at all has to look here as well.
+    pub async fn rejected_requests(&self) -> Vec<CapturedRequest> {
+        self.rejected.lock().await.clone()
     }
 }
 
@@ -215,6 +232,8 @@ enum Scenario {
     AutoCompactTriggered,
     TokenCostReporting,
     SingleTurnText,
+    /// A text that ends at the output limit.
+    CutOffText,
     MultiTurnContext,
     EditFileRoundtrip,
     GlobSearchRoundtrip,
@@ -376,6 +395,7 @@ impl Scenario {
             "auto_compact_triggered" => Some(Self::AutoCompactTriggered),
             "token_cost_reporting" => Some(Self::TokenCostReporting),
             "single_turn_text" => Some(Self::SingleTurnText),
+            "cut_off_text" => Some(Self::CutOffText),
             "multi_turn_context" => Some(Self::MultiTurnContext),
             "edit_file_roundtrip" => Some(Self::EditFileRoundtrip),
             "glob_search_roundtrip" => Some(Self::GlobSearchRoundtrip),
@@ -466,6 +486,7 @@ impl Scenario {
             Self::AutoCompactTriggered => "auto_compact_triggered",
             Self::TokenCostReporting => "token_cost_reporting",
             Self::SingleTurnText => "single_turn_text",
+            Self::CutOffText => "cut_off_text",
             Self::MultiTurnContext => "multi_turn_context",
             Self::EditFileRoundtrip => "edit_file_roundtrip",
             Self::GlobSearchRoundtrip => "glob_search_roundtrip",
@@ -530,6 +551,7 @@ const SSE_RESPONSE_HEADERS: &[u8] =
 async fn handle_connection(
     mut socket: tokio::net::TcpStream,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    rejected: Arc<Mutex<Vec<CapturedRequest>>>,
     model_catalog: Arc<Mutex<Option<Value>>>,
 ) -> io::Result<()> {
     let (method, path, headers, raw_body) = read_http_request(&mut socket).await?;
@@ -575,31 +597,35 @@ async fn handle_connection(
         socket.write_all(response.as_bytes()).await?;
         return Ok(());
     }
+    let mut captured = CapturedRequest {
+        method,
+        path,
+        headers,
+        scenario: String::new(),
+        stream: request.stream,
+        raw_body,
+    };
     let Some(scenario) = detect_scenario(&request) else {
         // A malformed fixture is a non-retryable request error, not a dropped
         // connection that makes clients spend minutes retrying transport I/O.
+        rejected.lock().await.push(captured);
         let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"missing parity scenario"}}"#;
         let response = http_response("400 Bad Request", "application/json", body, &[]);
         socket.write_all(response.as_bytes()).await?;
         return Ok(());
     };
 
-    let path_for_count = path.clone();
-    requests.lock().await.push(CapturedRequest {
-        method,
-        path,
-        headers,
-        scenario: scenario.name().to_string(),
-        stream: request.stream,
-        raw_body,
-    });
+    let scripted_error = scripted_model_error(&request, &captured.headers);
+    let path_for_count = captured.path.clone();
+    captured.scenario = scenario.name().to_string();
+    requests.lock().await.push(captured);
 
-    if scenario == Scenario::ToolConcurrency
-        && pending_concurrency_calls(&request).is_empty()
-        && request.messages.iter().flat_map(|m| &m.content).any(|block| {
-            matches!(block, InputContentBlock::Text { text } if text.contains("FAIL_AFTER_TOOLS"))
-        })
-    {
+    if let Some(response) = scripted_error {
+        socket.write_all(response.as_bytes()).await?;
+        return Ok(());
+    }
+
+    if scenario == Scenario::ToolConcurrency && fails_after_tools(&request) {
         let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"mock: parent failed after tool handoff"}}"#;
         socket
             .write_all(http_response("400 Bad Request", "application/json", body, &[]).as_bytes())
@@ -937,6 +963,52 @@ fn normalize_system_field(raw_body: &str) -> String {
     }
 }
 
+/// Whether the turn that ran these tools has to fail afterwards.
+fn fails_after_tools(request: &MessageRequest) -> bool {
+    pending_concurrency_calls(request).is_empty()
+        && request.messages.iter().flat_map(|m| &m.content).any(|block| {
+            matches!(block, InputContentBlock::Text { text } if text.contains("FAIL_AFTER_TOOLS"))
+        })
+}
+
+/// The error response that this model gives now. A prompt names a file that maps
+/// model names to `{status, body}`, so a test can change it between requests.
+/// `<model> <API key>` names the model on one account only, and `verdict` any model
+/// that is asked for the verdict of a review.
+fn scripted_model_error(
+    request: &MessageRequest,
+    headers: &HashMap<String, String>,
+) -> Option<String> {
+    let mut blocks = request.messages.iter().flat_map(|message| &message.content);
+    let path = blocks.find_map(|block| {
+        let InputContentBlock::Text { text } = block else {
+            return None;
+        };
+        let (_, path) = text.split_once("MODEL_ERRORS_FILE:")?;
+        serde_json::Deserializer::from_str(path)
+            .into_iter::<String>()
+            .next()?
+            .ok()
+    })?;
+    let errors = std::fs::read_to_string(path).expect("model error file");
+    let errors: Value = serde_json::from_str(&errors).expect("model error JSON");
+    let model = &request.model;
+    let on_account = |key| errors.get(format!("{model} {key}"));
+    let error = errors
+        .get(model)
+        .or_else(|| headers.get("x-api-key").and_then(on_account))
+        .or_else(|| errors.get("verdict").filter(|_| asks_verdict(request)))?;
+    let status = error["status"].as_str().expect("scripted error status");
+    let body = error["body"].to_string();
+    // A provider can also fail after it accepted the request.
+    Some(if status.starts_with("200") {
+        let frame = format!("event: error\ndata: {body}\n\n");
+        http_response(status, "text/event-stream", &frame, &[])
+    } else {
+        http_response(status, "application/json", &body, &[])
+    })
+}
+
 fn find_header_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n")
 }
@@ -952,6 +1024,8 @@ struct ConcurrencyCall {
     id: String,
     name: String,
     input: Value,
+    /// Sent in place of `input`, for arguments that are no JSON.
+    stream_input: Option<String>,
 }
 
 // The PTY fixture supplies the provider's batch, then drives actual tools.
@@ -1058,6 +1132,7 @@ fn pending_concurrency_calls(request: &MessageRequest) -> Vec<ConcurrencyCall> {
             id: call["id"].as_str().expect("call id").to_string(),
             name: call["name"].as_str().expect("call name").to_string(),
             input: call["input"].clone(),
+            stream_input: call["stream_input"].as_str().map(str::to_string),
         })
         .collect()
 }
@@ -1954,7 +2029,65 @@ fn grill_me_response(request: &MessageRequest, scenario: Scenario) -> MessageRes
     )
 }
 
+/// Asks a reviewer for the verdict that its reply lacks.
+const VERDICT_QUESTION: &str = "Your reply does not end with a verdict";
+
+fn asks_verdict(request: &MessageRequest) -> bool {
+    let mut last = request.messages.last().into_iter();
+    last.any(|message| {
+        message.content.iter().any(|block| {
+            matches!(block, InputContentBlock::Text { text } if text.contains(VERDICT_QUESTION))
+        })
+    })
+}
+
+/// The answer to that question. The brief can name it behind the reply, as in
+/// `REVIEW_SAYS:["reply","answer"]`. Any other reviewer did not approve. With
+/// `READS_FOR_VERDICT:"path"` the reviewer first wants to read that file.
+fn verdict_answer(request: &MessageRequest) -> Option<String> {
+    const READ: &str = "toolu_read_for_verdict";
+    let mut last = request.messages.last()?.content.iter();
+    let has_read = last.any(|block| {
+        matches!(block, InputContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == READ)
+    });
+    if !has_read && !asks_verdict(request) {
+        return None;
+    }
+    let path = brief_value(request, "READS_FOR_VERDICT:");
+    if let Some(path) = path.filter(|_| !has_read) {
+        let input = json!({"path": path}).to_string();
+        return Some(tool_use_sse(READ, "read_file", &[&input]));
+    }
+    let mut says = review_says(request).into_iter();
+    let answer = says.nth(1).unwrap_or_else(|| "CHANGES_REQUESTED".into());
+    Some(final_text_sse(&answer))
+}
+
+/// What the brief makes a reviewer say, or a verifier after its commands.
+fn review_says(request: &MessageRequest) -> Vec<String> {
+    let says = brief_value(request, "REVIEW_SAYS:");
+    says.map_or_else(Vec::new, |says| {
+        serde_json::from_value(says).expect("REVIEW_SAYS texts")
+    })
+}
+
+/// The JSON behind `marker` in a brief.
+fn brief_value(request: &MessageRequest, marker: &str) -> Option<Value> {
+    let mut blocks = request.messages.iter().flat_map(|message| &message.content);
+    blocks.find_map(|block| {
+        let InputContentBlock::Text { text } = block else {
+            return None;
+        };
+        let (_, value) = text.split_once(marker)?;
+        let mut value = serde_json::Deserializer::from_str(value).into_iter();
+        Some(value.next()?.expect(marker))
+    })
+}
+
 fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
+    if let Some(answer) = verdict_answer(request) {
+        return answer;
+    }
     let render: fn(&MessageRequest, Scenario) -> String = match scenario {
         Scenario::PlanExecutionRoundtrip
         | Scenario::QuestionMarkdownMany
@@ -1997,6 +2130,7 @@ fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
         Scenario::ToolLoopContextGrowth => stream_tool_loop_context_growth,
         Scenario::TokenCostReporting => stream_token_cost_reporting,
         Scenario::SingleTurnText => stream_single_turn_text,
+        Scenario::CutOffText => stream_cut_off_text,
         Scenario::MultiTurnContext => stream_multi_turn_context,
         Scenario::EditFileRoundtrip => stream_edit_file_roundtrip,
         Scenario::GlobSearchRoundtrip => stream_glob_search_roundtrip,
@@ -2063,9 +2197,17 @@ fn stream_spinner_activity(_request: &MessageRequest, _scenario: Scenario) -> St
 fn stream_tool_concurrency(request: &MessageRequest, _scenario: Scenario) -> String {
     let calls = pending_concurrency_calls(request);
     if calls.is_empty() {
-        final_text_sse("Concurrency batch done.")
+        let says = review_says(request);
+        final_text_sse(
+            says.first()
+                .map_or("Concurrency batch done.", String::as_str),
+        )
     } else {
-        let inputs: Vec<_> = calls.iter().map(|call| call.input.to_string()).collect();
+        let input = |call: &ConcurrencyCall| {
+            let raw = call.stream_input.clone();
+            raw.unwrap_or_else(|| call.input.to_string())
+        };
+        let inputs: Vec<_> = calls.iter().map(input).collect();
         let chunks: Vec<_> = inputs.iter().map(|input| [input.as_str()]).collect();
         let uses: Vec<_> = calls
             .iter()
@@ -2461,7 +2603,16 @@ fn stream_single_turn_text(request: &MessageRequest, _scenario: Scenario) -> Str
     if request.messages.last().is_some_and(|message| message.content.iter().any(|block| matches!(block, InputContentBlock::Text { text } if text.contains("REVIEW_VERDICT_APPROVED")))) {
         return final_text_sse("APPROVED");
     }
+    if let Some(reply) = review_says(request).first() {
+        return final_text_sse(reply);
+    }
     final_text_sse("The answer is 4")
+}
+
+fn stream_cut_off_text(request: &MessageRequest, _scenario: Scenario) -> String {
+    let says = review_says(request);
+    let text = says.first().map_or("The color is not", String::as_str);
+    final_text_sse(text).replace(r#""end_turn""#, r#""max_tokens""#)
 }
 
 fn stream_multi_turn_context(request: &MessageRequest, _scenario: Scenario) -> String {
@@ -3254,6 +3405,10 @@ fn build_message_response(request: &MessageRequest, scenario: Scenario) -> Messa
         Scenario::SingleTurnText => {
             text_message_response("msg_single_turn_text", "The answer is 4")
         }
+        Scenario::CutOffText => MessageResponse {
+            stop_reason: Some("max_tokens".into()),
+            ..text_message_response("msg_cut_off_text", "The color is not")
+        },
         Scenario::MultiTurnContext => {
             let turn_count = request.messages.iter().filter(|m| m.role == "user").count();
             if turn_count <= 1 {
@@ -3713,6 +3868,7 @@ fn request_id_for(scenario: Scenario) -> &'static str {
         Scenario::AutoCompactTriggered => "req_auto_compact_triggered",
         Scenario::TokenCostReporting => "req_token_cost_reporting",
         Scenario::SingleTurnText => "req_single_turn_text",
+        Scenario::CutOffText => "req_cut_off_text",
         Scenario::MultiTurnContext => "req_multi_turn_context",
         Scenario::EditFileRoundtrip => "req_edit_file_roundtrip",
         Scenario::GlobSearchRoundtrip => "req_glob_search_roundtrip",
