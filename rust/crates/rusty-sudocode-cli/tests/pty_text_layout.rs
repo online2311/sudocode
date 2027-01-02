@@ -414,6 +414,14 @@ fn compact_read_keeps_input_and_reveals_source_on_demand() {
         env.timeout(),
         "unfolded read source",
     );
+    sess.send("\x1b").unwrap();
+    common::expect_screen(
+        &sess,
+        |s| s.contains("Tool history") && s.contains("fixture.txt") && !s.contains("XXXXX"),
+        env.timeout(),
+        "back to saved reads",
+    );
+    sess.send("\x1b").unwrap();
     common::expect_input_line(&sess, "草稿draft", env.timeout(), "draft after inspecting");
     sess.send("\x15").unwrap();
     common::expect_input_line_cleared(&sess, env.timeout(), "clear draft");

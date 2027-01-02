@@ -539,6 +539,15 @@ fn inspect_resumed_calls_by_scope_without_a_visible_index() {
         env.timeout(),
         "record and saved attachment",
     );
+    cli.send("\x1b").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("Tool history") && s.contains("1 item  ") && !s.contains("ONLY_IN_OUTPUT"),
+        env.timeout(),
+        "Esc returns to the original scoped page without printing the attachment",
+    );
+    cli.send("\x1b").unwrap();
+    common::expect_input_line_cleared(&cli, env.timeout(), "close inspector");
     cli.send("/inspect no-such-scope\r").unwrap();
     common::expect_screen(
         &cli,
@@ -611,7 +620,6 @@ fn inspect_stored_output_before_an_active_turn_releases_the_session() {
         110,
     );
     common::expect_input_line_cleared(&cli, env.timeout(), "ready");
-    let marker = common::turn_status_marker(&cli);
     let prompt = env.tool_batch_prompt(&serde_json::json!([{
         "id": "next-read", "name": "read_file", "input": {"path": "next.txt"},
         "stream_wait_for": gate, "stream_pause_at": "arguments"
@@ -622,6 +630,18 @@ fn inspect_stored_output_before_an_active_turn_releases_the_session() {
         |_| gate.with_extension("ready").exists(),
         env.timeout(),
         "real turn is still streaming",
+    );
+    let second_gate = env.workspace_root().join("queued-release");
+    let queued = env.tool_batch_prompt(&serde_json::json!([{
+        "id": "queued-read", "name": "read_file", "input": {"path": "next.txt"},
+        "stream_wait_for": second_gate, "stream_pause_at": "arguments"
+    }]));
+    cli.send(&format!("{queued}\t")).unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("↳ queued:"),
+        env.timeout(),
+        "queued next turn",
     );
     cli.send("/inspect workspace\r").unwrap();
     common::expect_screen(
@@ -638,7 +658,123 @@ fn inspect_stored_output_before_an_active_turn_releases_the_session() {
         "the busy snapshot can read its own saved attachment",
     );
     fs::write(gate, "continue").unwrap();
-    common::expect_turn_complete_after(&cli, &marker, env.timeout(), "original turn finishes");
+    common::expect_screen(
+        &cli,
+        |s| second_gate.with_extension("ready").exists() && s.contains("ONLY_IN_OUTPUT"),
+        env.timeout(),
+        "inspection stays open without holding the next turn",
+    );
+    cli.send("\x1b").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("Tool history"),
+        env.timeout(),
+        "back to calls",
+    );
+    cli.send("\x1b").unwrap();
+    // This turn is held open, so its spinner must keep changing.
+    common::expect_screen(
+        &cli,
+        |s| !s.contains("Tool history") && s.lines().any(|line| line.trim() == "❯"),
+        env.timeout(),
+        "back to composer during the queued turn",
+    );
+    let marker = common::turn_status_marker(&cli);
+    fs::write(second_gate, "continue").unwrap();
+    common::expect_turn_complete_after(&cli, &marker, env.timeout(), "queued turn finishes");
     cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn tool_details_scroll_in_place_and_return_to_the_filtered_selection_and_draft() {
+    let env = TestEnv::new_mock("inspect-detail");
+    let path = saved_tool_history(&env);
+    let mut cli = env.spawn_with_env_at_size(
+        &["--resume", path.to_str().unwrap()],
+        &[("PAGER", "cat")],
+        30,
+        84,
+    );
+    let wait = |cli: &pty_expect::PtySession, needle: &str| {
+        common::expect_screen(cli, |s| s.contains(needle), env.timeout(), needle);
+    };
+    common::expect_input_line_cleared(&cli, env.timeout(), "ready");
+    cli.send("keep my draft").unwrap();
+    common::expect_input_line(&cli, "keep my draft", env.timeout(), "draft");
+    cli.send("\x0f").unwrap();
+    wait(&cli, "Tool history");
+    cli.send("bash").unwrap();
+    wait(&cli, "3 matches");
+    cli.send("\x1b[B").unwrap();
+    wait(&cli, "> Bash · command make test");
+    cli.send("\r").unwrap();
+    wait(&cli, "NOISY_MIDDLE");
+    wait(&cli, "Esc/← back");
+    cli.send("\x1b[D").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| {
+            s.contains("3 matches")
+                && s.contains("> Bash · command make test")
+                && !s.contains("NOISY_MIDDLE")
+        },
+        env.timeout(),
+        "left restores the highlighted row and filter, without writing to history",
+    );
+    cli.send("\x1b[A").unwrap();
+    wait(&cli, "> exit 101");
+    cli.send("\r").unwrap();
+    wait(&cli, "Tool details · rows 1–");
+    cli.send("\x1b[6~").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| s.contains("Tool details") && !s.contains("Tool details · rows 1–"),
+        env.timeout(),
+        "page down",
+    );
+    cli.send("\x1b[5~").unwrap();
+    wait(&cli, "Tool details · rows 1–");
+    cli.send("\x1b[B").unwrap();
+    wait(&cli, "Tool details · rows 2–");
+    cli.send("\x1b[A").unwrap();
+    wait(&cli, "Tool details · rows 1–");
+    let visible_at_end = |screen: &str| {
+        let (_, view) = screen.split_once("╭─ Tool details · rows ")?;
+        let (body, controls) = view.split_once("╰─")?;
+        let (_, range) = body.lines().next()?.split_once('–')?;
+        let (end, total) = range.split_once('/')?;
+        (end == total && body.contains("NOISY") && controls.contains("Esc/← back"))
+            .then(|| body.lines().filter(|row| row.starts_with('│')).count())
+    };
+    cli.send("\x1b[F").unwrap();
+    common::expect_screen(
+        &cli,
+        |s| visible_at_end(s).is_some_and(|rows| rows >= 8),
+        env.timeout(),
+        "end of the saved output",
+    );
+    cli.resize(12, 51).unwrap();
+    common::expect_screen(
+        &cli,
+        |s| visible_at_end(s).is_some_and(|rows| (1..=3).contains(&rows)),
+        env.timeout(),
+        "end remains visible in a short, narrow terminal",
+    );
+    cli.resize(30, 84).unwrap();
+    common::expect_screen(
+        &cli,
+        |s| visible_at_end(s).is_some_and(|rows| rows >= 8),
+        env.timeout(),
+        "end remains visible after restoring the window",
+    );
+    cli.send("\x1b[H").unwrap();
+    wait(&cli, "Tool details · rows 1–");
+    cli.send("\x1b").unwrap();
+    wait(&cli, "3 matches");
+    cli.send("\x1b").unwrap();
+    common::expect_input_line(&cli, "keep my draft", env.timeout(), "composer restored");
+    assert_eq!(env.captured_message_bodies().len(), 0);
+    cli.send("\x15/exit\r").unwrap();
     assert_eq!(cli.expect_eof().unwrap(), 0);
 }
