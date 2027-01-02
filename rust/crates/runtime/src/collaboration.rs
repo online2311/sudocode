@@ -891,28 +891,7 @@ impl TaskStore {
                         draft::not_correctable,
                     )
                 })?;
-            let terminal_cleanup = matches!(args, "stop" | "abandon");
-            let mut reclaimed = false;
-            if !is_control(args) || terminal_cleanup {
-                let owner = self.collaboration_owner()?;
-                if let Some(previous) = &run.owner {
-                    self.check_collaboration_owner(previous, terminal_cleanup)?;
-                    if previous != &owner && terminal_cleanup {
-                        reclaimed = true;
-                        for member in run.members.values_mut() {
-                            member.stopping = false;
-                        }
-                    } else if previous != &owner && run.working() {
-                        if args != "resume" {
-                            return Err(format!("The process that ran the active members ended. Use {0} resume to continue without them, or {0} stop.", mode.slash()));
-                        }
-                        run.interrupt();
-                    }
-                }
-                run.owner = Some(owner);
-            } else {
-                self.take_command(run, args)?;
-            }
+            let reclaimed = self.take_command(run, args)?;
             run.accept_delivery(args, delivery)?;
             run.left = args == "status" && self.left_by_process(run)?;
             let mut reply = run.command(
@@ -924,28 +903,6 @@ impl TaskStore {
             )?;
             if start || correction.is_some() {
                 reply.interview = run.interview();
-            }
-            if args == "status" && run.phase == Phase::Running {
-                let unclaimed = run.owner.as_ref() != Some(&self.collaboration_owner()?);
-                let can_resume = match &run.owner {
-                    Some(previous) => self.check_collaboration_owner(previous, false).is_ok(),
-                    None => self.collaboration_owner_retired(None)?,
-                };
-                if unclaimed && can_resume {
-                    if run.working() {
-                        let _ = write!(
-                            reply.message,
-                            "\nThe process that ran the active members ended. Use {0} resume to continue without them, or {0} stop.",
-                            mode.slash()
-                        );
-                    } else {
-                        let _ = write!(
-                            reply.message,
-                            "\nUse {0} resume to claim execution in this session, or {0} stop.",
-                            mode.slash()
-                        );
-                    }
-                }
             }
             if correction.is_some() {
                 // A host that starts the interview shows its message instead.
@@ -1198,31 +1155,7 @@ impl Run {
         let mut cancel = Vec::new();
         let mut request = None;
         let mut mark_stopping = false;
-        let args = if self.mode == Mode::Teamwork {
-            if let Some(patch) = args.strip_prefix("spec ") {
-                self.revise(patch)?;
-                "status"
-            } else if let Some(text) = args.strip_prefix("revise ") {
-                self.correct(text.trim())?;
-                "status"
-            } else if let Some(revision) = args.strip_prefix("approve ") {
-                if revision.parse::<usize>().ok() != Some(self.specs.len()) {
-                    return Err(
-                        "Outdated approval. Check /teamwork status for the current spec.".into(),
-                    );
-                }
-                "approve"
-            } else if args == "approve" && self.specs.len() > 1 {
-                return Err(format!(
-                    "Specify the revision with /teamwork approve {}",
-                    self.specs.len()
-                ));
-            } else {
-                args
-            }
-        } else {
-            args
-        };
+        let args = self.normalize_teamwork_command(args)?;
         match args {
             "stop"
                 if self.active()
@@ -1284,13 +1217,46 @@ impl Run {
         if let Some(remote) = &mut self.remote {
             start = remote.command(args, &mut self.phase, start)?;
         }
+        if mark_stopping {
+            for member in self.members.values_mut() {
+                member.stopping = member.all_agent_ids().iter().any(|id| !id.is_empty());
+            }
+        }
         Ok(Reply {
+            run_id: self.id,
             message: self.approval_view_in(root),
             prompt: start.then(|| self.start_prompt()),
             request,
             interview: None,
             cancel,
         })
+    }
+
+    fn normalize_teamwork_command<'a>(&mut self, args: &'a str) -> Result<&'a str, String> {
+        if self.mode != Mode::Teamwork {
+            return Ok(args);
+        }
+        if let Some(patch) = args.strip_prefix("spec ") {
+            self.revise(patch)?;
+            Ok("status")
+        } else if let Some(text) = args.strip_prefix("revise ") {
+            self.correct(text.trim())?;
+            Ok("status")
+        } else if let Some(revision) = args.strip_prefix("approve ") {
+            if revision.parse::<usize>().ok() != Some(self.specs.len()) {
+                return Err(
+                    "Outdated approval. Check /teamwork status for the current spec.".into(),
+                );
+            }
+            Ok("approve")
+        } else if args == "approve" && self.specs.len() > 1 {
+            Err(format!(
+                "Specify the revision with /teamwork approve {}",
+                self.specs.len()
+            ))
+        } else {
+            Ok(args)
+        }
     }
 
     /// What the turn of a command that starts or continues the run gets.
@@ -1345,39 +1311,7 @@ impl Run {
                 let _ = write!(message, "\n\nUse /teamwork approve {} to dispatch, {correct}`/teamwork spec <JSON>` to replace a field, or /teamwork stop.", self.specs.len());
             }
         }
-        if mark_stopping {
-            for member in self.members.values_mut() {
-                member.stopping = member.all_agent_ids().iter().any(|id| !id.is_empty());
-            }
-        }
         exact::reveal(&message)
-    }
-
-    fn append_review_prompt(&self, message: &mut String) {
-        if self.phase != Phase::Interview
-            || self
-                .remote
-                .as_ref()
-                .is_some_and(peer::Remote::cancel_requested)
-        {
-            return;
-        }
-        let _ = write!(message, "\nReview this assignment: {}", self.request);
-        if self.remote.as_ref().is_some_and(peer::Remote::incoming) {
-            message.push_str("\nUse /teamwork accept or /teamwork decline.");
-        } else if self.remote.is_some() {
-            let _ = write!(
-                message,
-                "\nUse /teamwork approve {} to dispatch, or /teamwork stop.",
-                self.specs.len()
-            );
-        } else {
-            let _ = write!(
-                message,
-                "\nUse /teamwork approve {} to dispatch, /teamwork spec <JSON> to revise, or /teamwork stop.",
-                self.specs.len()
-            );
-        }
     }
 
     fn peer_hint(&self) -> Option<&'static str> {
@@ -1805,7 +1739,7 @@ impl Run {
         Ok(())
     }
 
-    fn deleted_in_declared_dirs(
+    pub(super) fn deleted_in_declared_dirs(
         &self,
         files: &BTreeMap<String, Option<String>>,
     ) -> BTreeMap<String, &str> {

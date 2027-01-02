@@ -1478,6 +1478,10 @@ impl TaskTurn {
             if let Err(error) = recorded {
                 tracing::warn!(%error, "could not record the workspace commit");
             }
+            let told = self.stop_told.map(|run| self.store.stop_told(run));
+            if let Some(Err(error)) = told {
+                tracing::warn!(%error, "the model learns again that the run was stopped");
+            }
         }
         self.finish_goal(id, summary, elapsed_ms)
     }

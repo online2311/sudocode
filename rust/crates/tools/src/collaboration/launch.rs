@@ -746,6 +746,8 @@ impl<'a> Launch<'a> {
             prior: job.inherited_messages.len(),
             checks: Arc::<Mutex<_>>::default(),
             route: route.clone(),
+            refused_shell: Arc::default(),
+            started_shell_ids: Arc::default(),
         });
         Ok(())
     }

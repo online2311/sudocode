@@ -398,12 +398,28 @@ impl Run {
             (m.files.is_empty() && m.approves("", observed))
                 || (approves_any(m) && self.to_review(observed).all(|f| m.approves(f, observed)))
         };
-        if reviewers.iter().any(|m| approves_all(m)) {
+        let full_reviewer = reviewers
+            .iter()
+            .any(|m| m.files.is_empty() && m.approves("", observed));
+        let deleted = self.deleted_in_declared_dirs(files);
+        let deleted_reviewed = full_reviewer
+            || deleted.values().all(|path| {
+                reviewers.iter().any(|m| {
+                    m.delivered()
+                        && m.evidence.is_some()
+                        && m.files.iter().any(|file| super::path_within(file, path))
+                        && m.artifacts.as_ref().is_some_and(|a| {
+                            !observed.head_moved(a)
+                                && a.digest_of(path).is_some_and(Option::is_none)
+                        })
+                })
+            });
+        if deleted_reviewed && reviewers.iter().any(|m| approves_all(m)) {
             return Ok(());
         }
         let any_reviewed = reviewers.iter().any(|m| approves_any(m));
         let uncovered = self.unreviewed(observed);
-        if self.mode == Mode::Swarm && any_reviewed && uncovered.is_empty() {
+        if self.mode == Mode::Swarm && any_reviewed && uncovered.is_empty() && deleted_reviewed {
             return Ok(());
         }
         if let Some(outdated) = self.outdated_verdict("reviewer", observed) {

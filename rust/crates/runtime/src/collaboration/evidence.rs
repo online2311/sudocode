@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::agent_mailbox::{neutralize_untrusted_markup, untrusted_json};
 use crate::fs_backend::{FsBackend, FsMetadata};
-use crate::workspace_mark::{changes, first_names, other_dirty_digest, short, Mark};
+use crate::workspace_mark::{changes, first_names, short, Mark};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -30,9 +30,6 @@ pub struct Artifacts {
     /// at its own end, so nobody saves them.
     #[serde(skip)]
     stamps: BTreeMap<String, Stamp>,
-    /// Digest of dirty/untracked Git files outside `files`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    other_dirty: Option<String>,
 }
 
 /// When a file was last changed. A write that restores the content shows here only.
@@ -367,6 +364,7 @@ struct CaptureState<'a> {
     expanded_files: usize,
     expanded_dirs: usize,
     files_by_key: BTreeMap<String, (String, Option<String>)>,
+    stamps: BTreeMap<String, Stamp>,
 }
 
 impl CaptureState<'_> {
@@ -380,7 +378,7 @@ impl CaptureState<'_> {
         if !metadata.is_file || metadata.is_dir || metadata.len > self.budget {
             return Err(format!(
                 "Expected a regular file within the 64 MiB verification budget: {}",
-                json!(path)
+                untrusted_json(path)
             ));
         }
         let mut reader = self.fs.open_snapshot(full).map_err(|e| e.to_string())?;
@@ -398,7 +396,7 @@ impl CaptureState<'_> {
             if total > metadata.len {
                 return Err(format!(
                     "Artifact changed during verification: {}",
-                    json!(path)
+                    untrusted_json(path)
                 ));
             }
             hasher.update(&buf[..read]);
@@ -406,7 +404,7 @@ impl CaptureState<'_> {
         if total != metadata.len {
             return Err(format!(
                 "Artifact changed during verification: {}",
-                json!(path)
+                untrusted_json(path)
             ));
         }
         self.budget -= metadata.len;
@@ -416,7 +414,7 @@ impl CaptureState<'_> {
             .get(path_norm_key)
             .is_some_and(|value| *value != &digest)
         {
-            return Err(format!("Peer artifact mismatch: {}", json!(path)));
+            return Err(format!("Peer artifact mismatch: {}", untrusted_json(path)));
         }
         Ok(digest)
     }
@@ -435,14 +433,14 @@ impl CaptureState<'_> {
             if self.expanded_dirs >= MAX_EXPANDED_DIRS {
                 return Err(format!(
                     "Declared directory exceeds the {MAX_EXPANDED_DIRS}-directory verification limit: {}",
-                    json!(root_rel)
+                    untrusted_json(root_rel)
                 ));
             }
             self.expanded_dirs += 1;
             let mut entries = self
                 .fs
                 .readdir(&dir_full)
-                .map_err(|e| format!("Cannot check {}: {e}", json!(dir_rel)))?;
+                .map_err(|e| format!("Cannot check {}: {e}", untrusted_json(&dir_rel)))?;
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             for entry in entries {
                 if entry.name.is_empty()
@@ -463,18 +461,18 @@ impl CaptureState<'_> {
                     {
                         return Err(format!(
                             "Artifact crosses a symbolic link: {}",
-                            json!(child_rel)
+                            untrusted_json(&child_rel)
                         ));
                     }
                 }
                 let meta = self
                     .fs
                     .symlink_metadata(&child_full)
-                    .map_err(|e| format!("Cannot check {}: {e}", json!(child_rel)))?;
+                    .map_err(|e| format!("Cannot check {}: {e}", untrusted_json(&child_rel)))?;
                 if meta.is_symlink {
                     return Err(format!(
                         "Artifact crosses a symbolic link: {}",
-                        json!(child_rel)
+                        untrusted_json(&child_rel)
                     ));
                 }
                 if meta.is_dir {
@@ -492,10 +490,14 @@ impl CaptureState<'_> {
                     if self.expanded_files >= MAX_EXPANDED_FILES {
                         return Err(format!(
                             "Declared directory exceeds the {MAX_EXPANDED_FILES}-file verification limit: {}",
-                            json!(root_rel)
+                            untrusted_json(root_rel)
                         ));
                     }
                     self.expanded_files += 1;
+                    // Before the content, so that no later write can hide between them.
+                    if let Some(stamp) = child_host.as_deref().and_then(stamp) {
+                        self.stamps.insert(child_rel.clone(), stamp);
+                    }
                     let digest =
                         self.capture_regular_file(&child_rel, &child_full, &meta, &child_key)?;
                     self.files_by_key
@@ -503,7 +505,7 @@ impl CaptureState<'_> {
                 } else {
                     return Err(format!(
                         "Expected a regular file within the 64 MiB verification budget: {}",
-                        json!(child_rel)
+                        untrusted_json(&child_rel)
                     ));
                 }
             }
@@ -516,7 +518,7 @@ impl CaptureState<'_> {
             } else {
                 return Err(format!(
                     "Declared directory contains no regular files: {}",
-                    json!(root_rel)
+                    untrusted_json(root_rel)
                 ));
             }
         }
@@ -537,7 +539,7 @@ impl CaptureState<'_> {
             let Component::Normal(part) = component else {
                 return Err(format!(
                     "Expected a workspace-relative artifact: {}",
-                    json!(path)
+                    untrusted_json(&path)
                 ));
             };
             if let Some(host_dir) = &mut host_full {
@@ -545,7 +547,10 @@ impl CaptureState<'_> {
                 if std::fs::symlink_metadata(&*host_dir)
                     .is_ok_and(|meta| meta.file_type().is_symlink())
                 {
-                    return Err(format!("Artifact crosses a symbolic link: {}", json!(path)));
+                    return Err(format!(
+                        "Artifact crosses a symbolic link: {}",
+                        untrusted_json(&path)
+                    ));
                 }
             }
             full = self
@@ -565,10 +570,13 @@ impl CaptureState<'_> {
                         .or_insert((path, None));
                     return Ok(());
                 }
-                Err(e) => return Err(format!("Cannot check {}: {e}", json!(path))),
+                Err(e) => return Err(format!("Cannot check {}: {e}", untrusted_json(&path))),
             };
             if metadata.is_symlink {
-                return Err(format!("Artifact crosses a symbolic link: {}", json!(path)));
+                return Err(format!(
+                    "Artifact crosses a symbolic link: {}",
+                    untrusted_json(&path)
+                ));
             }
         }
         let metadata = self.fs.stat(&full).map_err(|e| e.to_string())?;
@@ -576,7 +584,7 @@ impl CaptureState<'_> {
             if self.delivery_by_key.contains_key(&path_norm_key) {
                 return Err(format!(
                     "Expected a regular file within the 64 MiB verification budget: {}",
-                    json!(path)
+                    untrusted_json(&path)
                 ));
             }
             return self.capture_directory(&path, path_norm_key, full, host_full, may_be_absent);
@@ -593,7 +601,9 @@ impl CaptureState<'_> {
             .insert(path_norm_key, (path, Some(digest)));
         Ok(())
     }
+}
 
+impl Run {
     /// What workers of this run really worked on.
     fn reworked(&self) -> Reworked {
         let mut reworked = Reworked::default();
@@ -733,27 +743,15 @@ impl Artifacts {
         paths: Deliverables,
         delivery: Option<&BTreeMap<String, String>>,
     ) -> Result<Self, String> {
-        Self::capture_inner(fs, revision, paths, delivery, true)
+        Self::capture_files(fs, revision, paths, delivery)
     }
 
-    /// Capture only the requested deliverables (and Git HEAD), skipping the
-    /// unrelated-dirty-files workspace scan when the caller never checks
-    /// `other_dirty`.
+    /// Capture only the requested deliverables (and Git HEAD).
     pub(crate) fn capture_files(
         fs: &dyn FsBackend,
         revision: u64,
         paths: Deliverables,
         delivery: Option<&BTreeMap<String, String>>,
-    ) -> Result<Self, String> {
-        Self::capture_inner(fs, revision, paths, delivery, false)
-    }
-
-    fn capture_inner(
-        fs: &dyn FsBackend,
-        revision: u64,
-        paths: Deliverables,
-        delivery: Option<&BTreeMap<String, String>>,
-        track_other_dirty: bool,
     ) -> Result<Self, String> {
         let mut paths_by_key = BTreeMap::<String, (String, bool)>::new();
         for (path, may_be_absent) in paths {
@@ -786,12 +784,12 @@ impl Artifacts {
             expanded_files: 0,
             expanded_dirs: 0,
             files_by_key: BTreeMap::new(),
+            stamps: BTreeMap::new(),
         };
-        let mut stamps = BTreeMap::new();
         for (path_norm_key, (path, may_be_absent)) in paths_by_key {
             // Before the content, so that no later write can hide between them.
             if let Some(stamp) = host_root.as_ref().and_then(|root| stamp(&root.join(&path))) {
-                stamps.insert(path.clone(), stamp);
+                state.stamps.insert(path.clone(), stamp);
             }
             state.capture_path(
                 &root,
@@ -801,28 +799,22 @@ impl Artifacts {
                 may_be_absent,
             )?;
         }
-        stamps.retain(|path, _| state.files_by_key.values().any(|(p, d)| p == path && d.is_some()));
+        state.stamps.retain(|path, _| {
+            state
+                .files_by_key
+                .values()
+                .any(|(p, d)| p == path && d.is_some())
+        });
         let head = host_root
             .as_deref()
             .and_then(Mark::capture)
             .map(|mark| mark.head);
-        let other_dirty = if track_other_dirty {
-            host_root.as_deref().and_then(|root| {
-                let mut covered_keys: BTreeSet<String> =
-                    state.files_by_key.keys().cloned().collect();
-                add_runtime_state_keys(root, &mut covered_keys);
-                other_dirty_digest(root, &covered_keys)
-            })
-        } else {
-            None
-        };
         let files: BTreeMap<String, Option<String>> = state.files_by_key.into_values().collect();
         Ok(Artifacts {
             revision,
             files,
             head,
-            stamps,
-            other_dirty,
+            stamps: state.stamps,
         })
     }
 
@@ -871,12 +863,9 @@ impl Artifacts {
             let after = now_by_key.get(key).map(|(_, digest)| *digest);
             if before.and_then(Option::as_deref) != after.and_then(Option::as_deref) {
                 // A peer can choose this name.
-                let path = neutralize_untrusted_markup(&json!(display).to_string());
+                let path = untrusted_json(display);
                 return Some(format!("{path} changed"));
             }
-        }
-        if self.other_dirty != now.other_dirty {
-            return Some("other workspace files changed".to_owned());
         }
         None
     }
@@ -1012,103 +1001,5 @@ impl Binding {
             }
             Ok(added)
         })
-    }
-}
-
-/// Exclude runtime-owned config/cache/state directories when they happen to be
-/// nested inside a Git workspace (for example a `$HOME` dotfiles repository or
-/// an isolated `SUDO_CODE_CONFIG_HOME` subdirectory).
-fn add_runtime_state_keys(root: &Path, covered_keys: &mut BTreeSet<String>) {
-    let Ok(canon_root) = root.canonicalize() else {
-        return;
-    };
-    let mut candidates = vec![
-        root.join(crate::config::default_config_home()),
-        crate::config::project_config_dir(root),
-    ];
-    if let Some(home) = crate::user_paths::home_dir() {
-        candidates.push(home.join(".scode"));
-        candidates.push(home.join(".nexus"));
-    }
-    for var in ["SUDOCODE_MEMORY_DIR", "SUDOCODE_TODO_STORE"] {
-        if let Some(path) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            candidates.push(root.join(path));
-        }
-    }
-    let mut visited = 0usize;
-    for candidate in candidates {
-        let Ok(canon) = candidate.canonicalize() else {
-            continue;
-        };
-        let Ok(rel_root) = canon.strip_prefix(&canon_root) else {
-            continue;
-        };
-        if rel_root.as_os_str().is_empty() {
-            continue;
-        }
-        let already_ignored = rel_root
-            .components()
-            .next()
-            .and_then(|comp| comp.as_os_str().to_str())
-            .is_some_and(|seg| {
-                seg.eq_ignore_ascii_case(".scode") || seg.eq_ignore_ascii_case(".sudocode-agents")
-            });
-        if already_ignored {
-            continue;
-        }
-        collect_host_rel_keys(&canon_root, &canon, covered_keys, &mut visited);
-    }
-}
-
-fn collect_host_rel_keys(
-    canon_root: &Path,
-    target: &Path,
-    covered_keys: &mut BTreeSet<String>,
-    visited: &mut usize,
-) {
-    const MAX_RUNTIME_STATE_ENTRIES: usize = 4096;
-    let Ok(meta) = std::fs::symlink_metadata(target) else {
-        return;
-    };
-    if meta.file_type().is_symlink() {
-        return;
-    }
-    if !meta.is_dir() {
-        if let Some(rel) = target
-            .strip_prefix(canon_root)
-            .ok()
-            .and_then(super::artifact_path)
-        {
-            covered_keys.insert(super::path_key(&rel).into_owned());
-        }
-        return;
-    }
-    let mut queue = VecDeque::from([target.to_path_buf()]);
-    while let Some(dir) = queue.pop_front() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if *visited >= MAX_RUNTIME_STATE_ENTRIES {
-                return;
-            }
-            *visited += 1;
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                queue.push_back(path);
-            } else if let Some(rel) = path
-                .strip_prefix(canon_root)
-                .ok()
-                .and_then(super::artifact_path)
-            {
-                covered_keys.insert(super::path_key(&rel).into_owned());
-            }
-        }
     }
 }

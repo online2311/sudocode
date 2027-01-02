@@ -254,12 +254,18 @@ fn a_file_that_is_replaced_and_restored_during_a_check_is_named() {
     // One command, so that its exit code proves something.
     let until = |file: &str| format!("until [ -e {file} ]; do sleep 0.05; done");
     let script = format!(
-        "set -e\ntouch started\n{}\ngrep -q other work.txt\ntouch judged\n{}\n",
+        "#!/bin/sh\nset -e\ntouch started\n{}\ngrep -q other work.txt\ntouch judged\n{}\n",
         until("replaced"),
         until("restored")
     );
-    std::fs::write(root.join("check.sh"), script).unwrap();
-    let brief = team.runs("sh check.sh");
+    let check_sh = root.join("check.sh");
+    std::fs::write(&check_sh, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&check_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let brief = team.runs("./check.sh");
     team.submit(&json!({"action": "add", "name": "verify", "role": "verifier", "brief": brief}));
     wait_for(&root.join("started"));
     sh(

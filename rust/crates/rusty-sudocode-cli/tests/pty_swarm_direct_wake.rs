@@ -415,13 +415,20 @@ fn woken_by_a_check(name: &str, calls: &Value) -> (Team, ReleaseOnDrop) {
     );
     builder.set(calls);
 
-    let wait = "touch checking; until [ -e release ]; do sleep 0.05; done; test -f built.txt";
-    std::fs::write(root.join("check.sh"), wait).unwrap();
+    let wait =
+        "#!/bin/sh\ntouch checking; until [ -e release ]; do sleep 0.05; done; test -f built.txt\n";
+    let check_sh = root.join("check.sh");
+    std::fs::write(&check_sh, wait).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&check_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let test = "import unittest\nclass T(unittest.TestCase):\n    def test_built(self):\n        open('built.txt').close()\n";
     std::fs::write(root.join("test_built.py"), test).unwrap();
     let calls = json!([
         post("The format is credited to @builder"),
-        bash("sh check.sh")
+        bash("./check.sh")
     ]);
     let brief = Script::new(&team.env, "check", &calls).brief(&team.env);
     team.submit(&json!({"action": "add", "name": "check", "role": "verifier", "brief": brief}));
@@ -452,7 +459,7 @@ fn a_check_still_counts_after_it_woke_a_worker_that_changes_nothing() {
     team.turn(&team.env.tool_batch_prompt(&json!([
         {"id": "status", "name": "swarm", "input": {"action": "status"}}
     ])));
-    request_with(&team, "evidence `sh check.sh`");
+    request_with(&team, "evidence `./check.sh`");
     team.finish("/swarm Verified");
     assert_eq!(team.member("check")["generation"], 1);
     exit(team.cli);

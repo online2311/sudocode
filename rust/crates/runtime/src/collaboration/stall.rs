@@ -366,15 +366,21 @@ pub(super) fn left_members(mode: Mode) -> String {
 impl TaskStore {
     /// Makes this session the one that commands `run`, for a command that changes it.
     /// Members at work in a process that ended are interrupted, and only by `resume`.
-    pub(super) fn take_command(&self, run: &mut Run, args: &str) -> Result<(), String> {
+    pub(super) fn take_command(&self, run: &mut Run, args: &str) -> Result<bool, String> {
         let terminal_cleanup = matches!(args, "stop" | "abandon");
         if is_control(args) && !terminal_cleanup {
-            return Ok(());
+            return Ok(false);
         }
         let owner = self.collaboration_owner()?;
+        let mut reclaimed = false;
         if let Some(previous) = &run.owner {
             self.check_collaboration_owner(previous, terminal_cleanup)?;
-            if previous != &owner && !terminal_cleanup && run.left_members() {
+            if previous != &owner && terminal_cleanup {
+                reclaimed = true;
+                for member in run.members.values_mut() {
+                    member.stopping = false;
+                }
+            } else if previous != &owner && !terminal_cleanup && run.left_members() {
                 if args != "resume" && run.phase == Phase::Running {
                     let slash = run.mode.slash();
                     return Err(format!(
@@ -385,7 +391,7 @@ impl TaskStore {
             }
         }
         run.continue_in(owner);
-        Ok(())
+        Ok(reclaimed)
     }
 
     /// Whether the process that ran the members at work in `run` ended, so that they

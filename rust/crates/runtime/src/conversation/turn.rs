@@ -128,9 +128,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         };
         let mut state = TurnProgress::begin(asked);
         loop {
-            if self.hook_abort_signal.is_aborted() {
-                self.finalize_cancelled_turn(Vec::new());
-                return Ok(self.cancelled_turn_state(&mut state));
+            if let Some(summary) = self.cancelled_if_aborted(&mut state) {
+                return Ok(summary);
             }
             // New input is work again, and the user can ask something with it.
             let (any, asked) = self
@@ -141,12 +140,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 self.dispatch_ready_members(&mut observer, &mut prompter)
                     .await?;
             }
-            if self.hook_abort_signal.is_aborted() {
-                self.finalize_cancelled_turn(Vec::new());
-                return Ok(self.cancelled_turn_state(&mut state));
+            if let Some(summary) = self.cancelled_if_aborted(&mut state) {
+                return Ok(summary);
             }
-            state.compaction.interview = interview.as_ref().map(|policy| policy.phase);
-            self.api_client.set_interview(state.compaction.interview);
+            self.sync_interview(&mut state, interview.as_ref());
             let final_answer = self.prepare_turn_iteration(&mut state)?;
             if !self
                 .enforce_turn_request_budget(&mut state, &mut observer)
@@ -219,6 +216,23 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         }
         self.finish_turn_state(&mut state, Some(started), &mut observer)
             .await
+    }
+
+    fn cancelled_if_aborted(&mut self, state: &mut TurnProgress) -> Option<TurnSummary> {
+        if !self.hook_abort_signal.is_aborted() {
+            return None;
+        }
+        self.finalize_cancelled_turn(Vec::new());
+        Some(self.cancelled_turn_state(state))
+    }
+
+    fn sync_interview(
+        &mut self,
+        state: &mut TurnProgress,
+        interview: Option<&crate::interview::Interview>,
+    ) {
+        state.compaction.interview = interview.map(|policy| policy.phase);
+        self.api_client.set_interview(state.compaction.interview);
     }
 
     /// Whether the turn ends after the step whose tools have run.

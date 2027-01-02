@@ -285,14 +285,14 @@ fn a_check_keeps_what_its_result_depends_on() {
             "set -- bad && python3 store.py $1",
         ),
         (
-            "set -a; T=bad; sh -c 'python3 store.py $T' | tail -4",
-            "T=bad && sh -c 'python3 store.py $T'",
-            "set -a && T=bad && sh -c 'python3 store.py $T'",
+            "set -f; python3 -c 'import sys; sys.exit(2 if sys.argv[1] == chr(42) else 0)' * | tail -4",
+            "python3 -c 'import sys; sys.exit(2 if sys.argv[1] == chr(42) else 0)' *",
+            "set -f && python3 -c 'import sys; sys.exit(2 if sys.argv[1] == chr(42) else 0)' *",
         ),
         (
-            "printf -v T bad; python3 store.py $T | tail -4",
+            "T=bad; python3 store.py $T | tail -4",
             "python3 store.py $T",
-            "printf -v T bad && python3 store.py $T",
+            "T=bad && python3 store.py $T",
         ),
         (
             ": ${T:=bad}; python3 store.py $T | tail -4",

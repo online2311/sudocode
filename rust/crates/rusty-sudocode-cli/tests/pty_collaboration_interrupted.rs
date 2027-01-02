@@ -353,7 +353,8 @@ fn idle_swarm_rejects_abandon_without_claiming_owner_and_hints_resume() {
     common::expect_turn_complete_after(&resumed, &before, team.env.timeout(), "unclaimed tool");
     let bodies = team.env.captured_message_bodies().join("\n");
     assert!(
-        bodies.contains("Resume this collaboration to claim its execution"),
+        bodies.contains("This session does not execute the /swarm run")
+            && bodies.contains("/swarm resume"),
         "unclaimed swarm tool call must ask for resume:\n{bodies}"
     );
 

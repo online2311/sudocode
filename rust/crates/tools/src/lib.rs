@@ -8847,10 +8847,9 @@ impl ToolExecutor for SubagentToolExecutor {
         let fs = Arc::clone(&self.fs);
         let mut ctx = ctx.clone();
         ctx.goal_turn.clone_from(&self.goal_turn);
-        if let (Some(member), "grep_search" | "glob_search") = (
-            &self.collaboration,
-            canonical.as_str(),
-        ) {
+        if let (Some(member), "grep_search" | "glob_search") =
+            (&self.collaboration, canonical.as_str())
+        {
             ctx.withheld = member.withheld(self.fs.as_ref())?;
         }
         let mailbox = Arc::clone(&self.mailbox);
@@ -8880,7 +8879,7 @@ impl ToolExecutor for SubagentToolExecutor {
                 value["path"] = Value::String(redirected.to_owned());
             }
             let _mailbox = runtime::mailbox::MailboxScope::enter(mailbox);
-            let output = goal_work::execute(
+            let mut output = goal_work::execute(
                 enforcer.as_ref(),
                 &tool_name,
                 &value,

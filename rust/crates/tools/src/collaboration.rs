@@ -14,7 +14,6 @@ use runtime::{
     fs_backend::{file_fingerprint, read_head_lossy, FileFingerprint, FsBackend},
     shell_check::{bare_command, check_alone, expects_failure, hidden_failure},
     tool_concurrency::builtin_is_concurrency_safe,
-    workspace_mark::WorkspaceShellDiff,
     PermissionMode, Session, SubagentUpdate, ToolDispatchContext, ToolError, ToolFailureKind,
 };
 use serde_json::{json, Value};
@@ -103,10 +102,7 @@ pub(super) fn fingerprint_unchanged(
 
 /// A tool call that `Assignment::finish` must settle.
 pub(super) enum Started {
-    Check {
-        index: usize,
-        shell_diff: Option<WorkspaceShellDiff>,
-    },
+    Check(usize),
     Write {
         path: String,
         redirected: Option<String>,
@@ -120,7 +116,7 @@ impl Started {
     pub(super) fn redirected_path(&self) -> Option<&str> {
         match self {
             Self::Write { redirected, .. } => redirected.as_deref(),
-            Self::Check { .. } => None,
+            Self::Check(_) => None,
         }
     }
 }
@@ -131,6 +127,7 @@ pub(super) struct Assignment {
     pub pid: String,
     pub child_sid: Option<String>,
     role: String,
+    prior: usize,
     required_checks: Vec<String>,
     baseline: Option<runtime::collaboration::Artifacts>,
     checks: Arc<Mutex<Vec<Check>>>,
@@ -244,9 +241,6 @@ impl Assignment {
                 } else {
                     Some("PowerShell can hide a failure, so run checks in `bash` or list them as required checks")
                 };
-                let shell_diff = (self.role == "worker")
-                    .then(|| WorkspaceShellDiff::capture(fs))
-                    .flatten();
                 let mut alone = (tool == "bash").then(|| check_alone(command)).flatten();
                 let fails = tool == "bash" && hidden.is_some() && expects_failure(command);
                 let expected = fails && !may_test;
@@ -276,7 +270,7 @@ impl Assignment {
                     let mut started = self.started_shell_ids();
                     *started.entry(id.to_owned()).or_insert(0) += 1;
                 }
-                Some(Started::Check { index, shell_diff })
+                Some(Started::Check(index))
             }
             _ => None,
         };
@@ -304,7 +298,7 @@ impl Assignment {
     ) -> Result<(), String> {
         let result = output.map(|text| serde_json::from_str::<Value>(text).unwrap_or_default());
         match started {
-            Started::Check { index, shell_diff } => {
+            Started::Check(index) => {
                 let mut detached = None;
                 let policy_denied = {
                     let mut checks = self.checks();
@@ -337,15 +331,6 @@ impl Assignment {
                 // The final text can come before its outcome, also if it ends first.
                 if detached.is_some() {
                     self.binding.keep_report(&self.pid)?;
-                }
-                if let Some(shell_diff) = shell_diff {
-                    for path in shell_diff
-                        .changed_paths(fs)
-                        .into_iter()
-                        .filter_map(|path| artifact_path(Path::new(&path)))
-                    {
-                        self.binding.settle_write(&self.pid, None, Some(&path))?;
-                    }
                 }
             }
             Started::Write {
@@ -1393,6 +1378,7 @@ fn return_work(
         },
         Binding::fail_launch,
     )
+}
 
 pub(super) fn append_note(text: String, note: Option<&str>) -> String {
     match note {
@@ -1874,7 +1860,7 @@ fn missing_evidence(a: &Assignment, refused: &Refused, reply: &str) -> String {
 /// has to pass by its latest foreground run, none can have been refused, and none can have
 /// passed because it failed, as work that cannot even start does.
 fn verifier_evidence(a: &Assignment, refused: &Refused, reply: &str) -> Option<String> {
-    if verifier_rejected(reply) || refused.unclear || a.refused_shell.load(Ordering::Acquire) {
+    if verifier_rejected(reply) || refused.unclear {
         return None;
     }
     let raw_checks = a.checks();
@@ -1882,6 +1868,7 @@ fn verifier_evidence(a: &Assignment, refused: &Refused, reply: &str) -> Option<S
     let proven = a.proven(&checks);
     let plain = a.required_checks.is_empty()
         && refused.is_empty()
+        && !a.refused_shell.load(Ordering::Acquire)
         && !checks.iter().any(|check| check.expected);
     let spoiled = checks.iter().any(|check| a.spoils(check, proven));
     let proofs = checks.iter().filter(|c| c.proves() && !c.expected);

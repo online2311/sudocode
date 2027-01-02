@@ -1,10 +1,34 @@
 //! The check in a Bash call without what only shows its result, and commands that
 //! pass because another one failed.
 use super::{
-    and_stages, children, hidden_failure, is_stdin_redirect, named, stages, Shell,
-    LITERAL_PRODUCERS,
+    base, children, command_word_nodes, continues, hidden_failure, is_stdin_redirect, named,
+    unquote, Shell,
 };
 use tree_sitter::{Node, Parser, Tree};
+
+const LITERAL_PRODUCERS: &[&str] = &[":", "date", "echo", "printf", "pwd", "true"];
+
+fn stages(pipeline: Node<'_>) -> Vec<Node<'_>> {
+    named(pipeline)
+        .into_iter()
+        .flat_map(|stage| match (stage.kind(), stage.named_child(0)) {
+            // `a | b 2>&1 | c` holds `a | b` in its first stage.
+            ("redirected_statement", Some(inner)) if inner.kind() == "pipeline" => stages(inner),
+            _ => vec![stage],
+        })
+        .collect()
+}
+
+fn and_stages<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>) {
+    if node.kind() == "list" && !children(node).iter().any(|child| child.kind() == "||") {
+        if let (Some(left), Some(right)) = (node.named_child(0), node.named_child(1)) {
+            and_stages(left, out);
+            and_stages(right, out);
+            return;
+        }
+    }
+    out.push(node);
+}
 
 /// How to run the checks of this call so that the exit code proves them: the same
 /// commands in the same order, joined with `&&`. Two calls with the same answer run the
@@ -152,6 +176,45 @@ pub(super) fn parse(command: &str) -> Option<Tree> {
 }
 
 impl<'a> Shell<'a> {
+    fn is_literal_producer(self, node: Node<'_>) -> bool {
+        match node.kind() {
+            "command" => {
+                self.name(node)
+                    .is_some_and(|name| LITERAL_PRODUCERS.contains(&name))
+                    && !self.traps_exit(node)
+                    && self.substitutions_are_quiet(node)
+            }
+            "redirected_statement" => {
+                !continues(node)
+                    && self.substitutions_are_quiet(node)
+                    && node
+                        .named_child(0)
+                        .is_some_and(|body| self.is_literal_producer(body))
+            }
+            "subshell" | "compound_statement" => named(node)
+                .iter()
+                .all(|child| self.is_literal_producer(*child)),
+            _ => false,
+        }
+    }
+
+    fn raw_words(self, node: Node<'_>) -> Vec<&'a str> {
+        command_word_nodes(node)
+            .into_iter()
+            .map(|word| unquote(&self.source[word.byte_range()]))
+            .collect()
+    }
+
+    pub(super) fn name(self, node: Node<'_>) -> Option<&'a str> {
+        let (words, _) = self.unwrapped(node)?;
+        words.first().copied().map(base)
+    }
+
+    /// The unwrapped command name and its arguments, or `None` when obfuscated.
+    pub(super) fn words(self, node: Node<'_>) -> Option<Vec<&'a str>> {
+        self.unwrapped(node).map(|(words, _)| words)
+    }
+
     /// Add the commands of this statement in their order, each with whether it only
     /// prepares or cleans up. Those that only show text are left out, and what this
     /// does not know stays whole.

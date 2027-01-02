@@ -709,8 +709,18 @@ fn a_change_during_a_repeated_check_voids_it() {
         &json!({"action": "add", "name": "builder", "files": ["a.txt"], "brief": TEXT}),
         "Sub-agent worker builder: completed",
     );
-    std::fs::write(root.join("check.sh"), block("verifying", "release")).unwrap();
-    let command = "sh check.sh";
+    let check_sh = root.join("check.sh");
+    std::fs::write(
+        &check_sh,
+        format!("#!/bin/sh\n{}\n", block("verifying", "release")),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&check_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let command = "./check.sh";
     team.check("", command);
     assert!(team.member("verify")["evidence"].is_string());
     for file in ["verifying", "release"] {
