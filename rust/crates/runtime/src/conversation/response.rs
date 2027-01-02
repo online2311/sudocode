@@ -71,6 +71,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         observer: &mut Option<&mut dyn RuntimeObserver>,
         prompter: &mut Option<&mut dyn PermissionPrompter>,
     ) -> Result<(), RuntimeError> {
+        if self.hook_abort_signal.is_aborted() {
+            return Ok(());
+        }
         let Some(binding) = self
             .task_turn
             .as_ref()
@@ -99,6 +102,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         let mut scheduler = self.new_response_scheduler(&*executor, abort.clone());
         scheduler.initialize_context(self.dispatch_context(observer, prompter));
         for name in ready {
+            if abort.is_aborted() {
+                return Ok(());
+            }
             let mut parent = ConversationMessage::assistant(Vec::new());
             parent.model = Some(self.running_model().to_owned());
             scheduler.enqueue(
@@ -112,6 +118,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     biased;
                     () = abort.cancelled() => {
                         scheduler.cancel();
+                        while let Some(update) = scheduler.take_update() {
+                            self.observe_tool_update(update, &mut scheduler, 0, observer);
+                        }
                         return Ok(());
                     }
                     update = scheduler.next(prompter) => update,

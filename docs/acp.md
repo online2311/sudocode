@@ -1108,10 +1108,14 @@ Three experimental commands join this table when enabled in `settings.json` or
   [Teamwork and Swarm](usage.md#teamwork-and-swarm-in-the-repl-experimental)).
   `initialize` reflects the startup workspace and environment settings; per-session
   workspace enablement is authoritative via `available_commands_update`.
-  Dispatching (`/teamwork [skip-interview] <task>`, `/teamwork approve [N]`,
+  Dispatching (`/teamwork [skip-interview] <task>` with literal brackets around
+  `skip-interview` to dispatch immediately, `/teamwork approve [N]`,
   `/swarm <task>`) and `resume` run coordinator model turns and report `usage`.
-  `/teamwork <task>` and `/teamwork revise <text>` run an interview turn that ends
-  with a task draft, if the client
+  Bare `/teamwork <task>` enters the review/interview phase and returns a
+  `"Review this assignment"` reply without starting a model turn until
+  `/teamwork approve [N]`, while `/teamwork <task>` (in interview mode) and
+  `/teamwork revise <text>` run an interview turn that ends with a task draft, if
+  the client
   [answers interview questions](#question-descriptions-and-plan-approval).
   The view of a task to approve arrives as an ordinary `agent_message_chunk` in
   Markdown, sometimes directly after text of the model. The user decides by what it
@@ -1170,8 +1174,17 @@ stops the pending call or discards its staged candidate, preserves the original
 message history, and ends the prompt with `stopReason: "cancelled"`. The runtime
 finalizes any usage already received before returning, so maintenance metadata
 can change even though message history does not. A completed durable commit
-wins over a later cancellation. The other commands are local and complete
-before a cancel could matter.
+wins over a later cancellation. `session/cancel` also cancels the experimental
+commands that run model turns: `/grill-me [task]`,
+`/teamwork [skip-interview] <task>`, `/teamwork approve [N]`, `/swarm <task>`,
+and `/teamwork resume` / `/swarm resume` (ending with `stopReason: "cancelled"`).
+The remaining commands (`/help`, `/status`, `/cost`, `/model`, `/effort`,
+`/goal`, `/config`, `/diff`, `/doctor`) and the 0-usage local preview and
+collaboration management replies — bare `/teamwork <task>` (which enters the
+review/interview phase and returns a `"Review this assignment"` reply without
+starting a model turn until `/teamwork approve [N]`) and the subcommands
+`status`, `stop`, `abandon`, `/swarm board [since [limit]]`, and
+`/teamwork spec <JSON>` — are local and complete before a cancel could matter.
 
 **Live compaction lifecycle.** Before manual or automatic context maintenance,
 `session/update` emits a standard ACP `tool_call` with title `context_compaction`,

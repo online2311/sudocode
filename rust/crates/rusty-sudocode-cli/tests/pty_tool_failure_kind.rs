@@ -579,3 +579,310 @@ fn interview_and_mcp_failures_classify_accurately_in_live_cli() {
         "{ledger}"
     );
 }
+
+fn write_hook_fixtures(env: &TestEnv) {
+    const PRE_HOOK: &str = r#"
+import json, os, sys
+inp = json.loads(os.environ.get("HOOK_TOOL_INPUT", "{}"))
+cmd = inp.get("command", "")
+if "CRASH_PRE_HOOK" in cmd:
+    print("hook script crashed", file=sys.stderr)
+    sys.exit(1)
+if "DENY_PRE_HOOK" in cmd:
+    print("explicit policy block", file=sys.stderr)
+    sys.exit(2)
+"#;
+    const POST_FAIL_HOOK: &str =
+        "import sys\nprint('post-failure hook diagnostics')\nsys.exit(0)\n";
+    std::fs::write(env.workspace_root().join("pre_hook.py"), PRE_HOOK).unwrap();
+    std::fs::write(
+        env.workspace_root().join("post_fail_hook.py"),
+        POST_FAIL_HOOK,
+    )
+    .unwrap();
+    let py = common::resolve_python();
+    std::fs::write(
+        env.config_home().join("settings.json"),
+        json!({
+            "hooks": {
+                "PreToolUse": [format!("{py} pre_hook.py")],
+                "PostToolUseFailure": [format!("{py} post_fail_hook.py")],
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn pre_hook_crash_and_post_hook_feedback_classify_and_report_cleanly() {
+    let env = TestEnv::new_mock("hook-failure-kinds-and-detail");
+    write_hook_fixtures(&env);
+
+    let capture = CaptureServer::new(Box::new(|_req, n| match n {
+        1 => tool_use(
+            "pre-crash",
+            "bash",
+            &json!({"command": "echo CRASH_PRE_HOOK"}),
+        ),
+        2 => text("PRE_CRASH_DONE"),
+        3 => tool_use(
+            "pre-deny",
+            "bash",
+            &json!({"command": "echo DENY_PRE_HOOK"}),
+        ),
+        4 => text("PRE_DENY_DONE"),
+        5 => tool_use(
+            "env-1",
+            "bash",
+            &json!({"command": "scode_missing_binary_for_detail_88888"}),
+        ),
+        6 => text("GOAL_ENV_1"),
+        7 => tool_use(
+            "env-2",
+            "bash",
+            &json!({"command": "scode_missing_binary_for_detail_88888"}),
+        ),
+        _ => text("GOAL_ENV_2"),
+    }));
+    capture.configure_env(env.config_home());
+
+    let timeout = env.timeout();
+    let mut cli = env.spawn_with_env(
+        &["--permission-mode", "danger-full-access"],
+        &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")],
+    );
+    common::expect_input_line_cleared(&cli, timeout, "ready");
+
+    for (prompt, expected) in [
+        ("trigger pre crash", "PRE_CRASH_DONE"),
+        ("trigger pre deny", "PRE_DENY_DONE"),
+    ] {
+        let before = common::turn_status_marker(&cli);
+        cli.send(&format!("{prompt}\r")).unwrap();
+        cli.expect(expected).unwrap();
+        common::expect_turn_complete_after(&cli, &before, timeout, expected);
+    }
+
+    let before = common::turn_status_marker(&cli);
+    cli.send("/goal Trigger hooked env detail\r").unwrap();
+    cli.expect("GOAL_ENV_2").unwrap();
+    common::expect_turn_complete_after(&cli, &before, timeout, "goal blocked");
+
+    cli.send("/goal\r").unwrap();
+    cli.expect("scode_missing_binary_for_detail_88888")
+        .unwrap_or_else(|e| {
+            panic!(
+                "failure_detail lost stderr behind trailing hook feedback: {e:?}\n{}",
+                cli.render(common::screen_contents)
+            )
+        });
+    common::expect_input_line_cleared(&cli, timeout, "goal detail");
+    cli.send("/exit\r").unwrap();
+    assert_eq!(cli.expect_eof().unwrap(), 0);
+
+    let ledger_raw =
+        std::fs::read_to_string(env.config_home().join("cache/run-stats/events.jsonl")).unwrap();
+    let tool_failures: Vec<Value> = ledger_raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["type"] == "tool_failure")
+        .collect();
+    assert_eq!(
+        tool_failures[0]["failure_kind"], "environment",
+        "crashed PreToolUse hook must classify as environment, not policy_denied: {tool_failures:?}"
+    );
+    assert_eq!(
+        tool_failures[1]["failure_kind"], "policy_denied",
+        "explicit PreToolUse exit 2 must classify as policy_denied: {tool_failures:?}"
+    );
+}
+
+#[test]
+fn subagent_tool_failure_emits_acp_failure_kind_and_subagent_meta() {
+    let env = TestEnv::new_mock("acp-subagent-failure-kind");
+    let parent_step = std::sync::atomic::AtomicUsize::new(0);
+    let child_step = std::sync::atomic::AtomicUsize::new(0);
+    let capture = CaptureServer::new(Box::new(move |req, _| {
+        let is_parent = req["tools"].to_string().contains("\"agent_spawn\"");
+        if is_parent {
+            match parent_step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => tool_use(
+                    "spawn-child",
+                    "agent_spawn",
+                    &json!({
+                        "description": "failing child tool",
+                        "prompt": "Try reading without a path",
+                        "run_in_background": false
+                    }),
+                ),
+                _ => text("PARENT_DONE"),
+            }
+        } else {
+            match child_step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => tool_use("child-bad", "read_file", &json!({})),
+                _ => text("CHILD_DONE"),
+            }
+        }
+    }));
+    capture.configure_env(env.config_home());
+
+    let mut host = acp_pty::Host::with_client_capabilities(
+        &env,
+        true,
+        &[],
+        &json!({"_meta": {"sudocode": {"subagentEvents": {"version": 1}}}}),
+    );
+    let resp = host.request(
+        "session/prompt",
+        &json!({"sessionId": host.session, "prompt": [{"type": "text", "text": "spawn child"}]}),
+    );
+    assert_eq!(resp["stopReason"], "end_turn", "{resp}");
+    let updates: Vec<Value> = host
+        .last_read
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter(|value| value["method"] == "session/update")
+        .map(|value| value["params"]["update"].clone())
+        .collect();
+    let child_fail = updates
+        .iter()
+        .find(|u| {
+            u["sessionUpdate"] == "tool_call_update"
+                && u["toolCallId"]
+                    .as_str()
+                    .is_some_and(|id| id.ends_with(":child-bad"))
+                && u["status"] == "failed"
+        })
+        .unwrap_or_else(|| panic!("missing failed child tool_call_update: {updates:?}"));
+    assert_eq!(
+        child_fail["_meta"]["sudocode"]["failureKind"], "invalid_input",
+        "{child_fail}"
+    );
+    let subagent = &child_fail["_meta"]["sudocode"]["subagent"];
+    assert_eq!(subagent["parentToolCallId"], "spawn-child", "{child_fail}");
+    let agent_id = subagent["agentId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing agentId: {child_fail}"));
+    assert_eq!(
+        child_fail["toolCallId"],
+        json!(format!("{agent_id}:child-bad")),
+        "{child_fail}"
+    );
+    assert!(subagent["seq"].is_u64(), "{child_fail}");
+    host.close();
+}
+
+fn wait_for_goal_status(host: &mut acp_pty::Host, expected_status: &str) -> Value {
+    let parse_goal = |chunk: &str| -> Option<Value> {
+        chunk
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+            .filter(|msg| msg["method"] == "session/update")
+            .map(|msg| msg["params"]["update"].clone())
+            .filter(|u| u["sessionUpdate"] == "session_info_update")
+            .map(|u| u["_meta"]["sudocode"]["goal"].clone())
+            .find(|g| g["status"] == expected_status)
+    };
+    let initial = host.last_read.clone();
+    if let Some(goal) = parse_goal(&initial) {
+        return goal;
+    }
+    for _ in 0..24 {
+        let line = host.expect_line("session_info_update").unwrap_or_else(|e| {
+            panic!("timed out waiting for goal status {expected_status}: {e:?}")
+        });
+        if let Some(goal) = parse_goal(&line) {
+            return goal;
+        }
+    }
+    panic!("did not observe goal status {expected_status}");
+}
+
+#[test]
+fn acp_reports_blocked_and_stalled_goal_stops() {
+    // 1. `blocked` via engine judge() RepeatedEnvironmentFailure.
+    {
+        let env = TestEnv::new_mock("acp-goal-blocked");
+        let capture = CaptureServer::new(Box::new(|_req, n| match n {
+            1 => tool_use(
+                "start-blocked",
+                "create_goal",
+                &json!({"objective": "Env check"}),
+            ),
+            2 => tool_use(
+                "env-fail-1",
+                "bash",
+                &json!({"command": "scode_missing_env_cmd_acp_1"}),
+            ),
+            3 => text("ENV_T1"),
+            4 => tool_use(
+                "env-fail-2",
+                "bash",
+                &json!({"command": "scode_missing_env_cmd_acp_1"}),
+            ),
+            _ => text("ENV_T2"),
+        }));
+        capture.configure_env(env.config_home());
+        let mut host = acp_pty::Host::with_options(&env, true, &[]);
+        let resp = host.request(
+            "session/prompt",
+            &json!({"sessionId": host.session, "prompt": [{"type": "text", "text": "start"}]}),
+        );
+        assert_eq!(resp["stopReason"], "end_turn", "{resp}");
+        let resp = host.request(
+            "session/prompt",
+            &json!({"sessionId": host.session, "prompt": [{"type": "text", "text": "retry"}]}),
+        );
+        assert_eq!(resp["stopReason"], "end_turn", "{resp}");
+        let goal = wait_for_goal_status(&mut host, "blocked");
+        assert!(
+            goal["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("Repeated environment failure")),
+            "{goal}"
+        );
+        host.close();
+    }
+
+    // 2. `stalled` via engine judge() RepeatedFailure (4 ACP prompt turns with the
+    // same failing tool call and no progress; ACP sets `state.native = false`).
+    {
+        let env = TestEnv::new_mock("acp-goal-stalled");
+        let capture = CaptureServer::new(Box::new(|_req, n| match n {
+            1 => tool_use(
+                "start-stalled",
+                "create_goal",
+                &json!({"objective": "Repeated failure stall"}),
+            ),
+            2 => tool_use("fail-1", "read_file", &json!({})),
+            3 => text("FAIL_T1"),
+            4 => tool_use("fail-2", "read_file", &json!({})),
+            5 => text("FAIL_T2"),
+            6 => tool_use("fail-3", "read_file", &json!({})),
+            7 => text("FAIL_T3"),
+            8 => tool_use("fail-4", "read_file", &json!({})),
+            _ => text("FAIL_T4"),
+        }));
+        capture.configure_env(env.config_home());
+        let mut host = acp_pty::Host::with_options(&env, true, &[]);
+        for turn in 1..=4 {
+            let resp = host.request(
+                "session/prompt",
+                &json!({
+                    "sessionId": host.session,
+                    "prompt": [{"type": "text", "text": format!("turn {turn}")}]
+                }),
+            );
+            assert_eq!(resp["stopReason"], "end_turn", "{resp}");
+        }
+        let goal = wait_for_goal_status(&mut host, "stalled");
+        assert!(
+            goal["reason"].as_str().is_some_and(|r| {
+                r.contains("Four turns with repeated failures and no observable progress")
+            }),
+            "{goal}"
+        );
+        host.close();
+    }
+}

@@ -226,13 +226,37 @@ fn print_mode_unquoted_run_prompt_and_run_subcommand_help() {
         bodies[0]
     );
 
-    // 2. Genuine `-p run stats` is still rejected as `-p` + subcommand.
-    let mut bad = env.spawn(&["-p", "run", "stats"]);
+    // 2. `-p run stats ...` also parses as a headless prompt under CR-32.
+    let stats_marker = env.prompt("suite", "single_turn_text");
+    let mut run_stats_prompt = env.spawn(&["-p", "run", "stats", &stats_marker]);
+    assert_eq!(run_stats_prompt.expect_eof().unwrap(), 0);
+    let bodies = env.captured_message_bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1].contains(&format!("run stats {stats_marker}")),
+        "expected unquoted `-p run stats` in prompt body:\n{}",
+        bodies[1]
+    );
+
+    // 3. Unquoted non-headless `scode run the tests ...` also parses as a prompt.
+    let prompt_marker = env.prompt("suite", "single_turn_text");
+    let mut one_shot = env.spawn(&["run", "the", "tests", &prompt_marker]);
+    assert_eq!(one_shot.expect_eof().unwrap(), 0);
+    let bodies = env.captured_message_bodies();
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        bodies[2].contains(&format!("run the tests {prompt_marker}")),
+        "expected unquoted `run the tests` in prompt body:\n{}",
+        bodies[2]
+    );
+
+    // 4. Genuine `-p` + subcommand (e.g. `cache stats`) is still rejected.
+    let mut bad = env.spawn(&["-p", "cache", "stats"]);
     bad.expect("-p cannot be combined with a subcommand")
         .unwrap();
     assert_ne!(bad.expect_eof().unwrap(), 0);
 
-    // 3. `scode run --help --output-format json` emits structured JSON local help.
+    // 5. `scode run --help --output-format json` emits structured JSON local help.
     let mut help = env.spawn(&["run", "--help", "--output-format", "json"]);
     help.expect("\"topic\": \"run\"").unwrap();
     assert_eq!(help.expect_eof().unwrap(), 0);
@@ -298,6 +322,10 @@ fn double_slash_collaboration_and_piped_prompt_subcommand_validation() {
                 .env("HOME", &isolated_home)
                 .env("USERPROFILE", &isolated_home)
                 .env("SUDO_CODE_CONFIG_HOME", env.config_home())
+                .env_remove("SCODE_GLOBAL_CONFIG_DIR")
+                .env_remove("SCODE_PROJECT_CONFIG_DIR")
+                .env_remove("SUDOCODE_PLAN_FILE")
+                .env_remove("CODEX_HOME")
                 .env("SUDOCODE_EXPERIMENT_TEAMWORK", "1")
                 .env("SUDOCODE_EXPERIMENT_GRILL_ME", "1")
                 .args(["--dangerously-skip-permissions", "prompt", arg])

@@ -1073,7 +1073,7 @@ impl TestEnv {
         );
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = self
-            .workspace_root()
+            .config_home()
             .join(format!("tool-batch-{counter}.json"));
         std::fs::write(&path, serde_json::to_vec(calls).unwrap()).unwrap();
         self.prompt(

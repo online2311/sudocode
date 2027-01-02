@@ -5088,6 +5088,15 @@ Logged here so the insight isn't lost to discussion-only memory.</p>
 <h2 id="goal-4">Goal 4 · Agent storage, communication and execution</h2>
 
 <h3 id="interview-mode">Experimental interview mode</h3>
+<p><b>CCB validation.</b> Non-parity experimental workflow: no CCB source audit
+has been performed for <code>/grill-me</code> in this branch, and this section
+does not claim Claude Code parity. Before graduation or any parity claim,
+complete a CCB check if a comparable official workflow exists. Under the
+<a href="#feature-parity">sudocode &harr; sudowork dedup rule</a>, sudocode
+currently implements the engine-side surface (<code>/grill-me</code> and
+<code>"presentation": "interview"</code> on question requests); the sudowork
+duplication check and single-owner decision remain pending before opening a
+PR.</p>
 <p><code>experimental.grillMe</code> enables <code>/grill-me</code> in the REPL
 and ACP. The agent explores the repository read-only and asks one decision at a
 time through the existing question interface. Validate decision order, handling
@@ -5096,6 +5105,17 @@ model providers before graduation. See the
 <a href="docs/usage.md#interview-mode-experimental">interview guide</a>.</p>
 
 <h3 id="session-collaboration">Experimental session collaboration</h3>
+<p><b>CCB validation.</b> Non-parity experimental workflow: no CCB source audit
+has been performed for <code>/teamwork</code> or <code>/swarm</code> in this
+branch, and this section does not claim Claude Code parity. Before graduation
+or any parity claim, complete a CCB check against the relevant multi-agent
+reference files. Under the
+<a href="#feature-parity">sudocode &harr; sudowork dedup rule</a>, sudocode
+currently implements the engine-side surface (<code>/teamwork</code>,
+<code>/swarm</code>, <code>_meta.sudocode.teamwork</code>,
+<code>_meta.sudocode.swarm</code>, <code>_meta.sudocode.goal</code>, and
+<code>_meta.sudocode.failureKind</code>); the sudowork duplication check and
+single-owner decision remain pending before opening a PR.</p>
 <p>The <code>experimental.teamwork</code> and <code>experimental.swarm</code>
 settings default to off. The session task store tracks one active collaboration
 run. The coordinator delegates through the existing subagent runtime and

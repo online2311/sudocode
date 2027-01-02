@@ -1183,10 +1183,22 @@ impl TaskTurn {
         Ok((turn, (!reminders.is_empty()).then(|| reminders.join("\n"))))
     }
 
+    pub(crate) async fn begin_async(
+        store: TaskStore,
+        ticket: Option<Uuid>,
+    ) -> Result<(Self, Option<String>), String> {
+        let workspace = crate::WorkspaceRootHandoff::capture();
+        tokio::task::spawn_blocking(move || {
+            let _workspace = workspace.enter();
+            Self::begin(store, ticket)
+        })
+        .await
+        .map_err(|error| format!("task turn begin worker failed: {error}"))?
+    }
+
     /// Remember where a successful turn left the workspace. The turn's own
     /// commits are not news to the model.
-    fn record_workspace(&self, summary: &TurnSummary) -> Result<(), String> {
-        let used_tools = !summary.tool_results.is_empty();
+    fn record_workspace(&self, used_tools: bool) -> Result<(), String> {
         let workspace = if used_tools {
             let root = self.store.fs.host_workspace_root();
             root.as_deref().and_then(Mark::capture)
@@ -1436,7 +1448,7 @@ impl TaskTurn {
         elapsed_ms: u64,
     ) -> Result<Option<GoalStopped>, String> {
         if let Some(summary) = summary.filter(|summary| !summary.cancelled) {
-            if let Err(error) = self.record_workspace(summary) {
+            if let Err(error) = self.record_workspace(!summary.tool_results.is_empty()) {
                 tracing::warn!(%error, "could not record the workspace commit");
             }
             let told = self.stop_told.map(|run| self.store.stop_told(run));
@@ -1444,6 +1456,38 @@ impl TaskTurn {
                 tracing::warn!(%error, "the model learns again that the run was stopped");
             }
         }
+        self.finish_goal(id, summary, elapsed_ms)
+    }
+
+    pub(crate) async fn finish_async(
+        &self,
+        id: &str,
+        summary: Option<&TurnSummary>,
+        elapsed_ms: u64,
+    ) -> Result<Option<GoalStopped>, String> {
+        if let Some(summary) = summary.filter(|summary| !summary.cancelled) {
+            let used_tools = !summary.tool_results.is_empty();
+            let turn = self.clone();
+            let workspace = crate::WorkspaceRootHandoff::capture();
+            let recorded = tokio::task::spawn_blocking(move || {
+                let _workspace = workspace.enter();
+                turn.record_workspace(used_tools)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("workspace mark worker failed: {error}")));
+            if let Err(error) = recorded {
+                tracing::warn!(%error, "could not record the workspace commit");
+            }
+        }
+        self.finish_goal(id, summary, elapsed_ms)
+    }
+
+    fn finish_goal(
+        &self,
+        id: &str,
+        summary: Option<&TurnSummary>,
+        elapsed_ms: u64,
+    ) -> Result<Option<GoalStopped>, String> {
         let bound = *self.bound.lock().map_err(|_| "Task turn poisoned")?;
         if self.ticket.is_none()
             && (bound.is_none() || (!self.active && self.started_with == bound.map(|(id, _)| id)))

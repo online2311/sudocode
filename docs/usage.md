@@ -201,42 +201,48 @@ Use `TodoWrite` for visible multi-step progress. A single step can skip it.
 
 ### What completes a goal
 
-After the model changes files with `write_file` or `edit_file`, it cannot
-complete the goal on its word. The engine compares the claim with its own record
-of shell commands:
+After files change for a goal (or whenever the goal has required checks in
+`how_to_verify`), the model cannot complete the goal on its word. The engine
+compares the claim with its own record of shell commands:
 
 | The model's claim | Result |
 | --- | --- |
-| No file changed for this goal. | The goal completes. |
+| No file changed for this goal and there are no required checks. | The goal completes. |
 | Every required check and every command it names passed on the final files, and there is at least one. | ``Goal · complete · Checked with `cargo test` `` |
-| It says why no command can check the result. | `Goal · complete · Not verified: <reason>` |
-| Anything else, or a background agent is still working. | The goal stays active, and the model learns which command is missing, failed or out of date. |
+| There are no required checks and it says why no command can check the result. | `Goal · complete · Not verified: <reason>` |
+| Anything else (including `unverified` or no edits while required checks remain), or a background agent is still working. | The goal stays active, and the model learns which command is missing, failed or out of date. |
 
 The exit code has to speak for the check. `cargo test; echo done` and
 `cargo test | tail` report success after a failed test, so they do not count
-unless they are required checks. The same goes for a check inside a loop, an `if`
-or a function, for `! cargo test`, and for anything else whose exit code is
-unclear. If a match is the check, use `grep -q`; `! grep -q` checks that there is
-none. The rules read the command as Bash. Use `&&`, or run the
-check by itself. A leading `cd` to the workspace makes no difference. When the
-model starts a goal itself, its required checks have to meet these rules too.
+unless they are user-authored or user-approved required checks. The same goes
+for a check inside a loop, an `if` or a function, for `! cargo test`, for
+`PowerShell` commands (unless user-approved as required checks), and for
+anything else whose exit code is unclear. If a match is the check, use
+`grep -q`; `! grep -q` checks that there is none. The rules read the command as
+Bash. Use `&&`, or run the check by itself. A leading `cd` to the workspace
+makes no difference. When the model starts a goal itself, its required checks
+have to meet these rules too and remain unapproved until you review them.
 
 A passing command stops counting when a changed file, the task or the Git commit
 changes after the command starts. Committing only the changed files keeps it. A
 background command counts once it has exited with code 0. Work by subagents counts
-too. `/goal complete` is your own decision and needs no check. If no file changed,
-or the model says why no command can check the result, required checks are not
-enforced either. The status then says `Not verified`, or names no check.
+too. `/goal complete` is your own decision and needs no check. Required checks
+in `how_to_verify` stay enforced even when no file changed or the model passes
+`unverified`; if a required check cannot run, the model must propose a revised
+`how_to_verify` for your review or ask you to run `/goal complete`.
 
-The record has limits. It covers workspace files that the file tools changed and
+The record has limits. It covers workspace files changed by `write_file` or
+`edit_file`, files changed by `bash` or `PowerShell` on local workspaces, and
 the latest 64 commands. With more than 512 changed files, more than 64 MiB of
 them, or a changed file behind a symbolic link inside the workspace, no check
-can prove the result, so the goal ends only as `Not verified` or by your `/goal
-complete`. Changes made only by a shell command, an MCP server, a plugin or a
-call from another agent do not require a check, and uncommitted changes to other
-files are not noticed. Edits count while the goal is paused or complete too, so
-a goal that you resume can need a new check. A check proves that a command
-passed, not that it tests the right thing.
+can prove the result, so the goal ends only as `Not verified` (when there are
+no required checks) or by your `/goal complete`. Shell edits on virtual
+filesystems without a host workspace root, and changes made only by an MCP
+server, a plugin or an external caller, are not tracked; outside Git, the shell
+diff scan is bounded to 4,096 files (skipping common build/cache directories).
+Uncommitted changes to other files are not noticed. Edits count while the goal
+is paused or complete too, so a goal that you resume can need a new check. A
+check proves that a command passed, not that it tests the right thing.
 
 ### Budgets and early stops
 
@@ -1166,8 +1172,10 @@ directory. They hold tool names, session IDs, outcomes and counts, without
 commands, paths, file contents or reasons. One older file is kept, and each is
 limited to about 512 KiB. Nothing is sent anywhere.
 
-`run` is a subcommand, so quote a one-line prompt that starts with that word:
-`scode "run the tests"`.
+Only `scode run stats` (and bare `scode run` / `scode run --help`) is reserved
+as a subcommand, so `scode run the tests` and `scode -p run stats` work
+unquoted. Quote a one-line non-`-p` prompt only if it literally starts with
+`run stats`: `scode "run stats"`.
 
 ## Interview mode (experimental)
 
@@ -1707,11 +1715,15 @@ snapshots (`jest -u`), and everything whose commands the project decides: `npm t
 `make test`, `tox`, `gradle test`, and scripts such as `python3 tests/run_all.py`,
 `npm run test:unit` or a tool in a folder of the project (`tests/bin/pytest`).
 Committing only the checked files keeps the verdict. A review of named files
-covers only those files, not the commit. The run does not notice
-uncommitted changes to files that no member declared or edited with a file tool.
-A reviewer is told of such files as described above.
-Outside Git, or if Git refuses to read the repository, only the files count.
-This also applies to Swarm.
+covers only those file digests, but it is still invalidated if Git `HEAD` moves
+to a commit that changes files outside the captured deliverables snapshot. In a
+Git work tree, full reviews and verifier checks also notice uncommitted or
+untracked changes to other workspace files (excluding internal runtime state
+directories); scoped reviews do not check those unrelated dirty files. A reviewer
+is told of such files as described above. On local workspaces, worker `bash` and
+`PowerShell` calls also record files they modify. Outside Git, or if Git refuses
+to read the repository, only the captured files count (worker shell diffs fall
+back to a bounded directory walk). This also applies to Swarm.
 
 To send an assignment to a configured peer, use `/teamwork --peer author
 Check the inventory fix` and approve it. Both sessions need Teamwork enabled.

@@ -122,6 +122,51 @@ This is the same filesystem a co-hosted agent runs on inside
 `nexusd-cluster`, reached through the same tools. The two hosts differ in
 which kernel answers, not in what a tool call means.
 
+## Tool and workflow guards
+
+These runtime checks apply on top of the session permission mode:
+
+- **Read-before-write (`write_file`).** In active sessions, `FileViews` keeps
+  in-memory SHA-256 digests of non-empty files seen through `read_file`
+  (partial reads record the whole-file digest; digests are not persisted across
+  restarts or resumes). `write_file` (after any `.drafts/` redirection) refuses
+  to overwrite an existing non-empty file that has not been read in the session
+  or that changed since the last read, asking the model to call `read_file`
+  first. Empty files and files `read_file` cannot display are not blocked.
+  `edit_file` does not require a prior `read_file`, and refreshes the digest only
+  if the stored view was still current. On host workspaces, symlink and case
+  aliases are canonicalized; virtual VFS backends use normalized VFS paths.
+- **Interview mode (`/grill-me`, experimental).** While `experimental.grillMe`
+  runs an interview turn, tool definitions and pre-admission checks restrict the
+  model to `read_file`, `glob_search`, `grep_search`, `AskUserQuestion`, and
+  `finish_interview`. After confirmed transition to planning, `write_plan`
+  replaces `finish_interview`. Other tool calls are denied as read-only and
+  calls run serially; `AskUserQuestion`, `finish_interview`, and `write_plan`
+  must each be called alone, and handoffs are blocked while skipped decisions
+  remain unresolved. Three consecutive rejections stop the interview. See
+  [interview mode](usage.md#interview-mode-experimental).
+- **Collaboration runs (`/teamwork` and `/swarm`, experimental).** Coordinator
+  turns can use only read-only inspection tools (`agent_list`, `read_file`,
+  `read_tool_output`, `glob_search`, `grep_search`, `AskUserQuestion`,
+  `pid_status`, `pid_output`) plus their mode's coordination tools (`teamwork`,
+  or `swarm` and `swarm_*`), and must delegate edits. Members spawn as
+  subagents (`worker` as `general-purpose`, `reviewer` as `Explore`, `verifier`
+  as `Verification`) inheriting the parent turn's permission mode (never
+  exceeding it; defaulting to `workspace-write` without a dispatch context).
+  Artifact paths must be workspace-relative; active workers cannot claim
+  overlapping paths (capped at 64 written paths per worker), and returned
+  workers cannot call `write_file` or `edit_file` outside their assigned
+  `scope`. Member `write_file`/`edit_file` checks and verification capture
+  refuse paths crossing symbolic links (checked through `FsBackend`, plus host
+  metadata when a host workspace root exists). Draft-intent `write_file` calls
+  redirect into `.drafts/` through the active filesystem backend (with a
+  timestamp suffix on collision and symlink checks on the target); `edit_file`
+  never timestamp-redirects and only opens an existing `.drafts/<file_name>`
+  when the requested path is absent. Verification directory expansion skips
+  `.git`, `.scode`, and `.sudocode-agents`, capped at 1,024 directories, 512
+  regular files, and 64 MiB total. See
+  [Teamwork and Swarm](usage.md#teamwork-and-swarm-in-the-repl-experimental).
+
 ## Model requests through Nexus
 
 Co-hosted agents require a Nexus model mount. Build `nexusd-cohost` with

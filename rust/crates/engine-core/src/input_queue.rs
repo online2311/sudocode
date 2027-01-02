@@ -393,6 +393,9 @@ impl<R> TurnInputCoordinator<R> {
             self.resume();
             return Escape::Interrupt;
         }
+        if self.is_running() && !self.has_flushable_followup() {
+            return Escape::Cancel;
+        }
         self.resume();
         if self.is_running() {
             Escape::Flush(self.flush())
@@ -412,6 +415,14 @@ impl<R> TurnInputCoordinator<R> {
     #[must_use]
     pub fn has_pending_followup(&self) -> bool {
         !self.queue.is_empty() || self.steers_followup()
+    }
+
+    /// Follow-up work that can actually be steered into a running turn (or is
+    /// already being steered). Isolated commands cannot be flushed into an
+    /// active turn and must not block Esc / `flush_or_cancel` cancellation.
+    #[must_use]
+    pub fn has_flushable_followup(&self) -> bool {
+        self.queue.iter().any(|item| !item.is_command) || self.steers_followup()
     }
 
     fn steers_followup(&self) -> bool {

@@ -6117,22 +6117,8 @@ fn assert_grill_me_question(question: &Value, sid: &str) {
     assert_eq!(field["options"][1]["value"], "upload");
 }
 
-#[tokio::test]
-async fn acp_grill_me_forwards_the_prompt_and_releases_each_question() {
-    let server = MockAnthropicService::spawn().await.unwrap();
-    let workspace = TestWorkspace::new("stdio-grill-me");
-    workspace.create();
-    workspace.write_sudocode_json(&server.base_url());
-    let mut client = spawn_stdio_client_with_args_and_env(
-        &workspace,
-        &[],
-        &[
-            ("SUDOCODE_EXPERIMENT_GRILL_ME", "1"),
-            ("SUDOCODE_GRILL_ME_TIMEOUT_SECONDS", "3"),
-        ],
-    );
-    initialize_task_completions(&mut client).await;
-    for (reply, expected, model_calls) in [
+fn grill_me_outcome_cases() -> Vec<(Option<Value>, &'static str, usize)> {
+    vec![
         (
             Some(json!({"answers":[{"id":"direction","value":"both"}]})),
             "Grill consensus: both",
@@ -6148,8 +6134,36 @@ async fn acp_grill_me_forwards_the_prompt_and_releases_each_question() {
             "Interview cancelled",
             1,
         ),
+        (
+            Some(json!({"outcome":"skip"})),
+            "Invalid interview outcome",
+            1,
+        ),
+        (
+            Some(json!({"outcome":"cancel"})),
+            "Invalid interview outcome",
+            1,
+        ),
         (None, "Interview timed out", 1),
-    ] {
+    ]
+}
+
+#[tokio::test]
+async fn acp_grill_me_forwards_the_prompt_and_releases_each_question() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("stdio-grill-me");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let mut client = spawn_stdio_client_with_args_and_env(
+        &workspace,
+        &[],
+        &[
+            ("SUDOCODE_EXPERIMENT_GRILL_ME", "1"),
+            ("SUDOCODE_GRILL_ME_TIMEOUT_SECONDS", "3"),
+        ],
+    );
+    initialize_task_completions(&mut client).await;
+    for (reply, expected, model_calls) in grill_me_outcome_cases() {
         let sid = scenario_session_new(&mut client, &workspace.root).await;
         let commands = &client.last_available_commands.as_ref().unwrap()["params"]["update"]
             ["availableCommands"];
@@ -6377,6 +6391,12 @@ async fn acp_grill_me_requires_a_single_explicit_plan_approval() {
             Some(json!({"outcome":"cancelled"})),
             "Plan review cancelled",
         ),
+        // `acp_sdk_server::question_answers(_, false)` rejects `skip`, `cancel`,
+        // and `skipped` with `"Invalid question outcome"`; `tool_executor.rs`
+        // maps `Some(Err(_))` on `PlanReview` to `"Plan review cancelled. The draft is saved."`.
+        (Some(json!({"outcome":"skip"})), "Plan review cancelled"),
+        (Some(json!({"outcome":"cancel"})), "Plan review cancelled"),
+        (Some(json!({"outcome":"skipped"})), "Plan review cancelled"),
         (None, "Plan review timed out"),
     ] {
         let sid = scenario_session_new(&mut client, &workspace.root).await;
@@ -6425,6 +6445,123 @@ async fn acp_grill_me_requires_a_single_explicit_plan_approval() {
     }
     client.shutdown().await;
     workspace.cleanup();
+}
+
+#[tokio::test]
+async fn acp_ask_user_question_rejects_invalid_outcomes_verbatim() {
+    let server = MockAnthropicService::spawn().await.unwrap();
+    let workspace = TestWorkspace::new("stdio-question-invalid-outcome");
+    workspace.create();
+    workspace.write_sudocode_json(&server.base_url());
+    let mut client = spawn_stdio_client_danger(&workspace);
+    scenario_initialize(&mut client).await;
+    let mut seen_sids = std::collections::BTreeSet::new();
+    for outcome in ["skip", "cancel", "skipped"] {
+        let sid = scenario_session_new(&mut client, &workspace.root).await;
+        assert!(
+            seen_sids.insert(sid.clone()),
+            "expected a fresh sessionId per outcome, got duplicate {sid} for outcome={outcome}"
+        );
+        let tool_use_id = format!("question-outcome-{outcome}");
+        let calls = json!([{
+            "id": tool_use_id,
+            "name": "AskUserQuestion",
+            "input": {"questions": [{"id": "q1", "prompt": "Choose an outcome"}]}
+        }]);
+        let before = server.captured_requests().await.len();
+        let prompt = client
+            .send_request_no_wait(
+                "session/prompt",
+                json!({
+                    "sessionId": sid,
+                    "prompt": [{"type": "text", "text": format!("{SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{calls}")}]
+                }),
+            )
+            .await;
+        let (_, question) = client
+            .recv_until(RECV_TIMEOUT, |m| {
+                is_server_request(m, "_scode/ask_user_question")
+            })
+            .await
+            .unwrap_or_else(|seen| panic!("missing question for outcome {outcome}: {seen:?}"));
+        assert!(
+            question["params"].get("presentation").is_none(),
+            "{question}"
+        );
+        client
+            .send_raw(&json!({
+                "jsonrpc": "2.0",
+                "id": question["id"],
+                "result": {"outcome": outcome}
+            }))
+            .await;
+        let (_, completed) = client
+            .recv_until(RECV_TIMEOUT, |m| is_response_to(m, prompt))
+            .await
+            .unwrap();
+        assert_eq!(completed["result"]["stopReason"], "end_turn", "{completed}");
+        let requests = server.captured_requests().await;
+        let msg_requests: Vec<_> = requests[before..]
+            .iter()
+            .filter(|r| r.path == "/v1/messages")
+            .collect();
+        assert_eq!(msg_requests.len(), 2, "outcome={outcome}");
+        assert_invalid_question_outcome_tool_result(
+            &msg_requests[1].raw_body,
+            &tool_use_id,
+            outcome,
+        );
+    }
+    client.shutdown().await;
+    workspace.cleanup();
+}
+
+fn assert_invalid_question_outcome_tool_result(raw_body: &str, tool_use_id: &str, outcome: &str) {
+    let parsed: Value = serde_json::from_str(raw_body)
+        .unwrap_or_else(|err| panic!("outcome={outcome} invalid JSON body: {err}: {raw_body}"));
+    let messages = parsed["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("outcome={outcome} missing messages array: {raw_body}"));
+    let tool_results: Vec<&Value> = messages
+        .iter()
+        .filter_map(|msg| msg["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"].as_str() == Some("tool_result"))
+        .collect();
+    assert_eq!(
+        tool_results.len(),
+        1,
+        "outcome={outcome} must have exactly one tool_result in isolated session: {raw_body}"
+    );
+    let tool_result = tool_results[0];
+    assert_eq!(
+        tool_result["tool_use_id"].as_str(),
+        Some(tool_use_id),
+        "outcome={outcome} unexpected tool_use_id: {tool_result}"
+    );
+    assert_eq!(
+        tool_result["is_error"].as_bool(),
+        Some(true),
+        "outcome={outcome} tool_result must be marked is_error=true: {tool_result}"
+    );
+    let content_text: String = tool_result["content"]
+        .as_array()
+        .unwrap_or_else(|| {
+            panic!("outcome={outcome} tool_result content must be an array: {tool_result}")
+        })
+        .iter()
+        .filter(|block| block["type"].as_str() == Some("text"))
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        content_text.contains("Invalid question outcome"),
+        "outcome={outcome} tool_result must surface literal Invalid question outcome: {tool_result}"
+    );
+    assert!(
+        !content_text.contains("Invalid interview outcome"),
+        "outcome={outcome} tool_result must not use interview error string: {tool_result}"
+    );
 }
 
 #[cfg(unix)]
@@ -6516,17 +6653,15 @@ async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
     };
     check_queued(&grill_receipt);
 
-    // 2. Both `flush` and `flush_or_cancel` during an active turn must leave /grill-me queued.
-    for action in ["flush", "flush_or_cancel"] {
-        let (_, flushed) = client
-            .send_request(
-                "_sudocode/session/input",
-                json!({"sessionId": sid, "action": action}),
-            )
-            .await;
-        assert_eq!(flushed["result"]["cancelled"], false, "{flushed}");
-        check_queued(&flushed);
-    }
+    // 2. `flush` during an active turn must leave /grill-me queued without cancelling.
+    let (_, flushed) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({"sessionId": sid, "action": "flush"}),
+        )
+        .await;
+    assert_eq!(flushed["result"]["cancelled"], false, "{flushed}");
+    check_queued(&flushed);
 
     // 3. Queue [before-second-grill, grill-queued, after-second-grill] behind grill-steered
     //    so drain_next must stop BEFORE grill-queued and lease_command must stop BEFORE trailing items.
@@ -6563,8 +6698,111 @@ async fn acp_session_input_isolates_grill_me_and_collaboration_commands() {
     // 4. Collaboration command via _sudocode/session/input commits its receipt and runs cleanly.
     verify_acp_collaboration_input_turn(&mut client, &server, &sid, requests.len()).await;
 
+    // 5. `flush_or_cancel` with only /grill-me queued cancels the active turn, pauses with
+    //    /grill-me still queued, and resumes it on a subsequent idle `flush_or_cancel`.
+    verify_acp_flush_or_cancel_with_queued_grill(&mut client, &server, &workspace, &sid).await;
+
     client.shutdown().await;
     workspace.cleanup();
+}
+
+#[cfg(unix)]
+async fn verify_acp_flush_or_cancel_with_queued_grill(
+    client: &mut AcpTestClient,
+    server: &MockAnthropicService,
+    workspace: &TestWorkspace,
+    sid: &str,
+) {
+    let is_turn_complete = |m: &Value| {
+        m["method"] == "_sudocode/session/input_update"
+            && m["params"]["update"]["kind"] == "turn_complete"
+    };
+    fs::write(
+        workspace.root.join("hold-cancel.sh"),
+        "printf started > cancel-turn-started\nwhile [ ! -f release-cancel-turn ]; do sleep 0.05; done\nprintf done\n",
+    )
+    .unwrap();
+    let cancel_batch =
+        json!([{"id":"hold-cancel-1","name":"Bash","input":{"command":"sh hold-cancel.sh"}}]);
+    let (_, cancel_started) = submit_acp_session_input(
+        client,
+        sid,
+        "turn-cancel",
+        "steer",
+        format!("{SCENARIO_PREFIX}tool_concurrency TOOL_BATCH:{cancel_batch}"),
+    )
+    .await;
+    assert!(cancel_started.get("error").is_none(), "{cancel_started}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !workspace.root.join("cancel-turn-started").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancel turn shell did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, grill_cancel_receipt) = submit_acp_session_input(
+        client,
+        sid,
+        "grill-cancel",
+        "steer",
+        format!("/grill-me {SCENARIO_PREFIX}single_turn_text CANCEL_GRILL"),
+    )
+    .await;
+    let check_cancel_queued = |resp: &Value| {
+        let item = resp["result"]["state"]["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["clientId"] == "grill-cancel")
+            .expect("grill-cancel pending");
+        assert_eq!(item["delivery"], "queue", "{resp}");
+    };
+    check_cancel_queued(&grill_cancel_receipt);
+    let (cancel_events, cancelled) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({"sessionId": sid, "action": "flush_or_cancel"}),
+        )
+        .await;
+    assert_eq!(cancelled["result"]["cancelled"], true, "{cancelled}");
+    check_cancel_queued(&cancelled);
+    if !cancel_events.iter().any(is_turn_complete) {
+        let _ = client
+            .recv_until(RECV_TIMEOUT, is_turn_complete)
+            .await
+            .expect("missing turn_complete for cancelled turn");
+    }
+    let (_, paused) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({"sessionId": sid, "action": "snapshot"}),
+        )
+        .await;
+    assert_eq!(paused["result"]["state"]["running"], false, "{paused}");
+    assert_eq!(paused["result"]["state"]["paused"], true, "{paused}");
+    check_cancel_queued(&paused);
+    let (resume_events, resumed) = client
+        .send_request(
+            "_sudocode/session/input",
+            json!({"sessionId": sid, "action": "flush_or_cancel"}),
+        )
+        .await;
+    assert_eq!(resumed["result"]["cancelled"], false, "{resumed}");
+    if !resume_events.iter().any(is_turn_complete) {
+        let _ = client
+            .recv_until(RECV_TIMEOUT, is_turn_complete)
+            .await
+            .expect("missing turn_complete for resumed /grill-me");
+    }
+    assert!(
+        server
+            .captured_requests()
+            .await
+            .iter()
+            .any(|req| req.raw_body.contains("CANCEL_GRILL")),
+        "idle flush_or_cancel did not resume queued /grill-me"
+    );
 }
 
 #[cfg(unix)]
@@ -12717,7 +12955,11 @@ async fn verify_acp_teamwork_spec_approve_resume(client: &mut AcpTestClient, sid
     let (_, spec_resp) = run_slash_command(client, sid, &spec_cmd).await;
     assert!(spec_resp["result"].get("usage").is_none(), "{spec_resp}");
     for model_cmd in ["/teamwork approve 2", "/teamwork resume"] {
-        let (_, resp) = run_slash_command(client, sid, model_cmd).await;
+        let (text, resp) = run_slash_command(client, sid, model_cmd).await;
+        assert!(
+            text.contains("\n\nThe answer is 4"),
+            "{model_cmd} collaboration status glued onto model opening token: {text:?}"
+        );
         assert!(
             resp["result"]["usage"]["totalTokens"]
                 .as_u64()
@@ -12737,6 +12979,7 @@ async fn verify_acp_teamwork_spec_approve_resume(client: &mut AcpTestClient, sid
 #[cfg(unix)]
 async fn verify_acp_swarm_steering_and_usage(
     client: &mut AcpTestClient,
+    server: &MockAnthropicService,
     enabled: &std::path::Path,
     sid: &str,
 ) {
@@ -12748,6 +12991,7 @@ async fn verify_acp_swarm_steering_and_usage(
         "stream_wait_for": gate,
         "input": {"text": "claiming parser slice"}
     }]);
+    let before_swarm = server.captured_requests().await.len();
     let swarm_prompt_id = client
         .send_request_no_wait(
             "session/prompt",
@@ -12792,6 +13036,14 @@ async fn verify_acp_swarm_steering_and_usage(
             .is_some_and(|n| n > 0),
         "swarm coordinator turn must report usage: {swarm_resp}"
     );
+    let swarm_requests = server.captured_requests().await;
+    assert!(
+        swarm_requests[before_swarm..]
+            .iter()
+            .any(|req| req.raw_body.contains("STEERED_COORDINATOR_NOTE")),
+        "steered note must reach the model during coordinator turn: {:?}",
+        &swarm_requests[before_swarm..]
+    );
     let (board_text, board_resp) = run_slash_command(client, sid, "/swarm board").await;
     assert!(board_text.contains("claiming parser slice"), "{board_text}");
     assert!(board_resp["result"].get("usage").is_none(), "{board_resp}");
@@ -12800,7 +13052,12 @@ async fn verify_acp_swarm_steering_and_usage(
         status_resp["result"].get("usage").is_none(),
         "{status_resp}"
     );
-    let (_, resume_resp) = run_slash_command(client, sid, "/swarm resume").await;
+    let (resume_text, resume_resp) = run_slash_command(client, sid, "/swarm resume").await;
+    assert!(
+        resume_text.contains("\n\nConcurrency batch done.")
+            || resume_text.contains("\n\nThe answer is 4"),
+        "swarm resume status text glued onto model opening token: {resume_text:?}"
+    );
     assert!(
         resume_resp["result"]["usage"]["totalTokens"]
             .as_u64()
@@ -12894,10 +13151,46 @@ async fn acp_collaboration_coordinator_turns_report_usage_and_preserve_context()
         );
     }
 
+    verify_acp_peer_rejected(&mut client, &server, &sid).await;
     verify_acp_teamwork_skip_interview_context(&mut client, &server, &sid).await;
     verify_acp_teamwork_spec_approve_resume(&mut client, &sid).await;
-    verify_acp_swarm_steering_and_usage(&mut client, &enabled, &sid).await;
+    verify_acp_swarm_steering_and_usage(&mut client, &server, &enabled, &sid).await;
 
     client.shutdown().await;
     workspace.cleanup();
+}
+
+#[cfg(unix)]
+async fn verify_acp_peer_rejected(
+    client: &mut AcpTestClient,
+    server: &MockAnthropicService,
+    sid: &str,
+) {
+    let before_peer = server.captured_requests().await.len();
+    let (peer_notifs, peer_resp) = client
+        .send_request(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": "/teamwork --peer alice inspect parser"}]
+            }),
+        )
+        .await;
+    assert!(
+        peer_resp.get("error").is_some()
+            && peer_resp["error"]["data"]
+                .as_str()
+                .is_some_and(|m| m.contains("Peer offers require an interactive mailbox receiver")),
+        "ACP --peer must fail loudly: {peer_resp}"
+    );
+    assert!(
+        agent_message_text(&peer_notifs, sid)
+            .contains("Peer offers require an interactive mailbox receiver"),
+        "ACP --peer notification missing expected error: {peer_notifs:?}"
+    );
+    assert_eq!(
+        server.captured_requests().await.len(),
+        before_peer,
+        "ACP --peer rejection must not invoke the model"
+    );
 }

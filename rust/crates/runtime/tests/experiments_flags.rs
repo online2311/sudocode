@@ -20,24 +20,26 @@ fn env_mutex() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-struct EnvGuard(&'static str, Option<String>);
+struct EnvGuard(String, Option<String>);
 impl EnvGuard {
-    fn set(key: &'static str, value: &str) -> Self {
-        let prior = std::env::var(key).ok();
-        std::env::set_var(key, value);
+    fn set(key: impl Into<String>, value: &str) -> Self {
+        let key = key.into();
+        let prior = std::env::var(&key).ok();
+        std::env::set_var(&key, value);
         Self(key, prior)
     }
-    fn clear(key: &'static str) -> Self {
-        let prior = std::env::var(key).ok();
-        std::env::remove_var(key);
+    fn clear(key: impl Into<String>) -> Self {
+        let key = key.into();
+        let prior = std::env::var(&key).ok();
+        std::env::remove_var(&key);
         Self(key, prior)
     }
 }
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         match &self.1 {
-            Some(v) => std::env::set_var(self.0, v),
-            None => std::env::remove_var(self.0),
+            Some(v) => std::env::set_var(&self.0, v),
+            None => std::env::remove_var(&self.0),
         }
     }
 }
@@ -48,15 +50,26 @@ const GENERIC: &str = "SUDOCODE_EXPERIMENT_COORDINATOR_MODE";
 #[test]
 fn disabled_by_default_when_nothing_set() {
     let _guard = env_mutex();
-    let _a = EnvGuard::clear(LEGACY);
-    let _b = EnvGuard::clear(GENERIC);
-    let _c = EnvGuard::clear("SUDOCODE_ENABLE_MCP");
-    let _d = EnvGuard::clear("SUDOCODE_EXPERIMENT_MCP_CONFIG_SERVERS");
+    let mut cleared = Vec::new();
+    for experiment in Experiment::ALL {
+        if let Some(legacy) = experiment.legacy_env() {
+            cleared.push(EnvGuard::clear(legacy));
+        }
+        cleared.push(EnvGuard::clear(format!(
+            "SUDOCODE_EXPERIMENT_{}",
+            experiment.env_suffix()
+        )));
+    }
     // No test in this binary installs config flags (see
     // experiments_config_install.rs), so this exercises the true
-    // nothing-set default.
-    assert!(!is_enabled(Experiment::CoordinatorMode));
-    assert!(!is_enabled(Experiment::McpConfigServers));
+    // nothing-set default for every registered experiment.
+    for experiment in Experiment::ALL {
+        assert!(
+            !is_enabled(*experiment),
+            "{experiment:?} must be disabled by default"
+        );
+    }
+    drop(cleared);
 }
 
 #[test]

@@ -211,6 +211,7 @@ pub fn collect_context_usage(cwd: &Path, built: &BuiltRuntime) -> ContextUsage {
     let Some(runtime) = built.runtime_ref() else {
         return ContextUsage::default();
     };
+    let _workspace_scope = runtime::WorkspaceRootScope::enter(cwd);
     let client = runtime.api_client();
     let catalog = client.model_catalog();
     let _catalog_scope = catalog

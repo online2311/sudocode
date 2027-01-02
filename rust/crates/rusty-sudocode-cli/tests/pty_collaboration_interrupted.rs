@@ -313,3 +313,204 @@ fn unverified_owner_blocks_resume_but_allows_stop_and_abandon() {
     reconnected_again.expect("Cancelled").unwrap();
     exit(reconnected_again);
 }
+
+#[test]
+fn idle_swarm_rejects_abandon_without_claiming_owner_and_hints_resume() {
+    let env = TestEnv::new_mock("interrupted-idle-swarm");
+    let team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    exit(team.cli);
+
+    let sessions = team.env.workspace_root().join(".scode/sessions");
+    let tasks = common::find_session_transcript(&sessions)
+        .unwrap()
+        .with_extension("tasks.json");
+    let read_owner = || -> serde_json::Value {
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+        state["collaboration"]["owner"].clone()
+    };
+    let owner_before = read_owner();
+
+    let mut resumed = spawn(&team.env, &["--resume", "latest"]);
+    resumed.send("/swarm abandon\r").unwrap();
+    resumed.expect("Use /teamwork abandon").unwrap();
+    common::expect_input_line_cleared(&resumed, team.env.timeout(), "after abandon refusal");
+    assert_eq!(
+        read_owner(),
+        owner_before,
+        "rejected /swarm abandon must not claim execution ownership"
+    );
+
+    resumed.send("/swarm status\r").unwrap();
+    resumed.expect("/swarm resume").unwrap();
+    common::expect_input_line_cleared(&resumed, team.env.timeout(), "after status hint");
+
+    let status_tool = team
+        .env
+        .tool_batch_prompt(&json!([{"id": "st", "name": "swarm", "input": {"action": "status"}}]));
+    let before = common::turn_status_marker(&resumed);
+    resumed.send(&format!("{status_tool}\r")).unwrap();
+    common::expect_turn_complete_after(&resumed, &before, team.env.timeout(), "unclaimed tool");
+    let bodies = team.env.captured_message_bodies().join("\n");
+    assert!(
+        bodies.contains("Resume this collaboration to claim its execution"),
+        "unclaimed swarm tool call must ask for resume:\n{bodies}"
+    );
+
+    // Explicit `/swarm resume` claims ownership so coordinator tool calls work again.
+    let before = common::turn_status_marker(&resumed);
+    resumed.send("/swarm resume\r").unwrap();
+    common::expect_turn_complete_after(&resumed, &before, team.env.timeout(), "swarm resume");
+    let status_tool_2 = team
+        .env
+        .tool_batch_prompt(&json!([{"id": "st2", "name": "swarm", "input": {"action": "status"}}]));
+    let before = common::turn_status_marker(&resumed);
+    resumed.send(&format!("{status_tool_2}\r")).unwrap();
+    common::expect_turn_complete_after(&resumed, &before, team.env.timeout(), "claimed tool");
+    assert!(
+        !read_owner().is_null(),
+        "explicit /swarm resume must claim ownership"
+    );
+    exit(resumed);
+}
+
+#[cfg(unix)]
+struct FifoHold {
+    path: std::path::PathBuf,
+    writer: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl FifoHold {
+    fn create(path: std::path::PathBuf) -> Self {
+        use nix::{sys::stat::Mode, unistd::mkfifo};
+        mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).expect("mkfifo hold.fifo");
+        Self { path, writer: None }
+    }
+
+    fn try_open_writer(&self) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&self.path)
+    }
+
+    fn wait_for_reader(&mut self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.try_open_writer() {
+                Ok(file) => {
+                    self.writer = Some(file);
+                    return;
+                }
+                Err(error)
+                    if error.raw_os_error() == Some(nix::libc::ENXIO)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("reader did not open {}: {error}", self.path.display()),
+            }
+        }
+    }
+
+    fn pulse_writer(&self) {
+        if let Ok(file) = self.try_open_writer() {
+            drop(file);
+        }
+    }
+
+    fn release(&mut self) {
+        let Some(first) = self.writer.take() else {
+            return;
+        };
+        drop(first);
+        // Unblock any follow-up `open(O_RDONLY)` after `FileViews::before` closes.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            self.pulse_writer();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FifoHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_holds_stopping_barrier_until_member_child_exits() {
+    let env = TestEnv::new_mock("interrupted-stopping-barrier");
+    let root = env.workspace_root().to_path_buf();
+    let mut fifo = FifoHold::create(root.join("hold.fifo"));
+    let mut team = Team::start(env, "swarm", "PARITY_SCENARIO:single_turn_text start");
+    team.cli
+        .set_default_timeout(common::DEFAULT_TIMEOUT.max(std::time::Duration::from_secs(20)));
+
+    let brief = team.env.tool_batch_prompt(&json!([{
+        "id": "hold",
+        "name": "read_file",
+        "input": {"path": "hold.fifo"}
+    }]));
+    team.submit(&json!({"action": "add", "name": "builder", "brief": brief}));
+    fifo.wait_for_reader(std::time::Duration::from_secs(15));
+
+    // First `/swarm stop` waits COLLABORATION_KILL_WAIT (5s), sees blocked reader
+    // thread still pending in global_agent_registry(), and holds the barrier.
+    team.cli.send("/swarm stop\r").unwrap();
+    team.expect(
+        "Some stopped members are still finishing; wait before starting a new run.",
+        "first stop barrier",
+    );
+    assert_eq!(
+        team.member("builder")["stopping"],
+        true,
+        "stopping barrier must remain set while reader is blocked on FIFO"
+    );
+
+    // A second `/swarm stop` while FIFO is still held must keep `stopping == true`.
+    team.cli.send("/swarm stop\r").unwrap();
+    common::expect_input_line_cleared(&team.cli, team.env.timeout(), "second stop");
+    assert_eq!(
+        team.member("builder")["stopping"],
+        true,
+        "second /swarm stop must not clear stopping while reader is blocked"
+    );
+
+    // Overlapping start is refused while `stopping == true`.
+    team.cli.send("/swarm next task\r").unwrap();
+    team.expect("still has finishing members", "refused overlapping start");
+
+    // Releasing the writer and pulsing for follow-up opens lets `FileViews::before`
+    // and `read_file` both reach EOF without racing `close(fd)`, clearing the barrier.
+    drop(fifo.writer.take());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while team.member("builder")["stopping"] == true {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for stopping barrier to clear: {}",
+            team.member("builder")
+        );
+        fifo.pulse_writer();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Starting a new run now succeeds.
+    team.turn("/swarm PARITY_SCENARIO:single_turn_text next");
+    let sessions = team.env.workspace_root().join(".scode/sessions");
+    let tasks = common::find_session_transcript(&sessions)
+        .unwrap()
+        .with_extension("tasks.json");
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+    assert_eq!(
+        state["collaboration"]["phase"], "Running",
+        "{}",
+        state["collaboration"]
+    );
+    exit(team.cli);
+}

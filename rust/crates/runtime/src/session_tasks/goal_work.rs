@@ -105,7 +105,7 @@ impl Work {
             return Err(format!("more than {MAX_FILES} files changed"));
         }
         let paths = self.files.iter().map(|path| (path.clone(), true));
-        Artifacts::capture(fs, 0, paths.collect(), None)
+        Artifacts::capture_files(fs, 0, paths.collect(), None)
     }
 
     /// Why `command` proves nothing about the content of `now`, if it does not.
@@ -119,7 +119,11 @@ impl Work {
     ) -> Option<String> {
         let digest = command_digest(command, fs);
         let Some(check) = self.checks.iter().find(|check| check.command == digest) else {
-            return Some("has not run since this goal changed files".into());
+            return Some(if self.files.is_empty() {
+                "has not run since this goal started".into()
+            } else {
+                "has not run since this goal changed files".into()
+            });
         };
         let passed = match &check.result {
             CheckResult::Passed => Ok(()),
@@ -165,29 +169,43 @@ impl Work {
             };
             (note, checked)
         };
-        if let Some(reason) = &claim.unverified {
-            return Ok(note(Some(format!("Not verified: {reason}")), false));
-        }
-        if self.files.is_empty() {
-            return Ok(note(None, false));
-        }
         let root = fs.host_workspace_root();
         let bare = |command: &String| bare_command(command, root.as_deref()).to_owned();
         let required: Vec<_> = spec.required_checks().iter().map(bare).collect();
+        if let Some(reason) = &claim.unverified {
+            if !required.is_empty() {
+                let list = quote_commands(required.iter().map(String::as_str));
+                return Err(format!(
+                    "This goal has required checks ({list}), so `unverified` cannot complete it. Run every required check on the current files, propose a revised `how_to_verify` for user review, or ask the user to run `/goal complete`."
+                ));
+            }
+            return Ok(note(Some(format!("Not verified: {reason}")), false));
+        }
+        if self.files.is_empty() && required.is_empty() {
+            return Ok(note(None, false));
+        }
         let mut commands = required.clone();
         for command in claim.checks.iter().map(bare) {
             if !commands.contains(&command) {
                 commands.push(command);
             }
         }
-        let advice = "The goal stays active. Run the exact command by itself on the current files, then complete with it in `checks`. Use `unverified` with a reason only if no command can check the result.";
+        let advice = if required.is_empty() {
+            "The goal stays active. Run the exact command by itself on the current files, then complete with it in `checks`. Use `unverified` with a reason only if no command can check the result."
+        } else {
+            "The goal stays active. Run every required check by itself on the current files, then complete. If a required check cannot run, propose a revised `how_to_verify` for user review or ask the user to run `/goal complete`."
+        };
         if commands.is_empty() {
             return Err(format!(
                 "This goal changed files, and no passing check was named. {advice}"
             ));
         }
         let now = self.capture(fs).map_err(|error| {
-            format!("Cannot compare the changed files with a check: {error}. Complete with `unverified` and the reason.")
+            if required.is_empty() {
+                format!("Cannot compare the changed files with a check: {error}. Complete with `unverified` and the reason.")
+            } else {
+                format!("Cannot compare the changed files with a check: {error}. Ask the user to run `/goal complete`.")
+            }
         })?;
         let user_approved = self.unreviewed_spec != Some(spec_id);
         let problems: Vec<_> = commands
@@ -286,7 +304,12 @@ impl TaskTurn {
             return Ok(None);
         };
         self.record(goal, |work| {
-            if work.files.contains(path) {
+            let key = crate::collaboration::path_key(path);
+            if work
+                .files
+                .iter()
+                .any(|existing| crate::collaboration::path_key(existing) == key)
+            {
                 return None;
             }
             if work.files.len() >= MAX_FILES {
@@ -301,7 +324,9 @@ impl TaskTurn {
 
     pub fn forget_edit(&self, added: &AddedEdit) -> Result<(), String> {
         self.record(added.goal, |work| {
-            work.files.remove(&added.path);
+            let key = crate::collaboration::path_key(&added.path);
+            work.files
+                .retain(|existing| crate::collaboration::path_key(existing) != key);
         })
     }
 
@@ -343,10 +368,7 @@ impl TaskTurn {
         let goal = self.goal_id()?;
         let state = self.store.read().ok()?;
         let status = state.tasks.goal.as_ref()?.status;
-        if state.goal_id() != Some(goal)
-            || status == goal::Status::Complete
-            || state.work.files.is_empty()
-        {
+        if state.goal_id() != Some(goal) || status == goal::Status::Complete {
             return None;
         }
         let (_, spec) = state.binding()?;

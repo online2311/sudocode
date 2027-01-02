@@ -42,8 +42,8 @@ pub fn redirect_to_drafts(
 
     let mut dest_path = drafts_dir.join(file_name);
 
-    // Handle naming collision across both host and VFS backends.
-    if dest_path.exists() || fs.exists(&dest_path.to_string_lossy()).unwrap_or(false) {
+    // Handle naming collision through the active filesystem backend only.
+    if fs.exists(&dest_path.to_string_lossy()).unwrap_or(false) {
         let stem = requested_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -85,9 +85,7 @@ fn lexical_clean(path: &Path) -> PathBuf {
     out
 }
 
-/// Check if a path is inside the `.drafts/` directory.
-#[must_use]
-pub fn is_in_drafts(path: &Path, workspace_root: &Path) -> bool {
+fn is_in_drafts_inner(path: &Path, workspace_root: &Path, allow_host_canonicalize: bool) -> bool {
     let full = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -98,17 +96,32 @@ pub fn is_in_drafts(path: &Path, workspace_root: &Path) -> bool {
     if cleaned.starts_with(&drafts_dir) {
         return true;
     }
-    if let Ok(canon_root) = workspace_root.canonicalize() {
-        let canon_drafts = canon_root.join(DRAFTS_DIR_NAME);
-        for ancestor in cleaned.ancestors() {
-            if let Ok(canon_anc) = ancestor.canonicalize() {
-                if let Ok(rest) = cleaned.strip_prefix(ancestor) {
-                    return canon_anc.join(rest).starts_with(&canon_drafts);
+    if allow_host_canonicalize {
+        if let Ok(canon_root) = workspace_root.canonicalize() {
+            let canon_drafts = canon_root.join(DRAFTS_DIR_NAME);
+            for ancestor in cleaned.ancestors() {
+                if let Ok(canon_anc) = ancestor.canonicalize() {
+                    if let Ok(rest) = cleaned.strip_prefix(ancestor) {
+                        return canon_anc.join(rest).starts_with(&canon_drafts);
+                    }
                 }
             }
         }
     }
     false
+}
+
+/// Check if a path is inside the `.drafts/` directory.
+#[must_use]
+pub fn is_in_drafts(path: &Path, workspace_root: &Path) -> bool {
+    is_in_drafts_inner(path, workspace_root, true)
+}
+
+/// Check if a path is inside the `.drafts/` directory without consulting the
+/// host filesystem when `fs` is backed by a virtual VFS.
+#[must_use]
+pub fn is_in_drafts_with(path: &Path, workspace_root: &Path, fs: &dyn FsBackend) -> bool {
+    is_in_drafts_inner(path, workspace_root, fs.host_workspace_root().is_some())
 }
 
 /// Get the drafts directory path for a workspace.

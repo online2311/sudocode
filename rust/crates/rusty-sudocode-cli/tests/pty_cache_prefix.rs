@@ -1676,9 +1676,15 @@ fn seeded_session(env: &TestEnv, name: &str) -> std::path::PathBuf {
             ]))
             .unwrap();
     }
-    let path = env.workspace_root().join(format!("{name}.jsonl"));
+    let sessions = env.config_home().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let path = sessions.join(format!("{name}.jsonl"));
     session.save_to_path(&path).unwrap();
     path
+}
+
+fn request_log_path(env: &TestEnv) -> std::path::PathBuf {
+    env.config_home().join("cache-prefix-requests.jsonl")
 }
 
 /// Pin the prompt-cache TTL in the fixture's config. Unpinned, with the
@@ -1708,7 +1714,7 @@ fn spawn_with_env(env: &TestEnv, path: &std::path::Path, extra: &[(&str, &str)])
                 .to_string()
         })
         .filter(|turn| turn != "0");
-    let log = env.workspace_root().join("cache-prefix-requests.jsonl");
+    let log = request_log_path(env);
     let mut variables = vec![
         ("SCODE_LOG_BODIES", "1"),
         ("SCODE_LOG_PATH", log.to_str().unwrap()),
@@ -1844,6 +1850,21 @@ fn turn(cli: &mut PtySession, text: &str) {
     common::run_turn(cli, text, WAIT, text);
 }
 
+fn expect_turn_finished(cli: &PtySession, turn: &str, context: &str) {
+    let deadline = std::time::Instant::now() + WAIT;
+    common::expect_screen(
+        cli,
+        |screen| common::turn_status_identity(screen) == turn,
+        WAIT,
+        context,
+    );
+    common::expect_input_line_cleared(
+        cli,
+        deadline.saturating_duration_since(std::time::Instant::now()),
+        context,
+    );
+}
+
 #[test]
 fn goal_continuation_reuses_the_prefix_and_stops_when_verified() {
     let env = TestEnv::new_mock("goal-wire-prefix");
@@ -1852,6 +1873,7 @@ fn goal_continuation_reuses_the_prefix_and_stops_when_verified() {
     let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
     cli.send("/goal GOAL_WIRE_CHECK\r").unwrap();
     cli.expect("PREFIX_REPLY_4").unwrap();
+    expect_turn_finished(&cli, "4", "goal continuation finished");
     cli.send("/goal\r").unwrap();
     cli.expect("Goal · complete · 2 turns").unwrap();
     assert!(!cli
@@ -1891,6 +1913,7 @@ fn goal_created_by_tool_and_queried_by_human_has_one_task_definition() {
     cli.send("EXPLICIT_GOAL_REQUEST Create a persistent goal.\r")
         .unwrap();
     cli.expect("PREFIX_REPLY_4").unwrap();
+    expect_turn_finished(&cli, "4", "tool goal continuation finished");
     cli.send("/goal get\r").unwrap();
     cli.expect("Goal · complete · 2 turns").unwrap();
     cli.expect("Run the selected check").unwrap();
@@ -1956,6 +1979,7 @@ fn goal_corrections_require_human_alignment_and_survive_resume() {
     let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
     cli.send("/goal GOAL_INITIAL_FACT\r").unwrap();
     cli.expect("PREFIX_REPLY_2").unwrap();
+    expect_turn_finished(&cli, "2", "initial goal proposal finished");
     cli.send("/goal\r").unwrap();
     cli.expect("Proposed change").unwrap();
     exit(&mut cli);
@@ -1972,6 +1996,7 @@ fn goal_corrections_require_human_alignment_and_survive_resume() {
     let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
     cli.send("/goal accept\r").unwrap();
     cli.expect("PREFIX_REPLY_4").unwrap();
+    expect_turn_finished(&cli, "4", "accepted goal continuation finished");
     cli.send("/goal\r").unwrap();
     cli.expect("Goal · complete").unwrap();
     exit(&mut cli);
@@ -2022,6 +2047,7 @@ fn goal_yields_to_a_queued_human_before_the_next_automatic_turn() {
     );
     release.send(()).unwrap();
     cli.expect("PREFIX_REPLY_4").unwrap();
+    expect_turn_finished(&cli, "4", "queued human and goal finished");
     exit(&mut cli);
     let requests = capture.bodies();
     assert_eq!(requests.len(), 4);
@@ -2049,6 +2075,7 @@ fn goal_waits_for_background_output_and_consumes_it_before_continuing() {
     common::expect_turn_complete_after(&cli, &before, WAIT, "background work started");
     std::fs::write(env.workspace_root().join("goal-release"), "ready").unwrap();
     cli.expect("PREFIX_REPLY_5").unwrap();
+    expect_turn_finished(&cli, "5", "background goal continuation finished");
     cli.send("/goal\r").unwrap();
     cli.expect("Goal · complete · 3 turns").unwrap();
     exit(&mut cli);
@@ -2099,6 +2126,7 @@ fn goal_without_progress_stops_after_three_automatic_turns() {
     let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
     cli.send("/goal GOAL_STALLED\r").unwrap();
     cli.expect("PREFIX_REPLY_3").unwrap();
+    expect_turn_finished(&cli, "3", "stalled goal finished");
     cli.send("/goal\r").unwrap();
     cli.expect("Goal · stalled · 3 turns").unwrap();
     cli.send("/goal clear\r").unwrap();
@@ -3090,10 +3118,7 @@ fn retry_and_automatic_compaction_preserve_session_fields() {
     turn(&mut cli, "Begin the next step.");
     capture.retry_next.store(true, Ordering::Relaxed);
     turn(&mut cli, "Continue the retry step.");
-    let accepted = request_evidence::accepted_requests(
-        &env.workspace_root().join("cache-prefix-requests.jsonl"),
-        &["/messages"],
-    );
+    let accepted = request_evidence::accepted_requests(&request_log_path(&env), &["/messages"]);
     assert_eq!(
         accepted.len(),
         2,
@@ -3542,8 +3567,7 @@ fn assert_repaired_signed_history(before: &Session, repaired: &Session) {
 }
 
 fn assert_thinking_repair_observations(env: &TestEnv, cli: &PtySession, mode: &str) {
-    let log =
-        std::fs::read_to_string(env.workspace_root().join("cache-prefix-requests.jsonl")).unwrap();
+    let log = std::fs::read_to_string(request_log_path(env)).unwrap();
     let events: Vec<Value> = log
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())

@@ -1,16 +1,19 @@
 //! Tell the session's goal which files a tool changed and which commands passed.
 use super::{
     canonicalize_tool_name,
-    collaboration::{relative_path, workspace_file},
+    collaboration::{fingerprint_unchanged, relative_path, workspace_file, MAX_FINGERPRINT_BYTES},
     execute_tool_with_enforcer, to_pretty_json,
 };
 use runtime::{
-    fs_backend::FsBackend,
+    collaboration::artifact_path,
+    fs_backend::{file_fingerprint, FileFingerprint, FsBackend},
     permission_enforcer::PermissionEnforcer,
     session_tasks::{AddedEdit, TaskTurn},
+    workspace_mark::WorkspaceShellDiff,
     HookAbortSignal, ToolDispatchContext, ToolError,
 };
 use serde_json::Value;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Run a built-in tool and record what it did for the goal of this turn. This
@@ -32,10 +35,27 @@ pub(super) fn execute(
         tool @ ("bash" | "PowerShell") => {
             let command = input["command"].as_str().unwrap_or_default();
             let started = turn.begin_check_for_tool(tool, command, fs.as_ref());
+            let shell_diff = WorkspaceShellDiff::capture(fs.as_ref());
             let output = run();
-            let recorded = started.map_or(Ok(()), |started| {
-                turn.finish_check(started, output.as_deref().ok())
-            });
+            let mut recorded = Ok(());
+            if let Some(shell_diff) = shell_diff {
+                for path in shell_diff
+                    .changed_paths(fs.as_ref())
+                    .into_iter()
+                    .filter_map(|path| artifact_path(Path::new(&path)))
+                {
+                    let edit_result = turn.record_edit(&path).map(|_| ());
+                    if recorded.is_ok() {
+                        recorded = edit_result;
+                    }
+                }
+            }
+            if let Some(started) = started {
+                let check_result = turn.finish_check(started, output.as_deref().ok());
+                if recorded.is_ok() {
+                    recorded = check_result;
+                }
+            }
             (output, recorded)
         }
         "write_file" | "edit_file" => {
@@ -63,7 +83,7 @@ struct Edit {
     /// the tool will refuse.
     path: Option<String>,
     added: Option<AddedEdit>,
-    before: Option<Vec<u8>>,
+    before: Option<FileFingerprint>,
 }
 
 impl Edit {
@@ -102,15 +122,17 @@ impl Edit {
             return Ok(());
         };
         // A failed edit can still have changed the file.
-        if actual.as_ref() == Some(&path) || content(&path, fs) != self.before {
+        if actual.as_ref() == Some(&path)
+            || !fingerprint_unchanged(self.before.as_ref(), content(&path, fs).as_ref())
+        {
             return Ok(());
         }
         turn.forget_edit(&added)
     }
 }
 
-fn content(path: &str, fs: &dyn FsBackend) -> Option<Vec<u8>> {
-    fs.read(&workspace_file(path, fs).ok()?).ok()
+fn content(path: &str, fs: &dyn FsBackend) -> Option<FileFingerprint> {
+    file_fingerprint(fs, &workspace_file(path, fs).ok()?, MAX_FINGERPRINT_BYTES)
 }
 
 /// The model's own access to the session goal.

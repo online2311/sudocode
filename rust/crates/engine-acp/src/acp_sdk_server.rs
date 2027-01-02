@@ -2985,10 +2985,17 @@ fn question_answers(
     // implicitly skip an interview or approve a plan review.
     if let Some(outcome) = response.get("outcome") {
         match outcome.as_str() {
-            Some("skipped" | "skip") if interview => return Ok(Vec::new()),
-            Some("cancelled" | "cancel") => return Err("Cancelled by the ACP client.".into()),
+            Some("skipped") if interview => return Ok(Vec::new()),
+            Some("cancelled") => return Err("Cancelled by the ACP client.".into()),
             Some("answered") => {}
-            _ => return Err("Invalid interview outcome".into()),
+            _ => {
+                return Err(if interview {
+                    "Invalid interview outcome"
+                } else {
+                    "Invalid question outcome"
+                }
+                .into());
+            }
         }
     }
     if !response

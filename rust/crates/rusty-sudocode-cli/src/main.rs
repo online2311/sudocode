@@ -3646,6 +3646,12 @@ fn run_repl_iocraft_dispatch(
     let mut unstarted_inputs = 0_usize;
     // Whether the footer was last told that Esc stops the turn.
     let mut esc_interrupts = false;
+    // Last un-acked PEER_KIND refusal printed per sender, so mailbox retries
+    // do not spam scrollback or wake the UI for the same stalled envelope.
+    let mut peer_refusals: std::collections::BTreeMap<
+        String,
+        (Option<String>, Option<String>, String),
+    > = std::collections::BTreeMap::new();
     let _ = coord_tx.send(CoordinatorEvent::PumpQueue);
 
     loop {
@@ -3871,10 +3877,21 @@ fn run_repl_iocraft_dispatch(
                         if msg.kind == runtime::collaboration::PEER_KIND {
                             match ttl_lifecycle.receive_assignment(&msg, &peer.mailbox()) {
                                 Ok(message) => {
+                                    peer_refusals.remove(&msg.from);
                                     repl_output.println(&render::wrap_indented(&message));
                                     let _ = ack.send(());
                                 }
-                                Err(message) => repl_output.println(&message),
+                                Err(message) => {
+                                    let key = (
+                                        msg.send_id.clone(),
+                                        msg.request_id.clone(),
+                                        message.clone(),
+                                    );
+                                    if peer_refusals.get(&msg.from) != Some(&key) {
+                                        peer_refusals.insert(msg.from.clone(), key);
+                                        repl_output.println(&message);
+                                    }
+                                }
                             }
                             continue;
                         }

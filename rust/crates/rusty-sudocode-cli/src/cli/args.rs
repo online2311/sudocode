@@ -616,29 +616,35 @@ pub(crate) fn parse_args_with_prompt_overrides(
         // Preserve legacy trailing prompt semantics, but let print-mode flags occur
         // after the positional task. `--` escapes task text beginning with a dash.
         let headless = super::headless::requested(args);
+        let before_dd = |arg: &&String| arg.as_str() != "--";
+        let wants_help_or_version = args
+            .iter()
+            .take_while(before_dd)
+            .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"));
+        let disable_run = |cmd: clap::Command| {
+            cmd.mut_subcommand("run", |sub| {
+                sub.name("__disabled_run_subcommand__").hide(true)
+            })
+        };
         let mut command = Cli::command();
         if headless {
             command = command.mut_arg("prompt_words", |arg| arg.trailing_var_arg(false));
+            if !wants_help_or_version {
+                command = disable_run(command);
+            }
         }
         let tokens = || std::iter::once("scode".to_string()).chain(args.iter().cloned());
         let matches = match command.try_get_matches_from(tokens()) {
             Ok(matches) => Ok(matches),
             Err(err)
-                if headless
-                    && !matches!(
-                        err.kind(),
-                        clap::error::ErrorKind::DisplayHelp
-                            | clap::error::ErrorKind::DisplayVersion
-                    )
-                    && args
-                        .iter()
-                        .take_while(|a| a.as_str() != "--")
-                        .any(|a| a == "run") =>
+                if !headless
+                    && !wants_help_or_version
+                    && err.kind() == clap::error::ErrorKind::InvalidSubcommand
+                    && args.iter().take_while(before_dd).any(|a| a == "run") =>
             {
-                Cli::command()
-                    .mut_arg("prompt_words", |arg| arg.trailing_var_arg(false))
-                    .mut_subcommand("run", |sub| sub.name("__disabled_run_subcommand__"))
+                disable_run(Cli::command())
                     .try_get_matches_from(tokens())
+                    .or(Err(err))
             }
             Err(err) => Err(err),
         };

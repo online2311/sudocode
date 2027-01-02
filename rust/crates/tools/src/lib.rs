@@ -460,6 +460,65 @@ impl AgentCompletionRegistry {
         !result.timed_out()
     }
 
+    fn is_pending(&self, agent_id: &str) -> bool {
+        let map = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(agent_id)
+            .is_some_and(|entry| entry.terminal_manifest.is_none())
+    }
+
+    /// Wait strictly for an agent to reach a terminal manifest, ignoring any
+    /// `human_waits` pauses (unlike [`Self::await_agent`]).
+    fn await_agent_termination(
+        &self,
+        agent_id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Box<AgentOutput>, String> {
+        let fs = runtime::host_fs_arc().as_ref();
+        let map = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !map.contains_key(agent_id) {
+            drop(map);
+            return read_manifest_from_store(agent_id, fs).map(Box::new);
+        }
+        let pending = |map: &mut BTreeMap<String, AgentCompletionEntry>| {
+            map.get(agent_id)
+                .is_some_and(|entry| entry.terminal_manifest.is_none())
+        };
+        let map = if let Some(timeout) = timeout {
+            let (map, _result) = self
+                .condvar
+                .wait_timeout_while(map, timeout, pending)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map
+                .get(agent_id)
+                .is_none_or(|entry| entry.terminal_manifest.is_none())
+            {
+                return Err(format!(
+                    "timed out waiting for agent {agent_id} after {}s",
+                    timeout.as_secs()
+                ));
+            }
+            map
+        } else {
+            self.condvar
+                .wait_while(map, pending)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let entry = map
+            .get(agent_id)
+            .ok_or_else(|| format!("agent {agent_id} not found after wait"))?;
+        entry
+            .terminal_manifest
+            .clone()
+            .map(Box::new)
+            .ok_or_else(|| format!("agent {agent_id} did not reach terminal state"))
+    }
+
     /// A human wait releases the caller immediately. It never treats a live
     /// worker as completed or replays its tool in the parent.
     fn await_agent(&self, agent_id: &str, timeout: Option<Duration>) -> Result<AgentWait, String> {
@@ -507,6 +566,21 @@ impl AgentCompletionRegistry {
             Some(manifest) => AgentWait::Finished(Box::new(manifest.clone())),
             None => AgentWait::AwaitingHuman,
         })
+    }
+}
+
+/// Fall back to reading the manifest from the agent store on disk.
+fn read_manifest_from_store(agent_id: &str, fs: &dyn FsBackend) -> Result<AgentOutput, String> {
+    let manifest = read_agent_manifest(agent_id, fs)?.ok_or_else(|| {
+        format!("agent {agent_id} not found (no in-process record, no manifest file)")
+    })?;
+    if is_terminal_agent_status(&manifest.status) {
+        Ok(manifest)
+    } else {
+        Err(format!(
+            "agent {agent_id} exists on disk but is still '{}'",
+            manifest.status
+        ))
     }
 }
 
@@ -3775,7 +3849,7 @@ fn run_write_file(
     let workspace_root = std::path::PathBuf::from(fs.working_root().unwrap_or_default());
     let requested = std::path::PathBuf::from(&input.path);
     let actual_path = if intent == runtime::FileIntent::Draft
-        && !runtime::is_in_drafts(&requested, &workspace_root)
+        && !runtime::is_in_drafts_with(&requested, &workspace_root, fs)
     {
         runtime::redirect_to_drafts(&requested, &workspace_root, fs)
     } else {
@@ -3801,36 +3875,47 @@ fn run_edit_file(
     views: Option<&runtime::FileViews>,
     fs: &dyn FsBackend,
 ) -> Result<String, String> {
-    // Read existing content for intent detection through the backend after
-    // normalizing against `working_root()` (`WorkspaceRootScope`), so both
-    // co-hosted VFS agents and `StdFsBackend` sessions whose scoped workspace
-    // differs from process `cwd` inspect the actual target file.
+    // Normalize through the backend (`WorkspaceRootScope`) so both co-hosted
+    // VFS agents and `StdFsBackend` sessions inspect the target file in place.
+    // Never redirect an edit through timestamped `redirect_to_drafts`; only
+    // resolve an existing `.drafts/<file_name>` when the requested path is absent.
     let probe_path = fs
         .normalize_allow_missing(&input.path)
         .unwrap_or_else(|_| input.path.clone());
-    let existing_content = fs.read_to_string(&probe_path).ok();
-    let content_for_detection = existing_content.as_deref().unwrap_or(&input.new_string);
-
-    // Detect file intent
-    let intent = runtime::detect_file_intent(&input.path, content_for_detection, None);
-
-    // Draft files should not be edited from workspace root - they're in .drafts/
-    // If file is draft and not in .drafts/, redirect
-    let workspace_root = std::path::PathBuf::from(fs.working_root().unwrap_or_default());
+    let working_root = fs.working_root().ok();
     let requested = std::path::PathBuf::from(&input.path);
-    let actual_path = if intent == runtime::FileIntent::Draft
-        && !runtime::is_in_drafts(&requested, &workspace_root)
-    {
-        runtime::redirect_to_drafts(&requested, &workspace_root, fs)
+    let in_drafts = working_root
+        .as_deref()
+        .is_some_and(|root| runtime::is_in_drafts_with(&requested, std::path::Path::new(root), fs));
+    let actual_path = if fs.exists(&probe_path).unwrap_or(false) || in_drafts {
+        input.path.clone()
     } else {
-        requested
+        let existing_content = runtime::fs_backend::read_head_lossy(fs, &probe_path, 8 * 1024);
+        let content_for_detection = existing_content.as_deref().unwrap_or(&input.new_string);
+        let intent = runtime::detect_file_intent(&input.path, content_for_detection, None);
+        if intent == runtime::FileIntent::Draft {
+            working_root
+                .as_deref()
+                .filter(|root| !root.is_empty())
+                .and_then(|root| {
+                    let file_name = requested
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("draft");
+                    let drafts_dir = fs.join_path(root, runtime::DRAFTS_DIR_NAME);
+                    let candidate = fs.join_path(&drafts_dir, file_name);
+                    fs.exists(&candidate).unwrap_or(false).then_some(candidate)
+                })
+                .unwrap_or_else(|| input.path.clone())
+        } else {
+            input.path.clone()
+        }
     };
 
-    let path = actual_path.to_str().unwrap_or(&input.path);
-    let seen = views.and_then(|_| runtime::FileViews::before(fs, path));
+    let seen = views.and_then(|_| runtime::FileViews::before(fs, &actual_path));
     let output = edit_file(
         fs,
-        path,
+        &actual_path,
         &input.old_string,
         &input.new_string,
         input.replace_all.unwrap_or(false),
@@ -4621,7 +4706,7 @@ impl SubagentLink {
     }
 
     /// The observer the child runtime reports through.
-    fn observer(&self) -> SubagentForwarder {
+    fn observer(&self, collaboration: Option<collaboration::Assignment>) -> SubagentForwarder {
         SubagentForwarder {
             sink: self.sink(),
             tasks: self
@@ -4629,6 +4714,7 @@ impl SubagentLink {
                 .as_ref()
                 .map(|tasks| tasks.for_agent(&self.identity.agent_id)),
             agent_id: self.identity.agent_id.clone(),
+            collaboration,
         }
     }
 
@@ -4764,6 +4850,7 @@ struct SubagentForwarder {
     sink: Option<SubagentSink>,
     tasks: Option<runtime::background_tasks::BackgroundTasks>,
     agent_id: String,
+    collaboration: Option<collaboration::Assignment>,
 }
 
 impl RuntimeObserver for SubagentForwarder {
@@ -4819,6 +4906,9 @@ impl RuntimeObserver for SubagentForwarder {
         is_error: bool,
         failure_kind: Option<runtime::ToolFailureKind>,
     ) {
+        if let Some(collaboration) = &self.collaboration {
+            collaboration.observe_tool_result(tool_use_id, tool_name, is_error, failure_kind);
+        }
         if let Some(tasks) = &self.tasks {
             tasks.update(&self.agent_id, |task| {
                 use std::fmt::Write as _;
@@ -6066,10 +6156,28 @@ fn spawn_agent_job_on(job: AgentJob, handle: &tokio::runtime::Handle) -> Result<
     Ok(())
 }
 
+struct SpawnedJobCompletionGuard<'a> {
+    job: &'a AgentJob,
+    completed: bool,
+}
+
+impl Drop for SpawnedJobCompletionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            notify_agent_completion(&self.job.manifest, self.job.fs.as_ref());
+            collaboration::finish_stopping(self.job);
+        }
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)] // ownership required for move into spawn_blocking
 fn run_spawned_agent_job(job: AgentJob) {
     // Worker threads carry the parent turn's workspace root with them.
     let _workspace = job.workspace.enter();
+    let mut completion_guard = SpawnedJobCompletionGuard {
+        job: &job,
+        completed: false,
+    };
     let raw_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_agent_job_unsummarized(&job)
     }))
@@ -6109,11 +6217,14 @@ fn run_spawned_agent_job(job: AgentJob) {
             job.fs.as_ref(),
         );
     }
-    // Signal the completion registry so TaskOutput(agent_id, block=true) callers unblock.
+    // Signal the completion registry so TaskOutput(agent_id, block=true) and stop
+    // waiters unblock, then release the member's stopping barrier.
     notify_agent_completion(&job.manifest, job.fs.as_ref());
     if let Some(run) = job.collaboration.as_ref().filter(|_| merged) {
         run.binding.call_for_results(tasks);
     }
+    collaboration::finish_stopping(&job);
+    completion_guard.completed = true;
 }
 
 /// Re-read the persisted manifest and notify the global completion registry.
@@ -6122,6 +6233,7 @@ fn notify_agent_completion(original_manifest: &AgentOutput, fs: &dyn FsBackend) 
         .read_to_string(&original_manifest.manifest_file)
         .ok()
         .and_then(|s| serde_json::from_str::<AgentOutput>(&s).ok())
+        .filter(|m| is_terminal_agent_status(&m.status))
         .unwrap_or_else(|| {
             // Fall back to a minimal failed manifest so waiters always unblock.
             let mut fallback = original_manifest.clone();
@@ -6203,7 +6315,16 @@ fn run_agent_job_unsummarized(job: &AgentJob) -> Result<AgentReply, AgentFailure
     // long coordinator-driven conversation reports one aggregated
     // `<total_tokens>` / `<tool_uses>` count in the task-notification.
     let mut cumulative_telemetry = AgentRunTelemetry::default();
-    let mut forwarder = job.subagent.as_ref().map(SubagentLink::observer);
+    let mut forwarder = match (&job.subagent, &job.collaboration) {
+        (Some(subagent), collaboration) => Some(subagent.observer(collaboration.clone())),
+        (None, Some(collaboration)) => Some(SubagentForwarder {
+            sink: None,
+            tasks: None,
+            agent_id: job.manifest.agent_id.clone(),
+            collaboration: Some(collaboration.clone()),
+        }),
+        (None, None) => None,
+    };
     let mut permission_sink = job.permission_sink.clone();
     let mut quota = None;
     let mut had_turn = false;
@@ -8595,6 +8716,59 @@ impl SubagentToolExecutor {
             Err(error) => ToolError::new(error),
         }
     }
+
+    async fn execute_collaboration_board(
+        member: collaboration::Assignment,
+        tool_name: String,
+        value: Value,
+        ctx: ToolDispatchContext,
+        workspace: WorkspaceRootHandoff,
+        work_operation: Option<runtime::background_tasks::ToolOperation>,
+        fs: Arc<dyn FsBackend>,
+    ) -> Result<String, ToolError> {
+        tokio::task::spawn_blocking(move || {
+            let _operation = work_operation;
+            let _workspace = workspace.enter();
+            member
+                .binding
+                .actor(&member.pid)
+                .map_err(ToolError::policy_denied)?;
+            member.board(&tool_name, &value, &ctx, &fs)
+        })
+        .await
+        .map_err(|error| ToolError::new(format!("tool task join error: {error}")))?
+    }
+
+    async fn execute_ask_user_question(
+        &self,
+        value: Value,
+        ctx: &ToolDispatchContext,
+        workspace: WorkspaceRootHandoff,
+        operation: Option<&runtime::background_tasks::ToolOperation>,
+    ) -> Result<String, ToolError> {
+        if let Some(member) = self.collaboration.clone() {
+            let work_operation = operation.cloned();
+            tokio::task::spawn_blocking(move || {
+                let _operation = work_operation;
+                let _workspace = workspace.enter();
+                member
+                    .binding
+                    .actor(&member.pid)
+                    .map_err(ToolError::policy_denied)
+            })
+            .await
+            .map_err(|error| ToolError::new(format!("tool task join error: {error}")))??;
+        }
+        let sink = ctx.permission_sink.as_ref().ok_or_else(|| {
+            ToolError::new("worker questions require a session-owned human input route")
+        })?;
+        let request = parse_question_request(value).map_err(ToolError::invalid_input)?;
+        let answers = sink
+            .begin_question(&request)
+            .await
+            .map_err(ToolError::new)?;
+        question_result(&request, &answers).map_err(ToolError::new)
+    }
 }
 
 impl ToolExecutor for SubagentToolExecutor {
@@ -8637,8 +8811,10 @@ impl ToolExecutor for SubagentToolExecutor {
             .transpose()
             .map_err(ToolError::new)?;
         self.check_call(tool_name, input, ctx)?;
+        let canonical = canonicalize_tool_name(tool_name);
         let mut value: Value =
             serde_json::from_str(input).map_err(|error| self.broken_input(tool_name, &error))?;
+        let workspace = WorkspaceRootHandoff::capture();
         if let Some(member) = &self.collaboration {
             if tool_name == "handoff" {
                 return member.handoff(&value, ctx, &self.fs);
@@ -8647,36 +8823,25 @@ impl ToolExecutor for SubagentToolExecutor {
                 return member.helper(&value, ctx, &self.fs);
             }
             if is_collaboration_tool(tool_name) {
-                return member.board(tool_name, &value, ctx, &self.fs);
+                return Self::execute_collaboration_board(
+                    member.clone(),
+                    tool_name.to_string(),
+                    value,
+                    ctx.clone(),
+                    workspace,
+                    operation.clone(),
+                    Arc::clone(&self.fs),
+                )
+                .await;
             }
         }
-        if canonicalize_tool_name(tool_name) == "AskUserQuestion" {
-            let sink = ctx.permission_sink.as_ref().ok_or_else(|| {
-                ToolError::new("worker questions require a session-owned human input route")
-            })?;
-            let request = parse_question_request(value).map_err(ToolError::invalid_input)?;
-            let answers = sink
-                .begin_question(&request)
-                .await
-                .map_err(ToolError::new)?;
-            return question_result(&request, &answers).map_err(ToolError::new);
+        if canonical == "AskUserQuestion" {
+            return self
+                .execute_ask_user_question(value, ctx, workspace, operation.as_ref())
+                .await;
         }
         let tool_name = tool_name.to_string();
-        let collaboration = match &self.collaboration {
-            Some(member) => member
-                .begin(
-                    &canonicalize_tool_name(&tool_name),
-                    &value,
-                    self.fs.as_ref(),
-                )?
-                .map(|started| (member.clone(), started)),
-            None => None,
-        };
-        if let Some((_, started)) = &collaboration {
-            if let Some(redirected) = started.redirected_path() {
-                value["path"] = Value::String(redirected.to_owned());
-            }
-        }
+        let collaboration = self.collaboration.clone();
         let enforcer = self.enforcer.clone();
         let abort = self.abort_signal.clone();
         let fs = Arc::clone(&self.fs);
@@ -8684,33 +8849,46 @@ impl ToolExecutor for SubagentToolExecutor {
         ctx.goal_turn.clone_from(&self.goal_turn);
         if let (Some(member), "grep_search" | "glob_search") = (
             &self.collaboration,
-            canonicalize_tool_name(&tool_name).as_str(),
+            canonical.as_str(),
         ) {
             ctx.withheld = member.withheld(self.fs.as_ref())?;
         }
-        let workspace = WorkspaceRootHandoff::capture();
         let mailbox = Arc::clone(&self.mailbox);
-        // Like the parent executor, keep blocking tools off the async polling
-        // thread. Otherwise a batch of sub-agent reads still executes serially
-        // and prevents cancellation from being observed during a slow call.
+        // Like the parent executor, keep blocking tools and synchronous
+        // collaboration store/VFS calls off the async polling thread.
         let work_operation = operation.clone();
         tokio::task::spawn_blocking(move || {
             let _operation = work_operation;
             let _workspace = workspace.enter();
-            let mut output = if abort.as_ref().is_some_and(HookAbortSignal::is_aborted) {
-                Err(ToolError::new("tool cancelled before execution"))
+            if let Some(member) = &collaboration {
+                member
+                    .binding
+                    .actor(&member.pid)
+                    .map_err(ToolError::policy_denied)?;
+            }
+            let started = if abort.as_ref().is_some_and(HookAbortSignal::is_aborted) {
+                return Err(ToolError::new("tool cancelled before execution"));
             } else {
-                let _mailbox = runtime::mailbox::MailboxScope::enter(mailbox);
-                goal_work::execute(
-                    enforcer.as_ref(),
-                    &tool_name,
-                    &value,
-                    abort.as_ref(),
-                    Some(&ctx),
-                    &fs,
-                )
+                match &collaboration {
+                    Some(member) => member
+                        .begin(&canonical, &value, ctx.tool_use_id.as_deref(), fs.as_ref())?
+                        .map(|started| (member, started)),
+                    None => None,
+                }
             };
-            if let Some((member, started)) = &collaboration {
+            if let Some(redirected) = started.as_ref().and_then(|(_, s)| s.redirected_path()) {
+                value["path"] = Value::String(redirected.to_owned());
+            }
+            let _mailbox = runtime::mailbox::MailboxScope::enter(mailbox);
+            let output = goal_work::execute(
+                enforcer.as_ref(),
+                &tool_name,
+                &value,
+                abort.as_ref(),
+                Some(&ctx),
+                &fs,
+            );
+            if let Some((member, started)) = &started {
                 let recorded = member.finish(
                     started,
                     output.as_deref(),
@@ -8980,7 +9158,10 @@ pub fn is_core_tool(name: &str) -> bool {
 
 mod collaboration;
 mod goal_work;
-pub use collaboration::{cap_deferred_permission, is_collaboration_tool};
+pub use collaboration::{
+    cap_deferred_permission, is_collaboration_tool, spawn_stop_watcher, stop_collaboration_agents,
+    StopAgentsOutcome, COLLABORATION_KILL_WAIT,
+};
 
 fn deferred_tool_specs() -> Vec<ToolSpec> {
     mvp_tool_specs()
