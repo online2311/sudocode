@@ -218,6 +218,10 @@ def workspace_nextest_options(output, grouped, hosted_source_ready):
     eligible = cpus >= 8 or (hosted and cpus >= hosted_minimum and hosted_source_ready)
     if grouped and eligible and 'SCODE_ACCEPTANCE_TEST_THREADS' not in os.environ:
         options[options.index('--test-threads') + 1] = '8'
+    if os.environ.get('GITHUB_EVENT_NAME') in {'schedule', 'workflow_dispatch'}:
+        # This run reports on main and gates nothing: one failure must not hide the rest.
+        options[options.index('--max-fail') + 1] = 'all'
+        print('NATIVE_FAILURE_STOP: off for this scheduled or manual run; every selected test runs.', flush=True)
     if grouped and hosted and hosted_minimum <= cpus < 8:
         print('NATIVE_TEST_SOURCE_COMPATIBILITY=' + json.dumps({
             'qualified_resume_source': hosted_source_ready,
