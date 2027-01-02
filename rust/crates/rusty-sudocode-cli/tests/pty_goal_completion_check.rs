@@ -38,6 +38,7 @@ fn background(command: &str) -> Value {
     )
 }
 
+#[cfg(unix)]
 fn powershell(command: &str) -> Value {
     tool("PowerShell", &json!({"command": command}))
 }

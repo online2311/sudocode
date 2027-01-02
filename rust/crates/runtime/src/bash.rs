@@ -1454,11 +1454,16 @@ fn empty_home(cwd: &std::path::Path) -> std::path::PathBuf {
         let mut created = None;
         for base in outside_temp_candidates(cwd) {
             let dir = base.join(&name);
-            let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            let created_dir = {
+                let mut builder = std::fs::DirBuilder::new();
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder.create(&dir)
+            };
+            #[cfg(not(unix))]
+            let created_dir = std::fs::DirBuilder::new().create(&dir);
             // It fails for a name that is there already, so nobody prepares this directory.
-            if builder.create(&dir).is_ok() {
+            if created_dir.is_ok() {
                 created = Some(dir);
                 break;
             }

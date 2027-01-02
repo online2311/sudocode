@@ -268,19 +268,23 @@ fn model_switch_aliases_new_subdirs_and_emptied_edits_stay_guarded() {
     }
 
     let mut cli = start(&env, &[]);
-    let mut initial_reads = vec![
+    let initial_reads = vec![
         read("read-existing", "existing.txt"),
         read("read-shrink", "shrink.txt"),
     ];
     #[cfg(unix)]
-    initial_reads.push(read("read-link", "link.txt"));
+    let initial_reads = {
+        let mut initial_reads = initial_reads;
+        initial_reads.push(read("read-link", "link.txt"));
+        initial_reads
+    };
     turn(&env, &mut cli, "", &Value::Array(initial_reads));
 
     // Same-session /model rebuild must preserve FileViews.
     cli.send("/model claude-haiku\r").unwrap();
     cli.expect("Model updated").unwrap();
 
-    let mut post_switch_calls = vec![
+    let post_switch_calls = vec![
         write("write-after-model", "existing.txt", "after-model-switch"),
         write("sub-1", "./new_dir/sub/file.txt", "v1"),
         write("sub-2", "./new_dir/sub/file.txt", "v2"),
@@ -295,11 +299,15 @@ fn model_switch_aliases_new_subdirs_and_emptied_edits_stay_guarded() {
         }),
     ];
     #[cfg(unix)]
-    post_switch_calls.push(write(
-        "write-real-from-link-read",
-        "real.txt",
-        "updated-real",
-    ));
+    let post_switch_calls = {
+        let mut post_switch_calls = post_switch_calls;
+        post_switch_calls.push(write(
+            "write-real-from-link-read",
+            "real.txt",
+            "updated-real",
+        ));
+        post_switch_calls
+    };
 
     let body = turn(&env, &mut cli, "", &Value::Array(post_switch_calls));
     assert_eq!(body.matches(UNREAD).count(), 0, "{body}");

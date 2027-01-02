@@ -1,6 +1,7 @@
 //! End-to-end PTY acceptance tests for S6: Numbered Groups (`count` / `shards`),
 //! group `wake` / `kill`, C09 group brief posts, C14 mention resolution rules,
 //! and existing verifier non-`unmatched` behavior.
+#![cfg(unix)]
 mod common;
 #[path = "support/team.rs"]
 mod team;

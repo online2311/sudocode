@@ -652,19 +652,25 @@ fn a_retried_foreground_check_counts_by_its_latest_run() {
 #[test]
 fn unapproved_powershell_check_is_no_evidence() {
     let env = TestEnv::new_mock("member-contract-powershell");
-    let mut path_env = std::env::var_os("PATH").unwrap_or_default();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = env.config_home().join("pwsh-bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let stub = bin.join("pwsh");
-        std::fs::write(&stub, "#!/bin/sh\nprintf 'ok\\n'\n").unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut paths = vec![bin];
-        paths.extend(std::env::split_paths(&path_env));
-        path_env = std::env::join_paths(paths).unwrap();
-    }
+    let path_env = {
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = env.config_home().join("pwsh-bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let stub = bin.join("pwsh");
+            std::fs::write(&stub, "#!/bin/sh\nprintf 'ok\\n'\n").unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut paths = vec![bin];
+            paths.extend(std::env::split_paths(&path_env));
+            std::env::join_paths(paths).unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            path_env
+        }
+    };
     let mut cli = env.spawn_with_env(
         &["--permission-mode", "danger-full-access"],
         &[

@@ -122,6 +122,7 @@ fn memory_confines_staleness_to_workspace_rejects_bad_expiry_and_forgets_continu
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(ws.join("src/present.rs"), "pub fn ok() {}\n").unwrap();
 
+    #[cfg(unix)]
     let outside_dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {

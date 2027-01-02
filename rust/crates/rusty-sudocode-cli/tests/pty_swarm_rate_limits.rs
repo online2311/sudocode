@@ -1,6 +1,7 @@
 //! End-to-end PTY acceptance tests for S4: Sliding-Window Rate Limits (C37),
 //! post timestamps, deferred `launch::start_ready` self-wakeup, exemptions,
 //! and 1,350+ post backlog catch-up without 64-generation exhaustion.
+#![cfg(unix)]
 mod common;
 #[path = "support/team.rs"]
 mod team;

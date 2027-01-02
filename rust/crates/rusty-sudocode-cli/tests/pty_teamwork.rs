@@ -544,6 +544,7 @@ fn settings_enabled_collaboration_works_across_non_repl_cli_paths() {
     assert_eq!(env.model_request_count(), 1, "only the interview");
 }
 
+#[cfg(unix)]
 #[path = "support/capture_server.rs"]
 mod capture_server;
 

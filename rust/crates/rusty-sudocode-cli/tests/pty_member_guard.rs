@@ -21,6 +21,7 @@ fn result(team: &Team, id: &str) -> String {
     results.next().unwrap_or_else(|| panic!("{id}")).to_string()
 }
 
+#[cfg(unix)]
 fn result_text(team: &Team, id: &str) -> String {
     let block: Value = serde_json::from_str(&result(team, id)).unwrap();
     match &block["content"] {

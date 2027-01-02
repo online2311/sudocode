@@ -189,13 +189,15 @@ fn session_rel_path(root: &Path) -> String {
 fn mutate_reports(root: &Path) {
     std::fs::write(root.join("reports/changed.md"), b"modified after post\n").unwrap();
     std::fs::remove_file(root.join("reports/missing.md")).unwrap();
-    std::fs::remove_file(root.join("reports/becomes_link.md")).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        root.join("reports/target.md"),
-        root.join("reports/becomes_link.md"),
-    )
-    .unwrap();
+    {
+        std::fs::remove_file(root.join("reports/becomes_link.md")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("reports/target.md"),
+            root.join("reports/becomes_link.md"),
+        )
+        .unwrap();
+    }
 }
 
 fn assert_board_statuses(files: &[Value], changed: &str, missing: &str, link: &str) {
@@ -438,7 +440,7 @@ fn invalid_attachment_cases(
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join(&agent_manifest), root.join("sym_hist.json")).unwrap();
 
-    let mut cases: Vec<(&'static str, String)> = vec![
+    let cases: Vec<(&'static str, String)> = vec![
         ("outside-abs", outside_abs.to_string_lossy().into_owned()),
         ("parent-up", "../outside.txt".into()),
         ("parent-mid", "sub/../ok.txt".into()),
@@ -449,12 +451,14 @@ fn invalid_attachment_cases(
         ("withheld-session", session_rel),
     ];
     #[cfg(unix)]
-    {
+    let cases = {
+        let mut cases = cases;
         cases.push(("sym-in", "sym_in.txt".into()));
         cases.push(("sym-dir", "sym_dir/inner.txt".into()));
         cases.push(("sym-out", "sym_out.txt".into()));
         cases.push(("sym-hist", "sym_hist.json".into()));
-    }
+        cases
+    };
     cases
 }
 
