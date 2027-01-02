@@ -169,11 +169,20 @@ fn streaming_output_cannot_hide_a_running_foreground_turn() {
     finish(&mut session, &marker);
 }
 
+// Concurrent tools can append transcript rows and move the whole question.
+// Ignore only that movement and empty rows below the active footer.
+fn waiting_question(view: &str) -> Option<String> {
+    if running_status(view) || view.contains("Waiting for your input") {
+        return None;
+    }
+    let panel = common::input_and_footer_of(view)?;
+    let header = panel
+        .lines()
+        .any(|line| line.starts_with("1/1") && line.contains("Choose the second answer"));
+    (header && panel.contains("[2] Second")).then(|| panel.trim_end().to_owned())
+}
+
 #[test]
-#[allow(
-    clippy::redundant_closure_for_method_calls,
-    reason = "PTY render needs a higher-ranked closure over screen lifetimes."
-)]
 fn question_owns_the_status_until_answered_then_running_resumes() {
     let env = quiet_fixture("foreground-question-activity", "QUESTION_TOOL_FINISHED");
     let mut session = start(&env);
@@ -192,35 +201,23 @@ fn question_owns_the_status_until_answered_then_running_resumes() {
             .into()
     };
     submit(&mut session, &prompt);
-    common::expect_screen_rows(
+    let (waiting, ()) = common::expect_screen_rows_region_settled_snapshot(
         &session,
-        |view| {
-            common::input_and_footer_of(view).is_some_and(|input| {
-                input.lines().any(|line| {
-                    line.starts_with("1/1") && line.contains("Choose the second answer")
-                }) && input.contains("[2] Second")
-            })
-        },
+        waiting_question,
         common::LIVE_TURN_BUDGET,
-        "actual question options",
+        "question options own input without an animation or duplicate waiting row",
+        |_| (),
     );
-    common::expect_screen(
-        &session,
-        |view| {
-            view.contains("[2] Second")
-                && !running_status(view)
-                && !view.contains("Waiting for your input")
-        },
-        common::DEFAULT_TIMEOUT,
-        "question panel owns input without an animation or duplicate waiting row",
-    );
-    let waiting = session.render(common::screen_contents);
-    std::thread::sleep(Duration::from_millis(320));
-    assert_eq!(
-        session.render(common::screen_contents),
-        waiting,
-        "waiting does not animate"
-    );
+    let panel = waiting_question(&waiting).unwrap();
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(80));
+        let view = session.render(common::screen_rows);
+        assert_eq!(
+            waiting_question(&view).as_ref(),
+            Some(&panel),
+            "waiting does not animate"
+        );
+    }
     session.send("\x1b[B\r").unwrap();
     common::expect_screen(
         &session,
