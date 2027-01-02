@@ -137,18 +137,30 @@ impl ChromeLayout {
         width: usize,
         height: usize,
         desired_input: usize,
+        anchor_browser: bool,
         slots: [Slot; 5],
         combined_summary: String,
         measurements: &mut Measurements,
     ) -> Self {
-        // Leave one row outside the live region; this is not a cursor offset.
-        let available = height.saturating_sub(1);
+        // A browser can fill all remaining rows. Keep its first row blank
+        // and leave clearance for iocraft's history-blank anchor as well.
+        // A tail-anchored pane can reflow into permanent scrollback before
+        // a resize notification reaches the renderer.
+        let anchor = usize::from(anchor_browser && height >= 5);
+        let available = height.saturating_sub(1 + anchor);
         let full_rows: usize = slots
             .iter()
             .map(|s| measurements.rows(&s.full).max(s.minimum_full_rows))
             .sum();
-        let desired_input = desired_input.max(1);
-        let full = width >= Self::MIN_WIDTH && full_rows + desired_input + 2 <= available;
+        // Keep conversation context above a scrollable browser. Even a
+        // short terminal needs room for a frame, two rows and the back key.
+        let desired_input = if anchor_browser {
+            desired_input.min((height / 2).max(5))
+        } else {
+            desired_input
+        }
+        .max(1);
+        let full = width >= Self::MIN_WIDTH && full_rows + desired_input + 2 + anchor <= available;
         let [pending, status, todo, attention, footer] = slots.map(|slot| {
             let mut placed =
                 Placement::measured(if full { slot.full } else { slot.summary }, measurements);
@@ -175,9 +187,9 @@ impl ChromeLayout {
             + layout.attention.rows
             + layout.footer.rows
             + 2;
-        if overhead < available && width >= Self::MIN_WIDTH {
-            // The gap gives way before any draft row, and prose after it.
-            layout.gap = usize::from(overhead + desired_input < available);
+        if overhead + anchor < available && width >= Self::MIN_WIDTH {
+            // Ordinary drafts can use the gap when space is tight.
+            layout.gap = anchor.max(usize::from(overhead + desired_input < available));
             let overhead = overhead + layout.gap;
             layout.input_rows = desired_input.min(available - overhead);
             // Prose is optional and has the lowest row priority. Keep the
@@ -192,6 +204,8 @@ impl ChromeLayout {
         layout.todo = Placement::measured(std::sync::Arc::default(), measurements);
         layout.footer = Placement::measured(std::sync::Arc::default(), measurements);
         layout.separators = 0;
+        layout.gap = anchor;
+        let available = available.saturating_sub(anchor);
         // Preserve a reachable review shortcut when only one summary fits.
         if layout.pending.rows + layout.attention.rows >= available && layout.attention.rows > 0 {
             layout.pending = Placement::measured(std::sync::Arc::default(), measurements);
