@@ -120,6 +120,7 @@ impl ProviderClient {
     /// upstream account than the turns around it pays a full cold write for the
     /// whole history, twice — once here, once when the next turn lands back on
     /// the original account.
+    #[allow(clippy::too_many_lines)]
     pub async fn complete_text(
         &self,
         model: &str,

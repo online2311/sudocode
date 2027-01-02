@@ -571,6 +571,7 @@ impl RawMessageStream {
 /// not complete `next_event`, so liveness is measured at this shared boundary.
 /// One safe replay is allowed before any model event escapes, within the same
 /// HTTP attempt budget. History progress is forwarded independently.
+#[allow(clippy::struct_excessive_bools)]
 pub struct MessageStream {
     inner: Option<RawMessageStream>,
     replay: Option<ReplayRequest>,

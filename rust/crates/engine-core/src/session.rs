@@ -746,6 +746,7 @@ async fn drive(
     // Bridge the std command receiver into a Tokio channel so the per-turn pump
     // can `select!` on it. A tiny forwarder thread does the blocking `recv`.
     let mut tcmd_rx = forward_engine_commands(cmd_rx);
+    evt_tx.inputs.attach_tasks(delegate.background_tasks());
 
     let _ = evt_tx.send(EngineEvent::State(EngineState::Idle));
 
@@ -869,13 +870,6 @@ async fn run_foreground_command(
     }
 }
 
-#[inline]
-fn cancel_input_queue(sink: &EventSink) {
-    if let Some(state) = sink.inputs.cancel() {
-        let _ = sink.send(EngineEvent::InputState(state));
-    }
-}
-
 // Never take the session writer from the command pump. Even while durable
 // admission is blocked, the host must be able to check status and cancel.
 fn flush_prompt_history(delegate: &dyn EngineDelegate, sink: &EventSink) {
@@ -898,6 +892,9 @@ fn finish_engine_session(
     if let Some(tasks) = delegate.background_tasks() {
         tasks.shutdown();
     }
+    // Break the SessionInputs -> BackgroundTasks -> Registry.sink -> EventSink
+    // reference cycle so CompletionState can retire on shutdown.
+    sink.inputs.attach_tasks(None);
     // Always reap owned work, but preserve the existing persistence contract:
     // dropping the handle after a read-only command or failed compaction must
     // not save a newly assembled prompt snapshot into its resumed transcript.
@@ -1205,12 +1202,18 @@ fn report_turn_worker_result(evt_tx: &EventSink, result: TurnOutcome, input_ids:
     }
 }
 
+enum CollaborationTarget {
+    Management,
+    Block(usize),
+    Input,
+}
+
 fn collaboration_input_line(
     input: &TurnInput,
     observer: &ObserverAdapter,
-) -> Option<(String, Option<usize>)> {
+) -> Option<(String, CollaborationTarget)> {
     if let Some((line, _)) = &input.management {
-        return Some((line.clone(), None));
+        return Some((line.clone(), CollaborationTarget::Management));
     }
     if !observer.shown.is_empty()
         || !matches!(
@@ -1222,6 +1225,14 @@ fn collaboration_input_line(
         )
     {
         return None;
+    }
+    if input.blocks.is_empty() {
+        let [single] = input.inputs.as_slice() else {
+            return None;
+        };
+        return (single.source == engine_events::InputSource::Human
+            && single.text.trim_start().starts_with('/'))
+        .then(|| (single.text.clone(), CollaborationTarget::Input));
     }
     let mut text_block: Option<(usize, &str)> = None;
     for (idx, block) in input.blocks.iter().enumerate() {
@@ -1239,7 +1250,7 @@ fn collaboration_input_line(
     let (idx, text) = text_block?;
     text.trim_start()
         .starts_with('/')
-        .then(|| (text.to_owned(), Some(idx)))
+        .then(|| (text.to_owned(), CollaborationTarget::Block(idx)))
 }
 
 fn execute_turn_worker(
@@ -1283,13 +1294,7 @@ fn execute_turn_worker(
             tx: turn_tx.clone(),
             table: turn_table.clone(),
         };
-        if input.management.is_none() && worker.requires_host_context() {
-            let context =
-                futures::executor::block_on(prompter.host_call(engine_events::HostCall::Context))
-                    .map_err(RuntimeError::new)?;
-            worker.apply_host_context(context)?;
-        }
-        if let Some((line, text_index)) = collaboration_input_line(&input, &observer) {
+        if let Some((line, target)) = collaboration_input_line(&input, &observer) {
             if let Some(reply) = worker.collaboration_input(&line)? {
                 observer.on_response_block_start(false);
                 if reply.prompt.is_some() && !reply.message.is_empty() {
@@ -1306,12 +1311,18 @@ fn execute_turn_worker(
                 }
                 observer.on_message_stop();
                 if let Some(text) = reply.prompt {
-                    if let Some(idx) = text_index {
-                        input.blocks[idx] = ContentBlock::Text { text };
-                    } else {
-                        input.blocks = vec![ContentBlock::Text { text }];
+                    match target {
+                        CollaborationTarget::Block(idx) => {
+                            input.blocks[idx] = ContentBlock::Text { text };
+                        }
+                        CollaborationTarget::Input => {
+                            input.inputs[0].text = text;
+                        }
+                        CollaborationTarget::Management => {
+                            input.blocks = vec![ContentBlock::Text { text }];
+                            input.management = None;
+                        }
                     }
-                    input.management = None;
                 } else {
                     observer.on_prompt_committed();
                     return Ok(TurnComplete {
@@ -1328,8 +1339,13 @@ fn execute_turn_worker(
         let prompt = input
             .blocks
             .iter()
-            .find(|b| matches!(b, ContentBlock::Text { .. }));
-        let prompt = prompt.cloned();
+            .find(|b| matches!(b, ContentBlock::Text { .. }))
+            .cloned()
+            .or_else(|| {
+                input.inputs.first().map(|item| ContentBlock::Text {
+                    text: item.text.clone(),
+                })
+            });
         let result = prepare_and_execute(worker, input, &mut observer, &mut prompter);
         if !observer.interviewed && !result.as_ref().is_ok_and(|turn| !turn.cancelled) {
             if let Some(text) = worker.undrafted(prompt.as_slice()) {
@@ -1789,15 +1805,9 @@ fn prepare_and_execute(
     prompter: &mut PrompterAdapter,
 ) -> Result<TurnComplete, RuntimeError> {
     if input.management.is_none() && delegate.requires_host_context() {
-        let (answer_tx, answer_rx) = oneshot::channel();
-        let _lease = prompter.table.begin_request(
-            &prompter.tx,
-            PendingAnswer::HostContext(answer_tx),
-            |id| EngineEvent::HostContextRequest { id },
-        );
-        let context = futures::executor::block_on(answer_rx)
-            .map_err(|_| RuntimeError::new("host context resolution was cancelled"))?
-            .map_err(RuntimeError::new)?;
+        let context =
+            futures::executor::block_on(prompter.host_call(engine_events::HostCall::Context))
+                .map_err(RuntimeError::new)?;
         delegate.apply_host_context(context)?;
     }
     if let Some(context) = input

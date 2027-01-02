@@ -178,18 +178,16 @@ impl RequestTable {
                 }
             }
             EngineCommand::QuestionAnswer { id, answers } => {
-                if let Some(PendingAnswer::Question(reply)) = self.take(id, tx, |answer, event| {
+                if let Some(PendingAnswer::Question(reply)) = self.take(id, tx, |answer, _| {
                     matches!(answer, PendingAnswer::Question(_))
-                        && matches!(event, EngineEvent::QuestionRequest { request, .. }
-                            if answers.as_ref().map_or(true, |answers| answers.is_empty() || request.accepts_answers(answers)))
                 }) {
                     let _ = reply.send(answers);
                 }
             }
             EngineCommand::ManagedMcpAnswer { id, reply } => {
-                if let Some(PendingAnswer::ManagedMcp(sender)) =
-                    self.take(id, tx, |answer, _| matches!(answer, PendingAnswer::ManagedMcp(_)))
-                {
+                if let Some(PendingAnswer::ManagedMcp(sender)) = self.take(id, tx, |answer, _| {
+                    matches!(answer, PendingAnswer::ManagedMcp(_))
+                }) {
                     let _ = sender.send(reply);
                 }
             }

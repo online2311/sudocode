@@ -61,7 +61,6 @@ struct IocraftQuestionPrompter {
     ui: repl_ui::UiCommandSender,
     output: repl_ui::OutputSender,
     pending_answer: PendingQuestionAnswer,
-    request: engine_core::RequestId,
     agent: Option<String>,
 }
 
@@ -70,13 +69,11 @@ impl IocraftQuestionPrompter {
         ui: repl_ui::UiCommandSender,
         output: repl_ui::OutputSender,
         pending_answer: PendingQuestionAnswer,
-        request: engine_core::RequestId,
     ) -> Self {
         Self {
             ui,
             output,
             pending_answer,
-            request,
             agent: None,
             cancelled: Arc::default(),
             withdrawn: Arc::default(),
@@ -311,7 +308,6 @@ impl SessionPrompts {
             self.ui.clone(),
             self.output.clone(),
             self.pending.clone(),
-            id,
         );
         // Provenance comes from the request owner, never from generated text.
         prompter.agent = self

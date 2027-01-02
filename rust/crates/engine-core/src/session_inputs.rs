@@ -22,6 +22,7 @@ struct Receipt {
     draft: Option<Value>,
     context: Option<PromptContext>,
     after_cancel: bool,
+    host_command: bool,
 }
 
 impl Receipt {
@@ -36,7 +37,10 @@ impl Receipt {
 
 impl QueuedInput<Receipt> {
     fn is_host_command(&self) -> bool {
-        self.is_command && self.input.text.trim() != "/compact"
+        self.is_command
+            && self.input.text.trim() != "/compact"
+            && !(runtime::interview::is_command(&self.input.text) && runtime::interview::enabled())
+            && self.receipt.as_ref().is_some_and(|r| r.host_command)
     }
 }
 
@@ -52,6 +56,8 @@ struct State {
     active_turn_id: Option<u64>,
     /// The session's turn inbox, for steering a completion into the running turn.
     inbox: Option<TurnInputInbox>,
+    /// The session's background tasks, used to drop stale calls/results after a switch.
+    tasks: Option<runtime::background_tasks::BackgroundTasks>,
     interaction_controls: usize,
     interaction_bindings: usize,
     /// The queue is paused only because the user took control of the tools.
@@ -90,6 +96,7 @@ impl Default for State {
             interaction_bindings: 0,
             paused_by_control: false,
             inbox: None,
+            tasks: None,
         }
     }
 }
@@ -227,6 +234,7 @@ impl State {
         item.receipt = Some(Receipt {
             client_id: client_id.clone(),
             after_cancel: delivery.is_steer() && self.queue.is_paused(),
+            host_command: true,
             ..Receipt::default()
         });
         let id = self.queue.enqueue(item).id;
@@ -419,6 +427,13 @@ impl State {
             _ => None,
         };
         if let Some((client_id, text, display, source, brings)) = notification {
+            if brings.as_ref().is_some_and(|brings| {
+                self.tasks
+                    .as_ref()
+                    .is_some_and(|tasks| tasks.has_left(brings))
+            }) {
+                return false;
+            }
             if self.accepted.contains_key(&client_id) {
                 return false;
             }
@@ -447,6 +462,12 @@ impl State {
             return true;
         }
         false
+    }
+
+    fn drop_left(&mut self) -> bool {
+        self.tasks
+            .as_ref()
+            .is_some_and(|tasks| self.queue.drop_left(|brings| tasks.has_left(brings)))
     }
 
     fn resume(&mut self) {
@@ -483,16 +504,6 @@ impl State {
         if let Some(inputs) = refused {
             for input in inputs {
                 self.queue.defer(input.id);
-            }
-        }
-    }
-
-    fn flush_queue(&mut self, inbox: Option<&TurnInputInbox>) {
-        self.queue.resume();
-        if self.queue.can_deliver() {
-            let inputs = self.queue.flush();
-            if !inputs.is_empty() {
-                self.admit(inputs, inbox);
             }
         }
     }
@@ -562,8 +573,9 @@ impl SessionInputs {
                         draft,
                         context: context.map(|context| *context),
                         after_cancel: false,
+                        host_command: false,
                     },
-                    input,
+                    *input,
                     delivery,
                     inbox,
                 )?;
@@ -608,7 +620,8 @@ impl SessionInputs {
             }
             InputAction::ReleaseLifecycle { token } => {
                 lifecycle_released = state.release_lifecycle(token);
-                changed = lifecycle_released;
+                let dropped = lifecycle_released && state.drop_left();
+                changed = lifecycle_released || dropped;
             }
         }
         state.revision += u64::from(changed);
@@ -755,6 +768,10 @@ impl SessionInputs {
         self.lock().inbox = inbox;
     }
 
+    pub(crate) fn attach_tasks(&self, tasks: Option<runtime::background_tasks::BackgroundTasks>) {
+        self.lock().tasks = tasks;
+    }
+
     pub(crate) fn watch_background(&self) -> bool {
         let mut state = self.lock();
         if !state.is_native() || state.background_watched {
@@ -787,6 +804,7 @@ impl SessionInputs {
                 | EngineEvent::BackgroundTask(_)
                 | EngineEvent::SubagentCompletionReady(_)
                 | EngineEvent::CoordinatorCalled(_)
+                | EngineEvent::SessionChanged { .. }
         ) || matches!(event, EngineEvent::Compaction(progress)
             if progress.trigger == "manual" && progress.status == engine_events::CompactionStatus::Failed)
     }
@@ -809,6 +827,11 @@ impl SessionInputs {
             self.1.notify_one();
         }
         match event {
+            EngineEvent::SessionChanged { .. } => {
+                if !state.drop_left() {
+                    return None;
+                }
+            }
             EngineEvent::BackgroundTask(_)
             | EngineEvent::SubagentCompletionReady(_)
             | EngineEvent::CoordinatorCalled(_) => {}
@@ -866,6 +889,7 @@ impl SessionInputs {
     /// Lease one FIFO batch; keep ownership until the runtime's durable callback.
     pub(crate) fn next_prompt(&self) -> Option<(EngineCommand, InputState)> {
         let mut state = self.lock();
+        state.drop_left();
         if state.lifecycle_held.is_some()
             || state.interaction_bindings != 0
             || !state.queue.can_start()
@@ -875,8 +899,12 @@ impl SessionInputs {
         }
         let (first, _) = state.queue.entries().next()?;
         if first.is_command {
-            // Isolated prompt commands (/grill-me, /teamwork, /swarm) run as
-            // normal prompts so collaboration_input / interview can handle them.
+            if first.is_host_command() {
+                return None;
+            }
+            // Isolated prompt commands (/grill-me, and ACP-submitted /teamwork
+            // or /swarm) run as normal prompts so collaboration_input /
+            // interview can handle them.
             if is_isolated_command(&first.input.text) {
                 let next = state.queue.lease_command(|_| true)?;
                 let inputs = next.inputs;
@@ -906,7 +934,7 @@ impl SessionInputs {
             }
             // Management cannot overlap a reply scan. Leave the command in
             // the FIFO until the last control lease wakes the pump.
-            if first.is_host_command() || state.interaction_controls != 0 {
+            if state.interaction_controls != 0 {
                 return None;
             }
             let queued = state.queue.take_command().expect("checked command");

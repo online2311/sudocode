@@ -124,6 +124,7 @@ impl AcpCliSession {
         prompt_overrides: runtime::SystemPromptOverrides,
         abort_signal: runtime::HookAbortSignal,
         reasoning_effort: Option<String>,
+        inherited_file_views: Option<runtime::FileViews>,
     ) -> Result<Self, String> {
         let memory = config.memory;
         let runtime = build_engine_runtime(
@@ -134,6 +135,7 @@ impl AcpCliSession {
             &mcp_servers,
             abort_signal.clone(),
             reasoning_effort,
+            inherited_file_views,
         )
         .map_err(|error| error.to_string())?;
         Ok(Self {
@@ -1295,7 +1297,7 @@ fn require_fit_without_compaction(
 
 impl engine_core::EngineDelegate for SessionEngine {
     fn settings_root(&self) -> Option<PathBuf> {
-        Some(self.session_cwd())
+        Some(self.cwd.clone())
     }
 
     fn history_page(
@@ -1496,6 +1498,7 @@ impl engine_core::EngineDelegate for SessionEngine {
         runtime::interview::undrafted(blocks, &self.collaboration_tasks().ok()?)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_turn(
         &self,
         blocks: Vec<runtime::ContentBlock>,
@@ -2323,12 +2326,6 @@ impl SessionLifecycle for SessionEngine {
 
     fn return_goal_input(&self, input: &engine_core::engine_events::TurnInput) {
         engine_core::EngineDelegate::retire_goal(self, input.source, false);
-    }
-
-    fn has_left(&self, brings: &runtime::turn_input::Brings) -> bool {
-        self.collaboration_tasks()
-            .and_then(|store| store.has_left(brings))
-            .unwrap_or(false)
     }
 
     fn manage_memory(

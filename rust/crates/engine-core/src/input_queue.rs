@@ -384,7 +384,7 @@ impl<R> TurnInputCoordinator<R> {
 
     /// Steering is consumed at commit. Only an initial delivery can require
     /// the terminal outcome, and only after its input has actually committed.
-    pub(crate) fn commit_for_turn(&mut self, id: u64, wait_for_turn: impl FnOnce(&R) -> bool) {
+    pub fn commit_for_turn(&mut self, id: u64, wait_for_turn: impl FnOnce(&R) -> bool) {
         let initial = self.initial.remove(&id);
         if let Some(input) = self.steering.remove(&id) {
             if initial && input.receipt.as_ref().is_some_and(wait_for_turn) {

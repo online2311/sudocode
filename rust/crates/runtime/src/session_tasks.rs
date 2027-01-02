@@ -713,8 +713,7 @@ impl Session {
             interactions: Arc::clone(&sidecars.interactions),
             transcript: self
                 .persistence_path()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+                .map_or_default(|path| path.to_string_lossy().into_owned()),
             writer: self.persisted_writer()?,
             workspace_override: self.workspace_override(),
             workspace: self.workspace_root.clone(),
@@ -792,14 +791,10 @@ impl Session {
     /// Persistent decision ledger (confirmed / rejected hypotheses / unverified).
     #[must_use]
     pub fn current_decisions(&self) -> DecisionLedger {
-        let Some(path) = self.persistence_path() else {
+        let Some(reader) = self.task_reader() else {
             return DecisionLedger::default();
         };
-        let fs = self.fs_handle();
-        let path = storage_path(path);
-        match snapshot::inspect(fs.as_ref(), &path.to_string_lossy())
-            .and_then(|(bytes, _)| State::decode(bytes.as_deref(), &self.session_id))
-        {
+        match reader.read() {
             Ok(state) => state.decisions,
             Err(error) => {
                 tracing::warn!(%error, "could not load session decisions");
@@ -816,6 +811,35 @@ impl TaskReader {
             sid: sid.to_owned(),
         }
     }
+
+    fn read(&self) -> Result<State, String> {
+        // Some backends have no conditional write support. Ordinary turns
+        // with no task state must remain usable on those backends.
+        if !self.storage.fs.fenced_locks() && !self.storage.exists()? {
+            return State::decode(None, &self.sid);
+        }
+        let state = State::decode(self.storage.inspect()?.0.as_deref(), &self.sid)?;
+        if state.managed.is_some() {
+            return Err(managed::REQUIRED.into());
+        }
+        Ok(state)
+    }
+
+    /// One validated revision for the host. Never expose claims, outcomes or
+    /// unrelated session history. A standalone plan can have its own spec.
+    pub fn snapshot(&self) -> Result<Value, String> {
+        let state = self.read()?;
+        let mut view = state.view();
+        let tasks = &state.tasks;
+        view["plan"] = json!(tasks.plan);
+        if let Some(plan) = &tasks.plan {
+            if Some(plan.task_spec_ref) != tasks.goal.as_ref().map(|g| g.task_spec_ref) {
+                view["plan_task"] = json!(tasks.plan_spec());
+            }
+        }
+        Ok(view)
+    }
+}
 
 /// How a session settled a peer offer.
 pub(crate) enum Intake {
@@ -861,8 +885,10 @@ impl TaskStore {
         if !self.owner_exists(owner)? {
             return Ok(false);
         }
-        let path = storage_path(Path::new(&owner.transcript));
-        let (bytes, _) = snapshot::inspect(self.reader.storage.fs.as_ref(), &path.to_string_lossy())?;
+        let (bytes, _) =
+            snapshot::Sidecars::new(&self.reader.storage.fs, Path::new(&owner.transcript))
+                .tasks
+                .inspect()?;
         Ok(State::decode(bytes.as_deref(), &owner.sid)?
             .collaboration
             .is_some_and(|current| current.id == run && current.busy()))
@@ -904,35 +930,8 @@ impl TaskStore {
     }
 
     fn read(&self) -> Result<State, String> {
-        // Some backends have no conditional write support. Ordinary turns
-        // with no task state must remain usable on those backends.
-        if !self.storage.fs.fenced_locks() && !self.storage.exists()? {
-            return State::decode(None, &self.sid);
-        }
-        let state = State::decode(self.storage.inspect()?.0.as_deref(), &self.sid)?;
-        if state.managed.is_some() {
-            return Err(managed::REQUIRED.into());
-        }
-        Ok(state)
+        self.reader.read()
     }
-
-    /// One validated revision for the host. Never expose claims, outcomes or
-    /// unrelated session history. A standalone plan can have its own spec.
-    pub fn snapshot(&self) -> Result<Value, String> {
-        let state = self.read()?;
-        let mut view = state.view();
-        let tasks = &state.tasks;
-        view["plan"] = json!(tasks.plan);
-        if let Some(plan) = &tasks.plan {
-            if Some(plan.task_spec_ref) != tasks.goal.as_ref().map(|g| g.task_spec_ref) {
-                view["plan_task"] = json!(tasks.plan_spec());
-            }
-        }
-        Ok(view)
-    }
-}
-
-impl TaskStore {
     fn change<T>(&self, apply: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
         let guard = self.writer.write()?;
         let (bytes, version) = self.reader.storage.read(&guard)?;
@@ -1044,7 +1043,7 @@ impl TaskStore {
     }
 
     pub(crate) fn sid(&self) -> &str {
-        &self.sid
+        &self.reader.sid
     }
 
     pub(crate) fn update_run<T>(
@@ -1298,7 +1297,7 @@ impl TaskTurn {
             .collaboration
             .as_ref()
             .filter(|run| run.running_in(store.workspace()));
-        let root = store.fs.host_workspace_root();
+        let root = store.reader.storage.fs.host_workspace_root();
         let workspace = root.as_deref().and_then(Mark::capture);
         let run = state.collaboration.as_ref();
         let stop = run.and_then(crate::collaboration::Run::stop_notice);
@@ -1348,13 +1347,6 @@ impl TaskTurn {
         let stop = stop.map(|(_, text)| format!("<system-reminder>\n{text}\n</system-reminder>"));
         let reminders: Vec<_> = moved.into_iter().chain(stop).chain(context).collect();
         Ok((turn, (!reminders.is_empty()).then(|| reminders.join("\n"))))
-    }
-
-    pub(crate) async fn begin_async(
-        store: TaskStore,
-        ticket: Option<Uuid>,
-    ) -> Result<(Self, Option<String>), String> {
-        Self::begin_async_with_prompt(store, ticket, "").await
     }
 
     pub(crate) async fn begin_async_with_prompt(
@@ -1757,7 +1749,7 @@ impl TaskTurn {
         Ok(stopped.map(|(goal, cause)| {
             // A paused goal has no outcome yet.
             if goal.status != Status::Paused {
-                crate::run_ledger::record_goal_outcome(&self.store.sid, &goal, cause);
+                crate::run_ledger::record_goal_outcome(&self.store.reader.sid, &goal, cause);
             }
             GoalStopped {
                 status: goal.status,

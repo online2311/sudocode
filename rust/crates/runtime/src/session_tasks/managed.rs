@@ -391,7 +391,7 @@ impl Journal {
             Action::Bind | Action::Replace => {
                 if let Some(spec) = op.spec {
                     state.apply(Command::Clear)?;
-                    state.apply(Command::Create(spec))?;
+                    state.apply(Command::Create(spec, goal::Budget::default()))?;
                     state.apply(Command::Set(Status::Paused, None))?;
                 }
             }

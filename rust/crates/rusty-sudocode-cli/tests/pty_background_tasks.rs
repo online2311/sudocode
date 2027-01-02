@@ -744,9 +744,9 @@ fn shell_cards_show_the_outcome_of_a_long_command() {
                 shell("background", &format!("echo '{long}'"), description),
             ],
         );
-        let view = screen(&session, "│ backgrounded (");
+        let view = screen(&session, "backgrounded (");
         assert!(
-            view.contains("│ exit 7"),
+            view.contains("exit 7"),
             "card is missing its exit (hook_denied={hook_denied}):\n{view}"
         );
         if hook_denied {

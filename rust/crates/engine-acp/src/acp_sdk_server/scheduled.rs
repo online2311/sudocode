@@ -76,14 +76,15 @@ async fn submit(
     let action = InputAction::Submit {
         ack: engine_core::engine_events::InputAck::Commit,
         client_id: job.last_fire_id.clone().ok_or("missing claim")?,
-        input: TurnInput {
+        input: Box::new(TurnInput {
             id: 0,
             text: job.prompt.clone(),
             display: job.prompt.clone(),
             source: InputSource::Scheduled,
             pasted: Vec::new(),
+            brings: None,
             attachments: Vec::new(),
-        },
+        }),
         delivery: job.delivery,
         draft: None,
         context: None,

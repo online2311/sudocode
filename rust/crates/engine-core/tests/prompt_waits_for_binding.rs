@@ -445,7 +445,9 @@ fn escape_after_a_compaction_report_survives_the_terminal_failure() {
             ack: engine_core::engine_events::InputAck::Commit,
             client_id: "later".into(),
             draft: None,
-            input: engine_core::input_queue::QueuedInput::<()>::human("later", "later").input,
+            input: Box::new(
+                engine_core::input_queue::QueuedInput::<()>::human("later", "later").input,
+            ),
             delivery: engine_events::InputDelivery::Queue,
             context: None,
         },
@@ -598,6 +600,7 @@ fn a_prompt_behind_a_direct_call_gets_its_own_input_ids_back() {
         display: id.to_string(),
         source: engine_events::InputSource::Human,
         pasted: Vec::new(),
+        brings: None,
         attachments: Vec::new(),
     });
     session.send(EngineCommand::Prompt {

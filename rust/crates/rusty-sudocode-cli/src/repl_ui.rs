@@ -58,8 +58,8 @@ mod footer;
 mod input_history;
 mod input_trace;
 mod layout;
-mod prompt_keys;
 mod pending;
+mod prompt_keys;
 mod prompt_text;
 mod queued_message;
 mod tasks;
@@ -620,7 +620,7 @@ pub enum UiCommand {
         input: String,
     },
     /// A question of the turn has an id.
-    ShowQuestion(QuestionPromptView, QuestionOwner, Option<QuestionId>),
+    ShowQuestion(QuestionPromptView, QuestionOwner),
     /// Clear the question on screen; with an owner, only that owner's.
     ClearQuestion {
         owner: Option<QuestionOwner>,
@@ -677,9 +677,6 @@ shared_with_loop! {
     }
 }
 
-/// One field of a request that the engine made.
-pub type QuestionId = (engine_core::RequestId, usize);
-
 /// Who opened the question on screen. A question the turn asks always takes
 /// the slot over one the REPL opened (a slash-command picker), and the REPL is
 /// told with [`InputEvent::QuestionSuperseded`], so an answer always reaches
@@ -734,7 +731,7 @@ impl UiCommandSender {
         });
     }
     pub fn show_question(&self, question: QuestionPromptView) {
-        self.send(UiCommand::ShowQuestion(question, QuestionOwner::Repl, None));
+        self.send(UiCommand::ShowQuestion(question, QuestionOwner::Repl));
     }
 
     pub fn show_inspector(&self, question: QuestionPromptView) {
@@ -742,12 +739,8 @@ impl UiCommandSender {
     }
 
     /// Show a question the running turn asks.
-    pub fn show_turn_question(&self, question: QuestionPromptView, id: QuestionId) {
-        self.send(UiCommand::ShowQuestion(
-            question,
-            QuestionOwner::Turn,
-            Some(id),
-        ));
+    pub fn show_turn_question(&self, question: QuestionPromptView) {
+        self.send(UiCommand::ShowQuestion(question, QuestionOwner::Turn));
     }
 
     pub fn clear_question(&self) {
@@ -849,21 +842,13 @@ impl UiCommandSender {
     }
 }
 
-/// What an answer is for, so that it never reaches a later question.
-#[derive(Clone)]
-enum AnswerTo {
-    Interaction(InteractionFocus),
-    /// The field of a request; `None` for a picker of the REPL.
-    Question(Option<QuestionId>),
-}
-
 /// Submit the currently selected DialPad option. Shared by Enter key
 /// and digit-key shortcut paths (DRY).
 fn submit_dialpad_selection(
     question: &QuestionPromptView,
     selected_index: usize,
     input_tx: &SyncSender<InputEvent>,
-    to: AnswerTo,
+    focus: Option<InteractionFocus>,
 ) {
     if let Some(option) = question.options.get(selected_index) {
         send_question_answer(input_tx, option.value.clone(), focus, question.question_id);
@@ -1687,7 +1672,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut focused_interaction = hooks.use_state(|| None::<InteractionFocus>);
     let mut reviews = hooks.use_state(AttentionSlot::default);
     let mut question_owner = hooks.use_state(|| QuestionOwner::Repl);
-    let mut question_id = hooks.use_state(|| None::<QuestionId>);
     let mut prompt_keys = hooks.use_ref_default::<PromptKeys>();
     let mut should_exit = hooks.use_state(|| false);
     let mut last_ctrlc = hooks.use_state(|| None::<Instant>);
@@ -1733,7 +1717,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // TextInput drains its keys before the parent hook. Send Ctrl+C from
     // the same consumer as Enter so a single read cannot invert their order.
     // The parent still owns cancellation when the editor cannot take input.
-    let mut interrupt = move |tx: &SyncSender<InputEvent>| {
+    let mut interrupt = move |tx: &SyncSender<InputEvent>, keeps_question: bool| {
         let now = Instant::now();
         if last_ctrlc
             .get()
@@ -1743,7 +1727,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             should_exit.set(true);
         } else {
             last_ctrlc.set(Some(now));
-            let _ = tx.send(InputEvent::Cancel);
+            let _ = tx.send(InputEvent::Cancel { keeps_question });
             let hint = format!(
                 "{}Press Ctrl-C again to exit{}",
                 crate::render::DIM,
@@ -1989,7 +1973,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         }
                                     }
                                 } else {
-                                    submit_dialpad_selection(question, selected, &input_tx_for_events, answer_to.clone());
+                                    submit_dialpad_selection(question, selected, &input_tx_for_events, interaction.clone());
                                     if !*has_submitted.read() { has_submitted.set(true); }
                                     if interaction.is_none() {
                                         input_slot.set(InputSlot::TextInput);
@@ -2016,7 +2000,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     if !*has_submitted.read() { has_submitted.set(true); }
                                     send_question_answer(&input_tx_for_events, answer, interaction.clone(), current.question.question_id);
                                     if interaction.is_none() {
-                                        if question_owner.get() != QuestionOwner::Inspector {
+                                        if question_owner.get() == QuestionOwner::Repl {
                                             input_value.set(String::new());
                                         }
                                         input_slot.set(InputSlot::TextInput);
@@ -2145,7 +2129,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             if matches!(current_slot, InputSlot::DialPad(ref q) if q.multi_select) {
                                 toggle_choice(&mut dialpad_checked.write(), digit - 1);
                             } else if let InputSlot::DialPad(ref question) = current_slot {
-                                submit_dialpad_selection(question, digit - 1, &input_tx_for_events, answer_to.clone());
+                                submit_dialpad_selection(question, digit - 1, &input_tx_for_events, interaction.clone());
                                 if !*has_submitted.read() { has_submitted.set(true); }
                                 if interaction.is_none() {
                                     input_slot.set(InputSlot::TextInput);
@@ -2227,7 +2211,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     }
                     KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
                         // TextInput applies this edit before the next queued key.
-                        if !matches!(current_slot, InputSlot::TextInput) && question_owner.get() != QuestionOwner::Inspector {
+                        if !matches!(current_slot, InputSlot::TextInput) && question_owner.get() == QuestionOwner::Repl {
                             input_value.set(String::new());
                             history_cursor.set(None);
                         }
@@ -2236,8 +2220,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         if !editor_frame.is_current() {
                             interrupt(&input_tx_for_events, keeps_question);
                         }
-                        if !matches!(current_slot, InputSlot::TextInput) && question_owner.get() != QuestionOwner::Inspector {
-                            input_value.set(String::new());
+                        if !matches!(current_slot, InputSlot::TextInput) {
+                            if question_owner.get() == QuestionOwner::Repl {
+                                input_value.set(String::new());
+                            }
                             dialpad_input.set(String::new());
                         }
                     }
@@ -2470,10 +2456,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 .set(Some((message, Instant::now() + Duration::from_secs(3))));
                         }
                         Ok(command @ (UiCommand::ShowQuestion(..) | UiCommand::ShowInteraction(..))) => {
-                            let (question, owner, focus, id) = match command {
-                                UiCommand::ShowQuestion(question, owner, id) => (question, owner, None, id),
+                            let (question, owner, focus) = match command {
+                                UiCommand::ShowQuestion(question, owner) => (question, owner, None),
                                 UiCommand::ShowInteraction(focus, question) =>
-                                    (question, QuestionOwner::Interaction, Some(focus), None),
+                                    (question, QuestionOwner::Interaction, Some(focus)),
                                 _ => unreachable!(),
                             };
                             let is_question_shown =
@@ -2500,7 +2486,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 && owner == QuestionOwner::Turn
                                 && owner != question_owner.get();
                             question_owner.set(owner);
-                            question_id.set(id);
                             focused_interaction.set(focus);
                             prompt_keys.write().open(
                                 &question,
@@ -2543,7 +2528,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 InputSlot::DialPad(question)
                             };
                             input_slot.set(slot);
-                            if focused_interaction.read().is_none() && owner != QuestionOwner::Inspector {
+                            if focused_interaction.read().is_none() && owner == QuestionOwner::Repl {
                                 input_value.set(String::new());
                             }
                         }
@@ -2563,7 +2548,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     clear_interview_draft();
                                 }
                                 input_slot.set(InputSlot::TextInput);
-                                if question_owner.get() != QuestionOwner::Inspector {
+                                if question_owner.get() == QuestionOwner::Repl {
                                     input_value.set(String::new());
                                 }
                             }
@@ -3141,7 +3126,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let reviewable = input_warning.is_none();
     input_frame.set_enabled(reviewable);
     let editor_focused = reviewable
-        && matches!(current_input_slot, InputSlot::TextInput)
+        && (question.is_none() || question_owner.get() == QuestionOwner::Turn)
         && matches!(
             task_focus,
             TaskFocus::Input | TaskFocus::Footer | TaskFocus::Tip
@@ -3243,8 +3228,16 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 let on_edit: TextInputEditHandler = Box::new(move |event, current, cursor| {
                     if matches!(event, TerminalEvent::Key(KeyEvent { code: KeyCode::Char('c'), modifiers, .. })
                         if modifiers.contains(KeyModifiers::CONTROL)) {
-                        interrupt(&input_tx_for_edit);
-                        return Some(TextInputEdit { value: String::new(), cursor_offset: 0 });
+                        let is_plain = matches!(*input_slot.read(), InputSlot::TextInput);
+                        let keeps_question = question_owner.get() == QuestionOwner::Turn
+                            && !is_plain
+                            && prompt_keys.read().question_waits();
+                        interrupt(&input_tx_for_edit, keeps_question);
+                        return Some(if is_plain || keeps_question {
+                            TextInputEdit { value: String::new(), cursor_offset: 0 }
+                        } else {
+                            TextInputEdit { value: current.to_string(), cursor_offset: cursor }
+                        });
                     }
                     // Read focus at event time: several keys can arrive before
                     // the next render. TextInput remains the only draft editor.

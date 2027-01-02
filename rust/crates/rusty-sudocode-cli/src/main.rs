@@ -3478,16 +3478,16 @@ fn run_repl_iocraft_dispatch(
                             .send(CoordinatorEvent::BackgroundTaskError(message.clone()));
                         continue;
                     }
+                    EngineEvent::Subagent(event) => {
+                        // An agent can switch its model while the parent is idle.
+                        if let Some(notice) = event.update.notice() {
+                            notices.println(&format!("{DIM}{notice}{RESET}"));
+                        }
+                        continue;
+                    }
                     EngineEvent::SessionChanged { .. }
-                    | EngineEvent::Subagent(_)
                     | EngineEvent::SubagentCompletionReady(_) => continue,
                     _ => {}
-                }
-                if let EngineEvent::Subagent(event) = &event {
-                    // An agent can switch its model while the parent is idle.
-                    if let Some(notice) = event.update.notice() {
-                        notices.println(&format!("{DIM}{notice}{RESET}"));
-                    }
                 }
                 // Keep idle control events out of the per-turn renderer queue.
                 let done = matches!(
@@ -3708,22 +3708,33 @@ fn run_repl_iocraft_dispatch(
                 if state.escape != input_state.escape {
                     repl_ui_cmd.escape_action(state.escape);
                 }
+                let show_pending = state.running
+                    || state.paused
+                    || selection_lease.is_some()
+                    || pending_slash_selection.is_some()
+                    || mid_turn_selection.is_some();
                 for old in input_state.pending.iter().filter(|input| !input.active) {
-                    if !state
-                        .pending
-                        .iter()
-                        .any(|input| !input.active && input.id == old.id)
+                    if !show_pending
+                        || !state
+                            .pending
+                            .iter()
+                            .any(|input| !input.active && input.id == old.id)
                     {
                         repl_ui_cmd.pending_input_remove(old.id);
                     }
                 }
-                for item in state.pending.iter().filter(|input| !input.active) {
+                for item in state
+                    .pending
+                    .iter()
+                    .filter(|input| !input.active && show_pending)
+                {
                     if !input_state.pending.iter().any(|old| old == item) {
                         repl_ui_cmd.pending_input(
                             engine_events::InputView {
                                 id: item.id,
                                 display: item.display.clone(),
                                 pasted: item.pasted.clone(),
+                                brings: None,
                                 source: item.source,
                             },
                             item.delivery,
@@ -3734,18 +3745,15 @@ fn run_repl_iocraft_dispatch(
             }
             CoordinatorEvent::PeerMessage(msg, ack) => {
                 if msg.kind == runtime::collaboration::PEER_KIND {
-                    match ttl_lifecycle.receive_assignment(&msg, &peer.mailbox()) {
+                    match history_source.receive_assignment(&msg, &peer.mailbox()) {
                         Ok(message) => {
                             peer_refusals.remove(&msg.from);
                             repl_output.println(&render::wrap_indented(&message));
                             let _ = ack.send(());
                         }
                         Err(message) => {
-                            let key = (
-                                msg.send_id.clone(),
-                                msg.request_id.clone(),
-                                message.clone(),
-                            );
+                            let key =
+                                (msg.send_id.clone(), msg.request_id.clone(), message.clone());
                             if peer_refusals.get(&msg.from) != Some(&key) {
                                 peer_refusals.insert(msg.from.clone(), key);
                                 repl_output.println(&message);
@@ -4052,6 +4060,44 @@ fn run_repl_iocraft_dispatch(
                         );
                         continue;
                     }
+                    if let Ok(Some(SlashCommand::Collaboration { mode, args })) = &parsed {
+                        drop(command_lease);
+                        match history_source
+                            .collaboration_command(*mode, args.as_deref().unwrap_or_default())
+                        {
+                            Ok(response) => {
+                                repl_output.println(&render::wrap_indented(&response.message));
+                                if let Some(prompt) = response.prompt {
+                                    let mut images = Vec::new();
+                                    for image in runtime::image_input::command_images(
+                                        response.request.as_deref().unwrap_or(trimmed),
+                                        &runtime::StdFsBackend,
+                                    ) {
+                                        match image {
+                                            Ok(image) => images.push(image),
+                                            Err(reason) => repl_output.println(&reason),
+                                        }
+                                    }
+                                    let mut blocks =
+                                        vec![runtime::ContentBlock::Text { text: prompt }];
+                                    blocks.extend(images);
+                                    if let Err(error) = commands.send(EngineCommand::Prompt {
+                                        blocks,
+                                        context: None,
+                                        shown: Vec::new(),
+                                    }) {
+                                        repl_output.println(&error.to_string());
+                                    } else if input_state.paused {
+                                        // FIFO-ordered after `Prompt`: resume a paused queue so
+                                        // queued calls/completions proceed after this command.
+                                        let _ = inputs.action(engine_events::InputAction::Flush);
+                                    }
+                                }
+                            }
+                            Err(error) => repl_output.println(&error),
+                        }
+                        continue;
+                    }
                     // The engine grants the idle lifecycle lease atomically.
                     // Keep it through an interactive picker so a remote prompt
                     // cannot take the session lock underneath its callback.
@@ -4069,38 +4115,57 @@ fn run_repl_iocraft_dispatch(
                         None
                     };
                     let is_slash = match parsed {
-                        Ok(Some(SlashCommand::Collaboration { mode, args })) => {
-                            let response = ttl_lifecycle
-                                .collaboration_command(mode, args.as_deref().unwrap_or_default());
-                            drop(lease);
-                            match response {
-                                Ok(response) => {
-                                    repl_output.println(&render::wrap_indented(&response.message));
-                                    if let Some(prompt) = response.prompt {
-                                        let mut images = Vec::new();
-                                        for image in runtime::image_input::command_images(
-                                            response.request.as_deref().unwrap_or(trimmed),
-                                            &runtime::StdFsBackend,
-                                        ) {
-                                            match image {
-                                                Ok(image) => images.push(image),
-                                                Err(reason) => repl_output.println(&reason),
+                        Ok(Some(SlashCommand::Skills { args })) => {
+                            let cwd = env::current_dir().unwrap_or_default();
+                            let plugins = cli_shared
+                                .lock()
+                                .expect("LiveCli mutex poisoned")
+                                .lifecycle
+                                .plugin_load_outcome();
+                            match resolve_skill_invocation_with_plugins(
+                                &cwd,
+                                args.as_deref(),
+                                Some(&plugins),
+                            ) {
+                                Ok(SkillSlashDispatch::Invoke(prompt)) => {
+                                    drop(lease);
+                                    match runtime::image_input::prompt_blocks(
+                                        &prompt,
+                                        &runtime::StdFsBackend,
+                                    ) {
+                                        Ok(blocks) => {
+                                            if let Err(error) =
+                                                commands.send(EngineCommand::Prompt {
+                                                    blocks,
+                                                    context: None,
+                                                    shown: Vec::new(),
+                                                })
+                                            {
+                                                repl_output.println(&error.to_string());
                                             }
                                         }
-                                        if let Err(error) = inputs.submit(
-                                            prompt,
-                                            display,
-                                            images,
-                                            engine_events::InputSource::Human,
-                                            engine_events::InputDelivery::Queue,
-                                        ) {
-                                            repl_output.println(&error);
-                                        }
+                                        Err(error) => repl_output.println(&error.to_string()),
                                     }
+                                    continue;
                                 }
-                                Err(error) => repl_output.println(&error),
+                                Ok(SkillSlashDispatch::Local) => {
+                                    run_session_command(
+                                        &cli_shared,
+                                        SlashCommand::Skills { args },
+                                        &repl_ui_cmd,
+                                        &repl_output,
+                                    );
+                                    true
+                                }
+                                Err(error) => {
+                                    repl_output.println(&format!(
+                                        "{}{error}{}",
+                                        theme().fg_seq(TextRole::Error),
+                                        RESET
+                                    ));
+                                    true
+                                }
                             }
-                            continue;
                         }
                         Ok(Some(SlashCommand::Memory)) => {
                             pending_slash_selection = cli::memory_ui::select_memory(
@@ -4294,9 +4359,12 @@ fn run_repl_iocraft_dispatch(
                         question_id,
                         text,
                     ) {
-                        repl_output.println(&format!(
-                            "{DIM}(no question is waiting for an answer){RESET}"
-                        ));
+                        let note = if question_id.is_some() {
+                            "the question is gone; nothing was answered"
+                        } else {
+                            "no question is waiting for an answer"
+                        };
+                        repl_output.println(&format!("{DIM}({note}){RESET}"));
                     }
                 }
             },

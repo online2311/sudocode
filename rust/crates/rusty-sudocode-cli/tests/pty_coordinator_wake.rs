@@ -764,8 +764,9 @@ fn an_unread_result_gets_an_input_once_nobody_works() {
     exit(team.cli);
 }
 
-/// The next input of the user resumes the queue of the REPL, so the call is still
-/// on its way.
+/// A paused queue holds the call until the user goes on, so the user learns
+/// that nobody works, and the next command resumes the queue so the call gets
+/// its turn afterward.
 #[test]
 fn a_call_in_a_cancelled_turn_gets_the_turn_after_the_next_command() {
     let calls = [post("@coordinator which one?"), block("posted", "end")];
@@ -785,13 +786,20 @@ fn a_call_in_a_cancelled_turn_gets_the_turn_after_the_next_command() {
     );
     release(&place, "end");
     team.expect("queued: Sub-agent worker caller: completed", "the result");
+    // The REPL shares the session's paused input queue, so nobody moves it
+    // until the user acts and the user learns that nobody is at work.
+    until("the notice", || team.shows(STALLED) == 1);
+    let noticed = team.run()["stall_notice"].clone();
+    assert!(noticed.is_string(), "{noticed}");
+    assert_eq!(inputs(&team.env, CALL).len(), 0);
     team.cli.send("/swarm resume\r").unwrap();
     wait_for_input(&team, CALL);
-    // The notice does not come before that, although nobody works.
-    team.expect(STALLED, "the notice");
-    let screen = team.cli.render(common::screen_contents);
-    let call = screen.rfind("Call for the coordinator: #2 from @caller");
-    assert!(call.unwrap() < screen.find(STALLED).unwrap(), "{screen}");
+    assert_eq!(team.run()["stall_notice"], noticed);
+    assert!(
+        team.shows(STALLED) <= 1,
+        "{}",
+        team.cli.render(common::screen_contents)
+    );
     exit(team.cli);
 }
 

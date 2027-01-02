@@ -44,14 +44,15 @@ impl InputClient {
                 _ => InputAck::Commit,
             },
             draft: (source == InputSource::Human).then(|| serde_json::json!({"text": text})),
-            input: TurnInput {
+            input: Box::new(TurnInput {
                 id: 0,
                 text,
                 display,
                 pasted,
+                brings: None,
                 source,
                 attachments: Vec::new(),
-            },
+            }),
             delivery,
             context: None,
         })?;

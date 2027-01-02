@@ -934,7 +934,6 @@ pub(crate) fn render_tool_card_with_width(
         content.header_layout,
         command
             .iter()
-            .flat_map(|rows| rows.iter().skip(1))
             .chain(content.outcome.iter())
             .chain(content.body.iter())
             .map(String::as_str),
@@ -1022,7 +1021,9 @@ fn tool_result(
                 ToolKind::from_name(name),
                 Some(ToolKind::Bash | ToolKind::PowerShell)
             )
-            && out_val.get("stdout").is_some())
+            && out_val.get("stdout").is_some()
+            && hook_feedback.is_none()
+            && failure_kind != Some(runtime::ToolFailureKind::PolicyDenied))
     {
         // The extractor's success body (if any) is meaningless on failure;
         // replace it with the raw error text so the identity + error read
@@ -1186,6 +1187,14 @@ pub(crate) fn shell_card(
         == Some("environment"))
     .then(|| "[env]".to_string());
     let outcome: Vec<String> = ended.into_iter().chain(env_tag).chain(lossy).collect();
+    if view == ToolResultView::Interactive {
+        if let Some(first) = outcome.first() {
+            let _ = write!(&mut header, " {first}");
+            for part in &outcome[1..] {
+                let _ = write!(&mut header, " · {part}");
+            }
+        }
+    }
 
     let stdout_text = output
         .get("stdout")
@@ -1204,7 +1213,9 @@ pub(crate) fn shell_card(
         view,
         width,
     );
-    content.outcome = (!outcome.is_empty()).then(|| outcome.join(" · "));
+    if view != ToolResultView::Interactive {
+        content.outcome = (!outcome.is_empty()).then(|| outcome.join(" · "));
+    }
     if view == ToolResultView::Interactive
         && output
             .as_str()

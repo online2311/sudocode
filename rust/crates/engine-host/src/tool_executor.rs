@@ -375,14 +375,15 @@ impl ToolExecutor for CliToolExecutor {
             // Keep the native task writer on this turn's worker. A detached
             // blocking task could outlive a revoked or cancelled dispatch.
             return match tool_name {
-                "get_goal" | "update_goal" | "TodoWrite" => {
-                    self.tool_registry.execute_with_abort_and_context(
+                "get_goal" | "update_goal" | "TodoWrite" => self
+                    .tool_registry
+                    .execute_with_abort_and_context(
                         tool_name,
                         &args,
                         self.abort_signal.as_ref(),
                         Some(ctx),
                     )
-                }
+                    .map_err(|error| error.to_string()),
                 "read_file" | "write_file" => {
                     runtime::managed_dispatch::forward_file(tool_name, id, &args).await
                 }

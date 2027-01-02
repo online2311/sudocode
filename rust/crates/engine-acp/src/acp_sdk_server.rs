@@ -874,10 +874,11 @@ async fn submit_native_prompt(
                     ack: engine_core::engine_events::InputAck::Commit,
                     client_id: format!("acp:{}", uuid_v4()),
                     draft: None,
-                    input: engine_core::engine_events::TurnInput {
+                    input: Box::new(engine_core::engine_events::TurnInput {
                         id: 0,
                         display: prompt_text.clone(),
                         pasted: Vec::new(),
+                        brings: None,
                         text: prompt_text,
                         source: engine_core::engine_events::InputSource::Human,
                         attachments: images
@@ -886,7 +887,7 @@ async fn submit_native_prompt(
                                 engine_core::engine_events::ContentBlock::Image { data, mime_type }
                             })
                             .collect(),
-                    },
+                    }),
                     delivery: engine_core::engine_events::InputDelivery::Queue,
                     context: Some(Box::new(engine_core::PromptContext {
                         image_policy,
@@ -4067,7 +4068,6 @@ pub(crate) async fn run_acp_on_transport(
                     };
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
-                    let commands = if managed { &[] } else { session_ops::available_commands() };
                     let peer_offers = Arc::clone(&peer_offers);
                     let cx_notify = cx.clone();
                     let completions_enabled = subagent_completions.load(Ordering::SeqCst);
@@ -4131,7 +4131,11 @@ pub(crate) async fn run_acp_on_transport(
 
                         match result {
                             Ok((engine, session_id, cwd)) => {
-                                let commands = session_ops::available_commands(&engine);
+                                let commands = if managed {
+                                    &[]
+                                } else {
+                                    session_ops::available_commands(&engine)
+                                };
                                 engine.require_host_context(host_context);
                                 engine.allow_interview(interviews);
                                 let completion = if completions_enabled {
@@ -4456,7 +4460,6 @@ pub(crate) async fn run_acp_on_transport(
                     };
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
-                    let commands = if managed { &[] } else { session_ops::available_commands() };
                     let peer_offers = Arc::clone(&peer_offers);
                     let cx_notify = cx.clone();
                     let sid = req.session_id.to_string();
@@ -4544,7 +4547,11 @@ pub(crate) async fn run_acp_on_transport(
 
                         match result {
                             Ok((engine, session_id, cwd)) => {
-                                let commands = session_ops::available_commands(&engine);
+                                let commands = if managed {
+                                    &[]
+                                } else {
+                                    session_ops::available_commands(&engine)
+                                };
                                 engine.require_host_context(host_context);
                                 engine.allow_interview(interviews);
                                 // A reload of a live session keeps its route, so
