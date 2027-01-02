@@ -1,6 +1,7 @@
 //! In `workspace-write`, a `bash` command that as a whole only looks at files inside the
 //! workspace runs without a question. Everything else asks as before, and deny and ask
 //! rules come first.
+#![cfg(unix)]
 mod common;
 #[path = "support/team.rs"]
 mod team;
