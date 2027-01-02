@@ -7,8 +7,8 @@ transports use the same request handler and agent engine.
 ## TypeScript client and MCP bridge
 
 The [shared TypeScript package](../sdk/typescript/README.md) provides the ACP
-connection, direct A2A helpers, a standalone stdio MCP bridge and an optional
-Codex callback adapter. It can be installed independently of Hydra and uses
+connection, direct A2A helpers, a standalone stdio MCP bridge and the Codex
+and Claude Code attachments. It can be installed independently of Hydra and uses
 the full scode executable. The package guide owns installation, config,
 source/checksum receipts and existing-thread handoff limits.
 
@@ -59,39 +59,159 @@ an ACP client/server round trip.
 
 ### Managed hosting
 
-Nexus `ManagedAgentService` supports two placements through the same managed
+Nexus `ManagedAgentService` supports three placements through the same managed
 session endpoint:
 
 | Placement | Start request | ACP connection |
 | --- | --- | --- |
-| Engine inside `nexusd-cohost` | `managed_agent.start_session_v1` without `spawn_spec` | The shared handler reads the managed session transport directly. |
+| Engine inside `nexusd-cohost` | `managed_agent.start_session_v1` without `spawn_spec` or `local_host` | The shared handler reads the managed session transport directly. |
 | Independent scode process | The same method with `spawn_spec.cmd` naming scode and `spawn_spec.args` including `acp` | The service bridges the child's private ACP stdio to the same managed session transport. |
+| Native CLI in an existing terminal | `scode managed` submits a one-use `local_host` offer to the same method | The same terminal-owned process completes admission and runs the CLI; a private connection carries ACP prompts, answers and management. |
 
-The controller uses the returned `session_endpoint` for ACP initialization,
+For the first two placements, the controller uses the returned `session_endpoint` for ACP initialization,
 session creation/loading, prompts, notifications and turn cancellation. The
 child's stdio belongs to that protocol; it is not a terminal stream. An ACP
 frontend connects through its Nexus transport adapter and provides its own UI,
 so this placement needs no PTY, terminal forwarding or scrollback replay service.
+
+The development `scode managed` path explicitly requests `session_protocol:
+"acp-live/1"`; it refuses a daemon that returns another protocol. The returned
+endpoint has no transcript path. The authenticated controller submits ACP
+objects through `managed_agent.session_submit_v1` and reads ordered batches
+through `managed_agent.session_read_v1`. Both calls name the original managed
+session and channel generation. Access requires the admitted controller identity,
+owner and zone. Thread and process hosts share the same transport implementation.
+These live calls go to the daemon that admitted the attachment. Its buffer is
+not replicated; reconnecting to another daemon or restarting the admitting
+daemon requires explicit session recovery, not transparent delivery replay.
+
+For a native terminal session, concatenate `agent_message_chunk` text in
+delivery order. The terminal receives each engine delta directly. The ACP
+observer gets the first delta of a burst immediately. The reader combines up
+to four consecutive plain text deltas, stopping at 4 KiB or 110 ms from the
+first buffered delta. A larger individual delta passes through intact.
+Later deltas cannot extend the deadline. An intervening event
+flushes the text first, including a tool call, a question, a cancellation or
+the end of a turn. Text with evidence metadata keeps its original boundaries.
+Replay sequence numbers identify delivered frames, not model tokens.
+
+Live delivery retains at most 1,024 frames and 8 MiB per attachment. Read after
+the last observed sequence to reconnect within that window. `accepted_sequence`
+means transport admission, not engine execution or success; never automatically
+resubmit a prompt after an uncertain result. `resync_required` means the cursor
+fell outside retention and no complete replay is available. Content/state
+restoration uses the separate snapshot described below. Retired delivery buffers
+remain readable for up to 60 seconds, with an eight-channel service
+limit, so the last response can outlive host registry removal. This does not
+attest process exit. Callers omitting protocol selection retain `acp-mailbox/1`.
+
+#### Recovering a surviving engine
+
+`initialize` advertises `_meta.sudocode.sessionRecovery.version = 1` when the
+shared handler supports `_sudocode/session/recover`. After a replay gap, explicitly
+start live delivery after the returned `latest_sequence`, retain the confirmed
+`accepted_sequence` for subsequent submissions, and request:
+
+```json
+{"method":"_sudocode/session/recover","params":{"sessionId":"<ACP control address>"}}
+```
+
+The response has `display: "separate_snapshot"`, `livePrefixAvailable: false`
+and `inputReplay: "never"`. Show the persisted conversation in a separate history
+section from live events received after the cut. Historical streaming fragments
+and the uncommitted prefix of an active response are not reconstructed. The
+first page also returns current engine input/runtime state and republishes its
+unanswered permissions/questions with fresh client RPC IDs. The original
+terminal interaction and engine request remain the same; the first valid answer
+still wins. A replaced RPC cannot answer a later question.
+
+`history` contains `sessionId`, `format: "sudocode-conversation-jsonl/1"`,
+`revision`, byte `offset`, `nextOffset`, `totalBytes` and UTF-8 `text`. Concatenate
+pages before parsing JSONL: a page can split a record but never a UTF-8 character.
+Request subsequent pages with the same control `sessionId`, `offset: nextOffset`
+and `revision`. Each text page is at most 128 KiB. A changed conversation or native
+clear/resume/fork invalidates the revision; discard partial history and restart
+at offset zero. Subsequent pages do not reissue approvals. History is read on
+demand from the existing store, with no additional per-token history cache.
+
+This operation requires the original engine to be alive. If the admitting daemon
+or process is gone, use explicit session load in a new host; pending in-memory
+approvals and uncertain input execution cannot be reconstructed as successful
+delivery. Never automatically replay those inputs.
 
 Keep process and conversation identities separate:
 
 - The managed response's `session_id` is the handle for
   `managed_agent.get_session_v1` and `managed_agent.cancel_v1`.
   `os_pid`, when supplied, identifies the actual child process.
-- ACP `sessionId` identifies the engine conversation. Cancel a turn with the
+- ACP `sessionId` addresses the engine session for control. In a native managed
+  host this address stays stable across clear/resume/fork; use the current
+  `durableSessionId` from status to identify the persisted conversation. Cancel a turn with the
   `session/cancel` notification; this leaves the process available for further
-  requests. Ending the managed session terminates its host and retires the
-  management handle. Retain the ACP conversation ID separately for recovery.
-- Independent scode recovery uses ACP `session/load` with the saved conversation
-  ID and its available session store. It restores model context without replaying
-  earlier chat updates to the client. The current Nexus subprocess contract
-  does not accept the cohost-only `start_session_v1.resume_session_id` field.
+  requests. Ending the managed session closes its control transport and retires
+  the management handle. A daemon-owned subprocess is killed and reaped; a
+  terminal-owned host performs cooperative cleanup. Retain the current durable
+  conversation ID separately for recovery in a later host.
+- Independent scode recovery supplies the saved conversation ID in
+  `start_session_v1.resume_session_id`, then sends ACP `session/load` with that
+  exact ID and its available session store. The service binds the transcript
+  only after the correlated load succeeds. A fresh start instead uses
+  `session/new`; a failed load never silently creates a new conversation.
+  Loading restores model context without replaying earlier chat updates.
 
 `spawn_spec.env` replaces the child's environment. The caller supplies its
 required executable search path, home, scode configuration root and provider
 configuration; it must not assume the daemon's environment is inherited.
 This placement retains standalone scode's host filesystem and provider setup;
 it does not implicitly adopt the cohost's kernel filesystem or model mount.
+
+#### Native terminal control
+
+`scode managed --controller-agent-name <agent-name> -- [native options]` keeps
+native terminal I/O local while ACP clients can interact with the same engine.
+Its `initialize` response advertises
+`_meta.sudocode.nativeTerminalControl = { "version": 1, "inputOwner": "shared", "answers": "firstValid" }`.
+Use `session/list` to discover the existing session. `session/prompt` queues a
+turn; `_sudocode/session/input` uses the same engine-owned queue for steering,
+explicit queueing, recall and flush. Terminal key editing and rendering stay
+local. Neither frontend owns another copy of the conversation or scheduler.
+
+Both frontends may answer a permission or question. The first valid answer for
+the engine's request ID wins. The terminal dismisses only the matching field;
+ACP sends the optional, currently unstable `$/cancel_request` notification
+with the original JSON-RPC request ID to dismiss
+the other client's prompt. Clients that ignore this optional notification may
+keep showing a stale dialog, but its late reply cannot answer another request.
+A failed or malformed ACP response leaves the terminal's prompt available.
+An ACP client that initializes while the terminal already awaits an answer
+receives that unresolved question or permission request. This synchronizes the
+current interaction only; it does not replay completed turns or terminal history.
+
+Status, cancellation and close use the existing handlers. Session creation,
+loading and configuration changes remain terminal operations in this placement;
+regular `scode acp` serves those operations for an external frontend.
+Native `/model` and `/effort` changes made during a turn apply after that turn,
+before queued terminal or ACP inputs start. An open picker retains that boundary
+until it closes. ACP configuration changes are refused in this placement, so the
+terminal and external client cannot race to apply different settings.
+
+The control `sessionId` remains valid across native clear/resume/fork commands.
+The current transcript is reported separately as `durableSessionId` in
+`_sudocode/session/status` and `durable_session_id` in the managed-service snapshot.
+Use that current durable ID with native `--resume` in a later host. The logical
+managed instance ID is neither this transcript ID nor a daemon-attested OS PID;
+the invoking shell owns the OS process and observes its actual exit. Managed
+admission and native execution share that one scode process; there is no resident
+launcher or terminal relay. Terminal bytes never travel through ACP. Management
+EOF requests normal CLI shutdown and terminal restoration; it is not proof of
+OS exit and cannot forcibly kill a suspended or deadlocked host. This placement
+provides no terminal attach or history replay service.
+
+ACP output retains its message order under backpressure. Management state and
+the current durable transcript ID are bounded projections of the engine: when
+the writer falls behind, their latest values replace unsent intermediate values.
+The initial ready receipt always precedes later state and ACP output. A full ACP
+output queue alone does not terminate the native CLI.
 
 ## Use cases
 
@@ -209,6 +329,11 @@ including turns started by background completion or peer input. Active native
 turns reject destructive lifecycle changes such as session reload or model
 switching while leaving queue controls and cancellation responsive. Legacy
 clients receive no input-delivery notifications until they use this extension.
+The subscription belongs to that connection and ends when it disconnects;
+ordinary `session/prompt` requests and native terminal input do not opt it in.
+Snapshots whose projected contents have not changed are omitted from the wire;
+revisions can therefore skip values. Request replies still return the current
+revision, and committed-input and turn-end notifications remain distinct events.
 
 Pending drafts and request deduplication live in session memory. A snapshot can
 restore a host's view while the engine survives; it is not recovery after engine
@@ -411,16 +536,14 @@ an invalid response leaves the original envelope unread for receiver retry.
 The ten-second request timeout bounds each handoff; it does not expire the
 message. A receipt means custody transfer, not a completed model turn.
 
-The SDK's Codex callback uses a private disk inbox, stable downstream IDs and
-`thread/queue/addOnce`; lost responses can be retried without duplicate enqueue.
-A full or unwritable inbox refuses acceptance so the server retains the message.
+A client that cannot store the message refuses the request, so the server
+retains it.
 No scode model turn runs for client-owned peer input. Sender policy remains in
 force, and the envelope is peer data rather than user authority.
 
 Version 1 remains available to notification-only clients: its cursor advances
 when the notification is written to the transport, with no durable downstream
-acceptance guarantee. The Codex bridge requires v2 and does not silently fall
-back. Hosted sessions do not offer client-owned peer input.
+acceptance guarantee. Hosted sessions do not offer client-owned peer input.
 
 Version 3 has the client read the mailbox itself. scode sends
 `_sudocode/session/peer_unread` with the session's unread count whenever it
@@ -430,8 +553,9 @@ reads, rendered by scode within the request's `maxBytes` of JSON-encoded
 text (echoed as `peerInput.textBytes: "json"`), with each conversation's
 unread frames in windows cut on character boundaries and a token bound to each
 frame's exact content. A frame stays unread until its token comes back, and a
-large frame is read in further windows. The Claude Code bridge requires version
-3. [Peer reception](design/peer-mailbox-delivery.md#scode-peerinput-version-3)
+large frame is read in further windows. The SDK's Codex and Claude Code bridges
+require version 3 and refuse a scode without it.
+[Peer reception](design/peer-mailbox-delivery.md#scode-peerinput-version-3)
 is the contract.
 
 ### Direct A2A requests
@@ -464,7 +588,11 @@ code `-32602` and `error.data.sudocode.directA2a` containing
 `{ "version": 1, "outcome": "not_submitted" }` attests that the host rejected
 the request before tool execution. This includes an unknown session, invalid
 params, paused tools, a busy session and a session control change. The reason
-is carried in `error.data.detail`. After
+is carried in `error.data.detail`. A call that arrives while the session is
+rebinding its interaction journal, for example right after
+`session/setPermissionMode` returned, is not refused: it waits for that binding
+and then runs. A call cancelled during that wait never runs and is answered
+`not_submitted`. After
 admission, driver or response failures use `-32603` with top-level
 `error.data.outcome: "unknown"` and matching versioned phase metadata. A
 cancelled call never returns a partial tool result as if final. Generic
@@ -533,7 +661,7 @@ and absence from model history. `e2e/nexus-a2a/run.sh` also runs
 opaque TCP traffic is held while pause cancels a request, and a post-execution
 hook withholds a reply while the node already holds the message. Their model
 endpoint refuses every inference request and must record zero calls. This is
-not a cross-host idle callback or production deployment acceptance.
+not a cross-host idle wake or production deployment acceptance.
 
 ### Runtime status (extension v1)
 
@@ -829,6 +957,47 @@ checksum, compiler identity, revisions, request bodies and ACP diagnostics.
 complementary native CI acceptance. `e2e/compiler-context/run.py` runs the same
 check locally with engine and evidence-directory arguments; an optional existing
 source checkout must match that clean pinned revision. It does not rebuild Rust.
+
+### On-demand host skills
+
+The engine advertises `_meta.sudocode.hostSkills.version = 1` at initialization.
+A host using `hostContext` may include exact `host:<name>` handles in its current
+directory. The native Skill tool sends `_sudocode/session/skill` with `sessionId`
+and `name` (without `host:`). The host must check both the current offer and
+publication state before returning `{"content":"..."}`. Missing, stale and withdrawn
+names fail closed. The response carries instructions only. Do not put credentials
+or executable payloads in these documents. Local skills retain their native lookup.
+
+### Managing native memory
+
+Offer `_meta.sudocode.memoryManagement = {"version":1}` at initialization and
+verify the matching response before making management requests. On an idle,
+loaded session, send `_sudocode/session/memory` with `sessionId` and `operation`.
+The operation is one of `{"op":"list"}`, `{"op":"read","id":"topic.md"}`,
+`{"op":"replace","id":"topic.md","revision":"...","content":"..."}` or
+`{"op":"delete","id":"topic.md","revision":"..."}`. Inspect `result.kind` for
+`list`, `document`, `deleted`, `conflict`, `missing` or `unavailable`.
+Read-only sessions cannot modify documents. Use the revision from the last document read. On conflict, reload and reconcile.
+The engine resolves the primary memory root. Operations accept existing Markdown
+files up to 256 KiB and never accept a caller-supplied directory. Writers share
+an advisory lease. Conditional writes protect replacements on versioned mounts.
+Writers that ignore the lease can race a delete or an unversioned save. Management invokes no model.
+
+### Local Vault approval
+
+Configure a trusted local executor socket through `SCODE_VAULT_SOCKET` on the
+engine host. Use separate service and agent identities. The controller offers
+`_meta.sudocode.vaultApproval.version = 1` at initialization and checks the
+matching response. Only hosts with an absolute Unix socket path advertise
+this extension. Use a session with `hostContext` enabled. The executor exposes
+`vault_list` and `vault_use`. Leave the standalone Vault plugin disabled on that
+host to avoid a duplicate tool name. Each use carries a signed challenge in `toolCall._meta.sudocode.vaultApproval` on
+`session/request_permission`. Verify the executor and bound subject, render the
+signed details and offer only a single approval or rejection. For `allow_once`,
+return a signed receipt in `_meta.sudocode.vaultApproval.receipt` on the
+permission response. A selected option alone cannot authorize use. The agent
+relays the proof on the original local socket and receives the operation result.
+The executor owns policy and secrets. Do not persist live proofs in transcripts.
 
 ### Per-session system prompt (`_meta.sudocode.*`)
 
@@ -1589,6 +1758,87 @@ invalidate the recorded digest cannot be presented as exact recovery. Hosted
 factories do not advertise this extension until they implement its storage contract.
 
 
+## Registered session scheduling v1
+
+Registered scheduling requires a controller that owns the loaded session.
+An ACP client attached to `scode managed` can share prompts and approvals,
+but the terminal controls which transcript is active. This attachment does
+not negotiate `sessionCron` and rejects scheduling requests.
+
+Offer `clientCapabilities._meta.sudocode.sessionCron.version = 1` and require
+`initialize.result._meta.sudocode.sessionCron.version = 1`. The controller
+authenticates the owner, validates placement, loads the authorized session,
+and supplies its own stable registration UUID. The UUID binds a store to a
+registration. It is not an access credential. A negotiated connection cannot
+call machine-wide `_sudocode/cron/*` methods.
+
+Before the first registered creation, call `_sudocode/session/cron` with
+`sessionId`, `bindingId` and `operation: {"op":"provision"}` under the exclusive
+registration lease. The response includes those IDs and `journalId`. On a native
+filesystem the journal ID is null and the session owns a bounded sidecar snapshot.
+On Nexus the engine creates a fresh durable WAL and returns its UUID. Persist
+this opaque locator with the registration **before** issuing the first mutation.
+Include it as `journalId` on every subsequent request and as
+`_meta.sudocode.cronJournalId` alongside the binding on a foreground prompt.
+Never accept a locator from the browser. An unprovisioned managed list is empty.
+A missing published journal fails closed. Only the first committed successor of
+each revision applies, including after concurrent attempts or a lost response.
+
+Example params for `_sudocode/session/cron` on a loaded native session
+
+```json
+{
+  "sessionId": "the-loaded-session",
+  "bindingId": "1b8b6028-05a8-46c0-a0bf-b17c39199588",
+  "operation": {
+    "op": "create",
+    "request_id": "3ef46737-bab6-4094-ae26-29adad72a19e",
+    "cron": {
+      "name": "Standup",
+      "kind": "cron",
+      "schedule": "0 9 * * MON-FRI",
+      "tz": "Asia/Tokyo",
+      "delivery": "queue",
+      "prompt": "Summarize the outstanding reviews."
+    }
+  }
+}
+```
+
+`list` reads a snapshot. `update` takes `cron_id` and `changes` including
+`enabled`. `remove` takes `cron_id`. `trigger` takes `cron_id` and a stable
+`request_id` UUID. `pause_all` supports authorized transfer. The controller
+sends `tick` at or after `snapshot.next_run_at`. Each tick claims at most
+one occurrence. Use the returned deadline for the next wake, including when
+several jobs are due. `every` uses integer seconds. `at` and deadlines use Unix
+seconds. The only target is this session. Cwd and permission overrides are rejected.
+
+Responses include `sessionId`, `bindingId`, `snapshot.crons`,
+`snapshot.next_run_at` and `run`. A non-null run carries its ID, cron ID,
+prompt and outcome. A claim is persisted before submitting a scheduled message
+to the normal input queue. A crash before confirmation leaves the result
+`unknown`. Refresh before retrying and reuse the same request ID. The most
+recent 256 creation and trigger keys are retained.
+
+When the negotiated `sessionCron` also advertises `projection: 1`, each
+`snapshot.crons[]` entry has a derived `schedule_state`. Use `active`, `paused`
+or `finished` to display the schedule separately from `last_status`. A one-shot
+is finished once claimed, including missed or uncertain attempts. Choose a new
+time before enabling it again. Changing the display timezone alone cannot
+re-arm an absolute deadline or reset an interval. A recurring job stays active after success
+unless explicitly paused.
+
+A create response with this capability includes `createdCronId` only when the
+request resolves to a live job in that snapshot, including a retry of a live
+creation. A remembered request replayed after removal has no such receipt and
+does not recreate the job. Treat job IDs as opaque. Confirm membership in the
+returned snapshot before recording an import. Never infer an ID from a request
+UUID or submit another creation to resolve an uncertain result.
+
+Include `_meta.sudocode.cronBindingId` on a foreground `session/prompt` to
+admit a due `steer` message at a safe boundary. Ordinary `queue` messages wait
+for the next idle wake. Unattended controllers must deny approval requests.
+
 ## Session interactions (experimental v1)
 
 This extension is experimental and disabled by default. When
@@ -1764,6 +2014,130 @@ The task extension retains each migrated sub-agent source, frozen payload,
 publication ordinal, ACK and context. Protocol capability negotiation controls
 which completion payloads the controller can handle; the storage binding
 controls writer compatibility.
+
+### Session tasks (v1)
+
+Set `initialize.params.clientCapabilities._meta.sudocode.tasks.version = 1`.
+Only clients that opt in receive `initialize.result._meta.sudocode.tasks.version = 1`
+and can query an already registered, persistent session on that connection.
+Without negotiation the method returns `-32601`. Send
+`_sudocode/session/tasks` with only `{ "sessionId": "…" }`. The response
+contains the same `sessionId` and one `snapshot` of the native task store.
+The request does not load a session, start a turn, or change any approvals.
+In a managed terminal the ACP address stays stable across clear, resume and
+fork. Each query reads the current transcript's tasks. If the transcript
+changes during the read, discard the old view and query again.
+An unknown session or an unreadable store returns an error. Clients should
+distinguish these errors and an absent capability from an empty snapshot.
+
+- `goal`, `task`, `proposed`, `plan_revision`, `approval_revision` and `todos`
+  follow `get_goal`. Use the reported goal status even if all todos are done.
+- `plan` includes the current implementation and revision. It can exist
+  without a goal. When the plan uses a different definition, `plan_task`
+  supplies that definition. Otherwise use `task`.
+- `todos` may be null or an entire replacement list, including an empty
+  list. Refresh after a turn or reconnect. Preserve the native session ID
+  and use the original session for goal changes and plan review.
+
+When a host sets `--allowedTools` without `ToolSearch`, the selected tool
+schemas (including `TodoWrite` if allowed) are available on the first model
+request. This does not grant any additional tools or bypass permissions.
+
+Progress belongs to the registered session, even without tasks v1. This
+includes a native terminal registered through `scode managed`. An ACP
+session without progress starts empty. Neither a legacy workspace list nor
+the standalone CLI's `SUDOCODE_TODO_STORE` override is a source or destination
+for ACP progress. A temporary worker keeps its own list for the duration of
+its run. Sharing a working directory does not share a todo list.
+
+### Private host-managed goal turn (experimental v1)
+
+This extension is disabled by default. Start a dedicated `scode acp` child
+with `SUDOCODE_EXPERIMENT_HOST_MANAGED_GOAL=1`. The controller owns the
+stdio connection, a private configuration home, a working directory and
+durable session storage. Isolate all four from ordinary ACP and tools. Give
+the process a single model route with a short-lived relay credential and
+no provider credentials. The experiment does not sandbox its own process.
+An untrusted client, shared home, ordinary transcript, or an unverified
+relay cannot serve as this boundary.
+
+1. Send `tasks: {"version":1}` and `hostManagedGoal: {"version":1}` under
+   `initialize.params.clientCapabilities._meta.sudocode`. Require both
+   in `result._meta.sudocode`. Never fall back to ordinary prompts.
+2. Send `session/new` once for an unbound session or `session/load` with its
+   original session ID. Use the canonical startup directory, empty
+   `mcpServers`, and `_meta.sudocode = {"memory":"disabled"}`. A missing,
+   rolled-back or unreadable binding requires reconciliation. Never replace
+   it with a fresh session. The host must retain the last acknowledged
+   revision and all outstanding dispatches independently of this storage.
+   Private v2 snapshots carry a checksum in the same atomic write. Reload
+   rejects damaged or unchecked experimental snapshots. The checksum detects
+   accidental corruption. It cannot authenticate the writer or detect an
+   intact older copy. Ordinary v1 sessions keep their existing format.
+3. Mutate through `_sudocode/session/goal`. A first bind takes this shape.
+
+```json
+{
+  "sessionId": "session-…",
+  "binding": {
+    "tenant_id":"t", "user_id":"u", "session_instance_id":"i",
+    "binding_id":"b", "storage_id":"s"
+  },
+  "action":"bind", "operation_id":"bind-1",
+  "writer_epoch":1, "expected_native_revision":0,
+  "spec":{"objective":"Review the report","how_to_verify":"Cite the source"}
+}
+```
+
+Each control returns `{sessionId,snapshot}`. Preserve the binding and use
+a distinct operation ID per intent. Retrying the original operation returns
+its saved result. A conflicting payload fails. After retiring an old writer,
+bind without a spec at a higher epoch and the observed revision. A bind
+advances the revision. Other controls are `replace` (spec), `pause`,
+`resume`, `resolveProposal` (matching `proposal_id` and boolean `accept`),
+`achieve`, `reopen`, `clear`, and `seal`. A resume does not send a prompt.
+The optional spec strings are `context`, `constraints`, and `how_to_verify`.
+
+A bind taking over an unacknowledged terminal dispatch returns a compact
+`recovery_only: true` snapshot. It retains the full dispatch, writer epoch,
+revision, seal and goal identity, status and task reference. The proposal
+fields carry its ID or null. This receipt reserves room to acknowledge even
+when the task text is large. Read the current tasks snapshot for full content
+before editing or reviewing. If recovery space runs out, reconcile manually.
+
+For a single explicit turn send one trimmed text block via `session/prompt`.
+Its `_meta.sudocode.hostManagedGoal` contains the binding, current
+`writer_epoch`, `expected_native_revision`, `goal_id`, `not_after_ms` (Unix
+milliseconds), `prompt_sha256` (lowercase SHA-256 of the exact UTF-8 text),
+`egress_url` and an `execution` object. The latter contains the immutable
+`dispatch_id`, `grant_id`, `run_id`, positive `prompt_seq` and original
+`writer_epoch`. Only a paused goal without a blocking reason, proposal or
+outstanding dispatch is eligible. Model completion pauses for host review.
+Only the host can confirm achievement. There is no automatic next turn.
+
+The relay listens on `http://127.0.0.1:PORT` at the exact model path
+`/v1/chat/completions` or `/v1/messages`. Model and `/v1/tools` requests
+carry the projected bearer or API key, `x-sudocode-dispatch-id` and
+`x-sudocode-grant-id`. Model calls also supply `x-sudocode-call-id`,
+`x-sudocode-attempt-id` and `x-sudocode-attempt: 1`. The controller checks
+current authority and registers each attempt before sending upstream.
+Only foreground `read_file` and `write_file` can request remote text file
+access. Validate `{dispatch_id,grant_id,tool_call_id,name,arguments}` against
+approved paths and permissions. Reply with `{content,is_error}`. There is no
+local file fallback. Native tools are limited to `get_goal`, `update_goal`
+and `TodoWrite` under the existing tool restrictions.
+
+Read `_sudocode/session/tasks` with `sessionId`, `binding` and optionally
+either `operation_id` or `dispatch_id`. The private snapshot exposes the
+writer epoch, native revision, proposal, goal and requested or pending
+dispatch. Issue `cancelDispatch` or `ackReceipt` through the control method
+with the original `execution` and the current writer's credentials. An
+early cancellation prevents delivery. A cancellation request is not proof
+of termination. Verify the immutable identity, revisions, terminal status
+and attempt count, persist the result and settle usage before acknowledging.
+If the connection fails, query the original dispatch. Never replay an
+uncertain model or file operation. Unknown results remain pending. When
+storage cannot reserve terminal receipt space, new work is refused.
 
 ### Outstanding request attention (v1)
 

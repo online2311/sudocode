@@ -983,46 +983,19 @@ impl GlobalToolRegistry {
         allowed_tools: Option<&BTreeSet<String>>,
         discovered_tools: Option<&BTreeSet<String>>,
     ) -> Vec<ToolDefinition> {
-        let anything_discovered = discovered_tools.is_some_and(|discovered| !discovered.is_empty());
-        let is_active = |name: &str| is_core_tool(name) || anything_discovered;
-        let coord_gate =
-            |name: &str| runtime::coordinator_mode::is_tool_allowed_in_coordinator_mode(name);
-        let builtin = mvp_tool_specs()
-            .into_iter()
-            .filter(|spec| allowed_tools.is_none_or(|allowed| allowed.contains(spec.name)))
-            .filter(|spec| coord_gate(spec.name))
-            .map(|spec| {
-                let deferred = !is_active(spec.name);
-                let mut def = ToolDefinition::from(spec);
-                def.defer_loading = deferred;
-                def
-            });
-        let runtime = self
-            .runtime_tools
-            .iter()
-            .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(tool.name.as_str())))
-            .filter(|tool| coord_gate(tool.name.as_str()))
-            .map(|tool| ToolDefinition {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                input_schema: tool.input_schema.clone(),
-                defer_loading: !is_active(&tool.name),
-            });
-        let plugin = self
-            .plugin_tools
-            .iter()
-            .filter(|tool| {
-                allowed_tools
-                    .is_none_or(|allowed| allowed.contains(tool.definition().name.as_str()))
-            })
-            .filter(|tool| coord_gate(tool.definition().name.as_str()))
-            .map(|tool| ToolDefinition {
-                name: tool.definition().name.clone(),
-                description: tool.definition().description.clone(),
-                input_schema: tool.definition().input_schema.clone(),
-                defer_loading: !is_active(tool.definition().name.as_str()),
-            });
-        builtin.chain(runtime).chain(plugin).collect()
+        let mut definitions = self.definitions(allowed_tools);
+        // A restricted host may allow TodoWrite without allowing ToolSearch.
+        // No search can ever reveal the selected schemas in that session.
+        if Self::can_defer(allowed_tools) && discovered_tools.is_none_or(BTreeSet::is_empty) {
+            for definition in &mut definitions {
+                definition.defer_loading = !is_core_tool(&definition.name);
+            }
+        }
+        definitions
+    }
+
+    fn can_defer(allowed_tools: Option<&BTreeSet<String>>) -> bool {
+        allowed_tools.is_none_or(|names| names.contains("ToolSearch"))
     }
 
     /// Return `(name, description)` pairs for all deferred tools — the data
@@ -1061,7 +1034,22 @@ impl GlobalToolRegistry {
     /// injection. Name-only lines (CC parity — saves tokens).
     #[must_use]
     pub fn deferred_tools_prompt_section(&self) -> String {
+        self.deferred_tools_prompt_section_for(None)
+    }
+
+    /// Keep the discovery instructions in sync with the session's tool schemas.
+    #[must_use]
+    pub fn deferred_tools_prompt_section_for(
+        &self,
+        allowed_tools: Option<&BTreeSet<String>>,
+    ) -> String {
+        if !Self::can_defer(allowed_tools) {
+            return String::new();
+        }
         let mut listing = self.deferred_tool_listing();
+        if let Some(allowed) = allowed_tools {
+            listing.retain(|(name, _)| allowed.contains(name));
+        }
         listing.sort_by(|a, b| a.0.cmp(&b.0));
         if listing.is_empty() {
             return String::new();
@@ -2238,6 +2226,13 @@ fn run_todo_write(
 
     let (decisions, verification_streak_nudge) = if let Some(turn) = turn {
         turn.update_todos_and_decisions(todos.clone(), input.decisions)?
+    } else if let Some(child) = ctx.and_then(|c| c.child_todos.as_ref()) {
+        if input.decisions.is_some() {
+            return Err(ToolError::policy_denied(
+                "The decision ledger requires a persistent session",
+            ));
+        }
+        (None, child.replace(todos.clone().unwrap_or_default()))
     } else {
         if input.decisions.is_some() {
             return Err(ToolError::policy_denied(
@@ -2245,7 +2240,7 @@ fn run_todo_write(
             ));
         }
         let todos = todos.clone().unwrap_or_default();
-        // Ephemeral executors retain their existing workspace store.
+        // Direct execution outside a session retains the legacy CLI store.
         for todo in &todos {
             if todo.status == TodoStatus::Completed {
                 let _ = runtime::verification_watcher::record_completion_by_id(&todo.content);
@@ -5652,22 +5647,49 @@ fn dedupe_hits(hits: &mut Vec<SearchHit>) {
     hits.retain(|hit| seen.insert(hit.url.clone()));
 }
 
+const HOST_SKILL_PREFIX: &str = "host:";
+
+#[must_use]
+pub fn host_skill_name(input: &Value) -> Option<&str> {
+    input
+        .get("skill")?
+        .as_str()?
+        .strip_prefix(HOST_SKILL_PREFIX)
+}
+
+pub fn render_host_skill(input: &Value, body: String) -> Result<String, String> {
+    let skill = from_value::<SkillInput>(input)?;
+    let source = skill.skill.clone();
+    to_pretty_json(skill_output(skill, source, body))
+}
+
 fn execute_skill(input: SkillInput) -> Result<SkillOutput, String> {
+    if input.skill.starts_with(HOST_SKILL_PREFIX) {
+        return Err("A connected host is required to read this skill".into());
+    }
     let skill_path = resolve_skill_path(&input.skill)?;
     let prompt = std::fs::read_to_string(&skill_path).map_err(|error| error.to_string())?;
+    Ok(skill_output(
+        input,
+        skill_path.display().to_string(),
+        prompt,
+    ))
+}
+
+fn skill_output(input: SkillInput, path: String, prompt: String) -> SkillOutput {
     // Reuse the loader's parser rather than a second, looser one: this used to
     // scan for any line starting with `description:`, which meant a block
     // scalar surfaced as the literal `>-` and a `description:` inside the body
     // could win over the frontmatter.
     let description = commands::parse_skill_frontmatter(&prompt).1;
 
-    Ok(SkillOutput {
+    SkillOutput {
         skill: input.skill,
-        path: skill_path.display().to_string(),
+        path,
         args: input.args,
         description,
         prompt,
-    })
+    }
 }
 
 fn resolve_skill_path(skill: &str) -> Result<std::path::PathBuf, String> {
@@ -6772,6 +6794,7 @@ fn build_agent_runtime(
     // Persist the child's own transcript using the parent's filesystem; it
     // may live in a store that has no path on the host filesystem.
     let mut session = Session::new()
+        .with_child_todos()
         .with_messages(job.inherited_messages.clone())
         .with_fs_backend(Arc::clone(&job.fs))
         .with_own_todos();
@@ -6884,9 +6907,10 @@ fn build_agent_system_prompt(
     if let Some(section) = commands::render_cli_packages_prompt_section(&shell_root) {
         prompt.append_dynamic_section(section);
     }
-    if let Some(section) =
-        runtime::spawn_task::cohost_shell_prompt_section(&cwd.to_string_lossy(), &shell_root)
-    {
+    if let Some(section) = runtime::spawn_task::cohost_shell_prompt_section(
+        runtime::fs_backend::prompt_workspace(fs, &cwd.to_string_lossy()),
+        &shell_root,
+    ) {
         prompt.append_dynamic_section(section);
     }
     if subagent_type == "fork" {
@@ -6925,7 +6949,13 @@ fn resolve_agent_model(
 ) -> Result<String, String> {
     model
         .map(str::trim)
-        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"))
+        // `auto` names no model, which for a sub-agent is the same as
+        // omitting it: inherit the parent's.
+        .filter(|model| {
+            !model.is_empty()
+                && !model.eq_ignore_ascii_case("inherit")
+                && !runtime::is_auto_model(model)
+        })
         .or_else(|| {
             ctx.and_then(|ctx| ctx.parent_assistant_message.as_ref())
                 .and_then(|message| message.model.as_deref())
@@ -15793,6 +15823,8 @@ fn prepare_agent_prompt(
     if normalized_subagent_type == "Verification" {
         if let Some(turn) = ctx.and_then(|c| c.task_turn.as_ref()) {
             turn.reset_verification()?;
+        } else if let Some(child) = ctx.and_then(|c| c.child_todos.as_ref()) {
+            child.reset_verification();
         } else {
             runtime::verification_watcher::reset_streak();
         }

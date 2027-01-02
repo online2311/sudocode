@@ -4,6 +4,8 @@ mod acp_pty;
 mod common;
 #[path = "support/node_home.rs"]
 mod node_home;
+#[path = "support/queued_compaction.rs"]
+mod queued_compaction;
 #[path = "support/request_evidence.rs"]
 mod request_evidence;
 
@@ -894,34 +896,172 @@ fn expect_review_panel(terminal: &pty_expect::PtySession, label: &str, timeout: 
 }
 
 fn check_review_resize(terminal: &mut pty_expect::PtySession, timeout: Duration) {
-    let summary = "1 plan approval · 1 question";
+    let preview = |s: &str| {
+        s.lines()
+            .any(|line| line.contains("♦ Question") && line.contains("1 of 2"))
+            && s.contains("Which colour?")
+            && s.lines()
+                .any(|line| line.contains("Shift+← to answer") && line.contains("Alt+Q"))
+    };
     common::expect_screen(
         terminal,
-        |s| {
-            s.lines()
-                .any(|line| line.contains(summary) && line.contains("Shift+← / Alt+Q review"))
-        },
+        preview,
         timeout,
-        "one review row after resume",
+        "the preview matches the first shortcut target after resume",
     );
     terminal.resize(18, 32).unwrap();
     common::expect_screen(
         terminal,
-        |s| s.contains("2 pending · Alt+Q review"),
+        |s| s.contains("2 pending · Alt+Q answer") && s.contains("Which colour?"),
         timeout,
-        "compact review row",
+        "narrow preview keeps the question and shortcut",
     );
-    terminal.resize(60, 140).unwrap();
+    terminal.resize(5, 32).unwrap();
     common::expect_screen(
         terminal,
-        |s| s.contains(summary),
+        |s| s.contains("2 pending · Alt+Q answer") && !s.contains("Which colour?"),
         timeout,
-        "restored review row",
+        "one row keeps the shortcut in a short terminal",
     );
+    terminal.resize(60, 140).unwrap();
+    common::expect_screen(terminal, preview, timeout, "restored review preview");
 }
 
 #[test]
-fn resumed_reviews_share_one_row_and_only_explicit_plan_approval_unlocks_writes() {
+fn plan_preview_uses_the_saved_document_and_a_distinct_surface() {
+    for (name, light, plain) in [
+        ("dark", false, false),
+        ("light", true, false),
+        ("plain", false, true),
+    ] {
+        let env = TestEnv::new_mock(&format!("plan-preview-{name}"));
+        let plan = env.workspace_root().join("review.md");
+        let mut terminal = env.spawn_with_env_at_size(
+            &["--permission-mode", "workspace-write"],
+            &[
+                ENABLED[0],
+                ("SUDOCODE_PLAN_FILE", plan.to_str().unwrap()),
+                ("TERM", "xterm-256color"),
+                ("COLORTERM", "truecolor"),
+                ("NO_COLOR", if plain { "1" } else { "" }),
+                ("COLORFGBG", if light { "0;15" } else { "15;0" }),
+            ],
+            32,
+            96,
+        );
+        let mut input = json!({
+            "context":"An isolated preview.",
+            "constraints":"Wait for approval.",
+            "acceptance":"Check the result.",
+            "content":"# Inspect the release\nImplementation details"
+        });
+        if light {
+            input["objective"] = json!("Verify the build");
+        }
+        let prompt = tool_batch(
+            &env,
+            &json!([{"id":"preview","name":"write_plan","input":input}]),
+            "",
+        );
+        common::run_turn(&mut terminal, &prompt, env.timeout(), "save review");
+        let expected = if light {
+            "Verify the build"
+        } else {
+            "Inspect the release"
+        };
+        terminal.send("ChatDraft").unwrap();
+        common::expect_input_line(
+            &terminal,
+            "ChatDraft",
+            env.timeout(),
+            "chat remains editable",
+        );
+        terminal.render(|screen| {
+            let raw = screen.raw();
+            let rows: Vec<_> = raw.rows(0, raw.size().1).collect();
+            let row = rows
+                .iter()
+                .rposition(|line| line.contains("♦ Plan approval required"))
+                .unwrap_or_else(|| panic!("missing preview: {}", screen.contents()));
+            assert_eq!(rows[row + 1].trim(), expected);
+            assert!(rows[row + 2].contains("Shift+← to review"));
+            let row = u16::try_from(row).unwrap();
+            let bg = |y, x| raw.cell(y, x).unwrap().bgcolor();
+            let fill = bg(row, 0);
+            assert_eq!(format!("{fill:?}") == "Default", plain);
+            for y in row..=row + 2 {
+                for x in [0, 4, 80, 95] {
+                    assert_eq!(bg(y, x), fill, "consistent preview surface at {y},{x}");
+                }
+            }
+            if !plain {
+                assert_ne!(fill, bg(row + 4, 0), "distinguish the preview from chat");
+                assert!(raw.cell(row, 3).unwrap().bold());
+                assert!(raw.cell(row + 2, 1).unwrap().bold());
+            }
+        });
+        terminal.send("\x15").unwrap();
+        common::expect_input_line_cleared(&terminal, env.timeout(), "clear draft");
+        submit(&mut terminal, "/exit");
+        assert_eq!(terminal.expect_eof().unwrap(), 0);
+    }
+}
+
+#[test]
+fn long_review_preview_stays_on_one_line_and_leaves_with_its_request() {
+    let env = TestEnv::new_mock("bounded-review-preview");
+    let mut terminal = env.spawn_with_env_at_size(&[], ENABLED, 32, 60);
+    let question = format!("Which\nrelease? {} EndMarker", "🦀".repeat(60));
+    let prompt = tool_batch(
+        &env,
+        &json!([{
+            "id":"long-preview","name":"AskUserQuestion","input":{"questions":[{
+                "id":"release","prompt":question,"options":[
+                    {"label":"stable","value":"stable"},{"label":"beta","value":"beta"}
+                ]
+            }]}
+        }]),
+        "",
+    );
+    common::run_turn(
+        &mut terminal,
+        &prompt,
+        env.timeout(),
+        "publish long question",
+    );
+    finish_mock_question(&env);
+    common::expect_screen(
+        &terminal,
+        |s| {
+            let mut lines = s.lines().skip_while(|line| !line.contains("♦ Question"));
+            lines.nth(1).is_some_and(|line| {
+                line.contains("Which release?") && line.trim_end().ends_with('…')
+            }) && lines
+                .next()
+                .is_some_and(|line| line.contains("Shift+← to answer"))
+        },
+        env.timeout(),
+        "a multiline wide question has a clipped one-line preview",
+    );
+    terminal.send("\x1bq").unwrap();
+    expect_review_panel(&terminal, "[2] beta", env.timeout());
+    let marker = common::turn_status_marker(&terminal);
+    terminal.send("2").unwrap();
+    common::expect_turn_complete_after(&terminal, &marker, env.timeout(), "commit answer");
+    common::expect_screen(
+        &terminal,
+        |s| {
+            !s.contains("♦ Question") && !s.contains("Shift+← to answer") && !s.contains("Esc back")
+        },
+        env.timeout(),
+        "no review remains above chat",
+    );
+    submit(&mut terminal, "/exit");
+    assert_eq!(terminal.expect_eof().unwrap(), 0);
+}
+
+#[test]
+fn resumed_reviews_share_one_preview_and_only_explicit_plan_approval_unlocks_writes() {
     let env = TestEnv::new_mock("resumed-review-slot");
     let plan = env.workspace_root().join("review.md");
     let effect = env.workspace_root().join("audit.txt");
@@ -979,6 +1119,12 @@ fn resumed_reviews_share_one_row_and_only_explicit_plan_approval_unlocks_writes(
     expect_review_panel(&terminal, "Which colour?", env.timeout());
     terminal.send("\x1bq").unwrap();
     expect_review_panel(&terminal, "[2] Keep context & execute", env.timeout());
+    common::expect_screen(
+        &terminal,
+        |s| s.contains("2 of 2 · Shift+← next · Esc back") && !s.contains("Shift+← to answer"),
+        env.timeout(),
+        "the open plan replaces the question preview",
+    );
     terminal.send(shift_left).unwrap();
     expect_review_panel(&terminal, "Which colour?", env.timeout());
     terminal.send("violet").unwrap();
@@ -1288,7 +1434,14 @@ fn terminal_permission_review_preserves_the_draft_and_executes_only_after_approv
     terminal.send("UnsentPermissionDraft").unwrap();
     common::expect_screen(
         &terminal,
-        |screen| common::input_line_of(screen).contains("UnsentPermissionDraft"),
+        |screen| {
+            common::input_line_of(screen).contains("UnsentPermissionDraft")
+                && screen.contains("♦ Tool permission")
+                && screen
+                    .lines()
+                    .any(|line| line.trim().eq_ignore_ascii_case("bash"))
+                && screen.contains("Shift+← to review")
+        },
         env.timeout(),
         "permission leaves draft available",
     );
@@ -1795,7 +1948,9 @@ fn question_reply_and_later_chat_survive_a_refused_queued_compaction() {
         |view| {
             common::input_line_of(view).is_empty()
                 && view.contains("queued: ChatAfterQuestionCompaction")
-                && view.contains("1 question · Shift+← / Alt+Q review")
+                && view.contains("♦ Question")
+                && view.contains("Which colour?")
+                && view.contains("Shift+← to answer")
         },
         env.timeout(),
         "the pending question stays visible alongside the running tool and queued input",
@@ -1850,18 +2005,10 @@ fn question_reply_and_later_chat_survive_a_refused_queued_compaction() {
         common::LIVE_TURN_BUDGET,
         "explicit resume delivers the chat retained after compaction refusal",
     );
-    let screen = common::expect_screen(
+    queued_compaction::expect_chat_after_report(
         &terminal,
-        |view| view.contains("Estimated tokens") && !view.contains("queued: "),
+        "ChatAfterQuestionCompaction",
         env.timeout(),
-        "the preserved queue drains after explicit resume",
-    );
-    let report = screen.find("Estimated tokens").unwrap();
-    assert!(
-        screen
-            .find("ChatAfterQuestionCompaction")
-            .is_some_and(|message| message > report),
-        "later chat must run after the compaction report:\n{screen}"
     );
     let bodies = env.captured_message_bodies();
     assert!(bodies.iter().all(|body| !body.contains("/compact")));
@@ -1954,20 +2101,27 @@ fn chat_sent_while_a_reply_is_being_saved_waits_and_runs() {
         "the answer is on its way to storage",
     );
     let marker = common::turn_status_marker(&terminal);
+    let before = env.captured_message_count();
     submit(&mut terminal, "ChatWhileTheReplyIsSaved");
-    // The engine reports nothing for a prompt it holds. A terminal that has
-    // stopped changing has said all it had to say about this chat.
+    // Native and ACP clients see the same pending input. Only a durable
+    // commit can move it to the transcript, after the writer is released.
     let held = common::expect_screen_settled(
         &terminal,
         |view| {
-            view.contains("❯ ChatWhileTheReplyIsSaved") && common::input_line_of(view).is_empty()
+            view.contains("queued: ChatWhileTheReplyIsSaved")
+                && common::input_line_of(view).is_empty()
         },
         env.timeout(),
         "the chat was taken while the reply is still being saved",
     );
     assert!(
-        !held.contains("retry this operation") && !held.contains("queued: "),
-        "the chat must wait for the reply, not come back to the user:\n{held}"
+        !held.contains("retry this operation") && !held.contains("❯ ChatWhileTheReplyIsSaved"),
+        "the chat must wait for the reply before entering history:\n{held}"
+    );
+    assert_eq!(
+        env.captured_message_count(),
+        before,
+        "chat ran before the reply was saved"
     );
     drop(lock);
     common::expect_turn_complete_after(
@@ -1975,6 +2129,16 @@ fn chat_sent_while_a_reply_is_being_saved_waits_and_runs() {
         &marker,
         common::LIVE_TURN_BUDGET,
         "the chat runs once the reply is saved",
+    );
+    common::expect_screen(
+        &terminal,
+        |view| {
+            view.matches("❯ ChatWhileTheReplyIsSaved").count() == 1
+                && !view.contains("queued: ChatWhileTheReplyIsSaved")
+                && !view.contains("retry this operation")
+        },
+        env.timeout(),
+        "the held chat moved to history exactly once without resubmission",
     );
     common::expect_screen(
         &terminal,

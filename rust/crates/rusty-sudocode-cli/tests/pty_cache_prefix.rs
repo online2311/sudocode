@@ -3,6 +3,8 @@
 #[path = "support/acp_pty.rs"]
 mod acp_pty;
 mod common;
+#[path = "support/acp_host_managed_goal.rs"]
+mod host_managed_goal;
 #[path = "support/https_gateway.rs"]
 mod https_gateway;
 #[path = "support/request_evidence.rs"]
@@ -31,6 +33,7 @@ const DIAGNOSTIC_SSE: usize = 1;
 const DIAGNOSTIC_JSON: usize = 2;
 const RESTARTED_MESSAGE: usize = 3;
 const INTERRUPTED_MESSAGE: usize = 4;
+const CANCELLED_MESSAGE: usize = 5;
 const DIAGNOSTIC_BETA: &str = "cache-diagnosis-2026-04-07";
 
 #[inline]
@@ -239,6 +242,11 @@ impl CaptureState {
             });
             all.len()
         };
+        if request["model"] == "managed-chat-fixture" {
+            let body = host_managed_goal::chat_response(&request);
+            respond(&mut socket, "200 OK", "text/event-stream", &body);
+            return;
+        }
         if let Some(release) = self.held_response.lock().unwrap().take() {
             let _ = release.recv_timeout(WAIT);
         }
@@ -283,7 +291,7 @@ impl CaptureState {
         let content = response_content(request, number);
         let usage = json!({"input_tokens": if self.pressure_next.swap(false, Ordering::Relaxed) { 990_000 } else { 2_000 },"output_tokens":100});
         let tool_use = content["type"] == "tool_use";
-        let stop_reason = if tool_use { "tool_use" } else { "end_turn" };
+        let stop_reason = stop_reason(&content);
         let shape = self.diagnostic_shape.load(Ordering::Relaxed);
         let diagnostics = json!({"marker":"缓存诊断 → café", "comparison":"fixture-only"});
         if shape == DIAGNOSTIC_JSON {
@@ -368,11 +376,14 @@ impl CaptureState {
         if block_index > 0 {
             events.splice(1..1, thinking_stream_events(number));
         }
+        if shape == CANCELLED_MESSAGE {
+            events.truncate(3);
+        }
         let body = encode_capture_events(events, shape);
-        if shape == DIAGNOSTIC_SSE {
-            respond_fragmented(socket, "text/event-stream", &body);
-        } else {
-            respond(socket, "200 OK", "text/event-stream", &body);
+        match shape {
+            DIAGNOSTIC_SSE => respond_fragmented(socket, "text/event-stream", &body),
+            CANCELLED_MESSAGE => respond_until_cancelled(socket, &body),
+            _ => respond(socket, "200 OK", "text/event-stream", &body),
         }
     }
 }
@@ -417,6 +428,26 @@ fn thinking_stream_events(number: usize) -> Vec<(&'static str, Value)> {
         ));
     }
     prefix
+}
+
+fn respond_until_cancelled(socket: &mut TcpStream, body: &str) {
+    socket.set_nodelay(true).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+    )
+    .unwrap();
+    socket.flush().unwrap();
+    match socket.read(&mut [0; 1]) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        other => panic!("cancel must close the response: {other:?}"),
+    }
 }
 
 fn respond_fragmented(socket: &mut TcpStream, mime: &str, body: &str) {
@@ -895,6 +926,8 @@ fn adaptive_thinking_and_effort_stay_fixed_across_compaction_and_resume() {
         "vendor/claude-opus-4-8",
         "claude-opus-5-5",
         "vendor/claude-opus-5-5",
+        "claude-opus-5-6",
+        "vendor/claude-sonnet-5-6",
     ] {
         let env = TestEnv::new_mock("adaptive-cache-prefix");
         let capture = Capture::new();
@@ -977,6 +1010,53 @@ fn adaptive_thinking_and_effort_stay_fixed_across_compaction_and_resume() {
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
         assert_thinking_replayed(requests.last().unwrap(), requests.len() - 1);
+    }
+}
+
+/// Exercise the CLI's default effort and output budget on the actual wire.
+/// Older user configs may still supply a manual budget and sampling knobs.
+#[test]
+fn claude_56_defaults_replace_legacy_options_on_the_wire() {
+    for (model, visible, display) in [
+        ("vendor/claude-opus-5-6", true, "summarized"),
+        ("claude-sonnet-5-6", false, "omitted"),
+    ] {
+        let env = TestEnv::new_mock("claude-56-wire-defaults");
+        let capture = Capture::new();
+        let path = fixture(&env, &capture);
+        let config_path = env.config_home().join("sudocode.json");
+        let mut config: Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        let alias = &mut config["models"]["claude-sonnet"];
+        alias["providers"]["api-key"]["model"] = json!(model);
+        alias["extraBody"] = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 16000},
+            "temperature": 1, "top_p": 0.9, "top_k": 10
+        });
+        std::fs::write(config_path, config.to_string()).unwrap();
+        std::fs::write(
+            env.config_home().join("settings.json"),
+            json!({"thinking": visible}).to_string(),
+        )
+        .unwrap();
+
+        let mut cli = spawn(&env, &path);
+        turn(&mut cli, "Use the default effort for this model.");
+        exit(&mut cli);
+        let requests = capture.bodies();
+        assert_eq!(requests.len(), 1, "{model}");
+        let body = &requests[0];
+        assert_eq!(body["model"], model);
+        assert_eq!(body["max_tokens"], 128_000, "{model}");
+        assert_eq!(body["output_config"]["effort"], "medium", "{model}");
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "adaptive", "display": display}),
+            "{model}"
+        );
+        for key in ["temperature", "top_p", "top_k", "reasoning_effort"] {
+            assert!(body.get(key).is_none(), "{model} sent {key}");
+        }
     }
 }
 
@@ -1245,9 +1325,48 @@ fn model_picker_selects_effort_and_cancel_keeps_the_original_choice() {
     }
 }
 
+fn todo_response(last: &str, number: usize) -> Option<Value> {
+    if last.contains("DELEGATE_TODO_PROBE") {
+        return Some(
+            json!({"type":"tool_use", "id":"todo-child", "name":"agent_spawn",
+            "input":{"agent":"general-purpose", "description":"Check private progress",
+                     "run_in_background":false, "prompt":"SAVE_CHILD_LIST"}}),
+        );
+    }
+    let marker = if last.contains("SAVE_CHILD_LIST") {
+        "CHILD_ONLY"
+    } else if last.contains("SAVE_PARENT_LIST") {
+        "PARENT_ONLY"
+    } else {
+        return None;
+    };
+    Some(
+        json!({"type":"tool_use", "id":format!("todo-{number}"), "name":"TodoWrite",
+        "input":{"todos":[{"content":marker,"status":"pending","activeForm":"Working"}]}}),
+    )
+}
+
+fn stop_reason(content: &Value) -> &'static str {
+    if content["type"] == "tool_use" {
+        "tool_use"
+    } else if content["text"]
+        .as_str()
+        .is_some_and(|text| text.trim_end().ends_with("CUT_HERE"))
+    {
+        "max_tokens"
+    } else {
+        "end_turn"
+    }
+}
+
 fn response_content(request: &Value, number: usize) -> Value {
     let compact = request.to_string().contains(COMPACT);
     let last = request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    if !compact && !last.contains("tool_result") {
+        if let Some(content) = todo_response(&last, number) {
+            return content;
+        }
+    }
     if last.contains("EXPLICIT_GOAL_REQUEST") && number == 1 {
         return json!({"type":"tool_use", "id":"goal-create", "name":"create_goal",
             "input":{"objective":"GOAL_WIRE_CHECK", "constraints":"Keep it local",
@@ -1315,6 +1434,9 @@ fn response_content(request: &Value, number: usize) -> Value {
         json!({"type":"text","text": if compact {
             let checkpoint = if last.contains("PEER_DESCRIPTION_PLAIN_INVALID") {
                 mock_anthropic_service::CANNED_COMPACTION_SUMMARY.replace("<summary>", "").replace("</summary>", "")
+            } else if last.contains("PEER_DESCRIPTION_STRAY") {
+                // Work on this very feature mentions the tags in its summary.
+                mock_anthropic_service::CANNED_COMPACTION_SUMMARY.replace("<summary>", "<summary>\nAbout `</summary>` and `<agent-description>`.")
             } else {
                 mock_anthropic_service::CANNED_COMPACTION_SUMMARY.to_owned()
             };
@@ -1331,14 +1453,35 @@ fn response_content(request: &Value, number: usize) -> Value {
             } else if last.contains("PEER_DESCRIPTION_UNTERMINATED") {
                 format!("{checkpoint}\n<agent-description>broken optional metadata")
             } else {
-                let description = if last.contains("PEER_DESCRIPTION_RAW") {
-                    "Investigating peer discovery"
-                } else {
-                    "\"Investigating peer discovery\""
-                };
-                format!("{checkpoint}\n<agent-description>{description}</agent-description>\n")
+                format!("{checkpoint}\n{}\n", peer_description_block(&last))
             }
         } else { format!("PREFIX_REPLY_{number}") }})
+    }
+}
+
+/// Enough for a peer to act on, and longer than the 160 characters that once
+/// made the client discard a description.
+const PEER_WORK: &str = "Reworking peer discovery so that agents can see who is changing what. The cause is found and the fix is in review as change 42; it touches the directory listing and the checkpoint instruction. Please do not rename the listing fields until it lands. Next: the same for bridged agents.";
+
+/// The ways a model has been seen to write its description block.
+fn peer_description_block(request: &str) -> String {
+    let block = |text: String| format!("<agent-description>{text}</agent-description>");
+    if request.contains("PEER_DESCRIPTION_RAW") {
+        block(PEER_WORK.to_owned())
+    } else if request.contains("PEER_DESCRIPTION_LINES") {
+        // A raw line break is not valid inside a JSON string.
+        block(format!("\"{}\"", PEER_WORK.replace(". ", ".\n")))
+    } else if request.contains("PEER_DESCRIPTION_CUT") {
+        "<agent-description>\"Reworking peer CUT_HERE".to_owned()
+    } else if request.contains("PEER_DESCRIPTION_STRAY") {
+        format!(
+            "\nREADY\n\n{}\n\nREADY",
+            block(json!(PEER_WORK).to_string())
+        )
+    } else if request.contains("PEER_DESCRIPTION_LONG") {
+        block(json!(PEER_WORK.repeat(4)).to_string())
+    } else {
+        block(json!(PEER_WORK).to_string())
     }
 }
 
@@ -1355,12 +1498,35 @@ fn peer_description_settings(env: &TestEnv, agent: &str) {
 
 #[test]
 fn peer_descriptions_survive_compaction_restart_and_real_discovery_without_changing_prefix() {
-    for raw_metadata in [false, true] {
-        assert_peer_description_lifecycle(raw_metadata);
+    for form in [
+        "",
+        "PEER_DESCRIPTION_RAW",
+        "PEER_DESCRIPTION_LINES",
+        "PEER_DESCRIPTION_STRAY",
+    ] {
+        assert_eq!(assert_peer_description_lifecycle(form), PEER_WORK, "{form}");
     }
 }
 
-fn assert_peer_description_lifecycle(raw_metadata: bool) {
+#[test]
+fn an_overlong_peer_description_is_shortened_instead_of_leaving_a_stale_one() {
+    let shown = assert_peer_description_lifecycle("PEER_DESCRIPTION_LONG");
+    let kept = shown
+        .strip_suffix('…')
+        .expect("a shortened description says so");
+    assert!(shown.chars().count() <= runtime::agent_description::MAX_DESCRIPTION_CHARS);
+    assert!(kept.len() > PEER_WORK.len(), "most of the room is used");
+    let full = PEER_WORK.repeat(4);
+    assert!(full.starts_with(kept), "{shown}");
+    assert!(
+        full[kept.len()..].starts_with(' '),
+        "no word is cut: {shown}"
+    );
+}
+
+/// Compact a session whose model describes its work in `form`, restart it, and
+/// return the description another agent then reads.
+fn assert_peer_description_lifecycle(form: &str) -> String {
     let env = TestEnv::new_mock("peer-description-lifecycle");
     let capture = Capture::new();
     let path = fixture(&env, &capture);
@@ -1372,14 +1538,7 @@ fn assert_peer_description_lifecycle(raw_metadata: bool) {
     let mut cli = spawn(&env, &path);
     turn(
         &mut cli,
-        &format!(
-            "CURRENT_PEER_WORK: investigate peer discovery after changing tasks. {}",
-            if raw_metadata {
-                "PEER_DESCRIPTION_RAW"
-            } else {
-                ""
-            }
-        ),
+        &format!("CURRENT_PEER_WORK: investigate peer discovery after changing tasks. {form}"),
     );
     turn(&mut cli, "Continue with this assignment.");
     assert!(
@@ -1392,7 +1551,6 @@ fn assert_peer_description_lifecycle(raw_metadata: bool) {
     common::expect_input_line_cleared(&cli, WAIT, "peer description committed");
     let published = std::fs::read(&metadata).unwrap();
     let description: Value = serde_json::from_slice(&published).unwrap();
-    assert_eq!(description["description"], "Investigating peer discovery");
     assert!(description["updated_at"].as_str().is_some());
     let compact = capture.bodies().pop().unwrap();
     assert_peer_compaction_prefix(&ordinary, &compact);
@@ -1401,7 +1559,11 @@ fn assert_peer_description_lifecycle(raw_metadata: bool) {
     let saved = Session::load_from_path(&path).unwrap();
     assert_eq!(description["source_session_id"], saved.session_id);
     let continuation = checkpoint_text(&saved);
-    assert!(!continuation.contains("agent-description"));
+    assert!(
+        continuation.contains("verify the compaction roundtrip"),
+        "the checkpoint keeps its last section: {continuation}"
+    );
+    assert!(!continuation.contains("Reworking peer discovery"));
     assert!(!continuation.contains("Optional checkpoint metadata:"));
     drop(saved);
     let mut resumed = spawn(&env, &path);
@@ -1415,7 +1577,7 @@ fn assert_peer_description_lifecycle(raw_metadata: bool) {
     for request in capture.bodies() {
         fixed_prefix(&ordinary, &request);
         if !request.to_string().contains(COMPACT) {
-            assert!(!request.to_string().contains("<agent-description>"));
+            assert!(!request.to_string().contains("Reworking peer discovery"));
             assert!(!request
                 .to_string()
                 .contains("Optional checkpoint metadata:"));
@@ -1423,6 +1585,7 @@ fn assert_peer_description_lifecycle(raw_metadata: bool) {
     }
 
     assert_peer_description_discovery(&env, &capture, &description);
+    description["description"].as_str().unwrap().to_owned()
 }
 
 fn assert_peer_compaction_prefix(ordinary: &Value, compact: &Value) {
@@ -1434,6 +1597,10 @@ fn assert_peer_compaction_prefix(ordinary: &Value, compact: &Value) {
         .pop()
         .unwrap();
     assert!(instruction.to_string().contains("CURRENT_PEER_WORK"));
+    assert!(
+        instruction.to_string().contains("PREFIX_REPLY_"),
+        "the author sees its own latest words, which the checkpoint leaves out"
+    );
     assert!(!instruction
         .to_string()
         .contains("Output only a <summary> block"));
@@ -1495,9 +1662,7 @@ fn assert_peer_description_discovery(env: &TestEnv, capture: &Capture, descripti
         .any(|row| row["name"] == "empty-peer" && row.get("description").is_none()));
     common::expect_screen_settled(
         &observer,
-        |screen| {
-            screen.contains("Investigating peer discovery") && screen.contains("updated just now")
-        },
+        |screen| screen.contains("Reworking peer discovery") && screen.contains("updated just now"),
         WAIT,
         "peer description and age are visible",
     );
@@ -1506,7 +1671,7 @@ fn assert_peer_description_discovery(env: &TestEnv, capture: &Capture, descripti
 
 #[test]
 fn optional_peer_metadata_never_causes_a_checkpoint_repair_request() {
-    for mode in ["MISSING", "INVALID", "PLAIN_INVALID", "UNTERMINATED"] {
+    for mode in ["MISSING", "INVALID", "PLAIN_INVALID", "UNTERMINATED", "CUT"] {
         let env = TestEnv::new_mock("peer-description-optional");
         let capture = Capture::new();
         let path = fixture(&env, &capture);
@@ -1938,12 +2103,146 @@ fn goal_created_by_tool_and_queried_by_human_has_one_task_definition() {
 }
 
 #[test]
+fn standalone_todo_override_leaves_the_session_list_intact() {
+    let env = TestEnv::new_mock("standalone-todo-override");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let mut cli = spawn(&env, &path);
+    turn(&mut cli, "SAVE_PARENT_LIST");
+    exit(&mut cli);
+
+    let redirected = env.workspace_root().join("redirected.json");
+    let mut cli = spawn_with_env(
+        &env,
+        &path,
+        &[("SUDOCODE_TODO_STORE", redirected.to_str().unwrap())],
+    );
+    turn(&mut cli, "SAVE_CHILD_LIST");
+    exit(&mut cli);
+    assert!(std::fs::read_to_string(redirected)
+        .unwrap()
+        .contains("CHILD_ONLY"));
+
+    let mut cli = spawn(&env, &path);
+    cli.send("/compact\r").unwrap();
+    cli.expect("Messages removed").unwrap();
+    common::expect_input_line_cleared(&cli, WAIT, "compacted after resuming the session");
+    turn(&mut cli, "Continue after compact.");
+    exit(&mut cli);
+    let request = capture.bodies().pop().unwrap();
+    let continuity = request["messages"][0]["content"].to_string();
+    assert!(
+        continuity.contains("Your todo list survived") && continuity.contains("PARENT_ONLY"),
+        "{continuity}"
+    );
+}
+
+#[test]
+fn acp_progress_is_private_to_the_session_and_each_child() {
+    let env = TestEnv::new_mock("acp-private-todos");
+    let capture = Capture::new();
+    let _ = fixture(&env, &capture);
+    let legacy = env.workspace_root().join(".sudocode-todos.json");
+    let original =
+        json!([{"content":"UNRELATED_LIST","status":"pending","activeForm":"Working"}]).to_string();
+    std::fs::write(&legacy, &original).unwrap();
+    let capabilities = json!({"_meta":{"sudocode":{"tasks":{"version":1}}}});
+    let mut host = acp_pty::Host::with_client_capabilities(
+        &env,
+        true,
+        &[("SUDOCODE_TODO_STORE", legacy.to_str().unwrap())],
+        &capabilities,
+    );
+    let first = host.session.clone();
+    let prompt = |host: &mut acp_pty::Host, id: &str, input: &str| {
+        let response = host.request(
+            "session/prompt",
+            &json!({
+                "sessionId":id, "prompt":[{"type":"text","text":input}]
+            }),
+        );
+        assert_eq!(response["stopReason"], "end_turn", "{response}");
+    };
+    prompt(&mut host, &first, "SAVE_PARENT_LIST");
+    prompt(&mut host, &first, "DELEGATE_TODO_PROBE");
+    assert!(
+        capture.bodies().iter().any(|body| {
+            let last = body["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string();
+            last.contains("tool_result") && last.contains("CHILD_ONLY")
+        }),
+        "child must actually write its own list"
+    );
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), original);
+    let method = "_sudocode/session/tasks";
+    let snapshot = host.request(method, &json!({"sessionId":first}));
+    assert_eq!(snapshot["snapshot"]["todos"][0]["content"], "PARENT_ONLY");
+    let second = host.request(
+        "session/new",
+        &json!({"cwd":env.workspace_root(),"mcpServers":[]}),
+    );
+    let sid = second["sessionId"].as_str().unwrap();
+    let start = capture.bodies().len();
+    // The first reminder opportunity follows ten quiet turns.
+    for _ in 0..11 {
+        prompt(&mut host, sid, "A short answer please");
+    }
+    let bodies = capture.bodies();
+    assert_eq!(bodies.len(), start + 11);
+    for request in &bodies[start..] {
+        let input = request["messages"].to_string();
+        for marker in ["PARENT_ONLY", "CHILD_ONLY", "UNRELATED_LIST"] {
+            assert!(!input.contains(marker), "second session received {marker}");
+        }
+    }
+    assert!(host.request(method, &json!({"sessionId":sid}))["snapshot"]["todos"].is_null());
+    host.close();
+    drop(host);
+
+    let mut resumed = acp_pty::Host::with_client_capabilities(&env, true, &[], &capabilities);
+    resumed.request(
+        "session/load",
+        &json!({"sessionId":first, "cwd":env.workspace_root(), "mcpServers":[]}),
+    );
+    assert_eq!(
+        resumed.request(method, &json!({"sessionId":first}))["snapshot"]["todos"],
+        snapshot["snapshot"]["todos"]
+    );
+    resumed.close();
+}
+
+#[test]
 fn goal_native_acp_drains_automatic_turns_without_visible_queue_entries() {
     let env = TestEnv::new_mock("goal-acp-native");
     let capture = Capture::new();
     let _ = fixture(&env, &capture);
-    let mut host = acp_pty::Host::new(&env);
+    let method = "_sudocode/session/tasks";
+    {
+        let mut legacy = acp_pty::Host::new(&env);
+        let answer = legacy.response(method, &json!({"sessionId":legacy.session}));
+        assert_eq!(answer["error"]["code"], -32601);
+        legacy.close();
+    }
+    let mut host = acp_pty::Host::with_client_capabilities(
+        &env,
+        true,
+        &[],
+        &json!({"_meta":{"sudocode":{"tasks":{"version":1}}}}),
+    );
     assert_eq!(host.snapshot()["running"], false);
+    let query = json!({"sessionId":host.session});
+    let empty = host.request(method, &query);
+    assert_eq!(empty["sessionId"], host.session);
+    assert!(empty["snapshot"]["goal"].is_null());
+    assert!(host.response(method, &json!({"sessionId":"unbound"}))["error"].is_object());
+    assert!(
+        host.response(method, &json!({"sessionId":host.session,"action":"clear"}))["error"]
+            .is_object()
+    );
     let response = host.request(
         "session/prompt",
         &json!({
@@ -1961,6 +2260,13 @@ fn goal_native_acp_drains_automatic_turns_without_visible_queue_entries() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert_eq!(host.idle()["pending"], json!([]));
+    let observation = host.request(method, &query);
+    let snapshot = &observation["snapshot"];
+    assert_eq!(snapshot["goal"]["status"], "complete", "{observation}");
+    assert_eq!(snapshot["task"]["objective"], "GOAL_WIRE_CHECK");
+    assert!(snapshot.get("outcomes").is_none());
+    assert!(snapshot.get("claim").is_none());
+    assert_eq!(host.request(method, &query), observation);
     host.close();
     let requests = capture.bodies();
     assert_eq!(requests.len(), 4);
@@ -2281,6 +2587,103 @@ fn ttl_advisor_records_wire_timing_and_decides_once_after_compact() {
         resumed, after,
         "resume must preserve the decision and its training cutoff"
     );
+}
+
+/// Interrupted usage is observable without rewriting the completed prefix.
+#[test]
+fn cancelled_usage_does_not_rewrite_the_completed_prefix() {
+    cancelled_prefix_persistence(false);
+}
+
+/// A prior write failure must stay pending even when the next stream cancels.
+#[test]
+fn cancelled_usage_retries_a_failed_completed_prefix_write() {
+    cancelled_prefix_persistence(true);
+}
+
+fn cancelled_prefix_persistence(retry_failed_write: bool) {
+    let env = TestEnv::new_mock("cancel-prefix-persistence");
+    let capture = Capture::new();
+    let path = fixture(&env, &capture);
+    let id = Session::load_from_path(&path).unwrap().session_id;
+    let directory = env.config_home().join("cache/prompt-cache").join(id);
+    let state_path = directory.join("session-state.json");
+    let mut cli = spawn_with_env(&env, &path, &[("SUDOCODE_INTERRUPT_QUEUE_MODE", "queue")]);
+    turn(&mut cli, "Warm the completed prefix.");
+    let first_prefix = std::fs::read(&state_path).unwrap();
+    if retry_failed_write {
+        let backup = directory.join("completed-prefix.backup");
+        std::fs::rename(&state_path, &backup).unwrap();
+        std::fs::create_dir(&state_path).unwrap();
+        turn(
+            &mut cli,
+            "Complete a request while prefix persistence is unavailable.",
+        );
+        assert!(state_path.is_dir(), "the real write must have failed");
+        std::fs::remove_dir(&state_path).unwrap();
+        std::fs::rename(backup, &state_path).unwrap();
+    }
+    let completed_index = capture.bodies().len() - 1;
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&state_path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(stamp))
+        .unwrap();
+    let saved_stamp = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+    capture
+        .diagnostic_shape
+        .store(CANCELLED_MESSAGE, Ordering::Relaxed);
+    cli.send("Observe usage before cancelling this response.\r")
+        .unwrap();
+    // Rendered text proves the parser consumed message_start and its usage.
+    cli.expect(&format!("PREFIX_REPLY_{}", completed_index + 2))
+        .unwrap();
+    cli.send("\x1b").unwrap();
+    common::expect_screen(
+        &cli,
+        |screen| screen.contains("Cancelled"),
+        WAIT,
+        "cancelled response",
+    );
+    common::expect_input_line_cleared(&cli, WAIT, "ready after cancellation");
+    let rows = cache_rows(&directory);
+    assert_eq!(rows.len(), completed_index + 2);
+    let partial = rows.last().unwrap();
+    assert_eq!(partial["observation"]["completed"], false);
+    assert_eq!(partial["input_tokens"], 2_000);
+    let after = std::fs::read(&state_path).unwrap();
+    if retry_failed_write {
+        assert_ne!(after, first_prefix, "retry persists the completed request");
+    } else {
+        assert_eq!(after, first_prefix);
+        assert_eq!(
+            std::fs::metadata(&state_path).unwrap().modified().unwrap(),
+            saved_stamp,
+            "an unchanged completed prefix must not be rewritten on cancellation"
+        );
+    }
+    let persisted: Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(
+        persisted["message_hashes"].as_array().unwrap().len(),
+        capture.bodies()[completed_index]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        "only the last completed request advances persisted prefix history"
+    );
+    capture.diagnostic_shape.store(0, Ordering::Relaxed);
+    turn(
+        &mut cli,
+        "Complete another response after the cancellation.",
+    );
+    assert_ne!(
+        std::fs::read(&state_path).unwrap(),
+        after,
+        "the next completed response still persists its new prefix"
+    );
+    exit(&mut cli);
 }
 
 #[test]

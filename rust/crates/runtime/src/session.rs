@@ -14,6 +14,8 @@ use crate::prompt::SessionPromptSnapshot;
 use crate::usage::{parse_usage_cost_currency, TokenUsage};
 
 pub mod history;
+mod recovery;
+pub use recovery::SessionSnapshotReader;
 pub(crate) mod transcript;
 use transcript::{Format, Transcript};
 
@@ -170,6 +172,14 @@ struct SessionPersistence {
     writer: Arc<std::sync::Mutex<SessionWriterState>>,
     committed_messages: Arc<std::sync::Mutex<BTreeSet<String>>>,
     checkpoint: Arc<std::sync::Mutex<Option<CheckpointReceipt>>>,
+    sidecars: Arc<std::sync::OnceLock<crate::session_snapshot::Sidecars>>,
+}
+
+impl SessionPersistence {
+    fn sidecars(&self) -> &crate::session_snapshot::Sidecars {
+        self.sidecars
+            .get_or_init(|| crate::session_snapshot::Sidecars::new(&self.fs, &self.path))
+    }
 }
 
 #[derive(Default)]
@@ -460,6 +470,8 @@ pub struct Session {
     /// This bookkeeping is never serialized into the durable transcript.
     pending_tool_repairs: usize,
     persistence: Option<SessionPersistence>,
+    // Execution binding, never reconstructed from caller-supplied transcript data.
+    pub(crate) todo_scope: crate::session_tasks::TodoScope,
     restored_history_head: Option<String>,
     /// Digest of the history as replayed from `restored_history_head`; see
     /// [`Session::ensure_context_persisted`].
@@ -570,6 +582,7 @@ impl Session {
             prompt_snapshot_dirty: false,
             pending_tool_repairs: 0,
             persistence: None,
+            todo_scope: crate::session_tasks::TodoScope::default(),
             restored_history_head: None,
             restored_digest: None,
             view_revision: 0,
@@ -630,6 +643,7 @@ impl Session {
             writer: Arc::default(),
             committed_messages: Arc::default(),
             checkpoint: Arc::default(),
+            sidecars: Arc::default(),
         });
         self
     }
@@ -652,6 +666,10 @@ impl Session {
     #[must_use]
     pub fn own_todos(&self) -> Option<crate::todo_store::TodoStore> {
         self.todos.clone()
+    }
+
+    pub(crate) fn sidecars(&self) -> Option<&crate::session_snapshot::Sidecars> {
+        self.persistence.as_ref().map(SessionPersistence::sidecars)
     }
 
     /// Attach a custom filesystem backend to the session's persistence
@@ -677,6 +695,7 @@ impl Session {
         }
         binding.committed_messages = Arc::default();
         binding.checkpoint = Arc::default();
+        binding.sidecars = Arc::default();
         binding.fs = fs;
         self
     }
@@ -854,8 +873,8 @@ impl Session {
     }
 
     /// Sidecars share the transcript's writer lifetime and commit barrier.
-    /// Stream-backed sidecars must additionally use their backend's conditional
-    /// writes; a local mutex does not exclude writers on another host.
+    /// Remote writers must also confirm the revision by conditional write
+    /// or by replaying the durable log before acting on a decision.
     pub(crate) fn persisted_writer(
         &self,
     ) -> Result<Arc<crate::session_writer::SessionWriter>, String> {
@@ -1295,6 +1314,37 @@ impl Session {
         Ok((path_str, full.len() as u64))
     }
 
+    /// Resolve only the attachment referenced by a stored result, with the
+    /// same session namespace and filesystem as the writer. The opaque key
+    /// survives context replacement even when a provider reuses a call ID.
+    pub fn stored_tool_output<'a>(
+        &self,
+        result: &'a str,
+    ) -> std::io::Result<std::borrow::Cow<'a, str>> {
+        let Some(header) = result
+            .lines()
+            .next()
+            .and_then(|s| s.strip_prefix("<persisted-output bytes="))
+        else {
+            return Ok(std::borrow::Cow::Borrowed(result));
+        };
+        let invalid =
+            || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid saved tool output");
+        let (size, key) = header.split_once(" id=\"").ok_or_else(invalid)?;
+        let key = key.strip_suffix("\">").ok_or_else(invalid)?;
+        if key.is_empty() || Self::sanitize_offload_id(key) != key {
+            return Err(invalid());
+        }
+        let path = self.tool_results_dir().ok_or_else(invalid)?.join(key);
+        let data = self.backend().read(&path.to_string_lossy())?;
+        if size.parse::<usize>().ok() != Some(data.len()) {
+            return Err(invalid());
+        }
+        String::from_utf8(data)
+            .map(std::borrow::Cow::Owned)
+            .map_err(|_| invalid())
+    }
+
     /// Opaque attachment key scoped to the originating assistant message.
     /// Legacy transcripts retain their existing attachment names.
     #[must_use]
@@ -1653,42 +1703,13 @@ impl Session {
             .persistence
             .as_ref()
             .ok_or_else(|| SessionError::Format("session has no transcript".into()))?;
-        let writer = match &*persistence
-            .writer
-            .lock()
-            .map_err(|_| SessionError::Format("session writer poisoned".into()))?
-        {
-            SessionWriterState::Closed => {
-                return Err(SessionError::Format("session_closed".into()));
-            }
-            SessionWriterState::Active(writer) => Some(Arc::clone(writer)),
-            SessionWriterState::Unopened => None,
-        };
-        let _write = writer
-            .as_ref()
-            .map(|writer| writer.write().map_err(SessionError::Format))
-            .transpose()?;
-        let history = writer
-            .as_ref()
-            .map(|writer| {
-                writer
-                    .refresh_history_session()
-                    .map_err(SessionError::Format)
-            })
-            .transpose()?
-            .flatten();
-        let mut restored = match history {
-            Some(session) => session,
-            None => Self::load_from_path_with(persistence.fs.as_ref(), &persistence.path)?,
-        };
-        if restored.session_id != self.session_id
-            || restored.workspace_root != self.workspace_root
-            || restored.identity != self.identity
-        {
-            return Err(SessionError::SourceChanged);
-        }
+        let mut restored = self
+            .snapshot_reader()
+            .ok_or_else(|| SessionError::Format("session has no transcript".into()))?
+            .read()?;
         // Keep the entire storage binding and admitted writer together. Only
         // the replayed view's commit/checkpoint caches start fresh.
+        restored.todo_scope = self.todo_scope.clone();
         restored.persistence = Some(SessionPersistence {
             committed_messages: Arc::default(),
             checkpoint: Arc::default(),
@@ -2034,6 +2055,7 @@ impl Session {
             prompt_snapshot_dirty: false,
             pending_tool_repairs: 0,
             persistence: None,
+            todo_scope: crate::session_tasks::TodoScope::default(),
             restored_history_head: None,
             restored_digest: None,
             view_revision: 0,
@@ -2182,6 +2204,7 @@ impl Session {
             prompt_snapshot_dirty: false,
             pending_tool_repairs: 0,
             persistence: None,
+            todo_scope: crate::session_tasks::TodoScope::default(),
             restored_history_head: None,
             restored_digest: None,
             view_revision: 0,
@@ -2386,6 +2409,7 @@ impl Session {
             prompt_snapshot_dirty: false,
             pending_tool_repairs: 0,
             persistence: None,
+            todo_scope: crate::session_tasks::TodoScope::default(),
             restored_history_head: None,
             restored_digest: None,
             view_revision: 0,
@@ -3060,7 +3084,7 @@ impl ConversationMessage {
             other => {
                 return Err(SessionError::Format(format!(
                     "unsupported message role: {other}"
-                )))
+                )));
             }
         };
         let blocks = object
@@ -3657,7 +3681,9 @@ impl ToolHistoryRepairs {
             // Keep output, provenance and failure state as historical context.
             // Re-running a tool or inventing its arguments could repeat writes.
             messages[message].blocks[block] = ContentBlock::Text {
-                text: format!("[Unpaired historical tool result: {tool_name}, id={tool_use_id}, is_error={is_error}]\n{output}"),
+                text: format!(
+                    "[Unpaired historical tool result: {tool_name}, id={tool_use_id}, is_error={is_error}]\n{output}"
+                ),
             };
         }
         Self {

@@ -381,9 +381,11 @@ pub(crate) fn validate_completion(
     use crate::conversation::RuntimeError;
     if let Some(reason @ ("max_tokens" | "length" | "incomplete")) = response.stop_reason.as_deref()
     {
-        return Err(RuntimeError::cut_off_compaction_summary(format!(
-            "the compaction summary did not end normally (stop reason: {reason})"
-        )));
+        if !crate::agent_description::cut_after_checkpoint(&response.text) {
+            return Err(RuntimeError::cut_off_compaction_summary(format!(
+                "the compaction summary did not end normally (stop reason: {reason})"
+            )));
+        }
     }
     if response.has_tool_calls {
         return Err(RuntimeError::invalid_compaction_summary(
@@ -564,6 +566,11 @@ impl PreparedCompaction {
         self
     }
 
+    /// Stop asking for the optional description. `false` when none was asked for.
+    pub fn drop_description(&mut self) -> bool {
+        self.description.take().is_some()
+    }
+
     pub fn has_source(&self) -> bool {
         self.keep_from > 0
     }
@@ -642,11 +649,21 @@ impl PreparedCompaction {
             pre_compact_discovered_tools: extract_pre_compact_discovered_tools(&self.source),
         };
         let output = visible_cap.saturating_add(thinking);
-        if output > crate::model_capabilities::max_output_tokens_or_default(model) as usize {
+        if output > model_output_limit {
             return Err(RuntimeError::context_window_blocked(
                 "cache-safe summary output reservation exceeds routed model output limit",
             ));
         }
+        // A tight summary limit must not also have to hold the description.
+        let output = if self.description.is_some() {
+            visible_cap
+                .saturating_add(crate::agent_description::DESCRIPTION_OUTPUT_TOKENS)
+                .min(COMPACT_MAX_OUTPUT_TOKENS as usize)
+                .saturating_add(thinking)
+                .min(model_output_limit)
+        } else {
+            output
+        };
         if cache_safe {
             request
                 .messages

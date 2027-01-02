@@ -273,6 +273,23 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
         }
     }
 
+    // Managed arguments and results must not enter plugin hooks or durable
+    // approval prompts. The executor still requires the live host grant.
+    fn managed_authorization(&self, index: usize) -> Option<bool> {
+        let call = &self.calls[index];
+        if crate::managed_dispatch::enabled() {
+            return Some(
+                crate::managed_dispatch::tool_allowed(&call.name)
+                    && self.executor.is_tool_enabled(&call.name)
+                    && self.policy.authorize(&call.name, &call.input, None)
+                        == PermissionOutcome::Allow,
+            );
+        }
+        self.executor
+            .managed_mcp(&call.name, &call.input)
+            .map(|turn| !turn.blocked_by(&self.policy, &call.name, &call.input))
+    }
+
     fn admit(&mut self, prompter: &mut Option<&mut dyn PermissionPrompter>) {
         let mut inflight = self
             .calls
@@ -298,13 +315,14 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                 // Managed arguments and results must not enter plugin hooks or
                 // durable permission prompts. The executor still requires a live
                 // foreground model call and a host grant for these exact bytes.
-                if let Some(turn) = self.executor.managed_mcp(&call.name, &call.input) {
-                    if turn.blocked_by(&self.policy, &call.name, &call.input) {
+                if let Some(allowed) = self.managed_authorization(index) {
+                    if !allowed {
                         self.complete(index, denied("policy_denied".to_owned()), true, None);
                         continue;
                     }
-                    call.phase = Phase::Authorized;
+                    self.calls[index].phase = Phase::Authorized;
                 } else {
+                    let call = &self.calls[index];
                     let hook = run_hook(
                         self.hooks.clone(),
                         HookEvent::PreToolUse,
@@ -318,6 +336,7 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                         .push(async move { (index, Stage::Prepared(hook.await)) }.boxed_local());
                 }
             }
+            let call = &self.calls[index];
             if matches!(call.phase, Phase::Queued | Phase::Preparing) {
                 earlier_unclassified = true;
             } else if !earlier_unclassified {
@@ -546,7 +565,9 @@ impl<'a, T: ToolExecutor> ToolScheduler<'a, T> {
                         true,
                     ),
                 };
-                if self.executor.managed_mcp(&call.name, &call.input).is_some() {
+                if crate::managed_dispatch::enabled()
+                    || self.executor.managed_mcp(&call.name, &call.input).is_some()
+                {
                     self.complete(index, output, is_error, None);
                     return;
                 }

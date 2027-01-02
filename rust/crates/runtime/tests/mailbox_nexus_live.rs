@@ -36,6 +36,9 @@
 //! * **Never read a just-sent frame without blocking.** See
 //!   [`DELIVERY_WAIT_MS`].
 
+// Import just the test deadlines. The full PTY support crate depends on runtime.
+#[path = "../../scode-test-support/src/budgets.rs"]
+mod budgets;
 #[path = "common/lease_fault.rs"]
 #[expect(
     dead_code,
@@ -46,6 +49,8 @@ mod lease_fault;
 mod managed_subprocess;
 #[path = "common/paused_transport.rs"]
 mod paused_transport;
+#[path = "common/peer_control.rs"]
+mod peer_control;
 #[path = "common/session_controller.rs"]
 mod session_controller;
 use session_controller::Controller;
@@ -1425,6 +1430,15 @@ fn live_cohost_subagent_context() {
     )
     .unwrap();
     let _controller = Controller::attach(&operator, &started, "");
+    let workspace = started["workspace_path"]
+        .as_str()
+        .unwrap()
+        .trim_end_matches('/');
+    let pid = started["session_id"].as_str().unwrap();
+    assert_eq!(workspace, format!("/proc/{pid}/workspace"));
+    operator
+        .readdir(workspace, "")
+        .expect("the live session's workspace must be accessible through Nexus");
     let (_, mut cursor) = mb.poll_conversation(&agent, 0, 0).unwrap();
     send_to(
         &client,
@@ -1457,13 +1471,10 @@ fn live_cohost_subagent_context() {
         !system.contains(&host_marker),
         "host shell instructions must not become VFS workspace instructions"
     );
-    let workspace = started["workspace_path"]
-        .as_str()
-        .unwrap()
-        .trim_end_matches('/');
+    let normalized_system = system.replace("\\\\", "/");
     assert!(
-        system.contains(&format!("Working directory: {workspace}")),
-        "child must name the same VFS workspace as its file tools"
+        system.contains("Working directory: .") && !normalized_system.contains(workspace),
+        "the child must reference the live workspace without embedding its process mount"
     );
     assert!(
         system.contains("Your files and your shell are in different places"),
@@ -1471,7 +1482,7 @@ fn live_cohost_subagent_context() {
     );
     // Windows joins in the memory loader may use backslashes in displayed
     // paths; the marker above proves the lookup succeeded on the VFS anyway.
-    assert!(system.replace("\\\\", "/").contains(&memory_root));
+    assert!(normalized_system.contains(&memory_root));
     assert_eq!(child["nexus_http"]["path"], "v1/messages");
 
     let cancel = json!({"session_id":started["session_id"],"mode":"session"});

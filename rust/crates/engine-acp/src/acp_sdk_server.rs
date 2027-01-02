@@ -231,8 +231,21 @@ pub struct SdkAcpConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Custom extension: session/setPermissionMode (not in ACP SDK schema)
+// Custom session extensions
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, JsonRpcRequest)]
+#[request(method = "_sudocode/session/memory", response = MemoryResponse)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MemoryRequest {
+    session_id: String,
+    operation: runtime::memory::management::MemoryOperation,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, JsonRpcResponse)]
+pub(crate) struct MemoryResponse {
+    result: runtime::memory::management::MemoryResult,
+}
 
 /// Request to change the permission mode for a session.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, JsonRpcRequest)]
@@ -293,7 +306,7 @@ pub(crate) struct ResumeToolsResponse {}
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct RuntimeStatusRequest {
+pub(crate) struct SessionObservationRequest {
     pub session_id: String,
 }
 
@@ -304,6 +317,9 @@ pub(crate) struct RuntimeStatusRequest {
 // Served from the catch-all dispatch rather than as typed handlers: every typed
 // handler nests the server's type one level deeper, and the chain is already at
 // the depth the compiler lays out by default in every crate that runs it.
+mod host_goal;
+mod scheduled;
+const TASKS_METHOD: &str = "_sudocode/session/tasks";
 const RUNTIME_STATUS_METHOD: &str = "_sudocode/session/status";
 const DIRECT_SEND_METHOD: &str = "_sudocode/a2a/send";
 const DIRECT_AGENT_LIST_METHOD: &str = "_sudocode/a2a/agent_list";
@@ -592,10 +608,65 @@ async fn drive_input(
         .driver(&req.session_id)
         .ok_or_else(|| AcpError::invalid_params("Unknown session"))?;
     let action = req.action.into_engine()?;
+    driver.subscribe_input_updates();
     driver
         .input(action, connection)
         .await
         .map_err(AcpError::internal)
+}
+
+async fn recover_session(
+    req: crate::recovery::RecoveryRequest,
+    registry: SharedSessionRegistry,
+    connection: ConnectionTo<Client>,
+) -> Result<serde_json::Value, AcpError> {
+    if req.offset != 0 && req.revision.is_none() {
+        return Err(AcpError::invalid_params(
+            "history pages after offset zero require a revision",
+        ));
+    }
+    let driver = registry
+        .driver(&req.session_id)
+        .ok_or_else(|| AcpError::invalid_params("Unknown session"))?;
+    // The control address survives native /clear, /resume and /session fork.
+    // Bind this read to the current transcript, then let the engine validate
+    // that binding again after storage has been read.
+    let durable_session_id = driver.durable_session_id();
+    driver
+        .bind(connection.clone())
+        .await
+        .map_err(AcpError::internal)?;
+    let history = driver
+        .history_page(durable_session_id.clone(), req.offset, req.revision)
+        .await
+        .map_err(AcpError::internal)?;
+    let current = if req.offset == 0 {
+        let interactions = driver
+            .replay_interactions()
+            .await
+            .map_err(AcpError::internal)?;
+        let input = driver
+            .input(
+                engine_core::engine_events::InputAction::Snapshot,
+                connection,
+            )
+            .await
+            .map_err(AcpError::internal)?;
+        let status = driver
+            .observation(|request_id| engine_core::EngineCommand::RuntimeStatus { request_id })
+            .await
+            .map_err(AcpError::internal)?;
+        Some(json!({"interactions":interactions,"input":input,"status":status}))
+    } else {
+        None
+    };
+    if driver.durable_session_id() != durable_session_id {
+        return Err(AcpError::internal("session changed during recovery"));
+    }
+    Ok(
+        json!({"history":history,"current":current,"display":"separate_snapshot",
+        "livePrefixAvailable":false,"inputReplay":"never"}),
+    )
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -605,13 +676,35 @@ struct ManagedCapabilities {
     evidence: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SessionMethods {
+    memory: bool,
+    tasks: bool,
+    cron: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ConnectionCapabilities {
+    mcp: ManagedCapabilities,
+    session: SessionMethods,
+    vault_approval: bool,
+}
+
+impl ConnectionCapabilities {
+    fn snapshot(shared: &Mutex<Self>) -> Self {
+        *shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Ordinary controller turns use the same session-bound notification and control routes.
 async fn drive_prompt(
     req: PromptRequest,
     registry: SharedSessionRegistry,
     config: SdkAcpConfig,
     cx: ConnectionTo<Client>,
-    managed: ManagedCapabilities,
+    capabilities: ConnectionCapabilities,
 ) -> Result<(PromptResponse, String), AcpError> {
     let (prompt_text, images) = extract_content_from_blocks(&req.prompt)?;
     let sid = req.session_id.to_string();
@@ -632,12 +725,26 @@ async fn drive_prompt(
     // Bang mode skips host system reminders before looking for the command.
     let is_management =
         is_management_slash || commands::bash_mode::parse_bang_prompt(&prompt_text).is_some();
+    let claim = host_goal::prompt(&req, registry.managed_root.is_some(), is_management)?;
+    let driver = registry
+        .driver(&sid)
+        .ok_or_else(|| AcpError::invalid_params("Unknown session"))?;
+    if driver.has_native_renderer() {
+        if is_management {
+            return Err(AcpError::invalid_params(
+                "Use the terminal for native session settings and shell commands",
+            ));
+        }
+        let _lane = registry.enter_lane(&sid).await;
+        let engine = validate_prompt_admission(&registry, &sid, &admitted_engine, admitted_epoch)?;
+        let context = prompt_context(&req, capabilities.mcp, is_management)?;
+        return submit_native_prompt(prompt_text, images, context, &driver, &engine, cx, &sid)
+            .await;
+    }
     // Same-session ordering: wait (asynchronously) for this
     // session's lane; other sessions are unaffected.
     let _lane = registry.enter_lane(&sid).await;
-    let _lifecycle = registry
-        .driver(&sid)
-        .ok_or_else(|| AcpError::invalid_params("Unknown session"))?
+    let lifecycle = driver
         .lifecycle(!is_management)
         .await
         .map_err(AcpError::invalid_params)?;
@@ -648,16 +755,9 @@ async fn drive_prompt(
     }
     // Connection setup can yield. Stop or replacement during that wait must
     // still invalidate the original prompt admission.
-    let engine = registry
-        .engine(&sid)
-        .ok_or_else(|| AcpError::invalid_params(format!("unknown sessionId: {sid}")))?;
-    let (current_epoch, is_paused) = engine.tool_control();
-    if is_paused || current_epoch != admitted_epoch || !Arc::ptr_eq(&engine, &admitted_engine) {
-        return Err(AcpError::invalid_params(
-            "Session control changed while the prompt was queued",
-        ));
-    }
-    let context = prompt_context(&req, managed, is_management)?;
+    let engine = validate_prompt_admission(&registry, &sid, &admitted_engine, admitted_epoch)?;
+    let mut context = prompt_context(&req, capabilities.mcp, is_management)?;
+    context.host_managed_goal = claim;
     let evidence = context
         .knowledge
         .as_ref()
@@ -665,10 +765,12 @@ async fn drive_prompt(
     let context = Some(context);
     let holds_cwd_lease =
         is_management_slash && session_ops::slash_command_holds_cwd_lease(&prompt_text);
-    let driver = registry
-        .driver(&sid)
-        .ok_or_else(|| AcpError::internal("missing engine session driver"))?;
-    let (_listener, mut events) = driver.listen(cx.clone());
+    let mut watch = if capabilities.session.cron && !is_management {
+        scheduled::Watch::open(&engine, &req).await?
+    } else {
+        None
+    };
+    let (_listener, mut events) = driver.listen(cx.clone(), capabilities.vault_approval);
     let _cwd_guard = if holds_cwd_lease {
         let cwd = session_cwd.clone().unwrap_or_else(|| PathBuf::from("."));
         Some(
@@ -683,39 +785,156 @@ async fn drive_prompt(
     let progress = {
         let command = prompt_engine_command(prompt_text, images, context, is_management, &config);
         driver.send(command).map_err(AcpError::internal)?;
-        collect_prompt_events(&mut events, &engine, is_management, &driver, &cx, &sid).await
-    };
-    let PromptEventResult {
-        result,
-        assistant_text,
-        context,
-        segments,
-    } = progress;
-    match result {
-        Ok((stop_reason, prompt_usage)) => {
-            let response = complete_prompt_response(
-                stop_reason,
-                prompt_usage,
-                context,
-                evidence.then_some(segments),
-            );
-            Ok((response, assistant_text))
+        let mut progress = collect_prompt_events(
+            &mut events,
+            &engine,
+            if is_management {
+                PromptTarget::Management
+            } else {
+                PromptTarget::Conversation
+            },
+            &driver,
+            &cx,
+            &sid,
+            &mut watch,
+        )
+        .await;
+        if let Some(watch) = watch {
+            drop(lifecycle);
+            watch
+                .finish(&mut progress, &mut events, &engine, &driver, &cx, &sid)
+                .await?;
         }
-        Err(error) => {
-            if matches!(error, AcpError::InvalidParams(_)) {
-                return Err(error);
+        progress
+    };
+    progress.into_response(&cx, &sid, evidence)
+}
+
+impl PromptEventResult {
+    fn into_response(
+        self,
+        cx: &ConnectionTo<Client>,
+        sid: &str,
+        evidence: bool,
+    ) -> Result<(PromptResponse, String), AcpError> {
+        let PromptEventResult {
+            result,
+            assistant_text,
+            context,
+            segments,
+        } = self;
+        match result {
+            Ok((stop_reason, prompt_usage)) => {
+                let response = complete_prompt_response(
+                    stop_reason,
+                    prompt_usage,
+                    context,
+                    evidence.then_some(segments),
+                );
+                Ok((response, assistant_text))
             }
-            let user_message = error.user_friendly_message();
-            let error_notification = SessionNotification::new(
-                sid.clone(),
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new(&user_message),
-                ))),
-            );
-            let _ = cx.send_notification(error_notification);
-            Err(error)
+            Err(error) => {
+                if matches!(error, AcpError::InvalidParams(_)) {
+                    return Err(error);
+                }
+                let user_message = error.user_friendly_message();
+                let error_notification = SessionNotification::new(
+                    sid.to_owned(),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                        TextContent::new(&user_message),
+                    ))),
+                );
+                let _ = cx.send_notification(error_notification);
+                Err(error)
+            }
         }
     }
+}
+
+/// Admit native ACP input through the same queue as the terminal and await its outcome.
+async fn submit_native_prompt(
+    prompt_text: String,
+    images: Vec<(String, String)>,
+    context: engine_core::PromptContext,
+    driver: &Arc<crate::session_driver::SessionDriver>,
+    engine: &SessionEngine,
+    cx: ConnectionTo<Client>,
+    sid: &str,
+) -> Result<(PromptResponse, String), AcpError> {
+    let (_listener, mut events) = driver.listen(cx.clone(), false);
+    let image_policy = if images.is_empty() {
+        engine_core::engine_events::ImageInputPolicy::Native
+    } else {
+        engine_core::engine_events::ImageInputPolicy::DescribeUnsupported
+    };
+    let receipt =
+        driver
+            .input(
+                engine_core::engine_events::InputAction::Submit {
+                    ack: engine_core::engine_events::InputAck::Commit,
+                    client_id: format!("acp:{}", uuid_v4()),
+                    draft: None,
+                    input: engine_core::engine_events::TurnInput {
+                        id: 0,
+                        display: prompt_text.clone(),
+                        pasted: Vec::new(),
+                        text: prompt_text,
+                        source: engine_core::engine_events::InputSource::Human,
+                        attachments: images
+                            .into_iter()
+                            .map(|(data, mime_type)| {
+                                engine_core::engine_events::ContentBlock::Image { data, mime_type }
+                            })
+                            .collect(),
+                    },
+                    delivery: engine_core::engine_events::InputDelivery::Queue,
+                    context: Some(Box::new(engine_core::PromptContext {
+                        image_policy,
+                        ..context
+                    })),
+                },
+                cx.clone(),
+            )
+            .await
+            .map_err(AcpError::internal)?;
+    let id = receipt["id"]
+        .as_u64()
+        .ok_or_else(|| AcpError::internal("Missing input receipt"))?;
+    let result = collect_prompt_events(
+        &mut events,
+        engine,
+        PromptTarget::NativeInput(id),
+        driver,
+        &cx,
+        sid,
+        &mut None,
+    )
+    .await;
+    let (reason, usage) = result.result?;
+    Ok((
+        complete_prompt_response(reason, usage, result.context, None),
+        result.assistant_text,
+    ))
+}
+
+/// Recheck after asynchronous admission: a queued request must not cross a
+/// pause/resume or session replacement performed while it waited for its lane.
+fn validate_prompt_admission(
+    registry: &SessionRegistry,
+    sid: &str,
+    admitted_engine: &Arc<SessionEngine>,
+    admitted_epoch: u64,
+) -> Result<Arc<SessionEngine>, AcpError> {
+    let engine = registry
+        .engine(sid)
+        .ok_or_else(|| AcpError::invalid_params(format!("unknown sessionId: {sid}")))?;
+    let (current_epoch, is_paused) = engine.tool_control();
+    if is_paused || current_epoch != admitted_epoch || !Arc::ptr_eq(&engine, admitted_engine) {
+        return Err(AcpError::invalid_params(
+            "Session control changed while the prompt was queued",
+        ));
+    }
+    Ok(engine)
 }
 
 fn prompt_context(
@@ -749,12 +968,13 @@ fn prompt_context(
         })
         .transpose()?;
     Ok(engine_core::PromptContext {
+        host_managed_goal: None,
         knowledge,
         trace_id: trace.unwrap_or_default().to_owned(),
         expected_context,
         managed_mcp,
         image_policy: engine_core::engine_events::ImageInputPolicy::DescribeUnsupported,
-        input_views: Vec::new(),
+        inputs: Vec::new(),
     })
 }
 
@@ -833,17 +1053,34 @@ async fn managed_request(
         .map(runtime::managed_tools::Reply)
 }
 
+/// The terminal accounts for its own turns. Its ACP listener must wait for
+/// the specific queued input, even when another turn is already running.
+#[derive(Clone, Copy)]
+enum PromptTarget {
+    Conversation,
+    Management,
+    NativeInput(u64),
+}
+
 async fn collect_prompt_events(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
     engine: &SessionEngine,
-    is_management: bool,
+    target: PromptTarget,
     driver: &Arc<Delivery>,
     connection: &ConnectionTo<Client>,
     session_id: &str,
+    cron: &mut Option<scheduled::Watch>,
 ) -> PromptEventResult {
+    let target_input = match target {
+        PromptTarget::NativeInput(id) => Some(id),
+        PromptTarget::Conversation | PromptTarget::Management => None,
+    };
     // Use only the connection that actually submitted this prompt. Rebinding
     // delivery for a hot session cannot redirect a credential request.
     let mut requests = tokio::task::JoinSet::new();
+    let mut started = target_input.is_none();
+    let mut pending_seen = false;
+    let mut display = None;
     let mut assistant_text = String::new();
     let mut segments = Vec::new();
     let mut committed_context = None;
@@ -851,6 +1088,19 @@ async fn collect_prompt_events(
         tokio::select! {
             biased;
             event = events.recv() => match event {
+                Some(EngineEvent::TurnStarted { inputs, .. }) if !started => {
+                    started = target_input.is_some_and(|id| inputs.contains(&id));
+                }
+                Some(EngineEvent::PromptRejected { message, inputs })
+                    if target_input.is_some_and(|id| inputs.contains(&id)) => break Err(AcpError::invalid_params(message)),
+                Some(EngineEvent::InputCommitted(input)) if target_input == Some(input.id) => started = true,
+                Some(EngineEvent::InputState(state)) if !started => {
+                    let present = target_input.is_some_and(|id| state.pending.iter().any(|input| input.id == id));
+                    if pending_seen && !present { break Err(AcpError::invalid_params("Prompt recalled before execution")); }
+                    pending_seen |= present;
+                }
+                Some(_) if !started => {}
+                Some(EngineEvent::SessionDisplay(view)) => display = Some(view),
                 Some(EngineEvent::ManagedMcpRequest{id, operation,mut params}) => {
                     params["sessionId"] = json!(session_id);
                     let driver = Arc::clone(driver);
@@ -860,21 +1110,36 @@ async fn collect_prompt_events(
                         let _ = driver.send(engine_core::EngineCommand::ManagedMcpAnswer { id,reply });
                     });
                 }
+                Some(EngineEvent::InputCommitted(input)) => {
+                    if let Some(watch) = cron { watch.committed(input.id); }
+                }
                 Some(EngineEvent::TextDelta { text, .. }) => assistant_text.push_str(&text),
                 Some(EngineEvent::KnowledgeSegments(confirmed)) => segments.extend(confirmed),
                 Some(EngineEvent::ContextCommitted(context)) => committed_context = Some(context),
                 Some(EngineEvent::TurnComplete(complete)) => {
                     let auto_compacted = complete.auto_compaction.as_ref().is_some_and(|event| event.removed_message_count > 0 || event.report.as_ref().is_none_or(|report| report.outcome == runtime::CompactionOutcome::TargetMet));
-                    let suppress_usage = is_management || (complete.iterations == 0 && complete.response_model.is_none());
-                    if !suppress_usage { session_ops::record_turn_usage(engine, &complete); }
-                    let usage = if suppress_usage { None } else { session_ops::build_prompt_usage(engine, &complete, auto_compacted) };
+                    let suppress_usage = matches!(target, PromptTarget::Management)
+                        || (complete.iterations == 0 && complete.response_model.is_none());
+                    if !suppress_usage && matches!(target, PromptTarget::Conversation) {
+                        session_ops::record_turn_usage(engine, &complete);
+                    }
+                    let usage = if suppress_usage {
+                        None
+                    } else if let Some(view) = &display {
+                        session_ops::build_prompt_usage_from_display(view, &complete, auto_compacted)
+                    } else {
+                        session_ops::build_prompt_usage(engine, &complete, auto_compacted)
+                    };
                     break Ok((if complete.cancelled { StopReason::Cancelled } else { StopReason::EndTurn }, usage));
                 }
-                Some(EngineEvent::PromptRejected { message }) => break Err(AcpError::invalid_params(message)),
+                Some(EngineEvent::PromptRejected { message, .. }) => break Err(AcpError::invalid_params(message)),
                 Some(EngineEvent::TurnFailed { message, context_window }) => break Err(AcpError::Turn { message, context_window }),
                 Some(EngineEvent::Error { message }) => break Err(AcpError::internal(message)),
                 Some(_) => {}
                 None => break Err(AcpError::internal("engine session closed before turn completion")),
+            },
+            () = scheduled::deadline(cron.as_ref()), if cron.is_some() => {
+                if let Some(watch) = cron { watch.deliver(driver, connection).await; }
             }
         }
     };
@@ -1212,7 +1477,6 @@ async fn run_peer_receiver(
             continue;
         };
         let text = message.to_prompt(verified);
-        let mut states = driver.input_changes();
         let action = peer_input_action(message, &text);
         let receipt = tokio::select! {
             () = stop.cancelled() => { let _ = ack.send(false); break; },
@@ -1222,11 +1486,11 @@ async fn run_peer_receiver(
             let _ = ack.send(false);
             continue;
         };
-        let Some(id) = receipt["id"].as_u64() else {
-            let _ = ack.send(false);
-            continue;
+        let committed = tokio::select! {
+            biased;
+            released = driver.wait_input_release(&receipt) => released,
+            () = stop.cancelled() => false,
         };
-        let committed = wait_peer_input_commit(&mut states, id, &stop).await;
         let _ = ack.send(committed);
         if !committed {
             break;
@@ -1749,26 +2013,6 @@ fn peer_offer_error(
     }
 }
 
-async fn wait_peer_input_commit(
-    states: &mut tokio::sync::watch::Receiver<Option<engine_core::engine_events::InputState>>,
-    id: u64,
-    stop: &HookAbortSignal,
-) -> bool {
-    loop {
-        let consumed = states
-            .borrow()
-            .as_ref()
-            .is_some_and(|state| !state.pending.iter().any(|input| input.id == id));
-        if consumed {
-            return true;
-        }
-        tokio::select! {
-            () = stop.cancelled() => return false,
-            changed = states.changed() => { if changed.is_err() { return false; } },
-        }
-    }
-}
-
 fn peer_input_action(
     message: &runtime::agent_mailbox::MailboxEnvelope,
     text: &str,
@@ -1780,6 +2024,7 @@ fn peer_input_action(
         .hash(&mut digest);
     let client_id = format!("peer:{:016x}", digest.finish());
     engine_core::engine_events::InputAction::Submit {
+        ack: engine_core::engine_events::InputAck::Commit,
         client_id,
         draft: None,
         input: Box::new(engine_core::engine_events::TurnInput {
@@ -1837,6 +2082,7 @@ fn initialize_meta(subagent_events: Option<u64>) -> Map<String, serde_json::Valu
     sudocode_ns.insert("systemPromptAppend".to_string(), json!(true));
     sudocode_ns.insert("toolPause".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("inputDelivery".to_string(), json!({ "version": 1 }));
+    sudocode_ns.insert("hostSkills".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("hostContext".to_string(), json!({ "version": 1 }));
     sudocode_ns.insert("runtimeStatus".to_string(), json!({ "version": 1 }));
     if runtime::experiments::is_enabled(runtime::experiments::Experiment::NonblockingInteractions) {
@@ -1924,13 +2170,38 @@ fn host_context_from_meta(
 
 /// Caller context is resolved at execution, never at input admission. A failed,
 /// disconnected or malformed provider cannot fall back to an older snapshot.
-pub(crate) async fn resolve_host_context(
+pub(crate) async fn resolve_host_call(
     session_id: &str,
+    call: engine_core::engine_events::HostCall,
     cx: ConnectionTo<Client>,
 ) -> Result<String, String> {
-    let params = json!({ "sessionId": session_id });
+    use engine_core::engine_events::HostCall;
+    let is_skill = matches!(call, HostCall::Skill(_));
+    let (method, params, result_key) = match call {
+        HostCall::VaultApproval(challenge) => {
+            return review_vault_operation(session_id, challenge, cx).await;
+        }
+        HostCall::Skill(name)
+            if !name.is_empty()
+                && name.len() <= 160
+                && !name.contains(['/', '\\'])
+                && !name.chars().any(char::is_control) =>
+        {
+            (
+                "_sudocode/session/skill",
+                json!({"sessionId":session_id, "name":name}),
+                "content",
+            )
+        }
+        HostCall::Skill(_) => return Err("Invalid host skill ID".into()),
+        HostCall::Context => (
+            "_sudocode/session/host_context",
+            json!({"sessionId":session_id}),
+            "appendSystemPrompt",
+        ),
+    };
     let request = ClientRequest::ExtMethodRequest(ExtRequest::new(
-        "_sudocode/session/host_context",
+        method,
         StdArc::from(serde_json::value::to_raw_value(&params).map_err(|error| error.to_string())?),
     ));
     let response = tokio::time::timeout(
@@ -1939,13 +2210,19 @@ pub(crate) async fn resolve_host_context(
     )
     .await
     .map_err(|_| "Host context resolution timed out".to_string())?
-    .map_err(|error| format!("Host context resolution failed: {error}"))?;
+    .map_err(|error| {
+        if is_skill {
+            "Host skill unavailable".to_owned()
+        } else {
+            format!("Host context resolution failed: {error}")
+        }
+    })?;
     response
-        .get("appendSystemPrompt")
+        .get(result_key)
         .and_then(|value| value.as_str())
-        .filter(|text| !text.trim().is_empty())
+        .filter(|text| !text.trim().is_empty() && (!is_skill || text.len() <= 256 * 1024))
         .map(str::to_owned)
-        .ok_or_else(|| "Host context response must contain non-empty appendSystemPrompt".into())
+        .ok_or_else(|| "Invalid host context response".into())
 }
 
 /// Read `_meta.sudocode.systemPrompt` / `_meta.sudocode.appendSystemPrompt`
@@ -2295,6 +2572,18 @@ pub fn new_session_registry() -> SharedSessionRegistry {
     Arc::new(SessionRegistry::default())
 }
 
+pub(crate) fn stdio_registry() -> std::io::Result<SharedSessionRegistry> {
+    let managed_root = if runtime::managed_dispatch::enabled() {
+        Some(std::env::current_dir()?.canonicalize()?)
+    } else {
+        None
+    };
+    Ok(Arc::new(SessionRegistry {
+        managed_root,
+        ..SessionRegistry::default()
+    }))
+}
+
 /// Per-process registry of live ACP sessions.
 ///
 /// It carries three things the server needs *outside* the delegate:
@@ -2312,6 +2601,8 @@ pub fn new_session_registry() -> SharedSessionRegistry {
 ///   paths additionally take the [`WorkspaceCwdLease`] for it (see there).
 #[derive(Default)]
 pub struct SessionRegistry {
+    managed_root: Option<PathBuf>,
+    native_control: bool,
     sessions: Mutex<HashMap<String, SessionEntry>>,
     completion_routes: Mutex<HashMap<String, CompletionRoute>>,
     cwd_lease: Arc<WorkspaceCwdLease>,
@@ -2401,13 +2692,35 @@ struct SessionEntry {
     subagents: Option<Arc<SessionSubagents>>,
 }
 
+impl SessionEntry {
+    #[inline]
+    fn new(
+        engine: Arc<SessionEngine>,
+        driver: Arc<crate::session_driver::SessionDriver>,
+        cwd: PathBuf,
+        subagents: Option<Arc<SessionSubagents>>,
+        lane: Arc<tokio::sync::Mutex<()>>,
+    ) -> Self {
+        Self {
+            agent: engine.agent_name(),
+            abort: engine.abort_signal(),
+            engine,
+            driver,
+            cwd,
+            subagents,
+            lane,
+            started_at: std::time::Instant::now(),
+        }
+    }
+}
+
 /// Async guard for a session lane; drop it to let the next request on the
 /// same session proceed.
 pub type SessionLaneGuard = tokio::sync::OwnedMutexGuard<()>;
 
 struct CompletionRoute {
     driver: std::sync::Weak<Delivery>,
-    retirement: engine_core::CompletionRetirement,
+    retirement: Option<engine_core::CompletionRetirement>,
 }
 
 struct CompletionRouteSlot<'a> {
@@ -2424,7 +2737,11 @@ impl CompletionRoute {
     }
 
     fn retained(&self) -> bool {
-        self.driver.strong_count() > 0 || !self.retirement.wait(std::time::Duration::ZERO)
+        self.driver.strong_count() > 0
+            || self
+                .retirement
+                .as_ref()
+                .is_some_and(|retirement| !retirement.wait(std::time::Duration::ZERO))
     }
 }
 
@@ -2437,6 +2754,47 @@ type ClosedSession = (
 );
 
 impl SessionRegistry {
+    /// Register the native renderer's existing engine and filtered control
+    /// handle. No model, transcript or turn driver is constructed here.
+    pub(crate) fn for_native_control(
+        engine: Arc<SessionEngine>,
+        cwd: PathBuf,
+        handle: engine_core::EngineHandle,
+        observer: crate::session_driver::LifecycleObserver,
+    ) -> Self {
+        let session_id = engine.session_handle().id;
+        let driver = crate::session_driver::SessionDriver::native_control(
+            handle,
+            &engine,
+            session_id.clone(),
+            observer,
+        );
+        let entry = SessionEntry::new(
+            engine,
+            driver,
+            cwd,
+            None,
+            Arc::new(tokio::sync::Mutex::new(())),
+        );
+        Self {
+            native_control: true,
+            sessions: Mutex::new(HashMap::from([(session_id, entry)])),
+            ..Self::default()
+        }
+    }
+
+    fn bind_native(&self, connection: &ConnectionTo<Client>) {
+        if self.native_control {
+            let sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in sessions.values() {
+                entry.driver.bind_native(connection.clone());
+            }
+        }
+    }
+
     fn completion_route_slot(&self, session_id: &str) -> Result<CompletionRouteSlot<'_>, AcpError> {
         loop {
             let mut routes = self
@@ -2461,7 +2819,9 @@ impl SessionRegistry {
             // registry lock, so other sessions can still be admitted.
             let retirement = route.retirement.clone();
             drop(routes);
-            if !retirement.wait(std::time::Duration::from_secs(30)) {
+            if retirement
+                .is_some_and(|retirement| !retirement.wait(std::time::Duration::from_secs(30)))
+            {
                 return Err(AcpError::internal(
                     "completion engine teardown is not finished",
                 ));
@@ -2662,6 +3022,11 @@ impl SessionRegistry {
 
     /// The agent `session_id` answers as.
     fn agent_of(&self, session_id: &str) -> Option<String> {
+        // A private host has no peer identity. Advertising peer status or
+        // starting the inbox receiver would attach a mailbox and enable cron.
+        if self.managed_root.is_some() {
+            return None;
+        }
         self.lock_sessions()
             .get(session_id)
             .map(|entry| entry.agent.clone())
@@ -2715,8 +3080,6 @@ impl SessionRegistry {
                     .map(|entry| Arc::clone(&entry.driver)),
             )
         };
-        let abort = engine.abort_signal();
-        let agent = engine.agent_name();
         let driver = crate::session_driver::SessionDriver::start(
             Arc::clone(&engine),
             subagents.as_ref(),
@@ -2725,19 +3088,8 @@ impl SessionRegistry {
         )
         .map_err(AcpError::internal)?;
         driver.bind_hosted_factory(self.hosted_factory.as_ref());
-        self.lock_sessions().insert(
-            session_id,
-            SessionEntry {
-                engine,
-                agent,
-                driver,
-                abort,
-                lane,
-                cwd,
-                started_at: std::time::Instant::now(),
-                subagents,
-            },
-        );
+        let entry = SessionEntry::new(engine, driver, cwd, subagents, lane);
+        self.lock_sessions().insert(session_id, entry);
         Ok(())
     }
 
@@ -3010,6 +3362,41 @@ fn question_answers(
         .map_err(|error| format!("deserialize: {error}"))
 }
 
+/// Dropping an interaction tells the client to dismiss that exact RPC. The
+/// optional ACP protocol notification is safe for older clients to ignore;
+/// late replies still cannot consume any newer engine request.
+struct ClientInteraction {
+    connection: ConnectionTo<Client>,
+    request_id: Option<serde_json::Value>,
+}
+
+impl Drop for ClientInteraction {
+    fn drop(&mut self) {
+        if let Some(request_id) = self.request_id.take() {
+            if let Ok(params) = serde_json::value::to_raw_value(&json!({"requestId": request_id})) {
+                let _ =
+                    self.connection
+                        .send_notification(AgentNotification::ExtNotification(
+                            ExtNotification::new("$/cancel_request", StdArc::from(params)),
+                        ));
+            }
+        }
+    }
+}
+
+async fn client_interaction<T: JsonRpcResponse>(
+    request: agent_client_protocol::SentRequest<T>,
+    connection: ConnectionTo<Client>,
+) -> Result<T, Error> {
+    let mut pending = ClientInteraction {
+        connection,
+        request_id: Some(request.id()),
+    };
+    let response = request.block_task().await;
+    pending.request_id = None;
+    response
+}
+
 /// The session driver retires this task when the engine releases the request.
 pub(crate) fn answer_question(
     session_id: &str,
@@ -3059,17 +3446,19 @@ pub(crate) fn answer_question(
             })
             .collect(),
     };
+    let question = question_req.clone();
     let driver = Arc::clone(driver);
     async move {
         let outcome = match serde_json::value::to_raw_value(&payload) {
             Ok(raw) => {
-                let answer = cx_reply
-                    .send_request(ClientRequest::ExtMethodRequest(ExtRequest::new(
+                let answer = client_interaction(
+                    cx_reply.send_request(ClientRequest::ExtMethodRequest(ExtRequest::new(
                         ACP_ASK_USER_QUESTION_METHOD,
                         StdArc::from(raw),
-                    )))
-                    .block_task()
-                    .await;
+                    ))),
+                    cx_reply,
+                )
+                .await;
                 match answer {
                     Ok(resp) => question_answers(resp, interview),
                     Err(error) => Err(error.to_string()),
@@ -3077,10 +3466,19 @@ pub(crate) fn answer_question(
             }
             Err(error) => Err(error.to_string()),
         };
-        let _ = driver.send(engine_core::EngineCommand::QuestionAnswer {
-            id,
-            answers: outcome,
-        });
+        if driver.has_native_renderer()
+            && outcome
+                .as_ref()
+                .is_ok_and(|answers| !question.accepts_answers(answers))
+        {
+            return;
+        }
+        if outcome.is_ok() || !driver.has_native_renderer() {
+            let _ = driver.send(engine_core::EngineCommand::QuestionAnswer {
+                id,
+                answers: outcome,
+            });
+        }
     }
     .boxed()
 }
@@ -3092,16 +3490,24 @@ pub(crate) fn answer_permission(
     driver: &Arc<crate::session_driver::SessionDriver>,
     cx: ConnectionTo<Client>,
 ) -> futures::future::BoxFuture<'static, ()> {
-    let mut request = build_acp_permission_request(session_id.to_string(), request);
+    let mut request =
+        permission_request(session_id.to_string(), &request.tool_name, &request.input);
     request.tool_call.meta = Some(Map::from_iter([(
         "sudocode".into(),
         json!({"attention":{"requestId":id}}),
     )]));
     let driver = Arc::clone(driver);
     async move {
-        let answer = cx.send_request(request).block_task().await;
+        let answer = client_interaction(cx.send_request(request), cx).await;
         let decision = match answer {
-            Ok(response) => map_permission_response(response),
+            Ok(response) => match map_permission_response(response) {
+                Some(decision) => decision,
+                None if driver.has_native_renderer() => return,
+                None => PermissionPromptDecision::Deny {
+                    reason: "Invalid ACP permission option".into(),
+                },
+            },
+            _ if driver.has_native_renderer() => return,
             _ => PermissionPromptDecision::Deny {
                 reason: "ACP permission request cancelled or failed".into(),
             },
@@ -3111,23 +3517,52 @@ pub(crate) fn answer_permission(
     .boxed()
 }
 
-/// The session, tool and tool input a direct A2A request asks for.
-/// Observe one engine through its command lane without acquiring a turn
-/// listener or the session lock, including while input or tools are pending.
+#[inline]
+fn is_session_observation(method: &str) -> bool {
+    matches!(
+        method,
+        RUNTIME_STATUS_METHOD | crate::attention_control::METHOD | TASKS_METHOD
+    )
+}
+
+/// Observe one engine without acquiring a turn listener or the session lock.
 async fn read_session_observation(
     registry: Arc<SessionRegistry>,
     params: serde_json::Value,
-    command: fn(u64) -> engine_core::EngineCommand,
+    method: &str,
 ) -> Result<serde_json::Value, Error> {
-    let request: RuntimeStatusRequest = serde_json::from_value(params)
+    let request: SessionObservationRequest = serde_json::from_value(params)
         .map_err(|error| Error::invalid_params().data(error.to_string()))?;
+    if method == TASKS_METHOD {
+        let engine = registry
+            .engine(&request.session_id)
+            .ok_or_else(|| Error::invalid_params().data("Unknown session"))?;
+        let snapshot = tokio::task::spawn_blocking(move || engine.task_snapshot())
+            .await
+            .map_err(|_| Error::internal_error())?
+            .map_err(|_| Error::internal_error().data("Could not read session tasks"))?
+            .ok_or_else(|| Error::invalid_params().data("Session is not persistent"))?;
+        return Ok(json!({"sessionId":request.session_id,"snapshot":snapshot}));
+    }
+    let command: fn(u64) -> engine_core::EngineCommand =
+        if method == crate::attention_control::METHOD {
+            |request_id| engine_core::EngineCommand::Attention { request_id }
+        } else {
+            |request_id| engine_core::EngineCommand::RuntimeStatus { request_id }
+        };
     let driver = registry
         .driver(&request.session_id)
         .ok_or_else(|| Error::invalid_params().data("Unknown session"))?;
-    driver
+    let mut status = driver
         .observation(command)
         .await
-        .map_err(|error| Error::internal_error().data(error))
+        .map_err(|error| Error::internal_error().data(error))?;
+    if registry.native_control
+        && matches!(command(0), engine_core::EngineCommand::RuntimeStatus { .. })
+    {
+        status["durableSessionId"] = serde_json::Value::String(driver.durable_session_id());
+    }
+    Ok(status)
 }
 
 fn direct_a2a_call(
@@ -3217,7 +3652,7 @@ async fn drive_direct_tool(
     let Some(driver) = registry.driver(&session_id) else {
         return Err(refuse("Unknown session"));
     };
-    let (_listener, mut events) = driver.listen(cx.clone());
+    let (_listener, mut events) = driver.listen(cx.clone(), false);
     let reply = driver.direct_tool(name, input.to_string());
     tokio::pin!(reply);
     let value = loop {
@@ -3240,16 +3675,13 @@ async fn drive_direct_tool(
 }
 
 /// Build an ACP `RequestPermissionRequest` from a runtime `PermissionRequest`.
-fn build_acp_permission_request(
-    session_id: String,
-    request: &PermissionRequest,
-) -> RequestPermissionRequest {
+fn permission_request(session_id: String, name: &str, input: &str) -> RequestPermissionRequest {
     let tool_call = ToolCallUpdate::new(
         format!("perm-{}", uuid_v4()),
         ToolCallUpdateFields::new()
-            .title(request.tool_name.clone())
+            .title(name.to_owned())
             .status(ToolCallStatus::InProgress)
-            .raw_input(serde_json::Value::String(request.input.clone())),
+            .raw_input(serde_json::Value::String(input.to_owned())),
     );
 
     let options = vec![
@@ -3278,22 +3710,65 @@ fn build_acp_permission_request(
     RequestPermissionRequest::new(session_id, tool_call, options)
 }
 
-/// Map an ACP permission response to a `PermissionPromptDecision`.
-fn map_permission_response(response: RequestPermissionResponse) -> PermissionPromptDecision {
-    match response.outcome {
-        RequestPermissionOutcome::Selected(selected) => {
-            let id_str: &str = &selected.option_id.0;
-            if id_str.starts_with("allow") {
-                PermissionPromptDecision::Allow
-            } else {
-                PermissionPromptDecision::Deny {
-                    reason: runtime::CALL_NOT_APPROVED.into(),
-                }
+/// Only the local executor verifies and consumes the proof. Never return it as
+/// tool output or treat a generic permission decision as an executor receipt.
+async fn review_vault_operation(
+    session_id: &str,
+    challenge: String,
+    cx: ConnectionTo<Client>,
+) -> Result<String, String> {
+    let mut request = permission_request(session_id.to_owned(), "vault_use", "{}");
+    request.options.retain(|o| {
+        matches!(
+            o.kind,
+            PermissionOptionKind::AllowOnce | PermissionOptionKind::RejectOnce
+        )
+    });
+    request.tool_call.meta = Some(Map::from_iter([(
+        "sudocode".into(),
+        json!({"vaultApproval":{"version":1,"challenge":challenge}}),
+    )]));
+    let response = cx
+        .send_request(request)
+        .block_task()
+        .await
+        .map_err(|_| "Vault approval unavailable")?;
+    if !matches!(response.outcome, RequestPermissionOutcome::Selected(ref choice) if choice.option_id.0.as_ref() == "allow_once")
+    {
+        return Err("Vault approval declined".into());
+    }
+    response
+        .meta
+        .and_then(|m| {
+            let proof = m.get("sudocode")?.get("vaultApproval")?;
+            if proof.get("version")?.as_u64()? != 1 {
+                return None;
             }
-        }
-        RequestPermissionOutcome::Cancelled | _ => PermissionPromptDecision::Deny {
-            reason: runtime::CALL_NOT_APPROVED.into(),
+            proof
+                .get("receipt")?
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() < 4096)
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| "Missing Vault approval".into())
+}
+
+/// Map an ACP permission response to a `PermissionPromptDecision`.
+fn map_permission_response(
+    response: RequestPermissionResponse,
+) -> Option<PermissionPromptDecision> {
+    match response.outcome {
+        RequestPermissionOutcome::Selected(selected) => match selected.option_id.0.as_ref() {
+            "allow_once" | "allow_always" => Some(PermissionPromptDecision::Allow),
+            "reject_once" | "reject_always" => Some(PermissionPromptDecision::Deny {
+                reason: runtime::CALL_NOT_APPROVED.into(),
+            }),
+            _ => None,
         },
+        RequestPermissionOutcome::Cancelled => Some(PermissionPromptDecision::Deny {
+            reason: "user cancelled permission prompt".into(),
+        }),
+        _ => None,
     }
 }
 
@@ -3331,7 +3806,9 @@ pub(crate) async fn run_acp_on_transport(
             json!({ "gitSha": revision }),
         )]));
     }
-    let hosted = registry.hosted_factory.is_some();
+    let native_control = registry.native_control;
+    let managed = registry.managed_root.is_some();
+    let hosted = registry.hosted_factory.is_some() || native_control || managed;
     // Per connection: whether this client opted into sub-agent events at
     // `initialize`. Sessions it creates or loads get a sub-agent route.
     let subagent_events = Arc::new(AtomicBool::new(false));
@@ -3341,15 +3818,45 @@ pub(crate) async fn run_acp_on_transport(
     let task_completions = Arc::new(AtomicBool::new(false));
     // Per connection: whether this client answers interview questions.
     let interviews = Arc::new(AtomicBool::new(false));
-    let managed_mcp = Arc::new(Mutex::new(ManagedCapabilities::default()));
+    let capabilities = Arc::new(Mutex::new(ConnectionCapabilities::default()));
 
+    let ingress = Arc::clone(&capabilities);
     Agent
         .builder()
         .name("scode")
+        // One input-ownership policy at ingress, before any handler can mutate
+        // a native session. Standard ACP hosts pass through unchanged.
+        .on_receive_dispatch(
+            async move |dispatch: Dispatch, cx: ConnectionTo<Client>| {
+                // Private initialization admits tasks v1 and hostManagedGoal v1
+                // together, so tasks cannot be true before both have passed.
+                if managed && matches!(&dispatch, Dispatch::Request(m, _) | Dispatch::Notification(m)
+                    if !host_goal::permitted(m.method(), ConnectionCapabilities::snapshot(&ingress).session.tasks)) {
+                    dispatch.respond_with_error(Error::invalid_params().data("private goal session requires host authorization"), cx)?;
+                    return Ok(Handled::Yes);
+                }
+                let allowed = match &dispatch {
+                    Dispatch::Request(message, _) | Dispatch::Notification(message) => matches!(
+                        message.method(),
+                        "initialize" | "session/list" | "session/cancel" | "session/close" | "session/prompt" | "_sudocode/session/input" | crate::recovery::METHOD
+                    ) || is_session_observation(message.method()),
+                    Dispatch::Response(..) => true,
+                };
+                if native_control && !allowed {
+                    dispatch.respond_with_error(Error::invalid_params().data(
+                        "This native session supports shared prompt input, answers, status, cancellation and close"
+                    ), cx)?;
+                    return Ok(Handled::Yes);
+                }
+                Ok(Handled::No { message: dispatch, retry: false })
+            },
+            on_receive_dispatch!(),
+        )
         // --- initialize ---
         .on_receive_request(
             {
-                let managed_mcp = Arc::clone(&managed_mcp);
+                let registry = Arc::clone(&registry);
+                let capabilities = Arc::clone(&capabilities);
                 let subagent_events = Arc::clone(&subagent_events);
                 let subagent_completions = Arc::clone(&subagent_completions);
                 let task_completions = Arc::clone(&task_completions);
@@ -3357,7 +3864,13 @@ pub(crate) async fn run_acp_on_transport(
                 let peer_offers = Arc::clone(&peer_offers);
                 async move |req: InitializeRequest,
                             responder: Responder<InitializeResponse>,
-                            _cx: ConnectionTo<Client>| {
+                            cx: ConnectionTo<Client>| {
+                    if managed && ![host_goal::KEY, "tasks"].iter().all(|key|
+                        subagent_completions::negotiated(req.client_capabilities.meta.as_ref(), key)
+                    ) {
+                        responder.respond_with_error(Error::invalid_params().data("hostManagedGoal and tasks v1 required"))?;
+                        return Ok(());
+                    }
                     let input = if hosted {
                         PeerInput::default()
                     } else {
@@ -3377,8 +3890,9 @@ pub(crate) async fn run_acp_on_transport(
                         responder.respond_with_error(Error::invalid_request())?;
                         return Ok(());
                     }
+                    registry.bind_native(&cx);
                     let subagent_version =
-                        subagent_events_version(req.client_capabilities.meta.as_ref());
+                        subagent_events_version(req.client_capabilities.meta.as_ref()).filter(|_| !managed);
                     subagent_events.store(subagent_version.is_some(), Ordering::SeqCst);
                     let tasks = !hosted
                         && subagent_completions::negotiated(
@@ -3417,8 +3931,9 @@ pub(crate) async fn run_acp_on_transport(
                         }
                     }
                     drop(init_workspace_scope);
-                    let mut negotiate = |key: &str| {
-                        let enabled = !hosted
+                    meta.get_mut("sudocode").unwrap()["sessionRecovery"] = json!({"version":1,"historyFormat":"sudocode-conversation-jsonl/1"});
+                    let mut negotiate = |key: &str, supported: bool| {
+                        let enabled = supported
                             && subagent_completions::negotiated(
                                 req.client_capabilities.meta.as_ref(),
                                 key,
@@ -3428,14 +3943,32 @@ pub(crate) async fn run_acp_on_transport(
                         }
                         enabled
                     };
-                    *managed_mcp
+                    negotiate(host_goal::KEY, managed);
+                    *capabilities
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = ManagedCapabilities {
-                        tools: negotiate("managedMcp"),
-                        context: negotiate("knowledgeContext"),
-                        evidence: negotiate("managedMcpEvidence"),
-                    };
-                    interviews.store(negotiate("interview"), Ordering::SeqCst);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        ConnectionCapabilities {
+                            mcp: ManagedCapabilities {
+                                tools: negotiate("managedMcp", !hosted),
+                                context: negotiate("knowledgeContext", !hosted),
+                                evidence: negotiate("managedMcpEvidence", !hosted),
+                            },
+                            session: SessionMethods {
+                                tasks: negotiate("tasks", true),
+                                // The native terminal owns settings and can replace the
+                                // active transcript behind its stable control address.
+                                cron: negotiate("sessionCron", !native_control && !managed),
+                                memory: negotiate("memoryManagement", !native_control && !managed),
+                            },
+                            vault_approval: negotiate(
+                                "vaultApproval",
+                                !native_control && !managed && engine_host::vault_available(),
+                            ),
+                        };
+                    interviews.store(negotiate("interview", !hosted), Ordering::SeqCst);
+                    if let Some(cron) = meta.get_mut("sudocode").and_then(|fields| fields.get_mut("sessionCron")) {
+                        cron["projection"] = json!(1);
+                    }
                     // Hosted sessions have no client of their own to own peer
                     // input; their host already routes it.
                     let input = peer_offers.input.get().expect("initialized above");
@@ -3452,17 +3985,31 @@ pub(crate) async fn run_acp_on_transport(
                     if hosted {
                         meta.get_mut("sudocode").unwrap()["sessionFork"] = json!(false);
                     }
+                    if native_control {
+                        let capabilities = meta.get_mut("sudocode").unwrap().as_object_mut().unwrap();
+                        capabilities.retain(|name, _| matches!(name.as_str(),
+                            "runtimeStatus" | "inputDelivery" | "sessionRecovery" | "tasks"
+                        ));
+                        capabilities.insert("nativeTerminalControl".into(),
+                            json!({"version":1,"inputOwner":"shared","answers":"firstValid"}));
+                    }
+                    if managed {
+                        meta.get_mut("sudocode").unwrap().as_object_mut().unwrap()
+                            .retain(|key, _| matches!(key.as_str(), host_goal::KEY | "tasks"));
+                    }
                     let resp = InitializeResponse::new(req.protocol_version)
                         .agent_info(implementation.clone())
                         .agent_capabilities(
                             AgentCapabilities::new()
-                                .load_session(true)
-                                .mcp_capabilities(McpCapabilities::new().http(true).sse(true))
-                                .prompt_capabilities(PromptCapabilities::new().image(true))
+                                .load_session(!native_control)
+                                .mcp_capabilities(McpCapabilities::new().http(!native_control && !managed).sse(!native_control && !managed))
+                                .prompt_capabilities(PromptCapabilities::new().image(!managed))
                                 .session_capabilities(
-                                    SessionCapabilities::new()
-                                        .close(SessionCloseCapabilities::new())
-                                        .list(SessionListCapabilities::new()),
+                                    if managed {
+                                        SessionCapabilities::new().close(SessionCloseCapabilities::new())
+                                    } else {
+                                        SessionCapabilities::new().close(SessionCloseCapabilities::new()).list(SessionListCapabilities::new())
+                                    },
                                 ),
                         )
                         .meta(meta);
@@ -3485,6 +4032,10 @@ pub(crate) async fn run_acp_on_transport(
                 async move |req: NewSessionRequest,
                             responder: Responder<NewSessionResponse>,
                             cx: ConnectionTo<Client>| {
+                    if !host_goal::workspace(registry.managed_root.as_deref(), &req.cwd, !req.mcp_servers.is_empty(), req.meta.as_ref()) {
+                        responder.respond_with_error(Error::invalid_params().data("expected private workspace"))?;
+                        return Ok(());
+                    }
                     let host_context = match host_context_from_meta(req.meta.as_ref()) {
                         Ok(value) => value,
                         Err(error) => {
@@ -3516,6 +4067,7 @@ pub(crate) async fn run_acp_on_transport(
                     };
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
+                    let commands = if managed { &[] } else { session_ops::available_commands() };
                     let peer_offers = Arc::clone(&peer_offers);
                     let cx_notify = cx.clone();
                     let completions_enabled = subagent_completions.load(Ordering::SeqCst);
@@ -3568,6 +4120,9 @@ pub(crate) async fn run_acp_on_transport(
                                     memory,
                                 )?,
                             };
+                            if managed {
+                                engine.open_managed_goal(true).map_err(AcpError::invalid_params)?;
+                            }
                             let session_id = engine.session_handle().id;
                             Ok::<_, AcpError>((engine, session_id, cwd))
                         })
@@ -3661,15 +4216,11 @@ pub(crate) async fn run_acp_on_transport(
         // A probe neither creates a session nor invokes the model.
         .on_receive_request(
             {
-                let enabled = Arc::clone(&managed_mcp);
+                let enabled = Arc::clone(&capabilities);
                 async move |req: ProbeRequest,
                             responder: Responder<ProbeResponse>,
                             cx: ConnectionTo<Client>| {
-                    if !enabled
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .tools
-                    {
+                    if !ConnectionCapabilities::snapshot(&enabled).mcp.tools {
                         responder.respond_with_error(Error::method_not_found())?;
                         return Ok(());
                     }
@@ -3688,18 +4239,16 @@ pub(crate) async fn run_acp_on_transport(
             {
                 let registry = Arc::clone(&registry);
                 let config = config.clone();
-                let managed_mcp = Arc::clone(&managed_mcp);
+                let capabilities = Arc::clone(&capabilities);
                 async move |req: PromptRequest,
                             responder: Responder<PromptResponse>,
                             cx: ConnectionTo<Client>| {
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
                     let connection = cx.clone();
-                    let managed = *managed_mcp
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let negotiated = ConnectionCapabilities::snapshot(&capabilities);
                     cx.spawn(async move {
-                        match drive_prompt(req, registry, config, connection, managed).await {
+                        match drive_prompt(req, registry, config, connection, negotiated).await {
                             Ok((response, _)) => responder.respond(response)?,
                             Err(error) => responder.respond_with_error(acp_error_to_sdk(&error))?,
                         }
@@ -3739,7 +4288,8 @@ pub(crate) async fn run_acp_on_transport(
                         let closed = tokio::task::spawn_blocking(move || {
                             if let Some((engine, started_at, driver, receiver)) = taken {
                                 // Session-ended telemetry, then persist + drop.
-                                if let Some(tracer) = engine.session_tracer() {
+                                let tracer = if native_control { None } else { engine.session_tracer() };
+                                if let Some(tracer) = tracer {
                                     let usage = engine.usage_snapshot();
                                     let cumulative = usage.cumulative_usage();
                                     let duration_ms =
@@ -3878,6 +4428,10 @@ pub(crate) async fn run_acp_on_transport(
                 async move |req: LoadSessionRequest,
                             responder: Responder<LoadSessionResponse>,
                             cx: ConnectionTo<Client>| {
+                    if !host_goal::workspace(registry.managed_root.as_deref(), &req.cwd, !req.mcp_servers.is_empty(), req.meta.as_ref()) {
+                        responder.respond_with_error(Error::invalid_params().data("expected private workspace"))?;
+                        return Ok(());
+                    }
                     let host_context = match host_context_from_meta(req.meta.as_ref()) {
                         Ok(value) => value,
                         Err(error) => {
@@ -3902,6 +4456,7 @@ pub(crate) async fn run_acp_on_transport(
                     };
                     let registry = Arc::clone(&registry);
                     let config = config.clone();
+                    let commands = if managed { &[] } else { session_ops::available_commands() };
                     let peer_offers = Arc::clone(&peer_offers);
                     let cx_notify = cx.clone();
                     let sid = req.session_id.to_string();
@@ -3966,6 +4521,9 @@ pub(crate) async fn run_acp_on_transport(
                             })?;
                             let _scope = WorkspaceRootScope::enter(lease_cwd);
                             let mcp_servers = acp_mcp_servers_to_scoped(&req.mcp_servers, &cwd);
+                            if managed && load_registry.engine(&sid).is_some() {
+                                return Err(AcpError::invalid_params("session already open"));
+                            }
                             let (engine, cwd) = session_ops::open_loaded_session(
                                 &config,
                                 &load_registry,
@@ -3975,6 +4533,9 @@ pub(crate) async fn run_acp_on_transport(
                                 prompt_overrides,
                                 memory,
                             )?;
+                            if managed {
+                                engine.open_managed_goal(false).map_err(AcpError::invalid_params)?;
+                            }
                             let session_id = engine.session_handle().id;
                             Ok::<_, AcpError>((engine, session_id, cwd))
                         })
@@ -4257,6 +4818,51 @@ pub(crate) async fn run_acp_on_transport(
             },
             on_receive_request!(),
         )
+        .on_receive_request(
+            {
+                let registry = Arc::clone(&registry);
+                let capabilities = Arc::clone(&capabilities);
+                async move |req: MemoryRequest,
+                            responder: Responder<MemoryResponse>,
+                            cx: ConnectionTo<Client>| {
+                    if !ConnectionCapabilities::snapshot(&capabilities)
+                        .session
+                        .memory
+                    {
+                        responder.respond_with_error(Error::invalid_request())?;
+                        return Ok(());
+                    }
+                    let registry = Arc::clone(&registry);
+                    cx.spawn(async move {
+                        let Some(_lane) = registry.try_enter_lane(&req.session_id) else {
+                            responder.respond_with_error(Error::invalid_request())?;
+                            return Ok(());
+                        };
+                        let Some(driver) = registry.driver(&req.session_id) else {
+                            responder.respond_with_error(Error::invalid_request())?;
+                            return Ok(());
+                        };
+                        let Ok(_lifecycle) = driver.lifecycle(false).await else {
+                            responder.respond_with_error(Error::invalid_request())?;
+                            return Ok(());
+                        };
+                        let Some(engine) = registry.engine(&req.session_id) else {
+                            responder.respond_with_error(Error::invalid_request())?;
+                            return Ok(());
+                        };
+                        let result = tokio::task::spawn_blocking(move || {
+                            engine.manage_memory(req.operation)
+                        })
+                        .await
+                        .unwrap_or(runtime::memory::management::MemoryResult::Unavailable);
+                        responder.respond(MemoryResponse { result })?;
+                        Ok(())
+                    })?;
+                    Ok(())
+                }
+            },
+            on_receive_request!(),
+        )
         // --- session/setPermissionMode (custom extension) ---
         .on_receive_request(
             {
@@ -4476,24 +5082,38 @@ pub(crate) async fn run_acp_on_transport(
                 // its first cron request on; one watcher per connection.
                 let cron_watching = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 async move |dispatch: Dispatch, cx: ConnectionTo<Client>| match dispatch {
+                    Dispatch::Request(message, responder) if managed && matches!(message.method(), host_goal::METHOD | TASKS_METHOD) => {
+                        let registry = Arc::clone(&registry);
+                        let (method, params) = message.into_parts();
+                        cx.spawn(async move {
+                            responder.respond_with_result(host_goal::control(&registry, params, method == TASKS_METHOD).await)?;
+                            Ok(())
+                        })?;
+                        Ok(Handled::Yes)
+                    }
+                    Dispatch::Request(message, responder) if crate::recovery::RecoveryRequest::matches_method(message.method()) => {
+                        let registry = Arc::clone(&registry);
+                        let connection = cx.clone();
+                        cx.spawn(async move {
+                            let (method, params) = message.into_parts();
+                            let result = match crate::recovery::RecoveryRequest::parse_message(&method, &params) {
+                                Ok(request) => recover_session(request, registry, connection).await.map_err(|error| acp_error_to_sdk(&error)),
+                                Err(error) => Err(error),
+                            };
+                            responder.respond_with_result(result)?;
+                            Ok(())
+                        })?;
+                        Ok(Handled::Yes)
+                    }
                     Dispatch::Request(message, responder)
-                        if matches!(
-                            message.method(),
-                            RUNTIME_STATUS_METHOD | crate::attention_control::METHOD
-                        ) =>
+                        if is_session_observation(message.method())
+                            && (message.method() != TASKS_METHOD || ConnectionCapabilities::snapshot(&capabilities).session.tasks) =>
                     {
                         let registry = Arc::clone(&registry);
                         let (method, params) = message.into_parts();
-                        let command: fn(u64) -> engine_core::EngineCommand = if method
-                            == crate::attention_control::METHOD
-                        {
-                            |request_id| engine_core::EngineCommand::Attention { request_id }
-                        } else {
-                            |request_id| engine_core::EngineCommand::RuntimeStatus { request_id }
-                        };
                         cx.spawn(async move {
                             responder.respond_with_result(
-                                read_session_observation(registry, params, command).await,
+                                read_session_observation(registry, params, &method).await,
                             )?;
                             Ok(())
                         })?;
@@ -4551,7 +5171,24 @@ pub(crate) async fn run_acp_on_transport(
                         Ok(Handled::Yes)
                     }
                     Dispatch::Request(message, responder)
-                        if crate::cron_control::matches(message.method()) =>
+                        if message.method() == scheduled::METHOD
+                            && ConnectionCapabilities::snapshot(&capabilities).session.cron =>
+                    {
+                        let registry = Arc::clone(&registry);
+                        let connection = cx.clone();
+                        cx.spawn(async move {
+                            let (_, params) = message.into_parts();
+                            responder.respond_with_result(
+                                scheduled::serve(registry, connection, params).await,
+                            )?;
+                            Ok(())
+                        })?;
+                        Ok(Handled::Yes)
+                    }
+                    Dispatch::Request(message, responder)
+                        if crate::cron_control::matches(message.method())
+                            && !hosted
+                            && !ConnectionCapabilities::snapshot(&capabilities).session.cron =>
                     {
                         if !cron_watching.swap(true, std::sync::atomic::Ordering::SeqCst) {
                             let watcher = cx.clone();
@@ -4609,6 +5246,9 @@ pub(crate) async fn run_acp_on_transport(
             on_receive_dispatch!(),
         )
         .connect_to(transport)
+        // Erase the nested SDK handler type at the connection boundary so
+        // transport callers do not instantiate the whole chain in their future.
+        .boxed()
         .await?;
 
     Ok(())

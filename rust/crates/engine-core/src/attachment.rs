@@ -112,6 +112,9 @@ impl EngineAttachment {
             previous.close();
         }
         delegate.attach_completions(&self.completions)?;
+        if let Some(events) = self.delegate.lifecycle.get() {
+            delegate.attach_lifecycle(events.clone());
+        }
         let observation = read.and_then(|read| delegate.observe_runtime_status(read));
         *current = Some(delegate);
         self.delegate
@@ -167,6 +170,7 @@ impl EngineSession {
     ) -> (EngineHandle, EngineAttachment) {
         let delegate = Arc::new(DeferredDelegate {
             inner: Mutex::new(None),
+            lifecycle: std::sync::OnceLock::new(),
             abort: HookAbortSignal::default(),
             runtime_observation: Arc::default(),
             fallback_settings_root: settings_root,
@@ -183,6 +187,7 @@ impl EngineSession {
 }
 
 struct DeferredDelegate {
+    lifecycle: std::sync::OnceLock<crate::LifecycleEvents>,
     inner: Mutex<Option<Arc<dyn EngineDelegate>>>,
     abort: HookAbortSignal,
     runtime_observation: Arc<Mutex<DeferredRuntimeObservation>>,
@@ -229,6 +234,29 @@ impl EngineDelegate for DeferredDelegate {
             .or_else(|| self.fallback_settings_root.clone())
     }
 
+    fn history_page(
+        &self,
+        session_id: &str,
+        offset: usize,
+        revision: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        self.get()?.history_page(session_id, offset, revision)
+    }
+    fn model_name(&self) -> Option<String> {
+        self.get().ok().and_then(|delegate| delegate.model_name())
+    }
+    fn display_snapshot(&self) -> Option<engine_events::SessionDisplay> {
+        self.get()
+            .ok()
+            .and_then(|delegate| delegate.display_snapshot())
+    }
+
+    fn attach_lifecycle(&self, events: crate::LifecycleEvents) {
+        assert!(
+            self.lifecycle.set(events).is_ok(),
+            "deferred engine already has a pump"
+        );
+    }
     fn agent_directory(&self) -> Result<serde_json::Value, String> {
         self.get()?.agent_directory()
     }
@@ -292,6 +320,20 @@ impl EngineDelegate for DeferredDelegate {
             .map_err(RuntimeError::new)?
             .run_turn(blocks, observer, prompter)
     }
+    fn record_prompt_history(&self, prompts: Vec<String>) -> Result<(), String> {
+        self.get()?.record_prompt_history(prompts)
+    }
+
+    fn prepare_inputs(
+        &self,
+        inputs: Vec<engine_events::TurnInput>,
+        policy: engine_events::ImageInputPolicy,
+    ) -> Result<Vec<runtime::ContentBlock>, runtime::RuntimeError> {
+        self.get()
+            .map_err(RuntimeError::new)?
+            .prepare_inputs(inputs, policy)
+    }
+
     fn prepare_prompt(
         &self,
         blocks: Vec<ContentBlock>,
@@ -347,6 +389,11 @@ impl EngineDelegate for DeferredDelegate {
             .map_err(DirectToolError::Refused)?
             .continue_direct_interaction(receipt, journal, prompter)
     }
+    fn set_host_services(&self, services: Option<Arc<dyn crate::HostServices>>) {
+        if let Ok(delegate) = self.get() {
+            delegate.set_host_services(services);
+        }
+    }
     fn set_question_prompter(&self, prompter: Box<dyn QuestionPrompter>) {
         if let Ok(delegate) = self.get() {
             delegate.set_question_prompter(prompter);
@@ -360,6 +407,9 @@ impl EngineDelegate for DeferredDelegate {
     fn abort_signal(&self) -> HookAbortSignal {
         self.get()
             .map_or_else(|_| self.abort.clone(), |delegate| delegate.abort_signal())
+    }
+    fn managed_goal(&self) -> Option<Arc<crate::ManagedGoal>> {
+        self.get().ok()?.managed_goal()
     }
     fn background_tasks(&self) -> Option<runtime::background_tasks::BackgroundTasks> {
         self.get().ok()?.background_tasks()

@@ -348,6 +348,19 @@ refusal of a missing stamp; it adds no product journey coverage. Actual product
 builds qualify the migration on the author and complementary native hosts.
 Elapsed savings remain unmeasured until those builds finish.</p>
 
+<p><strong>Cancellation measurement boundaries (2026-11-19).</strong>
+Measure cancellation before a provider response and after a unique visible
+paragraph while the stream remains open, with 20 observations per phase.
+Both phases independently retain the existing 200 ms ceiling and 20%/20 ms
+comparison and calibration budget. This replaces the server-only SSE-start
+marker that raced client consumption and mixed different usage-persistence paths.
+It does not time every intermediate SSE byte boundary; native interruption and
+usage tests retain their functional scope. Raw counts and P95 summaries are
+verified, and actual native fixture processes must refuse either phase's
+regression, missing samples, substituted summaries or an omitted phase.
+Those enforcement controls add no product coverage; real release comparisons
+remain required. Other workloads and budgets are unchanged.</p>
+
 <p><strong>Performance placement (2026-11-01).</strong> A full macOS acceptance
 measured 5.5 hours of command time; the statistical browser comparison (145 min)
 and rendering matrix (84 min) were 70% of it, and a dependency-only change
@@ -3348,21 +3361,22 @@ IDs bound to the actual executor mailbox, and the session operation registry
 covering hooks, approval and blocking Node work. Native result metadata remains
 separate from the transcript; timeout/disconnect remains Unknown. Real stdio
 hook/allowlist cases and isolated TLS-daemon pause/withheld-reply cases are wired
-to CI; source preparation is not deployment or cross-host callback acceptance.
+to CI; source preparation is not deployment or cross-host wake acceptance.
 See <a href="docs/acp.md#direct-a2a-requests">the wire contract and test limits</a>.</p>
 
-<p><strong>Durable Codex peer handoff (source in progress).</strong>
-Negotiated ACP peer-input v2 retains the mailbox cursor until the original
-client confirms durable custody. The SDK stores a bounded private inbox,
-recovers pending deliveries and reconnects its native proxy with the same
-delivery ID. Native <code>thread/queue/addOnce</code> requires a matching Codex
-build with persistent acceptance receipts; older servers refuse without an
-unsafe enqueue fallback. Runtime compaction health checks respect the session's
+<p><strong>Codex peer mailbox (source in progress).</strong>
+Negotiated ACP peer-input v3 keeps each peer frame unread in the mailbox until
+the model returns that frame's acknowledgement token. The SDK's Codex owner
+presents scode's offer through <code>scode_inbox</code>, wakes an idle root
+with one ordinary <code>thread/queue/add</code> under a three-submission
+journal, and reconnects its native proxy without replaying a request. A server
+that does not answer the thread's mailbox methods is not admitted. Runtime
+compaction health checks respect the session's
 tool allowlist. Real ACP stdio and CLI compaction cases cover receipt loss and
-restricted-session continuation; SDK proxy-process cases cover restart,
-backpressure and transport recovery. These are source/test changes, not a
+restricted-session continuation; SDK proxy-process cases cover owner restart,
+wake budgets and transport recovery. These are source/test changes, not a
 production deployment or a Box lifecycle acceptance. See the
-<a href="docs/design/codex-native-queue-callback.md">queue contract</a>.</p>
+<a href="docs/design/peer-mailbox-delivery.md">mailbox delivery contract</a>.</p>
 
 <h4>2. Tool usage — file operations</h4>
 <table>
@@ -4709,7 +4723,6 @@ namespace for the new TUI work.</p>
 <table>
   <thead><tr><th>Task</th><th>Description</th><th>Status</th></tr></thead>
   <tbody>
-    <tr><td>3.1</td><td>Collapsible tool output. For tool results longer than N lines (default 15), show a summary with an <code>[+] Expand</code> hint.</td><td>Planned</td></tr>
     <tr><td>3.2</td><td>Syntax-highlighted tool results. Apply syntect highlighting to bash stdout / <code>read_file</code> content / <code>REPL</code> output. PR #184 adds <code>format_repl_result</code> + <code>render_stdout_stderr_block</code> so REPL tool results also get proper formatting.</td><td><strong>Shipped</strong> (PR #180, #184)</td></tr>
     <tr><td>3.3</td><td>Tool call timeline. Show a compact summary after all tool calls complete: <code>🔧 bash → ✓ | read_file → ✓ | edit_file → ✓ (3 tools, 1.2s)</code>.</td><td><strong>Shipped</strong> (PR #180)</td></tr>
     <tr><td>3.4</td><td>Diff-aware <code>edit_file</code> display. Render a colored unified diff. The <code>EditFileOutput</code> schema already carries <code>original_file</code>, <code>old_string</code>, and <code>new_string</code>, so no schema change is needed; the CLI computes the diff in-process. Defensively strip any <code>\n\nHook feedback:</code> suffix before <code>serde_json::from_str</code> so hook fire does not silently disable the preview.</td><td>Planned</td></tr>
@@ -4833,7 +4846,6 @@ impact, lowest implementation cost first:</p>
   <li><strong>Phase 0</strong> — module decomposition</li>
   <li><strong>Phase 1.1–1.2</strong> — status bar with live tokens</li>
   <li><strong>Phase 2.4</strong> — main-stream pacing</li>
-  <li><strong>Phase 3.1</strong> — collapsible tool output</li>
   <li><strong>Phase 2.1</strong> — live markdown rendering</li>
   <li><del>Phase 3.2</del> — <strong>shipped</strong> (PR #180 + #184)</li>
   <li><strong>Phase 3.4</strong> — diff-aware edit display</li>
@@ -4974,7 +4986,6 @@ bounded chunks, and retained layouts have both entry and byte limits.</p>
   <tbody>
     <tr><td>Next</td><td>Keep an unfinished composer draft when a question takes focus</td><td>Codex keeps composer state under its bottom-pane views. Scode clears input_value when ShowQuestion and ClearQuestion run. Reproduce a question arriving during a Unicode draft/paste, then separate composer state from temporary answer state, including cursor ownership.</td><td>Reuse the same draft and paste store; no duplicate editor loop. Preserve bytes and cursor through answer, cancellation, pager handoff and resize.</td></tr>
     <tr><td>Next</td><td>Search prior prompts while preserving an unfinished draft</td><td>Codex documents Ctrl-R preview and cancellation restoring the original draft. Scode has no reverse search: iocraft TextInput walks the session's prompt history with Up/Down (seeded on resume), and help no longer advertises the rustyline Ctrl-R. Implement one owner over that prompt history.</td><td>No history parsing or allocation on ordinary typing; bounded matches, exact draft/paste restoration on cancel, unchanged input latency and idle writes.</td></tr>
-    <tr><td>Next</td><td>Inspect complete historical tool output and diffs</td><td>Current cards truncate results and retain full source in the session. Add on-demand inspection through existing terminal pager ownership and persisted tool identities. Compare against Codex disclosure without retaining a second conversation viewport.</td><td>Load details only on request; release them on close. Measure large outputs, pager exit, cancellation and RSS growth.</td></tr>
     <tr><td>Later</td><td>Find text in the current conversation, including collapsed tool results</td><td>Current /search targets workspace files. Use an unambiguous conversation action over existing session records; Codex's bounded incremental search is a useful reference. Keep file search semantics.</td><td>Bound bytes scanned per input turn, support cancellation and large sessions, keep stable result identities and avoid a permanent duplicate text index.</td></tr>
     <tr><td>Later</td><td>Edit a proposed plan in an external editor and review the changed source</td><td>CCB exposes an editor action. Reuse scode's existing editor handoff and the engine's saved-plan comparison; a changed file requires fresh review. Verify CLI and ACP retain the same approval semantics.</td><td>No polling while idle; restore terminal, draft and cancellation after editor failure. Measure reopen latency on long documents.</td></tr>
   </tbody>

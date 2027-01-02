@@ -821,6 +821,13 @@ async fn stream_prose_preview_response(
     request: &MessageRequest,
 ) -> io::Result<()> {
     let control = prose_preview_control(request);
+    prose_gate(
+        &control,
+        "request_ready",
+        "request_release",
+        "request received",
+    )
+    .await?;
     let document = control["document"].as_str().unwrap_or(PROSE_PREVIEW_DOC);
     let chunk_chars =
         usize::try_from(control["chunk_chars"].as_u64().unwrap_or(12).clamp(1, 1024)).unwrap_or(12);
@@ -832,12 +839,7 @@ async fn stream_prose_preview_response(
     let (prefix, rest) = template.split_once("event: content_block_delta").unwrap();
     let (_, suffix) = rest.split_once("event: content_block_stop").unwrap();
     socket.write_all(prefix.as_bytes()).await?;
-    if let Some(ready) = control["start_ready"].as_str() {
-        std::fs::write(ready, "stream connected")?;
-    }
-    if let Some(release) = control["start_release"].as_str() {
-        wait_for_fixture_release(release).await?;
-    }
+    prose_gate(&control, "start_ready", "start_release", "stream connected").await?;
     for (index, chunk) in chars.chunks(chunk_chars).enumerate() {
         if let Some(windows) = &windows {
             windows.before_chunk(index).await?;
@@ -857,15 +859,20 @@ async fn stream_prose_preview_response(
             windows.after_chunk(index)?;
         }
     }
-    if let Some(ready) = control["ready"].as_str() {
-        std::fs::write(ready, "all deltas sent")?;
-    }
-    if let Some(release) = control["release"].as_str() {
-        wait_for_fixture_release(release).await?;
-    }
+    prose_gate(&control, "ready", "release", "all deltas sent").await?;
     socket
         .write_all(format!("event: content_block_stop{suffix}").as_bytes())
         .await?;
+    Ok(())
+}
+
+async fn prose_gate(control: &Value, ready: &str, release: &str, notice: &str) -> io::Result<()> {
+    if let Some(path) = control[ready].as_str() {
+        std::fs::write(path, notice)?;
+    }
+    if let Some(path) = control[release].as_str() {
+        wait_for_fixture_release(path).await?;
+    }
     Ok(())
 }
 
@@ -1601,7 +1608,7 @@ fn subagent_events_step(request: &MessageRequest, scenario: Scenario) -> Subagen
         |rest: &str| with_subagent_release(request, child("subagent_slow_child", rest));
     match (scenario, done) {
         (Scenario::SubagentEventsSync | Scenario::SubagentEventsSyncSlow, None) => {
-            subagent_sync_launch(scenario, child)
+            subagent_sync_launch(scenario, child, subagent_model(request))
         }
         (Scenario::SubagentEventsBackground, None) => SubagentStep::Tools(vec![
             (
@@ -1696,6 +1703,20 @@ fn subagent_child_answer(request: &MessageRequest) -> String {
     }
 }
 
+/// The model a `SUBAGENT_MODEL:<name>` prompt token has the parent name for
+/// its child, in place of the scenario's own.
+fn subagent_model(request: &MessageRequest) -> Option<String> {
+    request.messages.iter().rev().find_map(|message| {
+        message.content.iter().rev().find_map(|block| match block {
+            InputContentBlock::Text { text } => text
+                .split_whitespace()
+                .find_map(|token| token.strip_prefix("SUBAGENT_MODEL:"))
+                .map(str::to_string),
+            _ => None,
+        })
+    })
+}
+
 fn with_subagent_release(request: &MessageRequest, prompt: String) -> String {
     match subagent_release_path(request) {
         Some(path) => format!("{prompt} SUBAGENT_RELEASE:{}", json!(path)),
@@ -1746,24 +1767,25 @@ fn cohost_delegate_step(request: &MessageRequest) -> SubagentStep {
 fn subagent_sync_launch(
     scenario: Scenario,
     child: impl FnOnce(&str, &str) -> String,
+    model: Option<String>,
 ) -> SubagentStep {
-    SubagentStep::Tools(vec![(
-        "toolu_events_sync",
-        "Agent",
-        agent_call_input(
-            "sync child",
-            &child(
-                if scenario == Scenario::SubagentEventsSyncSlow {
-                    "subagent_slow_child"
-                } else {
-                    "subagent_tool_child"
-                },
-                "list the workspace",
-            ),
-            "general-purpose",
-            false,
+    let mut input = agent_call_input(
+        "sync child",
+        &child(
+            if scenario == Scenario::SubagentEventsSyncSlow {
+                "subagent_slow_child"
+            } else {
+                "subagent_tool_child"
+            },
+            "list the workspace",
         ),
-    )])
+        "general-purpose",
+        false,
+    );
+    if let Some(model) = model {
+        input["model"] = json!(model);
+    }
+    SubagentStep::Tools(vec![("toolu_events_sync", "Agent", input)])
 }
 
 fn subagent_events_sse(request: &MessageRequest, scenario: Scenario) -> String {

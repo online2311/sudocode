@@ -23,7 +23,7 @@ TCP binding elects it; a private random token and the exact config hash prevent
 an entry from adopting another configuration on that port. Each entry forwards
 the standard MCP stream; it has no Agent receiver. The owner reuses
 `connectCodex`, `connectScode`, `registerScodeMcpTools`, the direct A2A helpers and
-the existing callback implementation. There is one native observer and one
+the mailbox owner. There is one native observer and one
 scode connection per Agent. No Nexus daemon, CA or credential issuer is added.
 
 Inventory is read through the existing native proxy. A qualifying thread has
@@ -90,7 +90,7 @@ actor audit, command policy and retirement implementation.
 
 Windows acceptance must exercise actual registration, cold task launch,
 first-frontend close with the second frontend still open, the surviving native
-send/original SID and distinct inbound callback, then normal owner retirement
+send/original SID and distinct inbound wake, then normal owner retirement
 and removal of only the private test task. Source or scheduler command success
 does not satisfy that installed-native acceptance. Registration and XML plans
 are private machine state; upgrade/rollback waits for the selected owner to
@@ -144,11 +144,14 @@ Peer reception defaults to the configured exact-name allowlist, including when
 the list is empty. For an explicitly selected network-wide installation,
 `--init-codex --peer-policy node-namespace` admits untrusted peer data from that
 verified Node namespace. It applies only after the actual owned session's
-actor/SID/namespace audit succeeds, retains the same SID filter, bounded lane,
-provenance wrapper and no-replay behavior, and does not grant send/tool authority.
+actor/SID/namespace audit succeeds. Under it the session negotiates no sender
+list, so scode offers the unread frames of every sender in that namespace. An
+offer stays bound to the owned session and its thread, keeps the same byte
+bound, and is committed only by the model's ACK token. The policy does not
+grant send/tool authority.
 Other authenticated Agents in that namespace can then supply peer context;
-this is not a claim that they share an owner or are online. Fixed-session
-callbacks and existing configs keep their exact-name allowlists. Directory
+this is not a claim that they share an owner or are online. Existing
+configs keep their exact-name allowlists. Directory
 visibility alone never enables the wider policy.
 
 Legacy responses retain the equal-cwd requirement. A trusted operator can now
@@ -226,6 +229,14 @@ fails) is therefore `resumable`: the binding stays pending and the same
 operation runs again. The bridge does not auto-retry `recovery_required`
 bindings.
 
+The time limits keep that distinction. The Node operator command has 30 s to
+answer; without an answer the issuance is Unknown. The stages after issuance
+share 60 s, and the adapter reports their expiry as `resumable`, after at most
+5 s for closing its scode. The bridge allows the whole adapter 100 s, so the
+adapter's own limits expire first. A kill at the bridge's limit says nothing
+about issuance and stays Unknown. Codex threads enroll one after another; a
+pending one is retried after as long as its last attempt took, at least 2 s.
+
 An operation is its claim and its workspace and, while it is in flight, the
 Node operator command (`nexusArgv`) that may issue for it. The scode launch
 policy in the operator record is not part of it. A completed operation replays
@@ -291,10 +302,20 @@ durability on Windows or power-loss acceptance.
 
 A restarted owner turns an interrupted provisioning record into
 `recovery_required`. A failed ready profile keeps its actor/profile and reports
-disconnected. Refresh, unload/reload and restart do not replay sends. Logs and
+disconnected. `--recover-claude-binding SESSION_ID --config FILE` finishes the
+original operation of a Claude Code session: the Node operator answers from its
+receipt, and an operation it may have sent without one stays
+`recovery_required`. An operation it never received is issued then, for the
+first time. `scode_status`
+reports `recovery-required` with that exact command, and the running bridge
+attaches once it has succeeded. A previous bridge of the same session that was
+still waiting for its adapter can also settle the record: its `pending` or
+`ready` is adopted. A starting Claude bridge settles its own
+session's record only, since the directory is shared. Refresh, unload/reload and restart do not replay sends. Logs and
 status distinguish attachment from directory visibility; an unavailable native
-inventory prevents tool admission. Callback errors remain pending/Unknown and
-are not automatically replayed.
+inventory prevents tool admission. A wake error is reported as
+`delivery_blocked`; its frames stay unread in scode's mailbox and a submitted
+wake ID is never sent again.
 
 Operators can sample an already listening owner with
 `scode-acp-bridge --observe-codex-owner --config FILE`. The command authenticates
@@ -303,17 +324,51 @@ each actor, thread, delivery state, verified receiver attachment, input owner an
 running build when available. A stopped owner causes the command to exit with an
 error. A receiver on an older owner can have unknown attachment or build.
 
-After the configured enrollment operator completes the original claim, run
-`--recover-codex-binding THREAD_ID --config GLOBAL_FILE` with the shared
-owner stopped. Recovery holds the owner's exclusive endpoint while it checks
-the saved claim, workspace mapping, actor settings, profile and ACP session
-and publishes the ready binding. Missing records or conflicting frozen
-fields leave the binding in its prior state. Running it again verifies the
-ready binding without issuing credentials or starting ACP.
+`--recover-codex-binding THREAD_ID --config GLOBAL_FILE` finishes a thread's
+original enrollment, whether or not the shared owner runs. It first completes
+the operation through the configured adapter, unless a completed result
+exists; an operation the Node operator never received is issued then, for the
+first time. Then the one writer settles the binding after checking the saved
+claim, workspace mapping, actor settings, profile and ACP session: the command
+while it holds the owner's exclusive endpoint, or else the running owner. The
+owner reads the local records of a loaded `recovery_required` thread every 5 s
+and at every start, without contacting the Node, and logs an unchanged answer
+once. The command reports `ready`, or `completed` if no owner has settled the
+binding within 10 s. Conflicting fields leave the binding in its prior state.
+Running it again verifies the ready binding without issuing credentials or
+starting ACP. A `ready` binding is final: no writer can replace it with another
+state.
+
+A refused tool call names the command and its own thread, without local paths.
+`--observe-codex-owner` prints the exact command as `recovery`.
+
+The Codex window tells the user without a tool call. Setup installs a
+`UserPromptSubmit` hook (`--codex-notice`) in `$CODEX_HOME/hooks.json`. For a
+`recovery_required` thread it returns a `systemMessage`, which Codex shows below
+the prompt: it starts no turn and does not enter the model's history. It shows
+once per enrollment operation (`<threadId>.notice` beside the binding keeps the
+operation ID). `pending` and `provisioning` show nothing, since they can still
+finish. The hook reads local files only, and prints nothing for anything it
+cannot read. Codex trusts a hook by its whole entry, timeout included, and its
+position in the file, so the command names a script at a fixed path, an update rewrites only the
+script, and a new hook goes last. An update does not put back a hook the user
+removed. Codex skips an untrusted hook without waiting in `codex exec` and for
+app-server clients; only its TUI asks. The notice is optional: when it cannot be
+installed, setup says so and completes. Measured with native Codex 0.180.0 on
+macOS, in its own process and through a shared app server.
+
+On Windows Codex runs a hook in the session's shell, PowerShell or cmd, so the
+command starts `cmd.exe` on a batch file, which reads the same in both. Batch
+does not parse the input: it starts Node while any stuck thread has no
+`.notice` file, and Node decides for the current one. Starting the shell takes
+about 0.3 s, so on Windows the hook is a `Stop` hook: it runs after the reply
+instead of delaying it. Its timeout is 60 s, because Codex shows an error when a
+hook runs out of time and a first PowerShell start can be slow. An `async` hook is no alternative: native Codex 0.180.0
+did not deliver its `systemMessage`.
 
 When the issuer has already completed the original operation under a new
 Node operator, `--original-grant FILE` lets the same command finish the SDK
-stages of a held enrollment. Both SDK grants must select the same store.
+stages of a held enrollment while the shared owner is stopped. Both SDK grants must select the same store.
 The saved reservation authenticates the original grant (legacy hash or
 recorded Node command). The current native operator must return its verified
 offline receipt for that actor and operation. Only then can the SDK start or
@@ -329,6 +384,11 @@ native nor ACP sessions, performs no enrollment, and returns
 `prepared:true, startedAgent:false`. Its exclusive endpoint is the same one
 used by the runtime, so it cannot prepare against a running global owner.
 
+The profile may be the fixed-session entry's own config file. Of that file the
+bridge takes the scode launch options (`scodeArgv`, `workspace`, `env`,
+`acpSessionId`, `startupTimeoutMs`, `closeTimeoutMs`, `protocolLog`,
+`stderrLog`); its other keys belong to the fixed-session entry.
+
 An explicit existing mapping can retain deliberately different native and ACP
 workspaces. Both canonical paths and the original ACP SID are frozen separately;
 new enrollments still require their claimed native and ACP workspace to match.
@@ -343,29 +403,33 @@ naturally before the global owner loads its profile. The normal authenticated
 available. Merely installing the global entry does not retire a private
 launch-time override or old receiver.
 
-## Programmatic mailbox reception
+## Mailbox reception
 
-The SDK's explicit `CodexAutojoinConfig.mailbox` path negotiates scode
-`peerInput` v3. scode retains unread frames and accepts only model ACK tokens;
+Each owned scode session negotiates scode
+`peerInput` version 3. scode retains unread frames and accepts only model ACK tokens;
 the SDK forwards its bounded presentation unchanged through `scode_inbox`.
 The elected owner journals each wake slot before one ordinary native
 `thread/queue/add` request. Complete queue/history observations, the unresolved
 delay and the three-slot limit bound resubmission. It never starts an interrupted
 queue. On unload or owner exit, it drains an ACK already in flight before
-closing its ACP child. Legacy v2 inboxes remain immutable, with cutover outcomes
-in a separate hash-only ledger after the old owner has exited.
+closing its ACP child.
 
-The initializer writes `peerInputVersion: 3` in new configurations. The default
+The initializer writes `peerInputVersion: 3`, the marker of a mailbox profile.
+Every entry that serves, observes, installs or changes the bridge refuses a
+runtime file without that marker and prints how to replace the file. The
+launcher of the ordinary Codex command reads only the native command and starts
+from any runtime file of valid shape. The
+[SDK instructions](../../sdk/typescript/README.md#global-native-codex-attachment)
+give the message and the recovery. The default
 peer policy admits the names in `--peers`. The SDK checks that scode confirmed
 those names before opening the session. An empty list leaves every conversation
-pending. Existing configurations without a version and configurations created
-with `--peer-input-version 2` use the durable callback.
+pending.
 
-For version 3 the owner admits each thread with `codexMailboxAdmission`, with one 8192-byte bound for MCP results and queue
+The owner admits each thread with `codexMailboxAdmission`, with one 8192-byte bound for MCP results and queue
 submissions, and a check that the thread's actual server answers its mailbox
 methods, as [Native admission](peer-mailbox-delivery.md#native-admission)
 describes. This path uses the stock app-server queue, so its installer
-preflight connects to the server without requiring durableQueueAddOnce and
+preflight connects to the server and
 reports `checkedAt: "attach"`.
 
 The [native mailbox fixture](../../sdk/typescript/README.md#native-mailbox-presentation-fixture)

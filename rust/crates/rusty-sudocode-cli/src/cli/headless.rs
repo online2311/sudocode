@@ -130,7 +130,7 @@ fn read_input(prompt: &str, signal: &AtomicI32) -> Result<String, Error> {
             Ok(Err(error)) => return Err(error.into()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("stdin reader disconnected".into())
+                return Err("stdin reader disconnected".into());
             }
         }
     }
@@ -286,6 +286,7 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
             options.reasoning_effort,
             options.auth_mode,
             persisted,
+            None,
         )?;
         let execution = (|| -> Result<(), Error> {
             // Keep one-shot transcripts resumable by id, while preventing a
@@ -342,7 +343,7 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                     Ok(event) => event,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err("engine disconnected without TurnComplete".into())
+                        return Err("engine disconnected without TurnComplete".into());
                     }
                 };
                 match event {
@@ -406,7 +407,7 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                             "input":serde_json::from_str::<Value>(&input).unwrap_or(Value::Null), "reason":reason,
                         }));
                     }
-                    EngineEvent::HostContextRequest { id } => {
+                    EngineEvent::HostContextRequest { id, .. } => {
                         cli.engine_handle
                             .commands
                             .send(EngineCommand::HostContextAnswer {
@@ -461,7 +462,7 @@ pub(crate) fn run(options: HeadlessOptions) -> Result<(), Error> {
                     }
                     EngineEvent::Error { message }
                     | EngineEvent::TurnFailed { message, .. }
-                    | EngineEvent::PromptRejected { message } => return Err(message.into()),
+                    | EngineEvent::PromptRejected { message, .. } => return Err(message.into()),
                     EngineEvent::Notice { text } if options.verbose => eprintln!("{text}"),
                     EngineEvent::GoalStopped(goal) if options.verbose => {
                         eprintln!("{}", goal.notice());

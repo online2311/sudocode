@@ -44,6 +44,9 @@ pub(crate) struct GetMcpPromptRequest {
 }
 
 pub struct CliToolExecutor {
+    #[cfg(unix)]
+    vault: Option<(std::path::PathBuf, String)>,
+    pub(crate) host_services: Option<Arc<dyn engine_core::HostServices>>,
     pub(crate) managed_mcp: runtime::managed_tools::Slot,
     runtime_observation: Option<Arc<dyn runtime::runtime_status::RuntimeObservationHost>>,
     allowed_tools: Option<AllowedToolSet>,
@@ -88,6 +91,9 @@ impl CliToolExecutor {
     }
 
     fn check_allowed_tool(&self, name: &str) -> Result<(), ToolError> {
+        if !runtime::managed_dispatch::tool_allowed(name) {
+            return Err(ToolError::new("policy_denied"));
+        }
         if self.allowed_tools.as_ref().is_some_and(|allowed| {
             !allowed.contains(name) && !allowed.contains(&tools::canonicalize_tool_name(name))
         }) {
@@ -110,6 +116,9 @@ impl CliToolExecutor {
             allowed_tools,
             tool_registry,
             mcp_state,
+            host_services: None,
+            #[cfg(unix)]
+            vault: None,
             question_prompter: Mutex::new(None),
             abort_signal: None,
             mailbox: None,
@@ -277,12 +286,18 @@ impl ToolExecutor for CliToolExecutor {
     }
 
     fn managed_mcp(&self, name: &str, input: &str) -> Option<Arc<runtime::managed_tools::Turn>> {
+        if runtime::managed_dispatch::enabled() {
+            return None;
+        }
         self.managed_mcp
             .active()
             .filter(|turn| turn.intercepts(name, input))
     }
 
     fn is_concurrency_safe(&self, name: &str, input: &str) -> bool {
+        if runtime::managed_dispatch::enabled() {
+            return false;
+        }
         if let Some(turn) = self.managed_mcp(name, input) {
             return turn.parallel(name);
         }
@@ -336,6 +351,46 @@ impl ToolExecutor for CliToolExecutor {
         input: &str,
         ctx: &runtime::ToolDispatchContext,
     ) -> Result<ToolOutput, ToolError> {
+        if runtime::managed_dispatch::enabled() {
+            self.check_allowed_tool(tool_name)?;
+            let denied = || ToolError::new("policy_denied");
+            if ctx.parent_assistant_message.is_none()
+                || ctx.task_turn.is_none()
+                || ctx.external_a2a.is_some()
+                || ctx.child_todos.is_some()
+                || self.tool_registry.has_runtime_tool(tool_name)
+                || self
+                    .abort_signal
+                    .as_ref()
+                    .is_some_and(runtime::HookAbortSignal::is_aborted)
+            {
+                return Err(denied());
+            }
+            let id = ctx
+                .tool_use_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(denied)?;
+            let args = parse_tool_call_input(input).map_err(|_| denied())?;
+            // Keep the native task writer on this turn's worker. A detached
+            // blocking task could outlive a revoked or cancelled dispatch.
+            return match tool_name {
+                "get_goal" | "update_goal" | "TodoWrite" => {
+                    self.tool_registry.execute_with_abort_and_context(
+                        tool_name,
+                        &args,
+                        self.abort_signal.as_ref(),
+                        Some(ctx),
+                    )
+                }
+                "read_file" | "write_file" => {
+                    runtime::managed_dispatch::forward_file(tool_name, id, &args).await
+                }
+                _ => return Err(denied()),
+            }
+            .map(ToolOutput::text)
+            .map_err(ToolError::new);
+        }
         self.check_call(tool_name, input, ctx)?;
         let operation = ctx
             .background_tasks
@@ -377,6 +432,51 @@ impl ToolExecutor for CliToolExecutor {
 }
 
 impl CliToolExecutor {
+    #[cfg(unix)]
+    pub(crate) fn bind_vault(&mut self, session_id: &str) {
+        self.vault = crate::vault::socket().map(|path| (path, session_id.to_owned()));
+    }
+
+    async fn execute_host_tool(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        ctx: &runtime::ToolDispatchContext,
+    ) -> Result<Option<ToolOutput>, ToolError> {
+        let interactive_host = || {
+            self.host_services
+                .as_deref()
+                .filter(|_| ctx.external_a2a.is_none() && ctx.parent_assistant_message.is_some())
+                .ok_or_else(|| ToolError::new("This tool requires an interactive host"))
+        };
+        #[cfg(unix)]
+        if let Some((path, session)) = self
+            .vault
+            .as_ref()
+            .filter(|_| matches!(name, "vault_list" | "vault_use"))
+        {
+            let output = crate::vault::invoke(path, session, name, input, interactive_host()?)
+                .await
+                .ok_or_else(|| {
+                    ToolError::new(
+                        "Vault operation unavailable or denied. Check the target before retrying.",
+                    )
+                })?;
+            return Ok(Some(ToolOutput::text(output)));
+        }
+        if name == "Skill" {
+            if let Some(skill) = tools::host_skill_name(input) {
+                let body = interactive_host()?
+                    .load_skill(skill.to_owned())
+                    .await
+                    .map_err(ToolError::new)?;
+                let output = tools::render_host_skill(input, body).map_err(ToolError::new)?;
+                return Ok(Some(ToolOutput::text(output)));
+            }
+        }
+        Ok(None)
+    }
+
     async fn execute_registered(
         &self,
         tool_name: &str,
@@ -407,6 +507,9 @@ impl CliToolExecutor {
 
         if ctx.interview && tool_name == "AskUserQuestion" {
             return self.ask_in_interview(value, ctx).await;
+        }
+        if let Some(result) = self.execute_host_tool(&tool_name, &value, ctx).await? {
+            return Ok(result);
         }
         if tool_name == "AskUserQuestion"
             && self
@@ -1109,6 +1212,11 @@ pub fn permission_policy(
         .with_permission_rules(feature_config.permission_rules())
         .with_tool_requirement(FINISH, PermissionMode::ReadOnly)
         .with_tool_requirement(DRAFT, PermissionMode::ReadOnly);
+    let base = if crate::vault_available() && tool_registry.has_runtime_tool("vault_use") {
+        base.with_executor_review("vault_use")
+    } else {
+        base
+    };
     let base = if memory.is_enabled() {
         let context = runtime::memory::MemoryContext::resolve(
             None,

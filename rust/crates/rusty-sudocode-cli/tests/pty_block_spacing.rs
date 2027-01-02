@@ -41,7 +41,11 @@ fn finish(sess: &mut PtySession) {
 }
 
 fn rows(sess: &PtySession) -> Vec<String> {
-    sess.render(|screen| screen.raw().rows(0, screen.raw().size().1).collect())
+    sess.render(raw_rows)
+}
+
+fn raw_rows(screen: &pty_expect::Screen<'_>) -> Vec<String> {
+    screen.raw().rows(0, screen.raw().size().1).collect()
 }
 
 fn position(rows: &[String], needle: &str) -> usize {
@@ -70,7 +74,7 @@ fn assert_gap(rows: &[String], before: usize, after: usize, blank_rows: usize) {
     );
 }
 
-fn expected_file_frames(env: &TestEnv) -> BTreeMap<&'static str, usize> {
+fn expected_file_receipts(env: &TestEnv) -> BTreeMap<&'static str, usize> {
     let store = SessionStore::from_cwd(env.workspace_root()).unwrap();
     let saved = store.load_session("latest").unwrap().session;
     let mut calls = BTreeMap::new();
@@ -139,31 +143,22 @@ fn expected_file_frames(env: &TestEnv) -> BTreeMap<&'static str, usize> {
     expected
 }
 
-fn assert_file_frames(sess: &PtySession, expected: &BTreeMap<&str, usize>, final_text: &str) {
+fn assert_file_receipts(sess: &PtySession, expected: &BTreeMap<&str, usize>, final_text: &str) {
     let rows = rows(sess);
     let intro = assistant_position(&rows, "Spacing intro.");
     let end = assistant_position(&rows, final_text);
     assert!(intro < end, "transcript out of order: {rows:#?}");
     let headers: Vec<_> = (intro + 1..end)
-        .filter(|&row| rows[row].starts_with("╭─ Bash("))
-        .collect();
-    let caps: Vec<_> = (intro + 1..end)
-        .filter(|&row| rows[row].trim() == "╰─")
+        .filter(|&row| rows[row].starts_with("╭─ "))
         .collect();
     assert_eq!(
         headers.len(),
         expected.values().sum::<usize>(),
-        "each persisted file command must have its own frame: {rows:#?}"
+        "each persisted file command must have a receipt: {rows:#?}"
     );
-    assert_eq!(
-        caps.len(),
-        headers.len(),
-        "one completed frame per call: {rows:#?}"
-    );
-    for (index, &header) in headers.iter().enumerate() {
-        let before = if index == 0 { intro } else { caps[index - 1] };
-        // Live progress is transient and is absent from replay. Each visible
-        // block still has one blank row around it.
+    let mut shown = BTreeMap::new();
+    let mut before = intro;
+    for &header in &headers {
         let progress: Vec<_> = (before + 1..header)
             .filter(|&row| rows[row].contains('⟳'))
             .collect();
@@ -173,59 +168,43 @@ fn assert_file_frames(sess: &PtySession, expected: &BTreeMap<&str, usize>, final
         } else {
             assert_gap(&rows, before, header, 1);
         }
-    }
-    assert_gap(&rows, *caps.last().unwrap(), end, 1);
-    let mut shown = BTreeMap::new();
-    for (&header, &cap) in headers.iter().zip(&caps) {
-        let body = &rows[header + 1..cap];
-        let markers: Vec<_> = ["ONE", "TWO"]
+        let first = (header + 1..end)
+            .find(|&i| rows[i].contains("_START"))
+            .unwrap();
+        let title = rows[header..first]
+            .iter()
+            .map(|s| s.strip_prefix("│ ").unwrap_or(s))
+            .collect::<String>();
+        let marker = ["ONE", "TWO"]
             .into_iter()
-            .filter(|marker| {
-                body.iter()
-                    .any(|row| row.contains(&format!("{marker}_START")))
-            })
-            .collect();
-        assert_eq!(
-            markers.len(),
-            1,
-            "each frame must contain one file result: {rows:#?}"
-        );
-        let marker = markers[0];
+            .find(|marker| title.contains(&format!("cat spacing-{}.txt", marker.to_lowercase())))
+            .unwrap_or_else(|| panic!("missing actual command: {rows:#?}"));
         *shown.entry(marker).or_default() += 1;
-        let first = header + 1 + position(body, &format!("{marker}_START"));
-        let last = header + 1 + position(body, &format!("{marker}_END"));
-        assert!(first < last, "log markers out of order: {rows:#?}");
-        assert_eq!(last - first, 3, "log blank lines are content: {rows:#?}");
+        assert!(
+            rows[first].contains(&format!("{marker}_START")),
+            "{rows:#?}"
+        );
+        let last = first + 3;
+        assert!(rows[last].contains(&format!("{marker}_END")), "{rows:#?}");
         assert!(rows[first + 1..last].iter().all(|row| row.trim() == "│"));
-        let preamble = &rows[header + 1..first];
-        if !preamble.is_empty() {
-            // A model-supplied description can truncate even a short command's
-            // title on a narrow terminal. Its command and separator are body
-            // content; neither may introduce padding before the file output.
-            assert_eq!(preamble.len(), 2, "unexpected tool body rows: {rows:#?}");
-            assert_eq!(
-                preamble[0].trim(),
-                format!("│ $ cat spacing-{}.txt", marker.to_lowercase()),
-                "a truncated title must reveal the actual command: {rows:#?}"
-            );
-            let rule = preamble[1]
-                .trim()
-                .strip_prefix("│ ")
-                .unwrap_or_else(|| panic!("separator must stay inside its frame: {rows:#?}"));
-            assert!(
-                !rule.is_empty() && rule.chars().all(|ch| ch == '─'),
-                "command/output separator must have no padding: {rows:#?}"
-            );
-        }
+        assert!(
+            rows[header + 1..=last]
+                .iter()
+                .all(|row| row.starts_with('│')),
+            "{rows:#?}"
+        );
+        assert_eq!(rows[last + 1].trim(), "╰─", "{rows:#?}");
+        before = last + 1;
     }
+    assert_gap(&rows, before, end, 1);
     assert_eq!(
         &shown, expected,
-        "rendered file frames must match the persisted commands"
+        "rendered receipts must match the persisted commands"
     );
 }
 
 fn assert_transcript(sess: &PtySession, expected: &BTreeMap<&str, usize>) {
-    assert_file_frames(sess, expected, "Spacing done.");
+    assert_file_receipts(sess, expected, "Spacing done.");
     let rows = rows(sess);
     let code_start = position(&rows, "CODE_START");
     let code_end = position(&rows, "CODE_END");
@@ -297,7 +276,7 @@ fn roundtrip(width: u16) {
         common::DEFAULT_TIMEOUT,
         "completed transcript",
     );
-    let expected = expected_file_frames(&env);
+    let expected = expected_file_receipts(&env);
     assert_transcript(&sess, &expected);
     finish(&mut sess);
     let mut resumed = start(&env, true, width);
@@ -376,7 +355,7 @@ fn wrapped_submitted_input_keeps_the_text_gutter_live_and_on_resume() {
 }
 
 #[test]
-fn repeated_file_read_has_one_frame_per_saved_command() {
+fn repeated_file_read_has_one_receipt_per_saved_command() {
     let env = TestEnv::new_mock("repeated-file-spacing");
     for (file, body) in [
         ("spacing-one.txt", "ONE_START\n\n\nONE_END\n"),
@@ -429,9 +408,9 @@ fn repeated_file_read_has_one_frame_per_saved_command() {
         common::DEFAULT_TIMEOUT,
         "completed file batch",
     );
-    let expected = expected_file_frames(&env);
+    let expected = expected_file_receipts(&env);
     assert_eq!(expected, BTreeMap::from([("ONE", 2), ("TWO", 1)]));
-    assert_file_frames(&sess, &expected, final_text);
+    assert_file_receipts(&sess, &expected, final_text);
     finish(&mut sess);
     let mut resumed = start(&env, true, 100);
     common::expect_screen_settled(
@@ -440,7 +419,7 @@ fn repeated_file_read_has_one_frame_per_saved_command() {
         common::DEFAULT_TIMEOUT,
         "replayed file batch",
     );
-    assert_file_frames(&resumed, &expected, final_text);
+    assert_file_receipts(&resumed, &expected, final_text);
     finish(&mut resumed);
 }
 
@@ -505,12 +484,6 @@ fn blank_rows_above(rows: &[String], first_live_row: usize) -> usize {
         .count()
 }
 
-fn last_row(rows: &[String], needle: &str) -> usize {
-    rows.iter()
-        .rposition(|row| row.contains(needle))
-        .unwrap_or_else(|| panic!("missing {needle}: {rows:#?}"))
-}
-
 #[test]
 fn live_area_sits_one_blank_row_below_history() {
     let env = TestEnv::new_mock("live-area-edge");
@@ -528,7 +501,7 @@ fn live_area_sits_one_blank_row_below_history() {
     // Without colour the input box is drawn between two rules; the upper
     // rule is the live area's first row.
     let fresh = rows(&sess);
-    let banner_end = last_row(&fresh, "╰");
+    let banner_end = position(&fresh, "╰");
     let upper_rule = banner_end
         + 1
         + fresh[banner_end + 1..]
@@ -547,26 +520,26 @@ fn live_area_sits_one_blank_row_below_history() {
     );
 
     let marker = common::turn_status_marker(&sess);
-    sess.send(&format!(
-        "{}\r",
-        env.prompt("Spin for a while", "spinner_activity")
-    ))
-    .unwrap();
-    common::expect_screen(
+    let prompt = "Spin for a while +中文 +🚀";
+    sess.send(&format!("{}\r", env.prompt(prompt, "spinner_activity")))
+        .unwrap();
+    // Running can paint the spinner before InputCommitted appends the echo.
+    // Inspect both in one frame while the spinner is still animated.
+    let (_, running) = common::expect_screen_rows_snapshot(
         &sess,
-        |screen| screen.contains("Working"),
+        |screen| screen.contains(prompt) && screen.contains("Working"),
         common::DEFAULT_TIMEOUT,
-        "spinner shown",
+        "submitted prompt and spinner shown together",
+        raw_rows,
     );
-    let running = rows(&sess);
-    let spinner = last_row(&running, "Working");
+    let spinner = position(&running, "Working");
     assert_eq!(
         blank_rows_above(&running, spinner),
         1,
         "mid-turn: {running:#?}"
     );
     assert!(
-        running[spinner - 2].contains("Spin for a while"),
+        running[spinner - 2].contains(prompt),
         "mid-turn: {running:#?}"
     );
     common::expect_turn_complete_after(
@@ -576,7 +549,7 @@ fn live_area_sits_one_blank_row_below_history() {
         "spinner turn completed",
     );
     let done = rows(&sess);
-    let status = last_row(&done, "turn 1 ·");
+    let status = position(&done, "turn 1 ·");
     assert_eq!(
         blank_rows_above(&done, status),
         1,

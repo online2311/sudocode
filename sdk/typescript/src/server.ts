@@ -5,11 +5,12 @@ import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { runScodeMcp } from './mcp';
 import { runCodexMcp, runCodexMcpOwner, observeCodexOwner, prepareCodexMcp, prepareExistingCodexBinding, prepareWindowsCodexOwner, launchCodexFromConfig, recoverCompletedCodexBinding } from './codexMcp';
+import { codexNotice } from './codexNotice';
 import { installCommandShutdownSignals } from './lifecycle';
 import { runCodexEnrollment, prepareCodexEnrollment, refreshCodexProfiles } from './codexEnrollment';
 import { installCodexMcp, checkCodexNative } from './codexSetup';
 import { captureReceiverOwner } from './receiverOwner';
-import { claudeDeliver, claudeWatch, runClaudeMcp } from './claudeAutojoin';
+import { claudeDeliver, claudeWatch, recoverClaudeBinding, runClaudeMcp } from './claudeAutojoin';
 import { setupClaude } from './claudeSetup';
 import { setupCodex } from './codexA2aSetup';
 import { updateAttachments } from './a2aUpdate';
@@ -58,11 +59,12 @@ async function main(): Promise<void> {
     'init-codex': {type:'boolean'}, 'native-codex': {type:'string'}, 'native-argv': {type:'string'},
     'native-env-file': {type:'string'},
     enrollment: {type:'string'}, peers: {type:'string'}, port: {type:'string'},
-    'peer-policy': {type:'string'}, 'peer-input-version': {type:'string'},
+    'peer-policy': {type:'string'},
     'bind-codex': {type:'boolean'}, binding: {type:'string'},
+    'recover-claude-binding': {type:'string'},
     'recover-codex-binding': {type:'string'}, 'original-grant': {type:'string'},
     'enroll-codex': {type:'boolean'}, 'refresh-codex-profiles': {type:'boolean'},
-    'claude-watch': {type:'boolean'}, 'claude-deliver': {type:'boolean'}, claude: {type:'boolean'},
+    'claude-watch': {type:'boolean'}, 'claude-deliver': {type:'boolean'}, claude: {type:'boolean'}, 'codex-notice': {type:'boolean'},
     'init-codex-operator': {type:'boolean'}, 'nexus-operator': {type:'string'}, 'scode-argv': {type:'string'}, 'scode-env': {type:'string'},
     'setup-claude': {type:'boolean'}, issuer: {type:'string'}, 'node-data-dir': {type:'string'}, 'nexus-enroll': {type:'string'},
     'nexus-enroll-argv': {type:'string'}, 'config-root': {type:'string'}, 'claude-command': {type:'string'}, 'claude-argv': {type:'string'},
@@ -96,17 +98,19 @@ async function main(): Promise<void> {
       + '  Use --native-argv JSON_ARGV instead of --native-codex to preserve an official wrapper command.\n'
       + '  --native-env-file PRIVATE_JSON pins the complete native environment, including CODEX_HOME.\n'
       + '  --peer-policy node-namespace explicitly accepts peer DATA from the verified Node namespace; default: allowlist.\n'
-      + '  --peer-input-version 3 reads admitted peer frames through scode_inbox and wakes an idle root; default for new configs: 3.\n'
+      + '  The profile reads admitted peer frames through scode_inbox and wakes an idle root.\n'
       + 'scode-acp-bridge --bind-codex --config FILE --binding EXISTING_MAPPING_FILE  (prepare only, while bridge is stopped)\n'
-      + 'scode-acp-bridge --recover-codex-binding THREAD_ID --config FILE [--original-grant FILE]  (verify a completed enrollment or finish SDK setup from an issued receipt while the owner is stopped)\n'
+      + 'scode-acp-bridge --recover-codex-binding THREAD_ID --config FILE [--original-grant FILE]  (finish a thread\'s original enrollment, also while Codex is open; issues no second credential. --original-grant needs the owner stopped)\n'
       + 'scode-acp-bridge --codex --config FILE  (global Codex MCP entry)\n'
       + 'scode-acp-bridge --observe-codex-owner --config FILE  (read receiver status from an existing owner)\n'
       + 'scode-acp-bridge --claude --config FILE  (Claude Code MCP entry: one Agent per session, no launch flag)\n'
+      + 'scode-acp-bridge --recover-claude-binding SESSION_ID --config FILE  (finish the original enrollment of a session whose scode_status says recovery-required; issues no second credential)\n'
       + 'scode-acp-bridge --claude-watch --config FILE  (Claude Code SessionStart and CwdChanged hook: watch the session\'s delivery spool)\n'
       + 'scode-acp-bridge --claude-deliver --config FILE  (Claude Code FileChanged asyncRewake hook: exit 2 with new deliveries)\n'
+      + 'scode-acp-bridge --codex-notice --config FILE  (Codex hook: say once in the window that this conversation could not join)\n'
       + 'scode-acp-bridge --launch-codex --config FILE -- NATIVE_ARGS  (ordinary foreground launch; preserves configured user review)\n'
       + 'scode-acp-bridge --install-codex --config FILE --command-entry PUBLIC_CODEX  (one-time installation of a prepared authorized machine)\n'
-      + 'scode-acp-bridge --check-codex-native --config FILE  (read-only receiver capability check on the existing native daemon)\n'
+      + 'scode-acp-bridge --check-codex-native --config FILE  (read-only check that the runtime reaches its existing native daemon)\n'
       + 'scode-acp-bridge --prepare-codex-owner --config FILE  (prepare Windows current-user task; does not register/start it)\n'
       + 'scode-acp-bridge --enroll-codex --config OWNER_GRANT  (operator adapter, public JSON stdin)\n'
       + 'scode-acp-bridge --refresh-codex-profiles --config OWNER_GRANT  (republish enrolled actors\' profiles under the current launch policy)\n'
@@ -222,10 +226,20 @@ async function main(): Promise<void> {
     if(text){process.stderr.write(text);process.exitCode=2;}
     return;
   }
+  if(values['codex-notice']){
+    if(Object.entries(values).some(([key,value])=>value!==undefined&&!['config','codex-notice'].includes(key)))throw new Error('--codex-notice takes only --config');
+    codexNotice(values.config,await hookInput(),output=>{fs.writeSync(1,output);});
+    return;
+  }
   if(values.claude){
     if(Object.entries(values).some(([key,value])=>value!==undefined&&!['config','claude'].includes(key)))throw new Error('--claude takes only --config');
     installCommandShutdownSignals();
     await runClaudeMcp(values.config);return;
+  }
+  if(values['recover-claude-binding'] !== undefined){
+    if(Object.keys(values).some(key=>!['config','recover-claude-binding'].includes(key)))throw new Error('--recover-claude-binding takes only --config');
+    console.log(JSON.stringify(await recoverClaudeBinding(values.config,values['recover-claude-binding'])));
+    return;
   }
   if(values['recover-codex-binding'] !== undefined){
     if(Object.keys(values).some(key=>!['config','recover-codex-binding','original-grant'].includes(key)))throw new Error('Select one binding recovery mode');
@@ -234,7 +248,7 @@ async function main(): Promise<void> {
   }
   if(values['bind-codex']){
     if(values.init||values['init-codex']||values.codex||values['codex-owner']||values.scode||values.workspace
-      ||values['session-id']||values['native-codex']||values['native-argv']||values['native-env-file']||values.enrollment||values.peers||values.port||values['peer-policy']||values['peer-input-version'])throw new Error('Select one preparation mode');
+      ||values['session-id']||values['native-codex']||values['native-argv']||values['native-env-file']||values.enrollment||values.peers||values.port||values['peer-policy'])throw new Error('Select one preparation mode');
     if(!values.binding||!path.isAbsolute(values.binding))throw new Error('--binding must be an absolute private mapping file');
     console.log(JSON.stringify(await prepareExistingCodexBinding(values.config,JSON.parse(fs.readFileSync(values.binding,'utf8')))));
     return;
@@ -248,11 +262,10 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(prepareCodexMcp(values.config,values['native-env-file']
       ? {codexArgv:nativeArgv,env:JSON.parse(fs.readFileSync(values['native-env-file'],'utf8'))} : nativeArgv,JSON.parse(values.enrollment??'null'),
       JSON.parse(values.peers??'null'),__filename,values.port===undefined?undefined:Number(values.port),
-      values['peer-policy'] as 'allowlist'|'node-namespace'|undefined,values['command-entry'],
-      values['peer-input-version']===undefined?undefined:Number(values['peer-input-version']) as 2|3)));
+      values['peer-policy'] as 'allowlist'|'node-namespace'|undefined,values['command-entry'])));
     return;
   }
-  if(values['native-codex']||values['native-argv']||values['native-env-file']||values.enrollment||values.peers||values.port||values['peer-policy']||values['peer-input-version'])throw new Error('Codex initializer fields require --init-codex');
+  if(values['native-codex']||values['native-argv']||values['native-env-file']||values.enrollment||values.peers||values.port||values['peer-policy'])throw new Error('Codex initializer fields require --init-codex');
   if (values.init) {
     const executable = values.scode;
     const workspace = values.workspace;
@@ -271,8 +284,8 @@ async function main(): Promise<void> {
     return;
   }
   if (values.scode || values.workspace || values['session-id']) throw new Error('init fields require --init');
-  // The standalone package changes only the launch surface. Ownership, policy,
-  // wire handling and callback behavior stay in the existing shared host.
+  // The standalone package changes only the launch surface. Ownership, policy
+  // and wire handling stay in the existing shared host.
   installCommandShutdownSignals();
   if(values.codex && values['codex-owner'])throw new Error('Select one Codex entry mode');
   if(values['codex-owner'])await runCodexMcpOwner(values.config);

@@ -346,6 +346,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         &mut self,
         blocks: Vec<ContentBlock>,
         echoes: &[crate::turn_input::InputEcho],
+        prompt: &str,
     ) -> Result<Vec<ContentBlock>, RuntimeError> {
         let mut blocks = self.inject_date_context(blocks);
         blocks = self.inject_model_context(blocks);
@@ -358,9 +359,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             let unapproved = store
                 .unapproved_reminder()
                 .filter(|_| !crate::interview::asks_for_draft(&blocks));
-            let (turn, reminder) = crate::session_tasks::TaskTurn::begin_async(store, ticket)
-                .await
-                .map_err(RuntimeError::new)?;
+            let (turn, reminder) =
+                crate::session_tasks::TaskTurn::begin_async_with_prompt(store, ticket, prompt)
+                    .await
+                    .map_err(RuntimeError::new)?;
             self.task_turn = Some(turn);
             let reminders: Vec<_> = reminder.into_iter().chain(unapproved).collect();
             (!reminders.is_empty()).then(|| reminders.join("\n"))
@@ -417,7 +419,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 _ => None,
             })
             .unwrap_or_default();
-        let blocks = self.inject_turn_context(blocks, &echoes).await?;
+        let blocks = self.inject_turn_context(blocks, &echoes, &label).await?;
         // A direct prompt has no echo.
         let by_user = echoes.is_empty()
             || echoes
@@ -750,7 +752,22 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             })
         });
         let assistant = build_assistant_message(events);
-        if assistant.is_err() && !response.cancelled {
+        // Streaming may have displayed reasoning before there was an answer.
+        // Appending a failure marker and a continuation prompt at this point
+        // changes the history and prevents a provider from redelivering an
+        // already committed reply. Keep signed blocks and tool checkpoints.
+        let interrupted_reasoning = response.assistant_index.is_none()
+            && response
+                .error
+                .as_ref()
+                .is_some_and(|error| error.stream_continuation_delay().is_some())
+            && assistant.as_ref().is_ok_and(|reply| {
+                reply.message.blocks.iter().all(|block| {
+                    matches!(block, ContentBlock::Thinking { signature, .. }
+                        if signature.as_deref().is_none_or(str::is_empty))
+                })
+            });
+        if (assistant.is_err() || interrupted_reasoning) && !response.cancelled {
             if let Some(error) = response.error.take() {
                 // An accepted request can report input usage without a reply.
                 if let Some(usage) = usage_on_failure {

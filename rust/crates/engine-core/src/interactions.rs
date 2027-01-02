@@ -493,6 +493,7 @@ impl SessionInteractions {
                 continue;
             }
             let action = engine_events::InputAction::Submit {
+                ack: engine_events::InputAck::Commit,
                 client_id: format!("interaction:{}:{}", interaction.id, interaction.revision),
                 draft: None,
                 input: Box::new(input),
@@ -502,7 +503,7 @@ impl SessionInteractions {
             // Hold the receipt lock until admission finishes: a running turn
             // can commit a steering input immediately.
             let state = {
-                let (_, state, _) = crate::session::admit_input(delegate, action, sink)?;
+                let state = crate::session::admit_input(delegate, action, sink)?.state;
                 delivery.emitted.insert(receipt);
                 state
             };

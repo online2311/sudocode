@@ -27,7 +27,7 @@ engine-host = { path = "../engine-host" }
 crossterm = "0.28"
 futures = "0.3"
 indicatif = "0.17"
-iocraft = { git = "https://github.com/sudoprivacy/iocraft.git", rev = "a62cbbe44cb8a171dc9785d924959d4ac59c5809" }
+iocraft = { git = "https://github.com/sudoprivacy/iocraft.git", rev = "a62cbbe44cb8a171dc9785d924959d4ac59c5809", features = ["unstable-output-streams"] }
 dialoguer = { version = "0.11", features = ["fuzzy-select"] }
 pulldown-cmark = "0.13"
 # v19 fixes buffered-input stalls when the external printer is enabled (#977).
@@ -35,16 +35,17 @@ rustyline = "=19.0.0"
 runtime = { path = "../runtime" }
 # ACP renderer (server + stdio/ws transports) moved out of `runtime`.
 engine-acp = { path = "../engine-acp" }
+a2a.workspace = true
 # Owner-bound credential checks for the builtin vault tools, from the same
 # definitions the nexus runtime uses (transport primitives, X.509 parsing).
 lib = { workspace = true, features = ["transport"] }
 nexus-vfs-client = { path = "../nexus-vfs-client" }
 plugins = { path = "../plugins" }
-regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 telemetry = { path = "../telemetry" }
 serde = { version = "1", features = ["derive"] }
 smol = "2"
+subprocess.workspace = true
 shell-words = "1"
 serde_json.workspace = true
 service-host = { path = "../service-host" }
@@ -69,6 +70,7 @@ rcgen = "0.14"
 workspace = true
 
 [dev-dependencies]
+contracts.workspace = true
 kernel = { workspace = true }
 managed-agent = { workspace = true }
 scode-test-support.workspace = true
@@ -142,6 +144,6 @@ test = false
 
 # The live Vault acceptance mints with nexus's certgen. Its crate needs protoc,
 # so it is a Linux-only dev-dependency, as in runtime and nexusd-cohost, plus
-# wherever e2e/vault-live/run-native.sh sets `--cfg vault_live` (macOS).
+# wherever e2e/vault-live/lib.sh sets `--cfg vault_live` (macOS and Windows).
 [target.'cfg(any(target_os = "linux", vault_live))'.dev-dependencies]
 nexus-raft = { workspace = true }

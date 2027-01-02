@@ -568,19 +568,26 @@ fn fixture(workspace: &HarnessWorkspace) -> PathBuf {
 /// invoking compaction helpers directly. These numbers are NOT a claim about
 /// the provider's tokenizer: the subsequent request is checked independently.
 fn budget_fixture(env: &TestEnv) -> PathBuf {
+    budget_fixture_with_thinking(env, None)
+}
+
+fn budget_fixture_with_thinking(env: &TestEnv, mut thinking: Option<ContentBlock>) -> PathBuf {
     let mut session = Session::new().with_workspace_root(env.workspace_root());
     session.model = Some("claude-sonnet-4-6".into());
+    let thinking_tokens = thinking.as_ref().map_or(0, runtime::estimate_block_tokens);
     for index in 0..10 {
         let prefix = format!("PROJECT_ALPHA decision {index}: ");
         let text = prefix.clone() + &"x".repeat(5_997 - prefix.len());
         let message = if index % 2 == 0 {
             ConversationMessage::user_text(text)
         } else {
-            ConversationMessage::assistant(vec![ContentBlock::Text { text }])
+            let mut blocks: Vec<_> = thinking.take().into_iter().collect();
+            blocks.push(ContentBlock::Text { text });
+            ConversationMessage::assistant(blocks)
         };
         session.push_message(message).unwrap();
     }
-    assert_eq!(estimate_session_tokens(&session), 15_000);
+    assert_eq!(estimate_session_tokens(&session), 15_000 + thinking_tokens);
     let path = env.workspace_root().join("history.jsonl");
     session.save_to_path(&path).unwrap();
     path
@@ -1071,6 +1078,49 @@ fn transport_retries_share_the_operation_budget_and_keep_source_history() {
     assert!(requests.iter().all(|request| {
         is_compaction_request(request) && request["messages"].to_string().contains("decision 0")
     }));
+}
+
+#[test]
+fn compaction_privacy_rejection_tries_only_the_text_projection() {
+    const PRIVATE_THINKING: &str = "synthetic private thinking";
+    for rejects_projection in [false, true] {
+        let mode = if rejects_projection {
+            "budget-privacy-both-rejected"
+        } else {
+            "budget-privacy-projection"
+        };
+        let provider = Provider::new(mode);
+        let env = budget_env(mode, &provider);
+        let path = budget_fixture_with_thinking(
+            &env,
+            Some(ContentBlock::Thinking {
+                thinking: PRIVATE_THINKING.into(),
+                signature: Some("fixture-signature".into()),
+            }),
+        );
+        let before = Session::load_from_path(&path).unwrap();
+        let (code, screen) = compact_env(&env, &path);
+        let after = Session::load_from_path(&path).unwrap();
+        let report = after.last_compaction_report.as_ref().unwrap();
+        assert_eq!(report.attempts, 2, "{screen}");
+        assert_eq!(report.completed_responses, usize::from(!rejects_projection));
+        if rejects_projection {
+            assert_ne!(code, 0);
+            assert!(screen.contains("privacy_rejected"), "{screen}");
+            assert_eq!(after.messages(), before.messages());
+            assert_eq!(after.compaction, before.compaction);
+        } else {
+            assert_eq!(code, 0, "{screen}");
+            assert!(estimate_session_tokens(&after) < estimate_session_tokens(&before));
+        }
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(is_compaction_request));
+        let sent = |index: usize| requests[index]["messages"].to_string();
+        assert!(sent(0).contains(PRIVATE_THINKING));
+        assert!(!sent(1).contains(PRIVATE_THINKING));
+        assert!(sent(1).contains("PROJECT_ALPHA decision 0"));
+    }
 }
 
 #[test]
@@ -3308,6 +3358,7 @@ fn anthropic_checkpoint_response(
             _ => format!("<summary>Consolidated checkpoint {number}: preserve project ALPHA and pending deployment. Next: verify tests.</summary>"),
         };
     if compaction
+        && !truncated
         && request
             .to_string()
             .contains("Optional checkpoint metadata:")
@@ -3379,6 +3430,16 @@ fn model_compaction_response(
             "400 Bad Request",
             json!({"type":"error","error":{"type":"invalid_request_error","message":format!("internal deployment rejected model={} max_tokens={}", request["model"], request["max_tokens"])}}),
         )
+    } else if mode == "budget-privacy-both-rejected"
+        || (mode == "budget-privacy-projection"
+            && request["messages"]
+                .to_string()
+                .contains("synthetic private thinking"))
+    {
+        (
+            "422 Unprocessable Entity",
+            json!({"type":"error", "error":{"type":"invalid_request_error", "code":"privacy_rejected", "message":"fixture privacy rejection"}}),
+        )
     } else if mode == "long-summary-fallback" && number == 1 {
         (
             "400 Bad Request",
@@ -3426,22 +3487,32 @@ fn assert_retained_image_requests(requests: &[Value], mode: &str) {
         }));
     assert!(checkpoints[0]["tools"].is_array());
     assert!(checkpoints[1]["tools"].is_null());
-    let first_request = checkpoints[0].to_string();
-    let initial_cap: u64 = first_request
-        .split("This run requires the entire summary to fit within ")
-        .nth(1)
-        .unwrap()
-        .split(" tokens")
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let summary_cap = |request: &Value| -> u64 {
+        request
+            .to_string()
+            .split("This run requires the entire summary to fit within ")
+            .nth(1)
+            .unwrap()
+            .split(" tokens")
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let initial_cap = summary_cap(checkpoints[0]);
+    let retry_cap = summary_cap(checkpoints[1]);
     assert!(initial_cap >= 512);
     if mode == "budget-truncated-then-success" {
-        assert_eq!(checkpoints[1]["max_tokens"], json!(initial_cap));
+        assert_eq!(retry_cap, initial_cap);
     } else {
-        assert!(checkpoints[1]["max_tokens"].as_u64().unwrap() < initial_cap);
+        assert!(retry_cap < initial_cap);
     }
+    let description = runtime::agent_description::DESCRIPTION_OUTPUT_TOKENS as u64;
+    assert_eq!(
+        checkpoints[1]["max_tokens"],
+        json!((retry_cap + description).min(12_000)),
+        "the peer description has room of its own"
+    );
 }
 
 fn assert_delegated_manifest(workspace: &HarnessWorkspace) {
@@ -3910,26 +3981,45 @@ fn compaction_chrome_cancel_clears_phase_and_preserves_history_and_queue() {
 
 #[test]
 fn compaction_chrome_failure_clears_phase_and_preserves_history() {
-    let provider = Provider::new("chrome-error");
-    let (_env, path, mut cli) = chrome_compaction_session(&provider, false);
-    let before = Session::load_from_path(&path).unwrap();
-    provider.response_released.store(true, Ordering::Relaxed);
-    common::expect_screen(
-        &cli,
-        |view| !chrome_is_compacting(view) && view.contains("history preserved"),
-        Duration::from_secs(30),
-        "failed checkpoint reports preserved history without stale busy phase",
-    );
-    common::expect_screen(
-        &cli,
-        |view| view.contains("/help"),
-        Duration::from_secs(30),
-        "idle footer restored after failure",
-    );
-    chrome_exit(&mut cli);
-    let after = Session::load_from_path(&path).unwrap();
-    assert_eq!(after.messages(), before.messages());
-    assert_eq!(after.compaction, before.compaction);
+    for automatic in [false, true] {
+        let provider = Provider::new("chrome-error");
+        let (_env, path, mut cli) = chrome_compaction_session(&provider, automatic);
+        let before = Session::load_from_path(&path).unwrap();
+        provider.response_released.store(true, Ordering::Relaxed);
+        common::expect_screen(
+            &cli,
+            |view| {
+                !chrome_is_compacting(view)
+                    && common::screen_contains(view, "fixture summarizer unavailable")
+                    && common::screen_contains(view, "history preserved")
+            },
+            Duration::from_secs(30),
+            "failed checkpoint reports the provider error and preserves history",
+        );
+        common::expect_screen(
+            &cli,
+            |view| {
+                if automatic {
+                    view.contains("queued: CHROME_INITIAL_TASK")
+                        && chrome_footer(view).contains("↑ edit queued")
+                } else {
+                    view.contains("/help")
+                }
+            },
+            Duration::from_secs(30),
+            "editor is idle with any unsent input available",
+        );
+        chrome_exit(&mut cli);
+        assert!(provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(is_compaction_request));
+        let after = Session::load_from_path(&path).unwrap();
+        assert_eq!(after.messages(), before.messages());
+        assert_eq!(after.compaction, before.compaction);
+    }
 }
 
 fn chrome_footer(view: &str) -> &str {

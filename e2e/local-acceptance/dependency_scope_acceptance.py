@@ -244,6 +244,12 @@ def workflow_scope(output, environment):
     for name in journeys:
         assert [line for line in step(name) if line.startswith("        if:")] == [
             "        if: needs.one-nexus-vfs-pin.outputs.a2a_required == 'true'"], name
+    # The two-hour comparisons run in their own workflow, not per queue entry.
+    comparisons = (SOURCE / ".github/workflows/managed-performance.yml").read_text(encoding="utf-8")
+    assert "NEXUS_A2A_NATIVE_BENCHMARK_DIR" not in workflow
+    nightly = comparisons.splitlines()
+    assert nightly[nightly.index("  schedule:") + 1].startswith("    - cron: ")
+    assert "          NEXUS_A2A_NATIVE_BENCHMARK_DIR: " in comparisons
     mailbox_upload = "Retain mailbox fault inventory and exact case results"
     syscall_upload = "Retain native syscall fault evidence"
     order = [lines.index(step(name)[0]) for name in [*journeys, mailbox_upload, syscall_upload]]
@@ -1211,6 +1217,16 @@ def run(output):
         commit("Update queue workflow or selection script")
         ci_scope(queue_base, product_required, benchmark=benchmark_required, live_required=False,
                  clippy_required=product_required)
+        command("git", "switch", "--detach", queue_base)
+    for path, managed, rust in [
+            ("rust/crates/rusty-sudocode-cli/tests/pty_managed_native_live.rs", True, True),
+            ("e2e/terminal-resize/gui.html", True, False),
+            ("e2e/terminal-resize/paint.cjs", True, False),
+            ("e2e/terminal-resize/managed-benchmark.py", True, False),
+            ("e2e/terminal-resize/README.md", False, False)]:
+        write(path, "Changed single fixture input.\n")
+        commit("Change a managed terminal validation input")
+        ci_scope(queue_base, managed, cohost_required=False, live_required=rust, clippy_required=rust)
         command("git", "switch", "--detach", queue_base)
     command("git", "switch", queue_branch)
     assert product() == original_binary

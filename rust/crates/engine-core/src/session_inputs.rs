@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use engine_events::{
-    ContentBlock, EngineCommand, EngineEvent, InputAction, InputState, PendingInput, PromptContext,
-    TurnInput,
+    ContentBlock, EngineCommand, EngineEvent, EscapeAction, InputAck, InputAction, InputState,
+    PendingInput, PromptContext, TurnInput,
 };
 use runtime::turn_input::{Brings, TurnInputInbox};
 use serde_json::{json, Value};
@@ -15,16 +15,35 @@ use crate::input_queue::{QueuedInput, TurnInputCoordinator};
 /// further attempt has a suffix such as `#2`.
 const MAX_CLIENT_ID_BYTES: usize = 500;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Receipt {
+    ack: InputAck,
     client_id: String,
     draft: Option<Value>,
     context: Option<PromptContext>,
+    after_cancel: bool,
+}
+
+impl Receipt {
+    fn can_steer(&self) -> bool {
+        // A context precondition belongs to new-turn admission. Image
+        // preparation already runs at the runtime's steering boundary.
+        self.context
+            .as_ref()
+            .is_none_or(|context| context.expected_context.is_none())
+    }
+}
+
+impl QueuedInput<Receipt> {
+    fn is_host_command(&self) -> bool {
+        self.is_command && self.input.text.trim() != "/compact"
+    }
 }
 
 struct State {
     queue: TurnInputCoordinator<Receipt>,
     accepted: HashMap<String, u64>,
+    prompt_history: Vec<String>,
     revision: u64,
     used_by: UsedBy,
     background_watched: bool,
@@ -60,6 +79,7 @@ impl Default for State {
         Self {
             queue: TurnInputCoordinator::new(),
             accepted: HashMap::new(),
+            prompt_history: Vec::new(),
             revision: 0,
             used_by: UsedBy::Nobody,
             background_watched: false,
@@ -73,6 +93,9 @@ impl Default for State {
         }
     }
 }
+
+/// What a direct call is told when the session cannot start it now.
+pub(crate) const DIRECT_BUSY: &str = "Session is busy; the direct call was not started";
 
 #[derive(Default)]
 pub(crate) struct SessionInputs(Mutex<State>, tokio::sync::Notify);
@@ -91,6 +114,14 @@ impl Drop for InteractionControlLease {
     }
 }
 
+pub(crate) struct InputActionResult {
+    pub receipt: Value,
+    pub state: Option<InputState>,
+    pub cancel: bool,
+    pub prompt: Option<String>,
+    pub lifecycle_released: bool,
+}
+
 impl State {
     fn is_published(&self) -> bool {
         self.used_by != UsedBy::Nobody
@@ -100,8 +131,232 @@ impl State {
         self.used_by == UsedBy::Client
     }
 
-    fn recall_human(&mut self) -> Value {
-        let items = self.queue.recall_human();
+    #[inline]
+    fn admit_action(
+        &mut self,
+        action: &InputAction,
+        inbox: Option<&TurnInputInbox>,
+    ) -> Result<(), String> {
+        if let Some(inbox) = inbox {
+            self.inbox = Some(inbox.clone());
+        }
+        if self.lifecycle_held.is_some_and(|owner| {
+            matches!(
+                owner,
+                Lifecycle::Host {
+                    allow_inputs: false,
+                    ..
+                }
+            )
+        }) && matches!(
+            action,
+            InputAction::Submit { .. }
+                | InputAction::QueueCommand { .. }
+                | InputAction::Flush
+                | InputAction::FlushOrCancel
+                | InputAction::Escape
+        ) {
+            return Err("Session control is changing; input was not admitted".into());
+        }
+        if !matches!(
+            action,
+            InputAction::AcquireLifecycle { .. } | InputAction::ReleaseLifecycle { .. }
+        ) {
+            let is_answer = matches!(action, InputAction::Submit { input, .. }
+                if matches!(input.source, engine_events::InputSource::Interaction(_)));
+            self.used_by = self.used_by.max(if is_answer {
+                UsedBy::Engine
+            } else {
+                UsedBy::Client
+            });
+        }
+        Ok(())
+    }
+
+    fn acquire_lifecycle(
+        &mut self,
+        token: u64,
+        allow_inputs: bool,
+        after_turn: bool,
+    ) -> Result<(), String> {
+        // Ordinary host prompts share the same admission rule as the
+        // native input queue: receipt work may overlap, binding changes
+        // may not. Destructive management retains the full fence.
+        let controls = if allow_inputs {
+            self.interaction_bindings
+        } else {
+            self.interaction_controls
+        };
+        if self.lifecycle_held.is_some()
+            || (!after_turn && self.queue.is_running())
+            || controls != 0
+        {
+            return Err("Session is busy; wait for the current turn or cancel it first".into());
+        }
+        self.lifecycle_held = Some(Lifecycle::Host {
+            token,
+            allow_inputs,
+        });
+        Ok(())
+    }
+
+    fn release_lifecycle(&mut self, token: u64) -> bool {
+        if matches!(self.lifecycle_held, Some(Lifecycle::Host { token: held, .. }) if held == token)
+        {
+            self.lifecycle_held = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn queue_command(
+        &mut self,
+        client_id: String,
+        command: engine_events::QueuedCommand,
+        delivery: engine_events::InputDelivery,
+    ) -> Result<u64, String> {
+        if client_id.is_empty() || command.text.trim().is_empty() {
+            return Err("command and clientId must not be empty".into());
+        }
+        if let Some(id) = self.accepted.get(&client_id) {
+            return Ok(*id);
+        }
+        let mut item =
+            QueuedInput::command(command.text, command.display).with_pasted(command.pasted);
+        item.receipt = Some(Receipt {
+            client_id: client_id.clone(),
+            after_cancel: delivery.is_steer() && self.queue.is_paused(),
+            ..Receipt::default()
+        });
+        let id = self.queue.enqueue(item).id;
+        self.accepted.insert(client_id, id);
+        Ok(id)
+    }
+
+    /// An Enter command sent after cancellation may run once the worker exits.
+    /// Older inputs and Tab submissions stay paused until an explicit resume.
+    fn native_command_index(&self) -> Option<usize> {
+        if self.queue.is_running() {
+            return None;
+        }
+        let mut entries = self.queue.entries();
+        if self.queue.is_paused() {
+            entries.position(|(item, _)| {
+                item.is_host_command() && item.receipt.as_ref().is_some_and(|r| r.after_cancel)
+            })
+        } else {
+            entries.next()?.0.is_host_command().then_some(0)
+        }
+    }
+
+    fn take_command(&mut self, token: u64) -> Option<engine_events::QueuedCommand> {
+        if self.lifecycle_held.is_some() || self.interaction_controls != 0 {
+            return None;
+        }
+        let index = self.native_command_index()?;
+        let input = self.queue.take_command_at(index)?.input;
+        if !self.queue.has_pending_input() {
+            self.queue.resume();
+        }
+        self.lifecycle_held = Some(Lifecycle::Host {
+            token,
+            allow_inputs: true,
+        });
+        Some(engine_events::QueuedCommand {
+            text: input.text,
+            display: input.display,
+            pasted: input.pasted,
+        })
+    }
+
+    fn snapshot(&self) -> InputState {
+        let mut pending: Vec<_> = self
+            .queue
+            .entries()
+            .filter_map(|(item, delivery)| {
+                item.receipt.as_ref().map(|receipt| PendingInput {
+                    active: self.queue.is_initial(item.input.id),
+                    command: item.is_command,
+                    id: item.input.id,
+                    client_id: receipt.client_id.clone(),
+                    display: item.input.display.clone(),
+                    pasted: item.input.pasted.clone(),
+                    source: item.input.source,
+                    delivery,
+                })
+            })
+            .collect();
+        pending.sort_unstable_by_key(|item| item.id);
+        InputState {
+            revision: self.revision,
+            active_turn_id: self.active_turn_id,
+            running: self.queue.is_running(),
+            paused: self.queue.is_paused(),
+            native_command_ready: self.native_command_index().is_some(),
+            escape: self.queue.escape(),
+            pending,
+        }
+    }
+
+    fn submit(
+        &mut self,
+        receipt: Receipt,
+        mut input: TurnInput,
+        delivery: engine_events::InputDelivery,
+        inbox: Option<&TurnInputInbox>,
+    ) -> Result<(u64, Option<String>), String> {
+        if receipt.client_id.is_empty() {
+            return Err("clientId must not be empty".into());
+        }
+        if receipt.client_id.len() > MAX_CLIENT_ID_BYTES {
+            return Err(format!(
+                "clientId must not exceed {MAX_CLIENT_ID_BYTES} bytes"
+            ));
+        }
+        if input.text.trim().is_empty() && input.attachments.is_empty() {
+            return Err("input must contain text or an attachment".into());
+        }
+        if let Some(id) = self.accepted.get(&receipt.client_id) {
+            Ok((*id, None))
+        } else {
+            // Prompt recall history records accepted human text once, even if
+            // it is later recalled or remains queued when the session closes.
+            let prompt =
+                (input.source == engine_events::InputSource::Human).then(|| input.text.clone());
+            self.prompt_history.extend(prompt.iter().cloned());
+            // Identity is allocated by the session, never trusted from the wire.
+            input.id = 0;
+            let is_command = input.source == engine_events::InputSource::Human
+                && is_isolated_command(&input.text);
+            let client_id = receipt.client_id.clone();
+            let item = QueuedInput {
+                input,
+                receipt: Some(receipt),
+                is_command,
+            };
+            if item.input.source == engine_events::InputSource::Human && delivery.is_steer() {
+                self.resume();
+            }
+            let id = if delivery.is_steer()
+                && !item.is_command
+                && self.queue.can_deliver()
+                && item.receipt.as_ref().is_none_or(Receipt::can_steer)
+            {
+                let input = self.queue.steer(item);
+                let id = input.id;
+                self.admit(vec![input], inbox);
+                id
+            } else {
+                self.queue.enqueue(item).id
+            };
+            self.accepted.insert(client_id, id);
+            Ok((id, prompt))
+        }
+    }
+
+    fn recall(&mut self, text_only: bool) -> Value {
+        let items = self.queue.recall_human(text_only);
         let mut recalled = Vec::with_capacity(items.len());
         for item in items {
             let meta = item.receipt.expect("session input receipt");
@@ -122,82 +377,6 @@ impl State {
                 .push(json!({"clientId":meta.client_id, "content":content, "draft":meta.draft}));
         }
         json!(recalled)
-    }
-
-    fn snapshot(&self) -> InputState {
-        let mut pending: Vec<_> = self
-            .queue
-            .entries()
-            .filter_map(|(item, delivery)| {
-                item.receipt.as_ref().map(|receipt| PendingInput {
-                    id: item.input.id,
-                    client_id: receipt.client_id.clone(),
-                    display: item.input.display.clone(),
-                    source: item.input.source,
-                    delivery,
-                })
-            })
-            .collect();
-        pending.sort_unstable_by_key(|item| item.id);
-        InputState {
-            revision: self.revision,
-            active_turn_id: self.active_turn_id,
-            running: self.queue.is_running(),
-            paused: self.queue.is_paused(),
-            pending,
-        }
-    }
-
-    fn submit(
-        &mut self,
-        client_id: String,
-        draft: Option<Value>,
-        mut input: TurnInput,
-        delivery: engine_events::InputDelivery,
-        context: Option<PromptContext>,
-        inbox: Option<&TurnInputInbox>,
-    ) -> Result<u64, String> {
-        if client_id.is_empty() {
-            return Err("clientId must not be empty".into());
-        }
-        if client_id.len() > MAX_CLIENT_ID_BYTES {
-            return Err(format!(
-                "clientId must not exceed {MAX_CLIENT_ID_BYTES} bytes"
-            ));
-        }
-        if input.text.trim().is_empty() && input.attachments.is_empty() {
-            return Err("input must contain text or an attachment".into());
-        }
-        if let Some(id) = self.accepted.get(&client_id) {
-            Ok(*id)
-        } else {
-            // Identity is allocated by the session, never trusted from the wire.
-            input.id = 0;
-            let is_command = input.source == engine_events::InputSource::Human
-                && is_isolated_command(&input.text);
-            let item = QueuedInput {
-                input,
-                receipt: Some(Receipt {
-                    client_id: client_id.clone(),
-                    draft,
-                    context,
-                }),
-                is_command,
-            };
-            if item.input.source == engine_events::InputSource::Human && delivery.is_steer() {
-                self.resume();
-            }
-            let id = if delivery.is_steer() && !item.is_command && self.queue.can_deliver() {
-                let input = self.queue.steer(item);
-                let id = input.id;
-                self.admit(vec![input], inbox);
-                id
-            } else {
-                self.queue.enqueue(item).id
-            };
-            self.accepted.insert(client_id, id);
-            Ok(id)
-        }
     }
 
     fn observe_notification(&mut self, event: &EngineEvent) -> bool {
@@ -243,8 +422,16 @@ impl State {
             if self.accepted.contains_key(&client_id) {
                 return false;
             }
-            let item = QueuedInput {
-                input: TurnInput {
+            let inbox = self.inbox.clone();
+            // Task completion is ordinary steering while a turn can receive
+            // input, or a queued follow-up while idle/cancelling. Use exactly
+            // the same admission/recovery path as human and peer submissions.
+            self.submit(
+                Receipt {
+                    client_id,
+                    ..Receipt::default()
+                },
+                TurnInput {
                     id: 0,
                     text,
                     display,
@@ -253,27 +440,10 @@ impl State {
                     brings,
                     attachments: Vec::new(),
                 },
-                receipt: Some(Receipt {
-                    client_id: client_id.clone(),
-                    draft: None,
-                    context: None,
-                }),
-                is_command: false,
-            };
-            // A completion is steered like a human steer: into the running
-            // turn at its next model boundary, or queued when no turn can take
-            // it. The REPL decides the same way. A turn that closes first
-            // refuses the admit, and the input goes back to the queue.
-            let id = if self.queue.can_deliver() {
-                let input = self.queue.steer(item);
-                let id = input.id;
-                let inbox = self.inbox.clone();
-                self.admit(vec![input], inbox.as_ref());
-                id
-            } else {
-                self.queue.enqueue(item).id
-            };
-            self.accepted.insert(client_id, id);
+                engine_events::InputDelivery::Steer,
+                inbox.as_ref(),
+            )
+            .expect("non-empty engine task completion");
             return true;
         }
         false
@@ -329,121 +499,128 @@ impl State {
 }
 
 impl SessionInputs {
+    pub(crate) fn enabled(&self) -> bool {
+        self.lock().is_published()
+    }
+
+    /// Finalization may overlap an external lifecycle lease. Leave that
+    /// history for the next finalizer or shutdown while the host owns it.
+    pub(crate) fn take_prompt_history(&self) -> Vec<String> {
+        let mut state = self.lock();
+        if state.lifecycle_held.is_some() {
+            return Vec::new();
+        }
+        std::mem::take(&mut state.prompt_history)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// An action returns a receipt and, only for an empty flush-or-cancel, cancellation.
+    /// Decide admission, queue changes and cancellation under the same lock.
     pub(crate) fn action(
         &self,
         action: InputAction,
         inbox: Option<&TurnInputInbox>,
-    ) -> Result<(Value, Option<InputState>, bool), String> {
+    ) -> Result<InputActionResult, String> {
         let mut state = self.lock();
-        if state.lifecycle_held.is_some_and(|owner| {
-            matches!(
-                owner,
-                Lifecycle::Host {
-                    allow_inputs: false,
-                    ..
-                }
-            )
-        }) && matches!(
-            action,
-            InputAction::Submit { .. } | InputAction::Flush | InputAction::FlushOrCancel
-        ) {
-            return Err("Session control is changing; input was not admitted".into());
-        }
-        if !matches!(
-            action,
-            InputAction::AcquireLifecycle { .. } | InputAction::ReleaseLifecycle { .. }
-        ) {
-            let is_answer = matches!(&action, InputAction::Submit { input, .. }
-                if matches!(input.source, engine_events::InputSource::Interaction(_)));
-            state.used_by = state.used_by.max(if is_answer {
-                UsedBy::Engine
-            } else {
-                UsedBy::Client
-            });
-        }
+        state.admit_action(&action, inbox)?;
+        let mut changed = true;
         let mut cancel = false;
+        let mut prompt = None;
+        let mut lifecycle_released = false;
         let mut receipt = json!({});
         match action {
+            InputAction::QueueCommand {
+                client_id,
+                command,
+                delivery,
+            } => {
+                receipt["id"] = json!(state.queue_command(client_id, command, delivery)?);
+            }
+            InputAction::TakeCommand { token } => {
+                let command = state.take_command(token);
+                changed = command.is_some();
+                if let Some(command) = command {
+                    receipt["command"] = json!(command);
+                }
+            }
             InputAction::Submit {
                 client_id,
+                ack,
                 draft,
                 input,
                 delivery,
                 context,
             } => {
-                receipt["id"] = json!(state.submit(
-                    client_id,
-                    draft,
-                    *input,
+                let (id, accepted) = state.submit(
+                    Receipt {
+                        client_id,
+                        ack,
+                        draft,
+                        context: context.map(|context| *context),
+                        after_cancel: false,
+                    },
+                    input,
                     delivery,
-                    context.map(|context| *context),
-                    inbox
-                )?);
+                    inbox,
+                )?;
+                receipt["id"] = json!(id);
+                prompt = accepted;
             }
-            InputAction::Flush => {
-                if state.queue.has_pending_followup() {
-                    state.flush_queue(inbox);
-                }
-                receipt["cancelled"] = json!(false);
-            }
-            InputAction::FlushOrCancel => {
-                if state.queue.is_running() {
-                    if state.queue.has_flushable_followup() {
-                        state.flush_queue(inbox);
-                    } else {
-                        cancel = true;
-                        state.pause(false);
+            InputAction::Flush | InputAction::FlushOrCancel | InputAction::Escape => {
+                let decision = state.queue.escape();
+                let interrupt =
+                    matches!(action, InputAction::Escape) && decision == EscapeAction::Interrupt;
+                let flush = decision != EscapeAction::Cancel && !interrupt;
+                receipt["flushed"] = json!(flush);
+                if flush {
+                    state.resume();
+                    if state.queue.can_deliver() {
+                        let inputs = state.queue.flush_selected(|item| {
+                            !item.is_command && item.receipt.as_ref().is_none_or(Receipt::can_steer)
+                        });
+                        state.admit(inputs, inbox);
                     }
-                } else if state.queue.has_pending_followup() {
-                    state.queue.resume();
+                } else if !matches!(action, InputAction::Flush) {
+                    cancel = state.queue.is_running();
+                    if cancel {
+                        state.pause(false);
+                        if interrupt {
+                            state.resume();
+                        }
+                    }
                 }
                 receipt["cancelled"] = json!(cancel);
             }
-            InputAction::Recall => {
-                receipt["recalled"] = state.recall_human();
+            InputAction::Recall | InputAction::RecallText => {
+                receipt["recalled"] = state.recall(matches!(action, InputAction::RecallText));
             }
             InputAction::Snapshot => {}
             InputAction::AcquireLifecycle {
                 token,
                 allow_inputs,
+                after_turn,
             } => {
-                // Ordinary host prompts share the same admission rule as the
-                // native input queue: receipt work may overlap, binding changes
-                // may not. Destructive management retains the full fence.
-                let controls = if allow_inputs {
-                    state.interaction_bindings
-                } else {
-                    state.interaction_controls
-                };
-                if state.lifecycle_held.is_some() || state.queue.is_running() || controls != 0 {
-                    return Err(
-                        "Session is busy; wait for the current turn or cancel it first".into(),
-                    );
-                }
-                state.lifecycle_held = Some(Lifecycle::Host {
-                    token,
-                    allow_inputs,
-                });
+                state.acquire_lifecycle(token, allow_inputs, after_turn)?;
             }
             InputAction::ReleaseLifecycle { token } => {
-                if state.lifecycle_held.is_some_and(
-                    |owner| matches!(owner, Lifecycle::Host { token: held, .. } if held == token),
-                ) {
-                    state.lifecycle_held = None;
-                }
+                lifecycle_released = state.release_lifecycle(token);
+                changed = lifecycle_released;
             }
         }
-        state.revision += 1;
+        state.revision += u64::from(changed);
         let snapshot = state.snapshot();
         receipt["state"] = json!(snapshot);
-        Ok((receipt, state.is_published().then_some(snapshot), cancel))
+        Ok(InputActionResult {
+            receipt,
+            state: (state.is_published() && changed).then_some(snapshot),
+            cancel,
+            prompt,
+            lifecycle_released,
+        })
     }
 
     pub(crate) async fn changed(&self) {
@@ -558,7 +735,7 @@ impl SessionInputs {
             || state.interaction_bindings != 0
             || !state.queue.can_start()
         {
-            return Err("Session is busy; the direct call was not started".into());
+            return Err(DIRECT_BUSY.into());
         }
         state.lifecycle_held = Some(Lifecycle::Direct);
         Ok(())
@@ -595,8 +772,10 @@ impl SessionInputs {
         state.is_published().then(|| state.snapshot())
     }
 
-    pub(crate) fn observe(&self, event: &EngineEvent) -> Option<InputState> {
-        if !matches!(
+    /// The sink orders these events before exposing them to either frontend.
+    #[inline]
+    pub(crate) fn observes(event: &EngineEvent) -> bool {
+        matches!(
             event,
             EngineEvent::TurnStarted { .. }
                 | EngineEvent::TurnComplete(_)
@@ -608,7 +787,12 @@ impl SessionInputs {
                 | EngineEvent::BackgroundTask(_)
                 | EngineEvent::SubagentCompletionReady(_)
                 | EngineEvent::CoordinatorCalled(_)
-        ) {
+        ) || matches!(event, EngineEvent::Compaction(progress)
+            if progress.trigger == "manual" && progress.status == engine_events::CompactionStatus::Failed)
+    }
+
+    pub(crate) fn observe(&self, event: &EngineEvent) -> Option<InputState> {
+        if !Self::observes(event) {
             return None;
         }
         let mut state = self.lock();
@@ -628,14 +812,25 @@ impl SessionInputs {
             EngineEvent::BackgroundTask(_)
             | EngineEvent::SubagentCompletionReady(_)
             | EngineEvent::CoordinatorCalled(_) => {}
-            EngineEvent::TurnStarted { .. } => {
+            EngineEvent::Compaction(_) => {
+                // The failure report precedes TurnFailed. An explicit resume
+                // between them must survive the worker's finalization.
+                if !state.queue.is_running() {
+                    return None;
+                }
+                state.queue.turn_failing();
+            }
+            EngineEvent::TurnStarted { inputs, .. } => {
+                state.active_turn_id = inputs.first().copied();
                 if state.queue.can_start() {
                     state.queue.start_turn();
                 }
                 let _ = state.queue.turn_started();
             }
             EngineEvent::InputCommitted(input) => {
-                state.queue.committed(input.id);
+                state
+                    .queue
+                    .commit_for_turn(input.id, |receipt| receipt.ack == InputAck::TurnEnd);
             }
             EngineEvent::InteractionDeliveryReturned(receipt) => {
                 for (_, receipt) in state.queue.return_interaction(*receipt) {
@@ -651,6 +846,7 @@ impl SessionInputs {
             }
             EngineEvent::TurnComplete(complete) => {
                 state.active_turn_id = None;
+                state.queue.complete_initial_deliveries();
                 if complete.cancelled {
                     state.queue.finish_failed_turn();
                 } else {
@@ -677,34 +873,85 @@ impl SessionInputs {
         {
             return None;
         }
-        let next = state
-            .queue
-            .lease_command(|_| true)
-            .or_else(|| state.queue.drain_next())?;
-        let inputs = next.inputs;
-        state.active_turn_id = inputs.first().map(|input| input.id);
-        let mut context = state
-            .queue
-            .entries()
-            .find(|(item, _)| Some(item.input.id) == state.active_turn_id)
-            .and_then(|(item, _)| item.receipt.as_ref())
-            .map_or_default(|receipt| {
-                receipt.context.clone().unwrap_or_else(|| PromptContext {
-                    trace_id: receipt.client_id.clone(),
-                    ..PromptContext::default()
-                })
-            });
-        context.input_views = inputs.iter().map(TurnInput::view).collect();
-        let mut blocks = Vec::new();
-        for input in inputs {
-            blocks.push(ContentBlock::Text { text: input.text });
-            blocks.extend(input.attachments);
+        let (first, _) = state.queue.entries().next()?;
+        if first.is_command {
+            // Isolated prompt commands (/grill-me, /teamwork, /swarm) run as
+            // normal prompts so collaboration_input / interview can handle them.
+            if is_isolated_command(&first.input.text) {
+                let next = state.queue.lease_command(|_| true)?;
+                let inputs = next.inputs;
+                state.active_turn_id = inputs.first().map(|input| input.id);
+                let mut context = state
+                    .queue
+                    .entries()
+                    .find(|(item, _)| Some(item.input.id) == state.active_turn_id)
+                    .and_then(|(item, _)| item.receipt.as_ref())
+                    .map_or_default(|receipt| {
+                        receipt.context.clone().unwrap_or_else(|| PromptContext {
+                            trace_id: receipt.client_id.clone(),
+                            ..PromptContext::default()
+                        })
+                    });
+                context.inputs = inputs;
+                state.queue.start_turn();
+                state.revision += 1;
+                return Some((
+                    EngineCommand::Prompt {
+                        blocks: Vec::new(),
+                        context: Some(context),
+                        shown: Vec::new(),
+                    },
+                    state.snapshot(),
+                ));
+            }
+            // Management cannot overlap a reply scan. Leave the command in
+            // the FIFO until the last control lease wakes the pump.
+            if first.is_host_command() || state.interaction_controls != 0 {
+                return None;
+            }
+            let queued = state.queue.take_command().expect("checked command");
+            let trace_id = queued.receipt.expect("command receipt").client_id;
+            let input = queued.input;
+            state.active_turn_id = Some(input.id);
+            state.queue.start_turn();
+            state.revision += 1;
+            return Some((
+                EngineCommand::Management {
+                    line: input.text.clone(),
+                    context: Some(PromptContext {
+                        trace_id,
+                        inputs: vec![input],
+                        ..PromptContext::default()
+                    }),
+                    build: engine_events::ManagementContext::default(),
+                },
+                state.snapshot(),
+            ));
         }
+        let mut context = first.receipt.as_ref().map_or_default(|receipt| {
+            receipt.context.clone().unwrap_or_else(|| PromptContext {
+                trace_id: receipt.client_id.clone(),
+                ..PromptContext::default()
+            })
+        });
+        let inputs = state.queue.drain_matching(|item| {
+            let next = item
+                .receipt
+                .as_ref()
+                .and_then(|receipt| receipt.context.as_ref());
+            let expected = next.and_then(|context| context.expected_context.as_ref());
+            let policy = next.map_or(engine_events::ImageInputPolicy::Native, |context| {
+                context.image_policy
+            });
+            expected == context.expected_context.as_ref() && policy == context.image_policy
+        })?;
+        state.active_turn_id = inputs.first().map(|input| input.id);
+        context.inputs = inputs;
         state.queue.start_turn();
         state.revision += 1;
         Some((
             EngineCommand::Prompt {
-                blocks,
+                blocks: Vec::new(),
                 context: Some(context),
                 shown: Vec::new(),
             },
@@ -765,6 +1012,8 @@ mod tests {
         inbox.begin();
         inputs.observe(&EngineEvent::TurnStarted {
             label: "turn".into(),
+            model: None,
+            inputs: Vec::new(),
         });
     }
 

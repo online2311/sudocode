@@ -66,6 +66,7 @@ pub(crate) fn question_field(
     let field = &request.fields[index];
     let multi_select = field.kind == QuestionKind::MultiSelect;
     repl_ui::QuestionPromptView {
+        question_id: None,
         presentation: request.presentation.clone(),
         title: request.title.clone(),
         description: request.description.clone(),
@@ -147,31 +148,38 @@ pub(crate) enum ReviewTarget {
     Shortcut(Option<InteractionFocus>),
 }
 
-#[derive(Default)]
 pub(crate) struct Questions {
     session_id: Option<String>,
     snapshot: Option<InteractionSnapshot>,
     focused: Option<FocusedQuestion>,
     pending_review: Option<ReviewTarget>,
-    command_id: u64,
+    requests: engine_core::CommandRequests,
     commands: HashSet<u64>,
 }
 
 impl Questions {
+    pub(crate) fn new(requests: engine_core::CommandRequests) -> Self {
+        Self {
+            session_id: None,
+            snapshot: None,
+            focused: None,
+            pending_review: None,
+            requests,
+            commands: HashSet::new(),
+        }
+    }
+
     fn send(&mut self, action: InteractionAction, commands: &Sender<EngineCommand>) {
-        self.command_id += 1;
-        self.commands.insert(self.command_id);
-        let _ = commands.send(EngineCommand::Interactions {
-            id: self.command_id,
-            action,
-        });
+        let id = self.requests.next_id();
+        self.commands.insert(id);
+        let _ = commands.send(EngineCommand::Interactions { id, action });
     }
 
     pub(crate) fn configure(&mut self, commands: &Sender<EngineCommand>) {
         self.send(
             InteractionAction::Configure {
                 enabled: true,
-                delivery: InteractionDeliveryOwner::Host,
+                delivery: InteractionDeliveryOwner::Engine,
             },
             commands,
         );
@@ -190,7 +198,6 @@ impl Questions {
                 self.session_id = Some(session_id);
                 self.snapshot = None;
                 self.dismiss(ui);
-                ui.set_reviews(None);
             }
             self.send(InteractionAction::Snapshot, commands);
         }
@@ -231,15 +238,17 @@ impl Questions {
             return;
         }
         self.session_id = Some(snapshot.session_id.clone());
-        ui.set_reviews(Some(&snapshot));
-        if self.focused.as_ref().is_some_and(|focused| {
+        let retired = self.focused.as_ref().is_some_and(|focused| {
             !snapshot.pending_requests().any(|r| {
                 r.id == focused.interaction.id && r.revision == focused.interaction.revision
             })
-        }) {
-            self.dismiss(ui);
-        }
+        });
         self.snapshot = Some(snapshot);
+        if retired {
+            self.dismiss(ui);
+        } else {
+            self.update_preview(ui);
+        }
         if let Some(review) = self.pending_review.take() {
             self.open_loaded(&review, ui, output);
         }
@@ -310,7 +319,15 @@ impl Questions {
             index: 0,
             answers: vec![None; request.fields.len()],
         });
+        self.update_preview(ui);
         self.show(ui);
+    }
+
+    fn update_preview(&self, ui: &UiCommandSender) {
+        ui.set_reviews(
+            self.snapshot.as_ref(),
+            self.focused.as_ref().map(|q| &q.interaction),
+        );
     }
 
     fn show(&self, ui: &UiCommandSender) {
@@ -335,6 +352,7 @@ impl Questions {
     pub(crate) fn dismiss(&mut self, ui: &UiCommandSender) {
         self.pending_review = None;
         self.focused = None;
+        self.update_preview(ui);
         ui.close_interaction();
     }
 

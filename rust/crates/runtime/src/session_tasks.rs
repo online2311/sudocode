@@ -1,5 +1,7 @@
 //! Session-scoped task state. Short commits share the transcript writer and
-//! native fencing / remote conditional writes with the interaction journal.
+//! native fencing, conditional replacement, or a managed record log.
+mod managed;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -435,12 +437,60 @@ impl DecisionLedger {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Progress {
     goal_id: Option<Uuid>,
     items: Vec<Todo>,
     counted: BTreeSet<String>,
     streak: usize,
+}
+
+impl Progress {
+    fn record_completions(&mut self, items: &[Todo]) -> Option<&'static str> {
+        for item in items {
+            if item.status == TodoStatus::Completed && self.counted.insert(item.content.clone()) {
+                self.streak += 1;
+            }
+        }
+        if crate::verification_watcher::streak_threshold().is_some_and(|n| self.streak >= n) {
+            self.streak = 0;
+            return Some(crate::verification_watcher::VERIFICATION_NUDGE_TEXT);
+        }
+        None
+    }
+}
+
+/// A worker has no persistent task writer during its run. Its dispatches and
+/// compaction snapshots share this list, never the parent's or a sibling's.
+#[derive(Clone, Debug, Default)]
+pub struct ChildTodos(Arc<Mutex<Progress>>);
+
+impl ChildTodos {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn replace(&self, items: Vec<Todo>) -> Option<&'static str> {
+        let mut progress = self.lock();
+        let nudge = progress.record_completions(&items);
+        progress.items = items;
+        nudge
+    }
+
+    pub fn reset_verification(&self) {
+        self.lock().streak = 0;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum TodoScope {
+    #[default]
+    Standalone,
+    Session,
+    Child(ChildTodos),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -484,6 +534,8 @@ struct State {
     /// still reports a workspace change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     workspace_cleared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<managed::Journal>,
 }
 
 impl State {
@@ -503,6 +555,7 @@ impl State {
                 outcomes: VecDeque::new(),
                 workspace: None,
                 workspace_cleared: false,
+                managed: None,
             });
         };
         let mut state: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -512,10 +565,18 @@ impl State {
                 state.version
             ));
         }
+        // Older clients reject v2 rather than silently reinterpreting a
+        // managed binding as a standalone goal eligible for continuation.
+        if state.managed.is_some() && state.version != 2 {
+            return Err("Session task identity or version mismatch".into());
+        }
         if state.session_id != sid {
             return Err("Session task identity mismatch".into());
         }
         state.tasks.validate()?;
+        if let Some(journal) = &state.managed {
+            journal.validate(&state)?;
+        }
         if state
             .progress
             .as_ref()
@@ -611,13 +672,19 @@ impl State {
     }
 }
 
+/// Read-only view of one transcript's tasks, independent of its writer lease.
+#[derive(Clone)]
+pub struct TaskReader {
+    storage: Arc<snapshot::Snapshot>,
+    sid: String,
+}
+
 #[derive(Clone)]
 pub struct TaskStore {
-    fs: Arc<dyn FsBackend>,
-    path: String,
-    interactions: String,
+    reader: TaskReader,
+    workspace_override: bool,
+    interactions: Arc<snapshot::Snapshot>,
     transcript: String,
-    sid: String,
     writer: Arc<SessionWriter>,
     /// Whose settings apply to this session, on whichever thread it runs.
     workspace: Option<PathBuf>,
@@ -626,55 +693,85 @@ pub struct TaskStore {
 impl std::fmt::Debug for TaskStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskStore")
-            .field("sid", &self.sid)
+            .field("sid", &self.reader.sid)
             .finish_non_exhaustive()
     }
 }
 
 impl Session {
+    #[must_use]
+    pub fn task_reader(&self) -> Option<TaskReader> {
+        Some(TaskReader::new(self.sidecars()?, &self.session_id))
+    }
+
     pub fn task_store(&self) -> Result<TaskStore, String> {
-        let path = self
-            .persistence_path()
+        let sidecars = self
+            .sidecars()
             .ok_or("Goals require a persistent session")?;
         Ok(TaskStore {
-            fs: self.fs_handle(),
-            path: storage_path(path).to_string_lossy().into_owned(),
-            interactions: crate::session_interactions::storage_path(path)
-                .to_string_lossy()
-                .into_owned(),
-            transcript: path.to_string_lossy().into_owned(),
-            sid: self.session_id.clone(),
+            reader: TaskReader::new(sidecars, &self.session_id),
+            interactions: Arc::clone(&sidecars.interactions),
+            transcript: self
+                .persistence_path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             writer: self.persisted_writer()?,
+            workspace_override: self.workspace_override(),
             workspace: self.workspace_root.clone(),
         })
     }
 
     pub fn task_store_if_present(&self) -> Result<Option<TaskStore>, String> {
-        let Some(path) = self.persistence_path() else {
+        let Some(sidecars) = self.sidecars() else {
             return Ok(None);
         };
-        if !self
-            .fs_handle()
-            .exists(&storage_path(path).to_string_lossy())
-            .map_err(|e| e.to_string())?
-        {
+        if !sidecars.tasks.exists()? {
             return Ok(None);
         }
         self.task_store().map(Some)
     }
 
-    /// Explicit operator overrides and pre-session lists remain readable.
+    /// Bind ACP progress to the registered session, including when the
+    /// client has not negotiated the read-only task snapshot extension.
+    pub fn bind_session_todos(&mut self) {
+        self.todo_scope = TodoScope::Session;
+    }
+
+    #[must_use]
+    pub fn session_todos_bound(&self) -> bool {
+        matches!(self.todo_scope, TodoScope::Session)
+    }
+
+    #[must_use]
+    pub fn with_child_todos(mut self) -> Self {
+        self.todo_scope = TodoScope::Child(ChildTodos::default());
+        self
+    }
+
+    pub(crate) fn child_todos(&self) -> Option<&ChildTodos> {
+        match &self.todo_scope {
+            TodoScope::Child(progress) => Some(progress),
+            _ => None,
+        }
+    }
+
+    fn workspace_override(&self) -> bool {
+        matches!(self.todo_scope, TodoScope::Standalone)
+            && std::env::var_os("SUDOCODE_TODO_STORE").is_some()
+    }
+
+    /// A workspace and its legacy file can belong to several concurrent
+    /// sessions. Only the standalone CLI can opt into a workspace list.
     #[must_use]
     pub fn current_todos(&self) -> Vec<Todo> {
+        if let Some(child) = self.child_todos() {
+            return child.lock().items.clone();
+        }
         if let Some(own) = self.own_todos() {
             return own.list();
         }
-        if let Some(path) = self.persistence_path().filter(|_| !todo_override()) {
-            let fs = self.fs_handle();
-            let path = storage_path(path);
-            let stored = snapshot::inspect(fs.as_ref(), &path.to_string_lossy())
-                .and_then(|(bytes, _)| State::decode(bytes.as_deref(), &self.session_id));
-            match stored {
+        if let Some(reader) = self.task_reader().filter(|_| !self.workspace_override()) {
+            match reader.read() {
                 Ok(state) => {
                     if let Some(progress) = state.progress {
                         return progress.items;
@@ -685,6 +782,9 @@ impl Session {
                     return Vec::new();
                 }
             }
+        }
+        if self.session_todos_bound() {
+            return Vec::new();
         }
         TodoStore::open(&self.fs_handle()).list()
     }
@@ -709,9 +809,13 @@ impl Session {
     }
 }
 
-fn todo_override() -> bool {
-    std::env::var_os("SUDOCODE_TODO_STORE").is_some()
-}
+impl TaskReader {
+    pub(crate) fn new(sidecars: &snapshot::Sidecars, sid: &str) -> Self {
+        Self {
+            storage: Arc::clone(&sidecars.tasks),
+            sid: sid.to_owned(),
+        }
+    }
 
 /// How a session settled a peer offer.
 pub(crate) enum Intake {
@@ -725,7 +829,7 @@ impl TaskStore {
     }
 
     pub(crate) fn collaboration_fs(&self) -> &dyn FsBackend {
-        self.fs.as_ref()
+        self.reader.storage.fs.as_ref()
     }
 
     pub(crate) fn transcript(&self) -> &Path {
@@ -733,18 +837,22 @@ impl TaskStore {
     }
 
     pub(crate) fn collaboration_sid(&self) -> &str {
-        &self.sid
+        &self.reader.sid
     }
 
     pub(crate) fn assignment_owner(&self) -> AssignmentOwner {
         AssignmentOwner {
-            sid: self.sid.clone(),
+            sid: self.reader.sid.clone(),
             transcript: self.transcript.clone(),
         }
     }
 
     pub(crate) fn owner_exists(&self, owner: &AssignmentOwner) -> Result<bool, String> {
-        self.fs.exists(&owner.transcript).map_err(|e| e.to_string())
+        self.reader
+            .storage
+            .fs
+            .exists(&owner.transcript)
+            .map_err(|e| e.to_string())
     }
 
     /// Whether another session still needs peer events for `run`. A deleted
@@ -754,7 +862,7 @@ impl TaskStore {
             return Ok(false);
         }
         let path = storage_path(Path::new(&owner.transcript));
-        let (bytes, _) = snapshot::inspect(self.fs.as_ref(), &path.to_string_lossy())?;
+        let (bytes, _) = snapshot::inspect(self.reader.storage.fs.as_ref(), &path.to_string_lossy())?;
         Ok(State::decode(bytes.as_deref(), &owner.sid)?
             .collaboration
             .is_some_and(|current| current.id == run && current.busy()))
@@ -798,42 +906,77 @@ impl TaskStore {
     fn read(&self) -> Result<State, String> {
         // Some backends have no conditional write support. Ordinary turns
         // with no task state must remain usable on those backends.
-        if !self.fs.fenced_locks() && !self.fs.exists(&self.path).map_err(|e| e.to_string())? {
+        if !self.storage.fs.fenced_locks() && !self.storage.exists()? {
             return State::decode(None, &self.sid);
         }
-        State::decode(
-            snapshot::inspect(self.fs.as_ref(), &self.path)?
-                .0
-                .as_deref(),
-            &self.sid,
-        )
+        let state = State::decode(self.storage.inspect()?.0.as_deref(), &self.sid)?;
+        if state.managed.is_some() {
+            return Err(managed::REQUIRED.into());
+        }
+        Ok(state)
     }
 
+    /// One validated revision for the host. Never expose claims, outcomes or
+    /// unrelated session history. A standalone plan can have its own spec.
+    pub fn snapshot(&self) -> Result<Value, String> {
+        let state = self.read()?;
+        let mut view = state.view();
+        let tasks = &state.tasks;
+        view["plan"] = json!(tasks.plan);
+        if let Some(plan) = &tasks.plan {
+            if Some(plan.task_spec_ref) != tasks.goal.as_ref().map(|g| g.task_spec_ref) {
+                view["plan_task"] = json!(tasks.plan_spec());
+            }
+        }
+        Ok(view)
+    }
+}
+
+impl TaskStore {
     fn change<T>(&self, apply: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
         let guard = self.writer.write()?;
-        let (bytes, version) = snapshot::read(self.fs.as_ref(), &self.path, &guard)?;
-        let mut state = State::decode(bytes.as_deref(), &self.sid)?;
+        let (bytes, version) = self.reader.storage.read(&guard)?;
+        let mut state = State::decode(bytes.as_deref(), &self.reader.sid)?;
+        if self.writer.managed_goal.get().is_some() || state.managed.is_some() {
+            return Err(managed::REQUIRED.into());
+        }
         let value = apply(&mut state)?;
-        state.tasks.validate()?;
         // An event without a snapshot that refers to it has no effect. The other
         // way round, the snapshot would refer to an event that does not exist.
         if let Some(run) = &mut state.collaboration {
-            run.save_events(self.fs.as_ref(), self.transcript())?;
+            run.save_events(self.reader.storage.fs.as_ref(), self.transcript())?;
         }
         // A v1 writer would silently drop the run and its delivery receipts.
         if state.collaboration.is_some() || !state.teamwork_receipts.is_empty() {
             state.version = 2;
         }
-        let updated = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
-        if bytes.as_deref() == Some(updated.as_slice()) {
-            return Ok(value);
-        }
-        let bytes = updated;
-        if bytes.len() > snapshot::MAX_BYTES {
-            return Err("Session tasks exceed the storage limit".into());
-        }
-        snapshot::write(self.fs.as_ref(), &self.path, &version, &bytes, &guard)?;
+        self.commit(
+            &state,
+            &guard,
+            &version,
+            bytes.as_deref(),
+            snapshot::MAX_BYTES,
+        )?;
         Ok(value)
+    }
+
+    fn commit(
+        &self,
+        state: &State,
+        guard: &crate::session_writer::SessionWriteGuard<'_>,
+        version: &snapshot::Version,
+        previous: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
+        state.tasks.validate()?;
+        let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+        if previous != Some(&bytes) {
+            if bytes.len() > limit {
+                return Err("Session tasks exceed the storage limit".into());
+            }
+            self.reader.storage.write(version, &bytes, guard)?;
+        }
+        Ok(bytes)
     }
 
     fn dispatch<T>(
@@ -841,8 +984,11 @@ impl TaskStore {
         command: Command,
         project: impl FnOnce(&State) -> T,
     ) -> Result<T, String> {
+        if self.writer.managed_goal.get().is_some() {
+            return Err(managed::REQUIRED.into());
+        }
         if matches!(command, Command::Get) {
-            return Ok(project(&self.read()?));
+            return Ok(project(&self.reader.read()?));
         }
         let command = self.with_default_budget(command);
         let (result, completed) = self.change(|state| {
@@ -856,7 +1002,7 @@ impl TaskStore {
             Ok((project(state), completed))
         })?;
         if let Some(goal) = completed {
-            crate::run_ledger::record_goal_outcome(&self.sid, &goal, None);
+            crate::run_ledger::record_goal_outcome(&self.reader.sid, &goal, None);
         }
         Ok(result)
     }
@@ -995,7 +1141,10 @@ impl TaskStore {
     }
 
     fn claim(&self) -> Result<Option<Uuid>, String> {
-        let current = self.read()?;
+        if self.writer.managed_goal.get().is_some() {
+            return Ok(None);
+        }
+        let current = self.reader.read()?;
         if !current.tasks.ready() {
             return Ok(None);
         }
@@ -1012,7 +1161,7 @@ impl TaskStore {
                 }
                 return Ok(None);
             }
-            if crate::session_interactions::needs_attention(self.fs.as_ref(), &self.interactions, &self.sid)? {
+            if crate::session_interactions::needs_attention(&self.interactions, &self.reader.sid)? {
                 return Ok(None);
             }
             let goal = state.tasks.goal.as_ref().ok_or("Missing goal")?;
@@ -1053,7 +1202,7 @@ impl TaskStore {
     }
 
     pub fn plan_spec(&self, document: &str, revision: Uuid) -> Result<TaskSpec, String> {
-        let tasks = self.read()?.tasks;
+        let tasks = self.reader.read()?.tasks;
         if tasks.plan.as_ref().is_none_or(|p| p.revision != revision)
             || tasks.plan_document().as_deref() != Some(document)
         {
@@ -1094,11 +1243,28 @@ pub struct TaskTurn {
     pub(crate) stopped_run: bool,
     /// The run of which this turn tells the model that the user stopped it.
     stop_told: Option<Uuid>,
+    managed_dispatch: Option<String>,
 }
 
 impl TaskTurn {
     pub fn begin(store: TaskStore, ticket: Option<Uuid>) -> Result<(Self, Option<String>), String> {
-        let mut state = store.read()?;
+        Self::begin_with_prompt(store, ticket, "")
+    }
+
+    pub(crate) fn begin_with_prompt(
+        store: TaskStore,
+        ticket: Option<Uuid>,
+        prompt: &str,
+    ) -> Result<(Self, Option<String>), String> {
+        let (mut state, managed_dispatch) = if store.writer.managed_goal.get().is_some() {
+            if ticket.is_some() || prompt.is_empty() {
+                return Err(managed::REQUIRED.into());
+            }
+            let (state, dispatch) = store.start_managed(prompt)?;
+            (state, Some(dispatch))
+        } else {
+            (store.reader.read()?, None)
+        };
         let owner = store.writer.execution_owner()?;
         if let Some(run) = &mut state.collaboration {
             run.recover_ended(&owner, &store);
@@ -1151,6 +1317,7 @@ impl TaskTurn {
                 .collaboration
                 .as_ref()
                 .is_some_and(crate::collaboration::Run::stop_unreported),
+            managed_dispatch,
         };
         let context = state.tasks.spec().filter(|_| state.tasks.ready()).map(|spec| {
             let mut message = format!("<system-reminder>\nCurrent session goal\n{}\n{}\n", spec.markdown(), spec.required_checks_line());
@@ -1187,10 +1354,19 @@ impl TaskTurn {
         store: TaskStore,
         ticket: Option<Uuid>,
     ) -> Result<(Self, Option<String>), String> {
+        Self::begin_async_with_prompt(store, ticket, "").await
+    }
+
+    pub(crate) async fn begin_async_with_prompt(
+        store: TaskStore,
+        ticket: Option<Uuid>,
+        prompt: &str,
+    ) -> Result<(Self, Option<String>), String> {
         let workspace = crate::WorkspaceRootHandoff::capture();
+        let prompt = prompt.to_owned();
         tokio::task::spawn_blocking(move || {
             let _workspace = workspace.enter();
-            Self::begin(store, ticket)
+            Self::begin_with_prompt(store, ticket, &prompt)
         })
         .await
         .map_err(|error| format!("task turn begin worker failed: {error}"))?
@@ -1200,7 +1376,7 @@ impl TaskTurn {
     /// commits are not news to the model.
     fn record_workspace(&self, used_tools: bool) -> Result<(), String> {
         let workspace = if used_tools {
-            let root = self.store.fs.host_workspace_root();
+            let root = self.store.reader.storage.fs.host_workspace_root();
             root.as_deref().and_then(Mark::capture)
         } else {
             self.workspace.clone()
@@ -1229,14 +1405,19 @@ impl TaskTurn {
 
     fn change<T>(&self, f: impl FnOnce(&mut State) -> Result<T, String>) -> Result<T, String> {
         let mut bound = self.bound.lock().map_err(|_| "Task turn poisoned")?;
-        let (result, id) = self.store.change(|state| {
+        let apply = |state: &mut State| {
             if state.binding() != *bound {
                 return Err(
                     "The session goal changed. Read the current goal before continuing.".into(),
                 );
             }
             Ok((f(state)?, state.binding()))
-        })?;
+        };
+        let (result, id) = if let Some(id) = &self.managed_dispatch {
+            self.store.managed_turn(id, apply)?
+        } else {
+            self.store.change(apply)?
+        };
         *bound = id;
         Ok(result)
     }
@@ -1248,8 +1429,10 @@ impl TaskTurn {
         fs: &dyn FsBackend,
         tasks: Option<&BackgroundTasks>,
     ) -> Result<Value, String> {
-        let command = Command::tool(name, input)?;
-        if matches!(command, Command::Get) {
+        let mut command = Command::tool(name, input)?;
+        if self.managed_dispatch.is_some() {
+            command = managed::model_command(command)?;
+        } else if matches!(command, Command::Get) {
             return self.store.command(command);
         }
         // Nobody reviews this text, unlike a task that the user writes or accepts.
@@ -1258,13 +1441,13 @@ impl TaskTurn {
         }
         let command = self.store.with_default_budget(command);
         let proof = match &command {
-            Command::Complete(claim) if self.store.read()?.tasks.ready() => {
+            Command::Complete(claim) if self.store.reader.read()?.tasks.ready() => {
                 Some(self.prove(claim, fs, tasks)?)
             }
             _ => None,
         };
         let (view, status, replaced) = self.change(|state| {
-            if !matches!(command, Command::Create(..)) && !state.tasks.ready() {
+            if !matches!(command, Command::Create(..) | Command::Get) && !state.tasks.ready() {
                 return Err("Only the user can resume a paused or pending goal".into());
             }
             let before = state.tasks.goal.clone();
@@ -1291,7 +1474,7 @@ impl TaskTurn {
         // `finish` sees only the new goal, so a goal that ended earlier in this
         // turn is recorded here.
         if let Some(goal) = replaced.filter(|_| self.ended.load(Ordering::Acquire)) {
-            crate::run_ledger::record_goal_outcome(&self.store.sid, &goal, None);
+            crate::run_ledger::record_goal_outcome(&self.store.reader.sid, &goal, None);
         }
         self.ended.store(
             status.is_some_and(|status| status != Status::Active),
@@ -1306,6 +1489,9 @@ impl TaskTurn {
         body: &str,
         legacy: bool,
     ) -> Result<(String, Uuid), String> {
+        if self.managed_dispatch.is_some() {
+            return Err(managed::REQUIRED.into());
+        }
         self.change(|state| {
             state.tasks.draft(patch, body, legacy)?;
             let plan = state.tasks.plan.as_ref().ok_or("Draft missing")?;
@@ -1349,7 +1535,7 @@ impl TaskTurn {
                     goal_id,
                     ..Progress::default()
                 });
-                let use_override = todo_override();
+                let use_override = self.store.workspace_override;
                 for existing in progress
                     .counted
                     .iter()
@@ -1366,7 +1552,7 @@ impl TaskTurn {
                     state.stall.completed_todo_items.insert(existing.to_owned());
                 }
                 if use_override {
-                    for existing in TodoStore::open(&self.store.fs)
+                    for existing in TodoStore::open(&self.store.reader.storage.fs)
                         .list()
                         .iter()
                         .filter(|t| t.status == TodoStatus::Completed)
@@ -1396,7 +1582,9 @@ impl TaskTurn {
                     }
                 }
                 if use_override {
-                    let _ = TodoStore::open(&self.store.fs).set(items);
+                    // A standalone invocation may temporarily redirect its writes.
+                    // Leave any existing session list intact for the next resume.
+                    let _ = TodoStore::open(&self.store.reader.storage.fs).set(items);
                 } else {
                     progress.items = items;
                 }
@@ -1492,6 +1680,11 @@ impl TaskTurn {
         summary: Option<&TurnSummary>,
         elapsed_ms: u64,
     ) -> Result<Option<GoalStopped>, String> {
+        if let Some(dispatch) = &self.managed_dispatch {
+            self.store
+                .finish_managed_turn(dispatch, summary, elapsed_ms)?;
+            return Ok(None);
+        }
         let bound = *self.bound.lock().map_err(|_| "Task turn poisoned")?;
         if self.ticket.is_none()
             && (bound.is_none() || (!self.active && self.started_with == bound.map(|(id, _)| id)))

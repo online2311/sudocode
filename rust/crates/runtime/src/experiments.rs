@@ -52,6 +52,8 @@ pub enum Experiment {
     NonblockingInteractions,
     /// Interactive task clarification through /grill-me.
     GrillMe,
+    /// Host-authorized, single-dispatch goals on a dedicated ACP connection.
+    HostManagedGoal,
 }
 
 /// Settings keys of experiments that graduated. A settings file that still
@@ -68,6 +70,7 @@ impl Experiment {
         Experiment::SharedSessionHistory,
         Experiment::NonblockingInteractions,
         Experiment::GrillMe,
+        Experiment::HostManagedGoal,
     ];
 
     /// Key under `"experimental"` in `settings.json` (camelCase, like
@@ -82,6 +85,7 @@ impl Experiment {
             Experiment::SharedSessionHistory => "sharedSessionHistory",
             Experiment::NonblockingInteractions => "nonblockingInteractions",
             Experiment::GrillMe => "grillMe",
+            Experiment::HostManagedGoal => "hostManagedGoal",
         }
     }
 
@@ -96,6 +100,7 @@ impl Experiment {
             Experiment::SharedSessionHistory => "SHARED_SESSION_HISTORY",
             Experiment::NonblockingInteractions => "NONBLOCKING_INTERACTIONS",
             Experiment::GrillMe => "GRILL_ME",
+            Experiment::HostManagedGoal => "HOST_MANAGED_GOAL",
         }
     }
 
@@ -111,7 +116,8 @@ impl Experiment {
             | Experiment::Swarm
             | Experiment::SharedSessionHistory
             | Experiment::NonblockingInteractions
-            | Experiment::GrillMe => None,
+            | Experiment::GrillMe
+            | Experiment::HostManagedGoal => None,
         }
     }
 }

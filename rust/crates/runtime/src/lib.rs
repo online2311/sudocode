@@ -46,6 +46,7 @@ mod kernel_context;
 mod lane_events;
 pub mod lsp_client;
 pub mod mailbox;
+pub mod managed_dispatch;
 pub mod managed_mcp;
 pub mod managed_tools;
 mod mcp;
@@ -64,6 +65,7 @@ pub mod mcp_tool_bridge;
 mod mcp_ws;
 pub mod memory;
 pub mod model_capabilities;
+mod model_defaults;
 pub mod model_discovery;
 pub mod nexus_mailbox;
 mod oauth;
@@ -100,6 +102,7 @@ pub mod cron_scheduler;
 pub mod cron_service;
 pub mod plan_store;
 mod quota;
+pub mod session_cron;
 pub mod shell_check;
 pub mod spawn_task;
 mod sse;
@@ -142,15 +145,15 @@ pub use compact::{
     AUTOCOMPACT_BUFFER_TOKENS, COMPACTION_FAILED, COMPACT_MAX_OUTPUT_TOKENS,
 };
 pub use config::{
-    default_config_home, load_plugin_mcp_servers, ConfigEntry, ConfigError, ConfigLoader,
-    ConfigMigration, ConfigScope, ConfigSource, McpConfigCollection, McpManagedProxyServerConfig,
-    McpOAuthConfig, McpRemoteServerConfig, McpSdkServerConfig, McpServerConfig,
-    McpStdioServerConfig, McpTransport, McpWebSocketServerConfig, MigrationScope, ModelConfigEntry,
-    ModelProviderMapping, OAuthConfig, ProviderConnectionConfig, ProviderFallbackConfig,
-    ResolvedPermissionMode, RuntimeConfig, RuntimeFeatureConfig, RuntimeHookConfig,
-    RuntimePermissionRuleConfig, RuntimePluginConfig, ScopedMcpServerConfig, SudoCodeConfig,
-    WebSearchConfig, PERMISSION_MODE_ACCEPTED, PERMISSION_MODE_OPTIONS, SAMPLE_SUDOCODE_JSON,
-    SUDOCODE_SETTINGS_SCHEMA_NAME,
+    default_config_home, is_auto_model, load_plugin_mcp_servers, ConfigEntry, ConfigError,
+    ConfigLoader, ConfigMigration, ConfigScope, ConfigSource, McpConfigCollection,
+    McpManagedProxyServerConfig, McpOAuthConfig, McpRemoteServerConfig, McpSdkServerConfig,
+    McpServerConfig, McpStdioServerConfig, McpTransport, McpWebSocketServerConfig, MigrationScope,
+    ModelConfigEntry, ModelProviderMapping, OAuthConfig, ProviderConnectionConfig,
+    ProviderFallbackConfig, ResolvedPermissionMode, RuntimeConfig, RuntimeFeatureConfig,
+    RuntimeHookConfig, RuntimePermissionRuleConfig, RuntimePluginConfig, ScopedMcpServerConfig,
+    SudoCodeConfig, WebSearchConfig, PERMISSION_MODE_ACCEPTED, PERMISSION_MODE_OPTIONS,
+    SAMPLE_SUDOCODE_JSON, SUDOCODE_SETTINGS_SCHEMA_NAME,
 };
 pub use config_schema::{
     resolve_input_kind, ConfigInputKind, FieldSchema, FieldType, SETTINGS_SCHEMA, SUDOCODE_SCHEMA,
@@ -223,6 +226,7 @@ pub use mcp_server_manager::{
     McpToolCallResult, McpToolDiscoveryReport, PendingMcpToolCall, UnsupportedMcpServer,
 };
 pub use mcp_stdio::{spawn_mcp_stdio_process, McpStdioProcess};
+pub use model_defaults::{claude_defaults, pricing_for_model, ClaudeDefaults, ModelPricing};
 pub use oauth::{
     clear_oauth_credentials, clear_oauth_credentials_from_keyring, clear_oauth_credentials_with,
     code_challenge_s256, credentials_path, generate_pkce_pair, generate_state,
@@ -274,7 +278,7 @@ pub use sandbox::{
 pub use session::{
     model_tool_history, ContentBlock, ConversationMessage, HostedSessionIdentity,
     MaintenanceUsageReceipt, MessageRole, Session, SessionCompaction, SessionError, SessionFork,
-    SessionMode, SessionPromptEntry,
+    SessionMode, SessionPromptEntry, SessionSnapshotReader,
 };
 pub use sse::{IncrementalSseParser, SseEvent};
 pub use stale_base::{
@@ -295,8 +299,8 @@ pub use todo_store::{todo_store_path, Todo, TodoStatus, TodoStore};
 #[cfg(test)]
 pub use trust_resolver::{TrustConfig, TrustDecision, TrustEvent, TrustPolicy, TrustResolver};
 pub use usage::{
-    format_usd, parse_usage_cost_currency, pricing_for_model, ModelPricing, TokenUsage,
-    UsageCostCurrency, UsageCostEstimate, UsageTracker,
+    format_usd, parse_usage_cost_currency, TokenUsage, UsageCostCurrency, UsageCostEstimate,
+    UsageTracker,
 };
 pub use worker_boot::{
     Worker, WorkerEvent, WorkerEventKind, WorkerEventPayload, WorkerFailure, WorkerFailureKind,

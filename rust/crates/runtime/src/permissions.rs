@@ -628,6 +628,54 @@ pub struct QuestionPromptAnswer {
     pub label: Option<String>,
 }
 
+impl QuestionPromptRequest {
+    /// Validate the declared fields before an answer may consume a live request.
+    /// Labels are presentation only; option identity is the declared value.
+    #[must_use]
+    pub fn accepts_answers(&self, answers: &[QuestionPromptAnswer]) -> bool {
+        answers
+            .iter()
+            .all(|answer| self.fields.iter().any(|field| field.id == answer.id))
+            && self.fields.iter().all(|field| {
+                field.accepts_selection(answers.iter().filter(|answer| answer.id == field.id))
+            })
+    }
+}
+
+impl QuestionField {
+    /// Multi-select returns one answer per distinct choice, all bearing this field's ID.
+    pub fn accepts_selection<'a>(
+        &self,
+        answers: impl IntoIterator<Item = &'a QuestionPromptAnswer>,
+    ) -> bool {
+        let mut values = std::collections::HashSet::new();
+        for answer in answers {
+            if (self.kind != QuestionKind::MultiSelect && !values.is_empty())
+                || !self.accepts_value(&answer.value)
+                || !values.insert(answer.value.as_str())
+            {
+                return false;
+            }
+        }
+        !self.required || !values.is_empty()
+    }
+
+    /// The same field contract governs local editing and engine admission.
+    #[must_use]
+    pub fn accepts_value(&self, value: &str) -> bool {
+        if value.trim().is_empty() {
+            return !self.required;
+        }
+        self.allow_custom_input
+            || self.options.is_empty()
+            || !matches!(
+                self.kind,
+                QuestionKind::SingleSelect | QuestionKind::MultiSelect | QuestionKind::Boolean
+            )
+            || self.options.iter().any(|option| option.value == value)
+    }
+}
+
 pub trait QuestionPrompter: Send {
     /// A host with session-owned interactions can publish without borrowing a
     /// turn until the human answers. Legacy and noninteractive hosts return None.
@@ -733,6 +781,7 @@ fn resolve_permission(
 pub struct PermissionPolicy {
     active_mode: PermissionMode,
     tool_requirements: BTreeMap<String, PermissionMode>,
+    executor_review: Option<String>,
     allow_rules: Vec<PermissionRule>,
     memory_allow_rules: Vec<PermissionRule>,
     deny_rules: Vec<PermissionRule>,
@@ -745,6 +794,7 @@ impl PermissionPolicy {
         Self {
             active_mode,
             tool_requirements: BTreeMap::new(),
+            executor_review: None,
             allow_rules: Vec::new(),
             memory_allow_rules: Vec::new(),
             deny_rules: Vec::new(),
@@ -760,6 +810,14 @@ impl PermissionPolicy {
     ) -> Self {
         self.tool_requirements
             .insert(tool_name.into(), required_mode);
+        self
+    }
+
+    /// The trusted executor will present its canonical, signed preview. Keep
+    /// explicit deny/ask rules, hooks, plan restrictions and read-only mode.
+    #[must_use]
+    pub fn with_executor_review(mut self, name: &str) -> Self {
+        self.executor_review = Some(name.to_owned());
         self
     }
 
@@ -976,6 +1034,12 @@ impl PermissionPolicy {
 
         let current_mode = self.active_mode();
         let required_mode = self.required_mode_of(tool_name, input);
+        let executor_review = self.executor_review.as_deref() == Some(tool_name);
+        if executor_review && current_mode == PermissionMode::ReadOnly {
+            return PermissionEvaluation::Deny {
+                reason: format!("{tool_name} requires write access"),
+            };
+        }
         let ask_rule = Self::find_restricting_rule(&self.ask_rules, tool_name, input);
         let allow_rule =
             Self::find_allowing_rule(&self.allow_rules, tool_name, input).or_else(|| {
@@ -1051,6 +1115,15 @@ impl PermissionPolicy {
         if allow_rule.is_some()
             || current_mode == PermissionMode::Allow
             || (current_mode != PermissionMode::Prompt && current_mode >= required_mode)
+        {
+            return PermissionEvaluation::Allow;
+        }
+
+        if executor_review
+            && matches!(
+                current_mode,
+                PermissionMode::Prompt | PermissionMode::WorkspaceWrite
+            )
         {
             return PermissionEvaluation::Allow;
         }

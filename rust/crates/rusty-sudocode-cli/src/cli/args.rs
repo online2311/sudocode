@@ -18,8 +18,8 @@ use crate::{normalize_permission_mode, DEFAULT_MODEL};
 // through `cli::args::` (and the ones this module still calls) from there, so
 // the move is invisible at every existing call site.
 pub(crate) use engine_host::config::{
-    default_permission_mode, load_sudocode_config_for_current_dir, permission_mode_from_label,
-    require_sudocode_config_for_cwd, resolve_model_alias_with_config, resolve_repl_model,
+    default_model, default_permission_mode, load_sudocode_config_for_current_dir,
+    permission_mode_from_label, require_sudocode_config_for_cwd, resolve_model_alias_with_config,
     set_cli_account_override, AllowedToolSet,
 };
 
@@ -37,7 +37,8 @@ pub(crate) use engine_host::config::{
 )]
 #[allow(clippy::struct_excessive_bools)]
 struct Cli {
-    /// Model to use for inference (e.g. opus, sonnet, anthropic/claude-opus-4-6)
+    /// Model to use for inference (e.g. opus, sonnet, anthropic/claude-opus-4-6);
+    /// `auto` uses the default
     #[arg(long, global = true)]
     model: Option<String>,
 
@@ -147,6 +148,8 @@ impl From<OutputFormat> for CliOutputFormat {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Launch the native terminal session through the local ManagedAgentService
+    Managed(super::managed::LaunchOptions),
     /// Show help information
     Help,
     /// Show version information
@@ -380,6 +383,7 @@ pub(crate) enum ServiceSub {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CliAction {
+    Managed(super::managed::LaunchOptions),
     Setup {
         mode: Option<super::setup::RuntimeMode>,
         owner_root: Option<PathBuf>,
@@ -532,7 +536,12 @@ pub(crate) enum CliAction {
     },
 }
 
-impl CliAction {}
+impl CliAction {
+    pub(crate) fn is_interactive(&self) -> bool {
+        matches!(self, Self::Repl { .. })
+            || matches!(self, Self::ResumeSession { commands, output_format: CliOutputFormat::Text, .. } if commands.is_empty())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocalHelpTopic {
@@ -597,6 +606,14 @@ fn parse_permission_mode_value(value: &str) -> Result<PermissionMode, String> {
 pub(crate) fn parse_args_with_prompt_overrides(
     args: &[String],
 ) -> Result<(CliAction, runtime::SystemPromptOverrides), String> {
+    // Keep native argv intact, including global options. Managed startup resolves
+    // it once with this same parser before entering the shared CLI path.
+    if args.first().is_some_and(|arg| arg == "managed") {
+        return Ok((
+            CliAction::Managed(super::managed::LaunchOptions::parse(&args[1..])?),
+            runtime::SystemPromptOverrides::default(),
+        ));
+    }
     // Slash-commands (`scode /help`) use a `/` prefix that clap can't handle.
     // Route them before calling clap.
     if let Some(first) = args.first() {
@@ -692,7 +709,7 @@ fn standalone_model(model: &str, flag: Option<&str>) -> String {
     if flag.is_some() {
         model.to_string()
     } else {
-        resolve_repl_model(model.to_string())
+        default_model()
     }
 }
 
@@ -712,8 +729,13 @@ fn convert_cli_to_action(cli: Cli) -> Result<CliAction, String> {
     } else {
         cli.output_format.into()
     };
-    let model_flag_raw = cli.model.clone();
-    let model = match &cli.model {
+    // `--model auto` names no model, so from here on it is no flag: every
+    // entry point then takes the default lookup it already has.
+    let model_flag_raw = cli
+        .model
+        .clone()
+        .filter(|model| !runtime::is_auto_model(model));
+    let model = match &model_flag_raw {
         Some(m) => {
             validate_model_syntax(m)?;
             resolve_model_alias_with_config(m)
@@ -780,6 +802,9 @@ fn convert_cli_to_action(cli: Cli) -> Result<CliAction, String> {
     // Subcommand dispatch
     if let Some(cmd) = cli.command {
         return match cmd {
+            Cmd::Managed(_) => {
+                Err("Place native options after managed: scode managed [OPTIONS]".into())
+            }
             Cmd::Help => Ok(CliAction::Help { output_format }),
             Cmd::Version => Ok(CliAction::Version { output_format }),
             Cmd::Status => Ok(CliAction::Status {
@@ -1057,7 +1082,7 @@ fn parse_slash_command_invocation(args: &[String]) -> Result<CliAction, String> 
             match classify_skills_slash_command(args.as_deref()) {
                 SkillSlashDispatch::Invoke(prompt) => Ok(CliAction::Prompt {
                     prompt,
-                    model: resolve_repl_model(DEFAULT_MODEL.to_string()),
+                    model: default_model(),
                     output_format,
                     allowed_tools: None,
                     permission_mode: default_permission_mode(),
@@ -1452,7 +1477,7 @@ pub(crate) fn validate_model_syntax(model: &str) -> Result<(), String> {
     }
     match trimmed {
         "claude-opus" | "claude-sonnet" | "claude-haiku" | "opus" | "sonnet" | "haiku" => {
-            return Ok(())
+            return Ok(());
         }
         _ => {}
     }

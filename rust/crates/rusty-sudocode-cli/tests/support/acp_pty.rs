@@ -43,6 +43,33 @@ impl Host {
         extra_env: &[(&str, &str)],
         capabilities: &Value,
     ) -> Self {
+        let mut host = Self::spawn(env, allow_tools, extra_env);
+        let init = host.request(
+            "initialize",
+            &json!({"protocolVersion":1,"clientCapabilities":capabilities}),
+        );
+        assert_eq!(init["_meta"]["sudocode"]["inputDelivery"]["version"], 1);
+        assert_eq!(init["_meta"]["sudocode"]["runtimeStatus"]["version"], 1);
+        assert_eq!(
+            init["_meta"]["sudocode"]["tasks"]["version"].as_u64(),
+            capabilities["_meta"]["sudocode"]["tasks"]["version"]
+                .as_u64()
+                .filter(|v| *v == 1),
+        );
+        assert_eq!(init["_meta"]["sudocode"]["attention"]["version"], 1);
+        let created = host.request(
+            "session/new",
+            &json!({"cwd":env.workspace_root(),"mcpServers":[]}),
+        );
+        created["sessionId"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut host.session);
+        assert_eq!(host.runtime_status()["foreground"], json!({"state":"idle"}));
+        host
+    }
+
+    pub(crate) fn spawn(env: &TestEnv, allow_tools: bool, extra_env: &[(&str, &str)]) -> Self {
         let args: &[&str] = if allow_tools {
             &["--dangerously-skip-permissions", "acp"]
         } else {
@@ -71,7 +98,7 @@ impl Host {
     ) -> Self {
         terminal.resize(40, 4096).unwrap();
         terminal.set_default_timeout(common::LIVE_TURN_BUDGET);
-        let mut host = Self {
+        Self {
             terminal,
             session: String::new(),
             id: 0,
@@ -80,24 +107,7 @@ impl Host {
             responses: std::collections::VecDeque::new(),
             incoming: Vec::new(),
             infos: Vec::new(),
-        };
-        let init = host.request(
-            "initialize",
-            &json!({"protocolVersion":1,"clientCapabilities":capabilities}),
-        );
-        assert_eq!(init["_meta"]["sudocode"]["inputDelivery"]["version"], 1);
-        assert_eq!(init["_meta"]["sudocode"]["runtimeStatus"]["version"], 1);
-        assert_eq!(init["_meta"]["sudocode"]["attention"]["version"], 1);
-        let created = host.request(
-            "session/new",
-            &json!({"cwd":env.workspace_root(),"mcpServers":[]}),
-        );
-        created["sessionId"]
-            .as_str()
-            .unwrap()
-            .clone_into(&mut host.session);
-        assert_eq!(host.runtime_status()["foreground"], json!({"state":"idle"}));
-        host
+        }
     }
 
     pub(crate) fn request(&mut self, method: &str, params: &Value) -> Value {

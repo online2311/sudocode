@@ -29,6 +29,11 @@ arguments and working directory. Self-update works on macOS, Linux and Windows;
 build as well. An unavailable service leaves the terminal usable and retains the
 previous metadata.
 
+On Windows another program, often a virus scanner, can have `scode.exe` open
+for a moment. An update waits up to ten seconds for it. If the file stays in
+use, the update reports that it was not installed and the installed version is
+unchanged; run `scode update` again.
+
 The default source is GitHub, with COS as the metadata fallback. Choose the China
 mirror explicitly with `SCODE_MIRROR`:
 
@@ -52,9 +57,12 @@ when there is no room for a frame and its padding, information appears unboxed.
 
 ## Persistent peer descriptions
 
-Model-backed compaction publishes a short description of each peer's ongoing
-work. This is always on; a leftover `experimental.peerDescriptions` setting is
-accepted and ignored.
+Model-backed compaction publishes what each peer wants other agents to know
+about its current work, so that they can tell whether to coordinate, avoid
+overlapping work, or ask it something. The agent decides what matters; the text
+is one paragraph of at most 600 characters, and longer text is shortened. This
+is always on; a leftover `experimental.peerDescriptions` setting is accepted and
+ignored.
 
 The existing compaction call produces optional description metadata alongside
 its checkpoint. It adds no separate summarizer or repair request. Tool-output pruning, skipped or
@@ -304,7 +312,8 @@ same commands without starting a separate scheduler.
 
 ### What two contexts share
 
-The session owns a bounded `*.tasks.json` snapshot beside its transcript.
+The session owns its task state beside the transcript at `*.tasks.json`.
+Each task snapshot is limited to 2 MiB.
 Task definitions have immutable revisions. Goal and Plan reference them.
 The latest successful whole-list Todo write wins for the same goal. A tool
 from a replaced goal cannot overwrite the next goal's progress. The snapshot also
@@ -318,9 +327,22 @@ With shared session history enabled, two processes resuming the same SID have
 separate model contexts. They share task facts and bounded reports of completed
 work. Reports are evidence to check, and never grant permission to run a tool.
 A fork receives a new SID and no automatic execution ticket. A continuation
-requires a successful short commit using the session's native writer lock or
-a conditional backend write. The lock is released before inference. If the
-previous owner's retirement cannot be established, the claim stays fenced.
+requires a confirmed commit. The session releases its writer lock before
+inference. If the previous owner's retirement cannot be established, the
+claim stays fenced.
+
+Task state and pending interactions use the same storage rules. Native
+sessions update snapshots under an OS lock. Remote files use conditional
+writes. When a managed sessions mount reports that conditional access is
+unsupported, a fresh path can use its durable append log. Existing files
+stay in their original format. The first committed successor of a revision
+wins. A writer must observe its own accepted record before dispatching work
+or acknowledging a decision. If the result is uncertain, reopen the session
+to read the committed state before deciding what to do next.
+
+Back up the transcript, tasks and interactions together. A managed log
+retains earlier revisions and can exceed the size of a single snapshot.
+Restoring the session requires a runtime that can replay that format.
 
 ## Global and project directories
 
@@ -357,6 +379,39 @@ to show each response after it completes. Through a Claude Messages gateway,
 this requests a complete JSON response.
 
 ### Standalone sessions and the local Nexus node
+
+To let the local Nexus service manage a native CLI in your current terminal,
+use an existing controller identity authorized to manage sessions:
+
+```bash
+scode managed --controller-agent-name my-controller -- --model sonnet
+scode managed --controller-agent-name my-controller -- --resume
+```
+
+Use the controller’s `agent` name from its `credential.json` in the local node’s
+`agents_dir`. The terminal workspace uses a separate agent name. Arguments after `--` are ordinary
+scode options. This entry requires a local loopback node and a terminal on all
+three standard streams. It does not create a terminal or offer terminal detach/history replay. ACP
+clients can recover bounded live output or a separate persisted conversation
+snapshot through the shared recovery handler described in [ACP](acp.md).
+
+The same scode process completes admission and runs in your existing terminal.
+Your shell retains OS process ownership; no resident launcher is created.
+Typing, rendering and scrollback stay on the native CLI path. The service owns
+admission, instance status and cancellation. Terminal and external ACP clients
+can submit prompts and answer approvals in the same session. The engine owns
+the input queue and pending requests: the first valid answer wins and the other
+surface dismisses its matching prompt. Slash commands and session settings stay
+in the terminal. ACP clients may also list, inspect, cancel and close this session.
+Closing the management connection requests normal CLI shutdown and terminal
+restoration. The service retires the managed instance but does not attest OS
+exit or forcibly kill a suspended host. Direct `scode` remains available without
+managed admission.
+
+Clearing, resuming or forking inside the CLI changes the active transcript while
+retaining its control address. Managed status reports the current durable session
+ID; it is distinct from the service instance ID. See [ACP](acp.md) for the control
+capabilities and identity fields.
 
 Standalone `scode` reads `~/.nexus/run/node.json` when selecting its peer
 namespace. Starting or resuming an ordinary session does not require that node
@@ -576,7 +631,10 @@ remaining. With no recognized outline the row shows `Summarizing` and
 the estimate. A provider that buffers its answer can stay at waiting until
 the response arrives. A new request shows its attempt number and resets the
 section and output counts. Narrow screens drop details before the timer.
-The final report includes the elapsed time through validation.
+The final report includes the elapsed time through validation. When the
+provider rejects the summary request, Sudo Code shows the provider error and
+keeps the existing history. A failed preflight compaction also stops the
+pending model request.
 Queued messages remain visible above it. With no pending input the footer
 shows `Esc/Ctrl+C cancel`; with pending input it shows `Esc flush` and
 `Ctrl+C cancel` separately. Flushing requests delivery of pending input;
@@ -694,23 +752,50 @@ diagrams already committed to native scrollback do not reflow on resize.
 The default system prompt advertises when a diagram helps and how to stay within
 this subset. Explicit system-prompt replacement still replaces those defaults.
 
-The live UI retains the existing formatter colors and supported text styles:
-tool-card borders show status without extra icons: muted while waiting for
-hooks, approval, or an execution slot; amber while running; the code theme's
-green on success; and red on failure. Frame strokes use normal weight without
-dimming so corners align with vertical borders across terminal fonts.
+### Tool history
+
+Each completed Read shows its path and, for partial reads, the returned range.
+Grep and Glob show the pattern, explicit scope and filters, and the filenames
+the tool returned. They cannot enumerate files the backend scanned without
+returning. Consecutive successful reads and searches share a short summary.
+Match totals appear only when all searches supplied counts. Each operation
+appears immediately, even if another tool is still running.
+
+Short results use `✓` for success, `✗` for failure and `•` for a background
+launch. A wrapped title or output gets a continuous left border in the same
+status color. Without color, the mark stays in the frame title. A background
+launch identifies the task. Shell commands show their purpose when supplied,
+a highlighted command preview and a few lines of output. If the command
+would break across title rows, it starts on its own `$` row. Failures prioritize
+diagnostics. Unified patches keep additional context. Approvals still show the
+proposed operation before execution.
+
+Press `Ctrl+O` in the composer or type `/inspect` to browse completed calls
+in the current history, newest first. Type to filter the displayed page,
+choose **Older calls** for the next page, or use `/inspect <text>` to search
+across pages by action or input. Select with the arrows and press Enter for
+saved arguments, output and any recorded patch. Esc closes the picker.
+Short details print inline. Long output uses the same `$PAGER` as `/diff`.
+A draft stays in the composer. During document review, `Ctrl+O` still shows
+the review document.
+
+Inspection also works after `--resume`. It reads separately stored results
+only on selection. If the attachment is unavailable the inspector labels the
+remaining preview. A compacted-away call or data the tool never retained
+cannot be recovered by the inspector.
+
 Colors adapt to dark/light backgrounds and terminal
 color depth. `ColorTheme` resolves semantic text roles into complete styles for
 transcript, chrome and input surfaces. Brand accents and the activity logo use
 Sudoprivacy amber (#F59E0B), with a darker shade on light backgrounds. Error and
 success roles use the terminal's regular red and green slots, as Codex does;
 the emulator owns their exact RGB values. Informational marks and successful
-tool borders share the syntax theme's soft green. Thinking/Reasoning labels use
+tool marks share the syntax theme's soft green. Thinking/Reasoning labels use
 the terminal foreground; stalled activity uses the warning role. Syntax-backed
 roles and terminal capabilities are resolved once and cached.
-Tool names use the shared Codex blue accent. Titles occupy one
-row and use an ellipsis when they exceed the available width. Running titles
-reflow on resize; completed titles remain as printed in terminal scrollback.
+Tool names use the shared Codex blue accent. Live previews adapt to the
+current width, and titles occupy one row with an ellipsis when they exceed the
+available width. Completed records remain as printed in native scrollback.
 Bash commands that cannot fit the title are preserved in the card body. How a
 shell command ended, such as `exit 1`, or the background task it became, has its
 own row below the title, so a long command does not hide it. Long list items
@@ -760,10 +845,13 @@ filter text when no option matches and custom input is allowed.
 The experimental `nonblockingInteractions` setting lets questions, plan reviews,
 and model tool permissions return pending requests while the agent continues
 independent work. It is off by default and still undergoing acceptance.
-One row above the input shows pending plan approvals, questions, and tool
-permissions, including while the agent is working. Press **Shift+Left** or
-**Alt+Q** to open the first request. Press either shortcut again to cycle
-through pending requests. Finish an answer before switching requests or
+A highlighted preview above the input shows the next pending request even
+while the agent is working. It shows the plan objective or heading, the first
+question, or the tool name for a permission request. It uses up to three rows,
+shrinks in small terminals, and disappears when nothing needs review.
+Press **Shift+Left** or **Alt+Q** to open the full request before deciding.
+Press either shortcut again to cycle through pending requests.
+Finish an answer before switching requests or
 press **Esc** to discard unfinished answers and return to the chat draft.
 Use `/questions` to see request IDs and open the first request,
 `/questions <id>` to review a specific one, or `/questions cancel <id>`
@@ -809,13 +897,22 @@ other results continue to render while it waits. When one call asks several
 questions, ← or Shift+Tab returns to the previous question with its answer
 selected, so an answer can be changed before the last one is given. MCP tools
 can overlap when they declare `readOnlyHint` and use stdio or Streamable HTTP;
-other MCP transports and resource/prompt wrappers remain serial. A visible
-tool card may still be queued: the amber border marks actual execution.
-Until its result arrives, a card stays open with a dashed `╎` tail; the
-completed card closes with `╰─`. While a call runs, its border breathes between
-amber and a fainter shade about once a second; with 16 colors or `NO_COLOR`
-it stays steady.
-Completed results appear immediately, even while another call is still running.
+other MCP transports and resource/prompt wrappers remain serial.
+
+When several calls are pending, each gets one line. `●` means running and `○`
+means queued, even with `NO_COLOR`. The status row shows counts such as
+`2 running · 3 queued` unless a tool is reporting progress. A batch can run
+one call at a time. For example, `Send`, a file-writing command, `Monitor`
+startup and `TodoWrite` each wait for earlier calls to finish.
+The ten-row preview reserves space for messages, then running tools, then
+queued tools. Visible rows keep their arrival order. A count shows how many
+calls were folded.
+
+A single call keeps its open frame with a dashed `╎` tail when it fits.
+The running marker or frame pulses amber and stays steady with 16 colors or
+`NO_COLOR`. When a call finishes, its live row disappears and its result
+appears immediately in [tool history](#tool-history), even while another
+call is still running.
 Captured stdout/stderr belongs to that Bash invocation; a concurrently spawned
 sibling cannot keep its output pipes open after the command exits.
 Cancellation or a broken provider stream stops unfinished calls and preserves
@@ -832,11 +929,19 @@ Sudo Code preserves received partial progress and stops without replaying the
 request or combining usage from the two responses. HTTP failures before a
 response starts remain eligible for the normal transport retry policy.
 
-If the provider fails before producing assistant content, the prompt remains
-unanswered in session history. The error is reported separately. If the
-provider already produced a partial reply, its content and any finished tool
-results are preserved for resume. Usage already reported by the provider stays
-in the session totals even when the failed attempt produced no reply.
+If a connection drops while the only output is unsigned thinking, Sudo Code
+keeps the prompt unanswered and retries within the stream recovery limit.
+The unchanged history lets a provider that saved the answer return it again.
+Providers without replay support may run and bill the request again.
+Once the stream has delivered answer text, signed or redacted thinking, or a
+tool call, Sudo Code preserves that progress and any finished tool results
+for continuation. Session totals include usage reported on failed attempts.
+
+In a batch, each outgoing `Send` row shows its recipient followed by the
+summary, or the first nonempty message line if there is no summary. This
+preview fits one terminal row. In scrollback and on `--resume`, long send,
+incoming message and agent directory titles wrap so addresses, verification
+labels and counts stay visible.
 
 Incoming peer messages appear in a separate `Message from <peer>` frame with
 muted framing and a blue peer name. Sender-supplied `Summary:` text appears above
@@ -844,6 +949,12 @@ the complete body and is preferred in the one-line queued preview. Live display
 and resumed history use the same presentation; older messages without a summary
 continue to show their body. The summary travels with the existing envelope into
 the saved turn and model context.
+
+If a peer message or scheduled job starts a turn and that turn fails, the
+message stays queued and unread. Press Esc to retry the queue, or send a
+prompt to continue with it. The mailbox advances after success or explicit
+cancellation. Exiting while the message is pending leaves it available to
+the next receiver.
 
 Outgoing `send` cards keep the summary concise and preview up to six source
 lines of the body, with a character cap. Lines wrap to the terminal width; a
@@ -2241,9 +2352,14 @@ A job addressed to an agent (`--agent`) arrives as a peer message marked
 waits until a running turn ends; `--delivery steer` inserts it into the
 running turn at its next safe point, like a message sent with **Enter**. An
 agent that is not running receives it when it next starts. A job without
-`--agent` starts a fresh headless session in its `--cwd`.
+`--agent` starts a fresh read-only headless session in its `--cwd`.
 
-Jobs live in the config home's `crons.json`, shared by every scode process.
+Five-field schedules use Unix weekdays. Sunday is 0 or 7 and Monday is 1.
+Names such as `MON-FRI` work too. Existing jobs keep their original firing
+days. An explicit seconds field selects the native six-field syntax with
+Sunday numbered 1.
+
+CLI jobs live in the config home's `crons.json`, shared by every scode process.
 The interactive REPL, the ACP server and `scode cron daemon` each run the
 scheduler, and a lock ensures one of them fires each run. A run more than ten
 minutes late, for example after sleep, is recorded as missed instead of
@@ -2255,7 +2371,9 @@ then use **←/→** to select Scheduled. **↑/↓** selects a job, **Enter** s
 enables or disables it, **r** runs it now, and **d** deletes it after you
 confirm with **y**. **←/→** switches browser tabs. The footer shows how
 many jobs are enabled. Desktop hosts manage the same jobs through the ACP
-`_sudocode/cron/*` methods.
+`_sudocode/cron/*` methods. Registered hosts can negotiate
+[session scheduling](acp.md#registered-session-scheduling-v1) for jobs that
+belong to a specific conversation.
 
 ## One-shot prompt
 

@@ -6,6 +6,7 @@ mod request_evidence;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -44,6 +45,8 @@ enum ResponseKind {
     ChatTotalOnly,
     ResponsesDoneKeepAlive,
     NativeHeartbeat,
+    NativeThinkingDrop,
+    NativeThinkingEof,
     ChatHeartbeat,
     ChatAnnotations,
     ResponsesHeartbeat,
@@ -82,6 +85,7 @@ enum ResponseKind {
 #[derive(Clone, Copy, Debug)]
 enum StreamRateLimit {
     AfterHeartbeats,
+    AfterHistoryRestore,
     AfterMessageStart,
     WithRetryAfter,
     WithoutRetry,
@@ -383,6 +387,17 @@ fn stream_rate_limit_response(case: StreamRateLimit, index: usize) -> Option<Str
             .to_owned()
     };
     let message = "Capacity unavailable for this stream";
+    if matches!(case, StreamRateLimit::AfterHistoryRestore) {
+        for (phase, completed) in [("replaying", 325), ("history_restored", 326)] {
+            mock_anthropic_service::append_sse(
+                &mut body,
+                "ping",
+                json!({"type":"ping","sudoapi_history":{
+                    "phase":phase,"completed_turns":completed,"total_turns":326
+                }}),
+            );
+        }
+    }
     let error = match case {
         StreamRateLimit::WithRetryAfter => json!({"type":"rate_limit_error","message":message}),
         StreamRateLimit::WithFrameDelay | StreamRateLimit::AfterOutput => {
@@ -650,7 +665,7 @@ fn raw_stream_capture_rearms_after_idle_batches() {
             .find(|path| path.extension().is_some_and(|ext| ext == "gz"))
             .unwrap();
         previous = std::fs::metadata(body).unwrap().len();
-        // The server withholds all further bytes beyond the 20 ms batch interval.
+        // The server withholds all further bytes beyond the 100 ms batch interval.
         thread::sleep(Duration::from_millis(150));
         provider.capture_release.store(part + 1, Ordering::SeqCst);
     }
@@ -1706,6 +1721,11 @@ fn anthropic_terminal_rate_limit_replays_same_request_after_heartbeats() {
 }
 
 #[test]
+fn anthropic_terminal_rate_limit_replays_same_request_after_history_restore() {
+    check_terminal_rate_limit(StreamRateLimit::AfterHistoryRestore, 2, true);
+}
+
+#[test]
 fn anthropic_terminal_rate_limit_preserves_usage_before_output() {
     check_terminal_rate_limit(StreamRateLimit::AfterMessageStart, 2, true);
 }
@@ -1792,6 +1812,12 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
     } else if attempts == 2 {
         assert_eq!(requests[0], requests[1], "replay the same turn and session");
     }
+    if matches!(case, StreamRateLimit::AfterHistoryRestore) {
+        let attempts: Vec<_> = anthropic_message_request_starts(&log_path)
+            .map(|row| row["attributes"]["attempt"].as_u64().unwrap())
+            .collect();
+        assert_eq!(attempts, [1, 2], "retry inside the original request budget");
+    }
     if matches!(case, StreamRateLimit::AfterMessageStart) {
         common::expect_screen(
             &cli,
@@ -1818,13 +1844,7 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
             | StreamRateLimit::WithFrameDelay
             | StreamRateLimit::AfterOutput
     ) {
-        let log = std::fs::read_to_string(log_path).unwrap();
-        let starts: Vec<_> = log
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|row| {
-                row["event"] == "request_started" && row["attributes"]["path"] == "/v1/messages"
-            })
+        let starts: Vec<_> = anthropic_message_request_starts(&log_path)
             .map(|row| row["attributes"]["timestamp_ms"].as_u64().unwrap())
             .collect();
         assert_eq!(starts.len(), 2);
@@ -1833,6 +1853,15 @@ fn check_terminal_rate_limit(case: StreamRateLimit, attempts: usize, completes: 
             "server asked for a two-second delay"
         );
     }
+}
+
+fn anthropic_message_request_starts(log_path: &Path) -> impl Iterator<Item = Value> {
+    BufReader::new(std::fs::File::open(log_path).unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .filter(|row| {
+            row["event"] == "request_started" && row["attributes"]["path"] == "/v1/messages"
+        })
 }
 
 fn liveness_response(
@@ -1850,7 +1879,7 @@ fn liveness_response(
         // then a final answer, after the first request's real tool execution.
         return false;
     }
-    if write_overload_fixture(socket, kind, index) {
+    if write_retry_fixture(socket, kind, index) {
         return true;
     }
     let tool_turn = matches!(
@@ -1940,7 +1969,7 @@ fn liveness_response(
     true
 }
 
-fn write_overload_fixture(socket: &mut TcpStream, kind: ResponseKind, index: usize) -> bool {
+fn write_retry_fixture(socket: &mut TcpStream, kind: ResponseKind, index: usize) -> bool {
     let (headers, body) = match (kind, index) {
         (
             ResponseKind::HeartbeatAfterOverload | ResponseKind::NativeHeartbeatEofAfterOverload,
@@ -1953,12 +1982,25 @@ fn write_overload_fixture(socket: &mut TcpStream, kind: ResponseKind, index: usi
             "200 OK\r\nContent-Type: text/event-stream",
             ": heartbeat\n\n",
         ),
+        // No signature, answer text, tool call or message_stop has arrived.
+        (ResponseKind::NativeThinkingDrop | ResponseKind::NativeThinkingEof, 0) => (
+            "200 OK\r\nContent-Type: text/event-stream",
+            concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"live\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"sonnet\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Unfinished reasoning\"}}\n\n",
+            ),
+        ),
         _ => return false,
+    };
+    let length = if matches!(kind, ResponseKind::NativeThinkingDrop) {
+        body.len() + 1 // Truncate HTTP as well as the model stream.
+    } else {
+        body.len()
     };
     let _ = write!(
         socket,
-        "HTTP/1.1 {headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 {headers}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
     );
     true
 }
@@ -2067,6 +2109,8 @@ fn check_liveness_with_provider(
         || matches!(
             kind,
             ResponseKind::NativeHeartbeat
+                | ResponseKind::NativeThinkingDrop
+                | ResponseKind::NativeThinkingEof
                 | ResponseKind::ChatHeartbeat
                 | ResponseKind::ChatAnnotations
                 | ResponseKind::ResponsesHeartbeat
@@ -2257,6 +2301,12 @@ fn heartbeat_only_streams_replay_before_the_first_provider_event() {
     ] {
         check_liveness(kind, "2", 2, true);
     }
+}
+
+#[test]
+fn interrupted_thinking_retries_the_unanswered_prompt() {
+    check_liveness(ResponseKind::NativeThinkingDrop, "2", 2, true);
+    check_liveness(ResponseKind::NativeThinkingEof, "2", 2, true);
 }
 
 #[test]
@@ -3071,6 +3121,8 @@ impl ResponseKind {
         matches!(
             self,
             ResponseKind::NativeHeartbeat
+                | ResponseKind::NativeThinkingDrop
+                | ResponseKind::NativeThinkingEof
                 | ResponseKind::ChatHeartbeat
                 | ResponseKind::ChatAnnotations
                 | ResponseKind::ResponsesHeartbeat
@@ -3301,6 +3353,21 @@ impl ResponseCheck<'_> {
         let env = self.env;
         let screen = self.screen;
         let log_path = self.log_path;
+        if matches!(
+            kind,
+            ResponseKind::NativeThinkingDrop | ResponseKind::NativeThinkingEof
+        ) {
+            assert!(
+                common::screen_contains(screen, "continuing (1/3)"),
+                "{screen}"
+            );
+            let (path, _) = capture_session_paths(env);
+            let session = runtime::Session::load_from_path(path).unwrap();
+            assert_eq!(session.messages().len(), 2, "one prompt and one answer");
+            let usage = runtime::UsageTracker::from_session(&session).cumulative_usage();
+            assert_eq!(usage.input_tokens, 24, "preserve both usage receipts");
+            assert_eq!(usage.output_tokens, 8);
+        }
         if is_tool {
             assert_eq!(
                 std::fs::read_to_string(env.workspace_root().join("once.txt")).unwrap(),

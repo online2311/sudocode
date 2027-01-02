@@ -31,6 +31,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             task_turn: self.task_turn.clone(),
             own_todos: self.session.own_todos(),
             goal_turn: None,
+            child_todos: self.session.child_todos().cloned(),
             runtime_observation: None,
             parent_assistant_message: None,
             parent_session_messages: self.session.messages.clone(),

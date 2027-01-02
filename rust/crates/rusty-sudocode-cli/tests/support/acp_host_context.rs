@@ -519,3 +519,5 @@ async fn acp_an_input_runs_again_after_its_turns_ended_without_it() {
     client.shutdown().await;
     workspace.cleanup();
 }
+#[path = "acp_host_operations.rs"]
+mod operations;

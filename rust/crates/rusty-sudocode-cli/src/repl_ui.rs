@@ -41,13 +41,14 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::render::activity::{ActivityState, ToolActivity};
+use crate::render::activity::ActivityState;
 use crate::render::wake::{
     self, held_by_loop, shared_with_loop, Animating, HeldByLoop, Local, OnInput, ReadOnInput,
     SharedWithLoop, Wake, WakeListener, WakingSender,
 };
-use engine_events::EngineState;
+use engine_events::{EngineState, EscapeAction};
 use iocraft::prelude::*;
+use pending::PendingView;
 
 mod agents;
 mod ansi_text;
@@ -58,6 +59,7 @@ mod input_history;
 mod input_trace;
 mod layout;
 mod prompt_keys;
+mod pending;
 mod prompt_text;
 mod queued_message;
 mod tasks;
@@ -148,6 +150,8 @@ impl QuestionOptionView {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionPromptView {
+    /// Identity of this displayed field; answers and dismissal retain it.
+    pub question_id: Option<u64>,
     pub presentation: runtime::QuestionPresentation,
     pub title: Option<String>,
     pub description: Option<runtime::PromptText>,
@@ -506,13 +510,13 @@ impl FuzzySelectState {
         if self.filter.is_empty() {
             lines.push(format!(
                 "{}{}",
-                caption.muted(&format!("{total} items  ")),
+                caption.muted(&format!("{}  ", crate::cli::format::plural(total, "item"))),
                 self.question.prompt
             ));
         } else {
             lines.push(format!(
                 "{}{}{}{}{}",
-                caption.muted(&format!("{total} match  ")),
+                caption.muted(&format!("{}  ", crate::cli::format::plural(total, "match"))),
                 self.question.prompt,
                 caption.muted(" (filter: "),
                 self.filter,
@@ -599,6 +603,10 @@ impl ToolCard {
 
 #[derive(Clone, Debug)]
 pub enum UiCommand {
+    /// Stop the render loop even when shutdown originates outside its input UI.
+    Shutdown,
+    PermissionMode(engine_events::PermissionMode),
+    PromptAccepted(String),
     AgentDirectory(Result<serde_json::Value, String>),
     Attention(Arc<engine_events::AttentionState>),
     /// Session-owned reviews are independent of transient task attention.
@@ -614,7 +622,10 @@ pub enum UiCommand {
     /// A question of the turn has an id.
     ShowQuestion(QuestionPromptView, QuestionOwner, Option<QuestionId>),
     /// Clear the question on screen; with an owner, only that owner's.
-    ClearQuestion(Option<QuestionOwner>),
+    ClearQuestion {
+        owner: Option<QuestionOwner>,
+        question_id: Option<u64>,
+    },
     ShowInteraction(InteractionFocus, QuestionPromptView),
     CloseInteraction,
     SetTurnResult {
@@ -655,9 +666,7 @@ pub enum UiCommand {
         delivery: engine_events::InputDelivery,
     },
     InputRemove(u64),
-    PendingInputsClear,
-    /// Whether Esc now stops the turn for a message that is held behind it.
-    EscInterrupts(bool),
+    Escape(EscapeAction),
 }
 
 shared_with_loop! {
@@ -677,12 +686,25 @@ pub type QuestionId = (engine_core::RequestId, usize);
 /// the owner of what was on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuestionOwner {
+    Inspector,
     Turn,
     Repl,
     Interaction,
 }
 
 impl UiCommandSender {
+    pub fn permission_mode(&self, mode: engine_events::PermissionMode) {
+        self.send(UiCommand::PermissionMode(mode));
+    }
+
+    pub fn prompt_accepted(&self, text: String) {
+        self.send(UiCommand::PromptAccepted(text));
+    }
+
+    pub fn shutdown(&self) {
+        self.send(UiCommand::Shutdown);
+    }
+
     fn send(&self, command: UiCommand) {
         self.tx.send(command);
     }
@@ -715,6 +737,10 @@ impl UiCommandSender {
         self.send(UiCommand::ShowQuestion(question, QuestionOwner::Repl, None));
     }
 
+    pub fn show_inspector(&self, question: QuestionPromptView) {
+        self.send(UiCommand::ShowQuestion(question, QuestionOwner::Inspector));
+    }
+
     /// Show a question the running turn asks.
     pub fn show_turn_question(&self, question: QuestionPromptView, id: QuestionId) {
         self.send(UiCommand::ShowQuestion(
@@ -725,12 +751,17 @@ impl UiCommandSender {
     }
 
     pub fn clear_question(&self) {
-        self.send(UiCommand::ClearQuestion(None));
+        self.send(UiCommand::ClearQuestion {
+            owner: None,
+            question_id: None,
+        });
     }
 
-    /// Clear the turn's question, leaving a REPL picker on screen.
-    pub fn clear_turn_question(&self) {
-        self.send(UiCommand::ClearQuestion(Some(QuestionOwner::Turn)));
+    pub fn resolve_question(&self, question_id: u64) {
+        self.send(UiCommand::ClearQuestion {
+            owner: Some(QuestionOwner::Turn),
+            question_id: Some(question_id),
+        });
     }
 
     pub(crate) fn show_interaction(&self, focus: InteractionFocus, question: QuestionPromptView) {
@@ -741,8 +772,14 @@ impl UiCommandSender {
         self.send(UiCommand::CloseInteraction);
     }
 
-    pub(crate) fn set_reviews(&self, snapshot: Option<&engine_events::InteractionSnapshot>) {
-        self.send(UiCommand::SetReviews(AttentionSlot::select(snapshot)));
+    pub(crate) fn set_reviews(
+        &self,
+        snapshot: Option<&engine_events::InteractionSnapshot>,
+        focused: Option<&engine_events::Interaction>,
+    ) {
+        self.send(UiCommand::SetReviews(AttentionSlot::select(
+            snapshot, focused,
+        )));
     }
 
     pub(crate) fn set_turn_result(&self, text: &crate::render::StyledLine, turn: u32) {
@@ -803,20 +840,12 @@ impl UiCommandSender {
         });
     }
 
-    pub fn steering_push(&self, input: &engine_events::TurnInput) {
-        self.pending_input(input.view(), engine_events::InputDelivery::Steer);
-    }
-
     pub fn pending_input_remove(&self, id: u64) {
         self.send(UiCommand::InputRemove(id));
     }
 
-    pub fn pending_inputs_clear(&self) {
-        self.send(UiCommand::PendingInputsClear);
-    }
-
-    pub(crate) fn esc_interrupts(&self, interrupts: bool) {
-        self.send(UiCommand::EscInterrupts(interrupts));
+    pub(crate) fn escape_action(&self, action: EscapeAction) {
+        self.send(UiCommand::Escape(action));
     }
 }
 
@@ -837,14 +866,22 @@ fn submit_dialpad_selection(
     to: AnswerTo,
 ) {
     if let Some(option) = question.options.get(selected_index) {
-        send_question_answer(input_tx, option.value.clone(), to);
+        send_question_answer(input_tx, option.value.clone(), focus, question.question_id);
     }
 }
 
-fn send_question_answer(input_tx: &SyncSender<InputEvent>, answer: String, to: AnswerTo) {
-    let event = match to {
-        AnswerTo::Interaction(focus) => InputEvent::InteractionAnswer { focus, answer },
-        AnswerTo::Question(id) => InputEvent::QuestionAnswer { id, answer },
+fn send_question_answer(
+    input_tx: &SyncSender<InputEvent>,
+    answer: String,
+    focus: Option<InteractionFocus>,
+    question_id: Option<u64>,
+) {
+    let event = match focus {
+        Some(focus) => InputEvent::InteractionAnswer { focus, answer },
+        None => InputEvent::QuestionAnswer {
+            question_id,
+            text: answer,
+        },
     };
     let _ = input_tx.send(event);
 }
@@ -1339,9 +1376,8 @@ pub enum InputEvent {
     /// An option value, literal custom text, or QUESTION_BACK. The input view
     /// already resolves digit shortcuts; consumers must preserve this value.
     QuestionAnswer {
-        /// The field of a request that it answers; `None` for a REPL picker.
-        id: Option<QuestionId>,
-        answer: String,
+        question_id: Option<u64>,
+        text: String,
     },
     OpenInteractions(Option<InteractionFocus>),
     DismissInteraction,
@@ -1355,6 +1391,7 @@ pub enum InputEvent {
     QuestionSuperseded,
     /// Inspect the frozen review without answering it.
     InspectDocument(String),
+    InspectTools,
     BackgroundTask(engine_events::BackgroundTaskAction),
     /// A prompt-cache TTL chosen in the TTL panel.
     SetCacheTtl {
@@ -1375,26 +1412,26 @@ pub enum InputEvent {
     Exit,
 }
 
-fn review_shortcut(code: KeyCode, modifiers: KeyModifiers, slot: AttentionSlot) -> bool {
+fn review_shortcut(code: KeyCode, modifiers: KeyModifiers, slot: &AttentionSlot) -> bool {
     (code == KeyCode::Char('q') && modifiers == KeyModifiers::ALT)
         || (code == KeyCode::Left
             && modifiers == KeyModifiers::SHIFT
-            && matches!(slot, AttentionSlot::Reviews { .. }))
+            && matches!(
+                slot,
+                AttentionSlot::Preview { .. } | AttentionSlot::Reviewing { .. }
+            ))
 }
 
 /// The footer's keys while a turn runs.
 #[must_use]
 #[inline]
-pub(crate) const fn running_input_controls(
-    has_pending_input: bool,
-    esc_interrupts: bool,
-) -> &'static str {
-    if esc_interrupts {
-        "Esc interrupt and send · Ctrl+C cancel · Enter steer · Tab queue"
-    } else if has_pending_input {
-        "Esc flush · Ctrl+C cancel · Enter steer · Tab queue"
-    } else {
-        "Esc/Ctrl+C cancel · Enter steer · Tab queue"
+pub(crate) const fn running_input_controls(action: EscapeAction) -> &'static str {
+    match action {
+        EscapeAction::Interrupt => {
+            "Esc interrupt and send · Ctrl+C cancel · Enter steer · Tab queue"
+        }
+        EscapeAction::Flush => "Esc flush · Ctrl+C cancel · Enter steer · Tab queue",
+        EscapeAction::Cancel => "Esc/Ctrl+C cancel · Enter steer · Tab queue",
     }
 }
 
@@ -1407,14 +1444,15 @@ shared_with_loop! {
         pub ui: UiCommandSender,
         pub input_rx: Receiver<InputEvent>,
         pub spinner: ActivityState,
-        ui_thread: Option<std::thread::JoinHandle<()>>,
+        ui_thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     }
 }
 
 impl ReplHandle {
     /// Decompose into parts for the coordinator event channel bridge.
     /// The returned join closure replaces `self.join()` — call it after
-    /// the coordinator loop exits.
+    /// the coordinator loop exits. It returns why the UI stopped by itself,
+    /// if it did.
     #[allow(clippy::type_complexity)]
     pub fn split(
         self,
@@ -1423,7 +1461,7 @@ impl ReplHandle {
         UiCommandSender,
         Receiver<InputEvent>,
         ActivityState,
-        Box<dyn FnOnce()>,
+        Box<dyn FnOnce() -> std::io::Result<()>>,
     ) {
         let join_fn = {
             let ui_thread = self.ui_thread;
@@ -1433,13 +1471,21 @@ impl ReplHandle {
                         std::time::Instant::now() + std::time::Duration::from_millis(300);
                     while !h.is_finished() {
                         if std::time::Instant::now() >= deadline {
-                            return;
+                            return Ok(());
                         }
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                    let _ = h.join();
+                    return h.join().unwrap_or_else(|panic| {
+                        let reason = panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("unknown panic");
+                        Err(std::io::Error::other(reason.to_string()))
+                    });
                 }
-            })
+                Ok(())
+            }) as Box<dyn FnOnce() -> std::io::Result<()>>
         };
         (self.output, self.ui, self.input_rx, self.spinner, join_fn)
     }
@@ -1448,7 +1494,7 @@ impl ReplHandle {
 // ── PendingSlot — in-flight tools and queued messages ─────────────────
 
 /// One pending item awaiting the user's eye at a turn boundary: either an
-/// in-flight tool call (rendered as a running L-frame card) or a message queued
+/// in-flight tool call or a message queued
 /// for the next turn (a human `❯` line or an inbound `Message from …` line). They share
 /// one ordered list so the overlay shows exactly what arrived, in arrival order
 /// — a tool starting, then a peer message, then another tool, interleave the
@@ -1487,99 +1533,14 @@ fn is_pulse_low_now() -> bool {
         .is_ok_and(|now| now.as_millis() / PULSE_HALF_PERIOD_MS % 2 == 1)
 }
 
-/// Render the pending overlay: in-flight tool cards and queued messages in one
-/// ordered list, joined into one multi-line string. `is_pulse_low` is the
-/// running cards' frame pulse phase.
-///
-/// Queued messages take priority in the height budget — they are the thing the
-/// user is waiting to see (a queued input, an inbound A2A), and each is one
-/// line, so all of them always render, in arrival order. Tool cards fill the
-/// remaining budget in arrival order; excess tool cards collapse to a
-/// `… +N more tools` line so a busy turn can't push a message out of view.
-///
-/// A pure projection of `items` — it never commits to scrollback (the render
-/// engine commits finished tool cards; the coordinator echoes flushed messages).
-/// The layout owner budgets the resulting projection alongside all other slots.
-/// `max_lines` bounds full tool cards, not the terminal height.
+#[cfg(test)]
 fn render_pending_overlay(
     items: &[PendingItem],
     max_lines: usize,
     term_width: usize,
     is_pulse_low: bool,
 ) -> String {
-    use crate::render::{DIM, RESET};
-
-    if items.is_empty() {
-        return String::new();
-    }
-    let support = crate::render::ColorSupport::detect();
-    let theme = crate::render::theme();
-    // Messages are one line each and always shown; reserve their space first so
-    // tool cards (multi-line) can never crowd a queued message out.
-    let message_count = items
-        .iter()
-        .filter(|i| matches!(i, PendingItem::Input { .. }))
-        .count();
-    // Budget left for tool-card lines after messages take their rows. Keep at
-    // least room for the overflow marker if there are any tools.
-    let tool_budget = max_lines.saturating_sub(message_count);
-
-    let cards: Vec<_> = items
-        .iter()
-        .map(|item| match item {
-            PendingItem::Tool(card) => Some(
-                crate::cli::format::render_tool_card_with_width(
-                    &card.content,
-                    card.status,
-                    term_width,
-                    is_pulse_low,
-                )
-                .lines()
-                .map(str::to_string)
-                .collect::<Vec<_>>(),
-            ),
-            PendingItem::Input { .. } => None,
-        })
-        .collect();
-    let tool_lines: usize = cards.iter().flatten().map(Vec::len).sum();
-    let tools_total = cards.iter().flatten().count();
-    // Reserve the marker only when something really overflows. Five compact
-    // two-line cards fit in ten rows; reserving unconditionally hid the fifth.
-    let visible_budget = tool_budget.saturating_sub(usize::from(tool_lines > tool_budget));
-    let mut lines = Vec::new();
-    let mut tool_lines_used = 0;
-    let mut tools_shown = 0;
-    for (item, card_lines) in items.iter().zip(cards) {
-        match item {
-            PendingItem::Input {
-                display, delivery, ..
-            } => {
-                lines.push(queued_message::render(
-                    display,
-                    *delivery == engine_events::InputDelivery::Steer,
-                    term_width,
-                    support,
-                    *theme,
-                ));
-            }
-            PendingItem::Tool(_) => {
-                let card_lines = card_lines.expect("tool card projection");
-                if tool_lines_used + card_lines.len() <= visible_budget {
-                    tool_lines_used += card_lines.len();
-                    lines.extend(card_lines);
-                    tools_shown += 1;
-                }
-            }
-        }
-    }
-    let tools_hidden = tools_total - tools_shown;
-    if tools_hidden > 0 {
-        lines.push(crate::render::text_layout::truncate_to_width(
-            &format!("{DIM}… +{tools_hidden} more tools{RESET}"),
-            term_width,
-        ));
-    }
-    lines.join("\n")
+    PendingView::new(items).render(max_lines, term_width, is_pulse_low)
 }
 
 held_by_loop! {
@@ -1624,11 +1585,9 @@ held_by_loop! {
         /// The status line a resumed session opens with. Part of the first frame,
         /// not a later command, so the editor never accepts input without it.
         initial_turn_result: Option<(u32, Arc<StyledText>)>,
-        /// Empty-buffer `↑` hook: pops the newest **human** queued item out of the
-        /// coordinator's staging area and returns its text for the input slot,
-        /// skipping inbound A2A/peer items. `None` when no queue is wired (the
-        /// handler then walks prompt history as before). Backed by the shared
-        /// `Arc<Mutex<TurnInputCoordinator>>` the coordinator loop also holds.
+        /// Empty-buffer `↑` asks the engine for editable queued human text.
+        /// Peer input and messages with attachments stay queued. With no
+        /// recalled text the editor walks prompt history.
         dequeue_hook: Option<ReadOnInput<DequeueFn>>,
     }
 }
@@ -1677,6 +1636,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // to maintain consistent hook ordering.
     let (term_width, term_height) = hooks.use_terminal_size();
     let input_frame = hooks.use_input_frame();
+    let editor_frame = hooks.use_input_frame();
     let input_trace = hooks.use_memo(
         || input_trace::InputTrace::open().map(|trace| Arc::new(Mutex::new(trace))),
         (),
@@ -1731,14 +1691,15 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut prompt_keys = hooks.use_ref_default::<PromptKeys>();
     let mut should_exit = hooks.use_state(|| false);
     let mut last_ctrlc = hooks.use_state(|| None::<Instant>);
-    let history = hooks.use_state(|| input_history.to_vec());
-    let history_cursor = hooks.use_state(|| None::<usize>);
+    let mut prompt_history = hooks.use_state(|| input_history.to_vec());
+    let mut active_permission_mode = hooks.use_state(|| permission_mode);
+    let mut history_cursor = hooks.use_state(|| None::<usize>);
     let saved_input = hooks.use_state(String::new);
     let mut tab_candidates = hooks.use_state(Vec::<String>::new);
     let mut tab_index = hooks.use_state(|| 0usize);
     let mut footer_hint = hooks.use_state(|| None::<(String, Instant)>);
     let mut footer_tips = hooks.use_state(FooterTips::default);
-    let mut esc_interrupts = hooks.use_state(|| false);
+    let mut escape = hooks.use_state(EscapeAction::default);
     let mut dialpad_cursor = hooks.use_state(|| 0usize);
     // Free-text buffer for a DialPad's built-in custom-input row. Every DialPad
     // has this row (empty until the question opts in via `allow_custom_input`);
@@ -1769,6 +1730,29 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut input_reviewable = hooks.use_state(|| true);
     let mut measurements = hooks.use_ref_default::<Measurements>();
 
+    // TextInput drains its keys before the parent hook. Send Ctrl+C from
+    // the same consumer as Enter so a single read cannot invert their order.
+    // The parent still owns cancellation when the editor cannot take input.
+    let mut interrupt = move |tx: &SyncSender<InputEvent>| {
+        let now = Instant::now();
+        if last_ctrlc
+            .get()
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(800))
+        {
+            let _ = tx.send(InputEvent::Exit);
+            should_exit.set(true);
+        } else {
+            last_ctrlc.set(Some(now));
+            let _ = tx.send(InputEvent::Cancel);
+            let hint = format!(
+                "{}Press Ctrl-C again to exit{}",
+                crate::render::DIM,
+                crate::render::RESET
+            );
+            footer_hint.set(Some((hint, now + ctrlc_hint_ttl())));
+        }
+    };
+
     // Drain keys against their current UI owner before applying asynchronous
     // panel changes. Otherwise the editor's /ps submission Enter can also enter
     // task details when OpenTasks is applied between the two event consumers.
@@ -1777,8 +1761,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let _stdout_for_events = stdout.clone();
 
     hooks.use_terminal_events({
-        let _pending_for_keys = Arc::clone(&pending);
         let input_frame = input_frame.clone();
+        let editor_frame = editor_frame.clone();
         let record_input = move |input, frame_current| {
             if let Some(trace) = &input_trace {
                 trace.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record(
@@ -1800,10 +1784,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 record_input(input_trace::ObservedInput::Key(code), frame_current);
                 let current_slot = input_slot.read().clone();
                 let interaction = focused_interaction.read().clone();
-                let answer_to = interaction.clone().map_or_else(
-                    || AnswerTo::Question(question_id.get()),
-                    AnswerTo::Interaction,
-                );
                 let question = current_slot.question();
                 let interview = question.is_some_and(QuestionPromptView::is_interview);
                 // The editor had this key already.
@@ -1823,7 +1803,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     tab_candidates.set(Vec::new());
                     return;
                 }
-                if review_shortcut(code, modifiers, reviews.get())
+                if review_shortcut(code, modifiers, &reviews.read())
                     && (matches!(current_slot, InputSlot::TextInput) || interaction.is_some())
                     && tasks_for_events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).focus == TaskFocus::Input {
                     // Cycling must never silently discard an unfinished answer.
@@ -1849,6 +1829,13 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     return;
                 }
                 if code == KeyCode::Char('o') && modifiers.contains(KeyModifiers::CONTROL) {
+                    if matches!(current_slot, InputSlot::TextInput)
+                        && tasks_for_events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).focus == TaskFocus::Input {
+                        if kind == KeyEventKind::Press {
+                            let _ = input_tx_for_events.send(InputEvent::InspectTools);
+                        }
+                        return;
+                    }
                     if let Some(question) = question.filter(|q| q.description.is_some()) {
                         let document = prompt_text::render_document(
                             question.description.as_ref().expect("description checked"),
@@ -1994,7 +1981,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         if !*has_submitted.read() {
                                             has_submitted.set(true);
                                         }
-                                        send_question_answer(&input_tx_for_events, answer, answer_to.clone());
+                                        send_question_answer(&input_tx_for_events, answer, interaction.clone(), question.question_id);
                                         dialpad_input.set(String::new());
                                         if interaction.is_none() {
                                             release_pastes();
@@ -2009,7 +1996,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     }
                                 }
                             }
-                            InputSlot::FuzzySelect(_) => {
+                            InputSlot::FuzzySelect(current) => {
                                 // Prefer the highlighted option. If nothing
                                 // matches the filter but the question allows
                                 // custom input, submit the raw filter text as a
@@ -2027,8 +2014,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 };
                                 if let Some(answer) = answer {
                                     if !*has_submitted.read() { has_submitted.set(true); }
-                                    send_question_answer(&input_tx_for_events, answer, answer_to.clone());
+                                    send_question_answer(&input_tx_for_events, answer, interaction.clone(), current.question.question_id);
                                     if interaction.is_none() {
+                                        if question_owner.get() != QuestionOwner::Inspector {
+                                            input_value.set(String::new());
+                                        }
                                         input_slot.set(InputSlot::TextInput);
                                     }
                                 }
@@ -2070,7 +2060,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     // An interview asks one field at a time. Only an explicit
                     // Left press outside free-text composition sends zero choices.
                     KeyCode::Left | KeyCode::BackTab if question.is_some() => {
-                        let answer = if interview {
+                        let back = if interview {
                             let composing_free_text = match &current_slot {
                                 InputSlot::DialPad(q) => {
                                     !dialpad_input.read().is_empty()
@@ -2087,12 +2077,12 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 return;
                             }
                             clear_interview_draft();
-                            Some(multi_select_answer(&[]))
+                            question.map(|q| (multi_select_answer(&[]), q.question_id))
                         } else {
-                            question.and_then(|q| q.back_value.clone())
+                            question.and_then(|q| q.back_value.clone().map(|v| (v, q.question_id)))
                         };
-                        if let Some(val) = answer {
-                            send_question_answer(&input_tx_for_events, val, answer_to.clone());
+                        if let Some((val, question_id)) = back {
+                            send_question_answer(&input_tx_for_events, val, interaction.clone(), question_id);
                             if interaction.is_none() {
                                 input_slot.set(InputSlot::TextInput);
                             }
@@ -2103,7 +2093,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         if let InputSlot::DialPad(ref q) = current_slot {
                             let selected = dialpad_cursor.get();
                             if q.options.get(selected).is_some_and(|o| o.is_navigable) {
-                                submit_dialpad_selection(q, selected, &input_tx_for_events, answer_to.clone());
+                                submit_dialpad_selection(q, selected, &input_tx_for_events, interaction.clone());
                                 if interaction.is_none() {
                                     input_slot.set(InputSlot::TextInput);
                                 }
@@ -2123,7 +2113,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             let slot = input_slot.read();
                             if let InputSlot::FuzzySelect(ref fs) = *slot {
                                 if let Some(option) = fs.selected_option() {
-                                    send_question_answer(&input_tx_for_events, option.value.clone(), answer_to.clone());
+                                    send_question_answer(&input_tx_for_events, option.value.clone(), interaction.clone(), fs.question.question_id);
                                 }
                             }
                             drop(slot);
@@ -2235,25 +2225,20 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         let _ = input_tx_for_events.send(InputEvent::Exit);
                         should_exit.set(true);
                     }
+                    KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+                        // TextInput applies this edit before the next queued key.
+                        if !matches!(current_slot, InputSlot::TextInput) && question_owner.get() != QuestionOwner::Inspector {
+                            input_value.set(String::new());
+                            history_cursor.set(None);
+                        }
+                    }
                     KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
-                        let now = Instant::now();
-                        if last_ctrlc
-                            .read()
-                            .is_some_and(|t| now.duration_since(t).as_millis() < 800)
-                        {
-                            let _ = input_tx_for_events.send(InputEvent::Exit);
-                            should_exit.set(true);
-                        } else {
-                            last_ctrlc.set(Some(now));
-                            let _ = input_tx_for_events.send(InputEvent::Cancel { keeps_question });
-                            let hint_msg = format!("{}Press Ctrl-C again to exit{}", crate::render::DIM, crate::render::RESET);
-                            footer_hint.set(Some((hint_msg, Instant::now() + ctrlc_hint_ttl())));
-                            // The mounted editor clears its own buffer in this
-                            // key event, before subsequent typing. Panel input
-                            // has a different owner and is cleared here.
-                            if !matches!(current_slot, InputSlot::TextInput) {
-                                dialpad_input.set(String::new());
-                            }
+                        if !editor_frame.is_current() {
+                            interrupt(&input_tx_for_events, keeps_question);
+                        }
+                        if !matches!(current_slot, InputSlot::TextInput) && question_owner.get() != QuestionOwner::Inspector {
+                            input_value.set(String::new());
+                            dialpad_input.set(String::new());
                         }
                     }
                     KeyCode::Esc => {
@@ -2436,6 +2421,17 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             if let Ok(rx) = ui_rx_for_future.lock() {
                 loop {
                     match rx.try_recv() {
+                    Ok(UiCommand::PromptAccepted(text)) => {
+                        input_history::append(&mut prompt_history.write(), &text);
+                    }
+                    Ok(UiCommand::PermissionMode(mode)) => {
+                        if active_permission_mode.read().as_str() != mode.as_str() {
+                            active_permission_mode.set(mode.as_str().to_owned());
+                        }
+                    }
+                    Ok(UiCommand::Shutdown) => {
+                        should_exit.set(true);
+                    }
                         Ok(UiCommand::AgentDirectory(result)) => {
                             tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).peers(result);
                             frame.set(frame.get().wrapping_add(1));
@@ -2491,7 +2487,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                     question_owner.get()
                                 };
                                 let event = match displaced {
-                                    QuestionOwner::Repl => InputEvent::QuestionSuperseded,
+                                    QuestionOwner::Repl | QuestionOwner::Inspector => InputEvent::QuestionSuperseded,
                                     QuestionOwner::Interaction => InputEvent::DismissInteraction,
                                     QuestionOwner::Turn => unreachable!(),
                                 };
@@ -2547,6 +2543,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 InputSlot::DialPad(question)
                             };
                             input_slot.set(slot);
+                            if focused_interaction.read().is_none() && owner != QuestionOwner::Inspector {
+                                input_value.set(String::new());
+                            }
                         }
                         Ok(UiCommand::CloseInteraction) => {
                             if focused_interaction.read().is_some() {
@@ -2554,14 +2553,19 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 input_slot.set(InputSlot::TextInput);
                             }
                         }
-                        Ok(UiCommand::ClearQuestion(only)) => {
-                            let is_plain_input = matches!(*input_slot.read(), InputSlot::TextInput);
-                            if !is_plain_input && focused_interaction.read().is_none()
-                                && only.is_none_or(|owner| owner == question_owner.get()) {
+                        Ok(UiCommand::ClearQuestion { owner, question_id }) => {
+                            let matches = match &*input_slot.read() {
+                                InputSlot::DialPad(q) | InputSlot::FuzzySelect(FuzzySelectState { question: q, .. }) => question_id.is_none() || q.question_id == question_id,
+                                InputSlot::TextInput => false,
+                            };
+                            if matches && focused_interaction.read().is_none() && owner.is_none_or(|owner| owner == question_owner.get()) {
                                 if input_slot.read().question().is_some_and(QuestionPromptView::interview_owned) {
                                     clear_interview_draft();
                                 }
                                 input_slot.set(InputSlot::TextInput);
+                                if question_owner.get() != QuestionOwner::Inspector {
+                                    input_value.set(String::new());
+                                }
                             }
                         }
                         Ok(UiCommand::SetTip(tip)) => footer_tips.write().set(tip),
@@ -2668,11 +2672,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             }
                             frame.set(frame.get().wrapping_add(1));
                         }
-                        Ok(UiCommand::EscInterrupts(interrupts)) => esc_interrupts.set(interrupts),
-                        Ok(UiCommand::PendingInputsClear) => {
-                            if let Ok(mut pending) = pending_for_future.lock() { pending.retain(|item| matches!(item, PendingItem::Tool(_))); }
-                            frame.set(frame.get().wrapping_add(1));
-                        }
+                        Ok(UiCommand::Escape(action)) => escape.set(action),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => break,
                     }
@@ -2728,9 +2728,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // A turn that has just started shows its first frame at once.
             let is_animating = Animating::when(state).is_some();
             let is_animation_due = is_animating && now >= animation_due;
-            if is_animation_due {
-                animation_due = now + ANIMATION_INTERVAL;
-            }
             if state == EngineState::Idle && background_animation.get() {
                 let since = background_since.get_or_insert(now);
                 if now.duration_since(*since) >= BACKGROUND_ANIMATION_INTERVAL {
@@ -2748,6 +2745,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
             if is_animation_due || is_preview_changed {
                 frame.set(idx.wrapping_add(1));
+                // Any frame redraws the whole status row, so one drawn for new
+                // text is an animation frame too. While text keeps arriving
+                // the timer adds no frames of its own.
+                animation_due = now + ANIMATION_INTERVAL;
             }
             // A result line stays until later work starts. The state cannot
             // say when that is: the line and its own turn's idle state come
@@ -2817,24 +2818,16 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         (browser.summary(), w, completed_turn, background_frame.get()),
     );
 
+    // One ordered snapshot supplies live rows, the spinner and both collapsed
+    // layouts. No queued request counts as execution before ToolStarted.
+    let pending_items = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pending_view = PendingView::new(&pending_items);
     // StatusSlot: Foreground > Background > TurnResult > Empty
     let status_slot = if activity_state == EngineState::Running {
-        // Reuse the existing status row and shared column layout. No additional
-        // live rows can spill into scrollback as tool output grows.
         let progress = tool_progress.read();
-        let pending = pending.lock().unwrap();
-        let mut tools = ToolActivity {
-            progress: progress.as_deref(),
-            ..Default::default()
-        };
-        for item in pending.iter() {
-            if let PendingItem::Tool(card) = item {
-                if card.status == crate::cli::format::ToolStatus::Running {
-                    tools.count += 1;
-                    tools.name.get_or_insert(&card.name);
-                }
-            }
-        }
+        let tools = pending_view.activity(progress.as_deref());
         // Format with the same iocraft width snapshot as the other chrome,
         // including the very first frame after a resize.
         StatusSlot::Active(spinner.render_frame(frame.get(), activity_state, tools, w))
@@ -2852,6 +2845,16 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     } else {
         StatusSlot::Empty
     };
+
+    let (pending_text, pending_summary) = if browser.is_panel() {
+        (String::new(), String::new())
+    } else {
+        (
+            pending_view.render(10, w, turn_active && is_pulse_low_now()),
+            pending_view.summary(),
+        )
+    };
+    drop(pending_items);
 
     // The frozen document belongs to history; both pickers retain only controls.
     let question = current_input_slot.question();
@@ -2886,21 +2889,16 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         "\u{1f50d} "
     };
 
-    let perm = permission_mode.clone();
+    let perm = active_permission_mode.read().clone();
     let sep = "\u{2500}".repeat(w);
-    let pending_input = pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|item| matches!(item, PendingItem::Input { .. }));
-    // The input owner and queue choose the keys — never typing — so the footer changes when
-    // a turn starts or ends, as the rest of the screen does, and keystrokes
-    // never redraw it. While queued input exists, Esc flushes it; once only a
-    // sent message is held behind the turn, Esc interrupts for it.
+    // The engine publishes this hint on queue transitions. The overlay also
+    // contains tool cards and need not be scanned to choose the footer.
+    let escape = escape.get();
+    let pending_input = escape != EscapeAction::Cancel;
     let keys = if question.is_some_and(QuestionPromptView::interview_owned) {
         "Esc/Ctrl+C cancel"
     } else if turn_active {
-        running_input_controls(pending_input, esc_interrupts.get())
+        running_input_controls(escape)
     } else if pending_input {
         "Esc flush · Enter send · ↑ edit queued"
     } else if submitted {
@@ -2942,46 +2940,26 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let task_focus = browser.focus;
     drop(browser);
 
-    // The host sends only a bounded summary when the journal changes.
+    // The host sends a bounded summary on journal or review focus changes.
     // Neither keystrokes nor animation frames need to revisit its requests.
-    let reviewing = focused_interaction.read().is_some();
-    let attention = if task_panel.is_some() || (question.is_some() && !reviewing) {
-        AttentionSlot::Empty
-    } else {
-        reviews.get()
+    let (attention_slot, attention_background) = {
+        let reviews = reviews.read();
+        // A hidden slot has one stable cache entry, even across resizes.
+        let visible = w >= ChromeLayout::MIN_WIDTH
+            && !matches!(*reviews, AttentionSlot::Empty)
+            && task_panel.is_none()
+            && (question.is_none() || focused_interaction.read().is_some());
+        let preview = visible.then_some((&*reviews, w));
+        hooks.use_memo(
+            || preview.map_or_else(Default::default, |(slot, width)| slot.render(width)),
+            preview,
+        )
     };
-    let attention_line = hooks.use_memo(
-        || attention.render(w, reviewing),
-        (
-            attention,
-            w,
-            reviewing,
-            crate::render::ColorSupport::detect(),
-        ),
-    );
 
     let todos = if task_panel.is_some() {
         Vec::new()
     } else {
         todo_items.lock().map_or_default(|items| items.clone())
-    };
-    // PendingSlot projects tools and queued messages in arrival order. It
-    // never commits history: completed cards and flushed messages have their
-    // existing transcript owners.
-    let pending_items = if task_panel.is_some() {
-        Vec::new()
-    } else {
-        pending.lock().map_or_default(|items| items.clone())
-    };
-    let queued = pending_items
-        .iter()
-        .filter(|item| matches!(item, PendingItem::Input { .. }))
-        .count();
-    let running = pending_items.len() - queued;
-    let pending_summary = if pending_items.is_empty() {
-        String::new()
-    } else {
-        format!("{running} running · {queued} pending")
     };
     // Decode semantic initial styles before measurement. Painting consumes the
     // same spans, so explicit resets never acquire a parent fallback color.
@@ -3061,6 +3039,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             }
         }
     };
+    let mut combined_summary = pending_summary.clone();
+    if !combined_summary.is_empty() {
+        combined_summary.push_str(" · ");
+    }
     let layout = ChromeLayout::allocate(
         w,
         term_height as usize,
@@ -3068,12 +3050,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         [
             Slot {
                 minimum_full_rows: 0,
-                full: ansi(render_pending_overlay(
-                    &pending_items,
-                    10,
-                    w,
-                    activity_state == EngineState::Running && is_pulse_low_now(),
-                )),
+                full: ansi(pending_text),
                 summary: gutter(&ansi(pending_summary)),
             },
             Slot {
@@ -3100,11 +3077,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     w.saturating_sub(crate::render::GUTTER_COLS),
                 ))),
             },
-            Slot {
-                minimum_full_rows: 0,
-                full: attention_line.clone(),
-                summary: attention_line,
-            },
+            attention_slot,
             Slot {
                 minimum_full_rows: 0,
                 full: footer_text,
@@ -3112,7 +3085,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             },
         ],
         format!(
-            "{running} tools · {queued} queued · {} todos · {}",
+            "{combined_summary}{} todos · {}",
             todos.len(),
             if matches!(status_slot, StatusSlot::Background { .. }) {
                 status_summary.text.clone()
@@ -3167,6 +3140,13 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     });
     let reviewable = input_warning.is_none();
     input_frame.set_enabled(reviewable);
+    let editor_focused = reviewable
+        && matches!(current_input_slot, InputSlot::TextInput)
+        && matches!(
+            task_focus,
+            TaskFocus::Input | TaskFocus::Footer | TaskFocus::Tip
+        );
+    editor_frame.set_enabled(editor_focused);
     if input_reviewable.get() != reviewable {
         input_reviewable.set(reviewable);
     }
@@ -3230,7 +3210,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // TodoSlot owns semantic spans; separator grey is not its
             // fallback for terminal-foreground counts or descriptions.
             #(row_text("todo", layout.todo.content, layout.todo.rows))
-            #(row_text("attention", layout.attention.content, layout.attention.rows))
+            #(ansi_text::row_text_on("attention", layout.attention.content, layout.attention.rows,
+                attention_background.and_then(ansi_text::ui_color)))
             #((layout.separators > 0).then(|| element! {
                 View(height: row_height(layout.separators), flex_shrink: 0.0, background_color: input_background) {
                     #(input_background.is_none().then(|| element! { Text(content: sep.clone(), color: chrome_border, wrap: TextWrap::NoWrap) }))
@@ -3252,7 +3233,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             #({
                 let tasks_for_edit = Arc::clone(&tasks);
                 let mut input_history = input_history::InputHistory {
-                    history,
+                    history: prompt_history,
                     selected: history_cursor,
                     saved_input,
                     dequeue: dequeue_hook.clone(),
@@ -3260,6 +3241,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 };
                 let input_tx_for_edit = input_tx.clone();
                 let on_edit: TextInputEditHandler = Box::new(move |event, current, cursor| {
+                    if matches!(event, TerminalEvent::Key(KeyEvent { code: KeyCode::Char('c'), modifiers, .. })
+                        if modifiers.contains(KeyModifiers::CONTROL)) {
+                        interrupt(&input_tx_for_edit);
+                        return Some(TextInputEdit { value: String::new(), cursor_offset: 0 });
+                    }
                     // Read focus at event time: several keys can arrive before
                     // the next render. TextInput remains the only draft editor.
                     let mut browser = tasks_for_edit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3278,7 +3264,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     let target = prompt_keys.write().decide(event, question, current);
                     drop(slot);
                     if matches!(event, TerminalEvent::Key(KeyEvent {code, modifiers, ..})
-                        if review_shortcut(*code, *modifiers, reviews.get()))
+                        if review_shortcut(*code, *modifiers, &reviews.read()))
                         || !reviewable || browser.focus != TaskFocus::Input
                         || target != Target::Line {
                         return Some(TextInputEdit { value: input_value.read().clone(), cursor_offset: cursor });
@@ -3301,9 +3287,11 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                         paste_store.write().clear();
                                         next_paste_id.set(1);
                                         let trimmed = text.trim();
-                                        let mut history = input_history.history.write();
-                                        if !trimmed.is_empty() && history.last().is_none_or(|last| last != trimmed) {
-                                            history.push(trimmed.to_string());
+                                        // Commands belong to the terminal editor. Model
+                                        // input arrives from the engine after admission,
+                                        // in the same order for terminal and ACP callers.
+                                        if trimmed.starts_with('/') || trimmed.starts_with('!') {
+                                            input_history::append(&mut input_history.history.write(), trimmed);
                                         }
                                         if *code == KeyCode::Tab { InputEvent::Queue { text, display, pasted } }
                                         else { InputEvent::Submit { text, display, pasted } }
@@ -3316,9 +3304,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                                 Some(TextInputEdit { value: String::new(), cursor_offset: 0 })
                             } else { Some(TextInputEdit { value: current.to_string(), cursor_offset: cursor }) }
                         }
-                        TerminalEvent::Key(KeyEvent { code, modifiers, .. })
-                            if *code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) =>
-                            Some(TextInputEdit { value: String::new(), cursor_offset: 0 }),
                         // Image paste: an empty bracketed paste (Cmd+V on macOS
                         // with only an image on the clipboard), or Ctrl+V/Alt+V.
                         TerminalEvent::BracketedPaste(pasted) if pasted.is_empty() => {
@@ -3384,7 +3369,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         TextInput(
                             color: input_foreground,
                             value: val,
-                            has_focus: reviewable && (question.is_none() || question_owner.get() == QuestionOwner::Turn) && matches!(task_focus, TaskFocus::Input | TaskFocus::Footer | TaskFocus::Tip),
+                            has_focus: editor_focused,
                             multiline: true,
                             auto_grow: false,
                             on_edit: Some(on_edit),
@@ -3522,8 +3507,14 @@ pub fn spawn_repl_ui(
                     ReplApp
                 }
             };
-            smol::block_on(app.render_loop().enable_bracketed_paste().ignore_ctrl_c())
-                .expect("iocraft render_loop failed");
+            // An error ends the session: see the input bridge, which asks for
+            // the exit, and the shutdown, which reports the error.
+            smol::block_on(
+                app.render_loop()
+                    .stdout(crate::render::output::WaitingStdout::new())
+                    .enable_bracketed_paste()
+                    .ignore_ctrl_c(),
+            )
         })
         .expect("spawn repl-ui thread");
     // Small delay to let the render loop enter raw mode before the
@@ -3584,18 +3575,18 @@ mod tests {
             80,
             false,
         ));
-        assert!(plain.contains("+1 more tools"), "{plain}");
+        assert!(plain.contains("+1 more tool"), "{plain}");
     }
 
     #[test]
-    fn pending_overlay_renders_one_card_per_running_call() {
+    fn pending_overlay_renders_one_row_per_queued_call() {
         let items = vec![
             PendingItem::Tool(tool_card("1", "bash")),
             PendingItem::Tool(tool_card("2", "read_file")),
         ];
         let plain = strip_ansi(&render_pending_overlay(&items, 40, 80, false));
-        // Each in-flight call is an open L-frame card (╭─ header … ╎).
-        assert_eq!(plain.matches("╭─").count(), 2, "{plain}");
+        assert_eq!(plain.lines().count(), 2, "{plain}");
+        assert!(plain.lines().all(|row| row.starts_with("○ ")), "{plain}");
         // Headers show the canonical tool label (`Bash`, `Read`) — the SAME
         // label the completed scrollback card resolves, so a tool never
         // changes case when it finishes.
@@ -3630,10 +3621,8 @@ mod tests {
 
     #[test]
     fn pending_overlay_collapses_overflow_beyond_height_budget() {
-        // The full projection has a ten-line card budget. Each card is 3 lines
-        // (╭─ / │ / ╎ — bash with a "{}" input has a $ body line), so ~3 cards
-        // fit and the rest collapse into a "+N more pending" line.
-        let items: Vec<PendingItem> = (0..8)
+        // Keep a row for the overflow count when the batch exceeds ten.
+        let items: Vec<PendingItem> = (0..12)
             .map(|i| PendingItem::Tool(tool_card(&i.to_string(), "bash")))
             .collect();
         let plain = strip_ansi(&render_pending_overlay(&items, 10, 80, false));
@@ -3641,12 +3630,13 @@ mod tests {
             plain.contains("more tools"),
             "expected overflow summary: {plain}"
         );
-        let shown = plain.matches("╭─").count();
-        assert!((1..8).contains(&shown), "shown={shown}: {plain}");
+        assert_eq!(plain.matches("○ ").count(), 9, "{plain}");
+        assert!(plain.contains("+3 more tools"), "{plain}");
     }
 
     fn question_with_options() -> QuestionPromptView {
         QuestionPromptView {
+            question_id: None,
             presentation: runtime::QuestionPresentation::Question,
             title: Some("Setup".to_string()),
             description: None,

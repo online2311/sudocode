@@ -211,6 +211,22 @@ fn managed_vfs_root(agent: Option<&str>, concern: ManagedRoot) -> Option<String>
     }
 }
 
+/// Managed process mounts change on each attach. Relative paths resolve
+/// through the live backend, so the prompt and its cache key can use `.`
+/// without naming a stale process. This is never used to authorize file I/O.
+#[must_use]
+pub fn prompt_workspace<'a>(fs: &dyn FsBackend, root: &'a str) -> &'a str {
+    let process_mount = root
+        .strip_prefix("/proc/")
+        .and_then(|path| path.strip_suffix("/workspace"))
+        .is_some_and(|pid| !pid.is_empty() && !pid.contains('/'));
+    if process_mount && fs.managed_root(ManagedRoot::Sessions).is_some() {
+        "."
+    } else {
+        root
+    }
+}
+
 /// Unified filesystem abstraction.
 ///
 /// Every method mirrors a common `std::fs` operation. Implementations must be
@@ -834,14 +850,23 @@ fn read_byte_tail<B: FsBackend + ?Sized>(
     cursor: u64,
     block_ms: u64,
 ) -> io::Result<(Vec<u8>, u64, bool)> {
-    read_tail_with(cursor, block_ms, |_| match backend.read(path) {
-        Ok(bytes) => Ok(TailPayload::Bytes(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(TailPayload::Bytes(Vec::new())),
-        Err(error) => Err(error),
+    read_tail_with(cursor, block_ms, |_| {
+        // Only this fallback reads a whole file. Both Nexus read paths
+        // already apply the requested byte offset, including through links.
+        let mut bytes = backend.read(path)?;
+        let start = usize::try_from(cursor).unwrap_or(usize::MAX);
+        Ok(TailPayload::Bytes(if start == 0 {
+            bytes
+        } else if start < bytes.len() {
+            bytes.split_off(start)
+        } else {
+            Vec::new()
+        }))
     })
 }
 
 enum TailPayload {
+    /// Regular-file bytes beginning at the requested cursor.
     Bytes(Vec<u8>),
     Frame(Vec<u8>, u64),
 }
@@ -875,9 +900,17 @@ fn read_tail_with(
                 .unwrap_or(u64::MAX)
                 .max(1)
         };
-        let bytes = match read(wait_ms)? {
-            TailPayload::Bytes(bytes) => bytes,
-            TailPayload::Frame(bytes, next) => {
+        match read(wait_ms) {
+            Ok(TailPayload::Bytes(bytes)) if !bytes.is_empty() => {
+                let next = cursor.checked_add(bytes.len() as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "file cursor overflow")
+                })?;
+                return Ok((bytes, next, false));
+            }
+            Ok(TailPayload::Bytes(_)) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(TailPayload::Frame(bytes, next)) => {
                 if next < cursor || (!bytes.is_empty() && next == cursor) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -887,12 +920,6 @@ fn read_tail_with(
                 let eof = bytes.is_empty() && next == cursor;
                 return Ok((bytes, next, eof));
             }
-        };
-        let next = bytes.len() as u64;
-        if next > cursor {
-            let start = usize::try_from(cursor)
-                .map_err(|_| io::Error::other("cursor exceeds addressable file size"))?;
-            return Ok((bytes[start..].to_vec(), next, false));
         }
         if block_ms == 0 || std::time::Instant::now() >= deadline {
             return Ok((Vec::new(), cursor, true));
@@ -1999,17 +2026,10 @@ impl<K: KernelConvenience + KernelFsAccess + Send + Sync + 'static> FsBackend
         self.authorize_target(path, ResourceAccessKind::Read)?;
         let path = &self.to_kernel(path)?;
         read_tail_with(cursor, block_ms, |wait_ms| {
-            let result = match self
+            let result = self
                 .kernel
                 .sys_read(path, &self.ctx, wait_ms, cursor)
-                .map_err(kernel_err)
-            {
-                Ok(result) => result,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(TailPayload::Bytes(Vec::new()))
-                }
-                Err(error) => return Err(error),
-            };
+                .map_err(kernel_err)?;
             TailPayload::from_entry(
                 i32::from(result.entry_type),
                 result.data.unwrap_or_default(),
@@ -2529,6 +2549,28 @@ impl NexusVfsFsBackend {
     fn remote_stat(&self, path: &str) -> io::Result<nexus_vfs_client::VfsStat> {
         self.client.stat(path, &self.auth_token)
     }
+
+    /// Whether the node shows an entry at an admitted `path`.
+    ///
+    /// A missing entry is `false`, and so is one the node refuses to show this
+    /// caller: the node answers a refusal as a refusal, and reading it as
+    /// absence here means a refused caller learns nothing by probing. Any
+    /// other failure is no answer: the node did not reply, or could not check.
+    /// That is an error, because "nothing is there" is an answer nobody gave.
+    fn shows(&self, path: &str) -> io::Result<bool> {
+        match self.remote_stat(path) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// How long an idempotent write keeps trying through failures that leave its outcome
@@ -2850,11 +2892,8 @@ impl FsBackend for NexusVfsFsBackend {
 
     fn exists(&self, path: &str) -> io::Result<bool> {
         // Admission refusals (scope verdict, unverified source) are errors.
-        // Beyond that, existence must not leak: the server normalizes an
-        // authentication refusal to absence and the client reads any stat
-        // failure the same way, so an unauthenticated prober learns nothing.
         let path = &self.authorize_target(path, ResourceAccessKind::Read)?;
-        Ok(self.remote_stat(path).is_ok())
+        self.shows(path)
     }
 
     /// A `DT_LINK`, with the destination in the entry's metadata.
@@ -2927,7 +2966,10 @@ impl FsBackend for NexusVfsFsBackend {
     /// plant its own rows, so the cost this adds to a write is that one `stat`.
     fn create_dir_all(&self, path: &str) -> io::Result<()> {
         let path = &self.authorize_target(path, ResourceAccessKind::Write)?;
-        if self.exists(path)? {
+        // The fast path needs a yes. With no answer about the entry, the
+        // writes below settle it and ride out what can be ridden out.
+        let probe = &self.authorize_target(path, ResourceAccessKind::Read)?;
+        if self.shows(probe).unwrap_or(false) {
             return Ok(());
         }
         let mut prefix = String::with_capacity(path.len());
@@ -2981,16 +3023,9 @@ impl FsBackend for NexusVfsFsBackend {
     ) -> io::Result<(Vec<u8>, u64, bool)> {
         let path = &self.authorize_target(path, ResourceAccessKind::Read)?;
         read_tail_with(cursor, block_ms, |wait_ms| {
-            let result = match self
+            let result = self
                 .client
-                .read_entry_wait(path, cursor, wait_ms, &self.auth_token)
-            {
-                Ok(result) => result,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(TailPayload::Bytes(Vec::new()));
-                }
-                Err(error) => return Err(error),
-            };
+                .read_entry_wait(path, cursor, wait_ms, &self.auth_token)?;
             TailPayload::from_entry(
                 result.entry_type,
                 result.data,

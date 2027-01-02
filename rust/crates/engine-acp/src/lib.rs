@@ -6,6 +6,9 @@
 //! same cut the in-process REPL renderer follows. `AcpError` lives here (its
 //! only consumer is the CLI's ACP wiring, which names it through this crate).
 
+// Optimized builds compute the layout of the ACP SDK's nested handler chain.
+#![recursion_limit = "256"]
+
 pub mod acp_sdk_server;
 pub mod acp_stdio_server;
 #[cfg(feature = "websocket")]
@@ -18,9 +21,11 @@ pub mod managed;
 #[cfg(feature = "mailbox")]
 pub mod managed_agent;
 pub mod managed_child;
+pub mod native_control;
 mod peer_input;
 /// scode `peerInput` version 3: offers, acknowledgement tokens and windows.
 pub mod peer_offer;
+mod recovery;
 mod session_driver;
 /// ACP-side session lifecycle + turn glue on top of the `engine_core` seam
 /// (build/load/fork a session, drive it through `EngineHandle`, and translate

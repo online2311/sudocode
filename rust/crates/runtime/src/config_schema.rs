@@ -460,6 +460,11 @@ const EXPERIMENTAL_CHILDREN: &[FieldSchema] = &[
         "Clarify a task with an interactive /grill-me interview",
     ),
     FieldSchema::leaf(
+        "hostManagedGoal",
+        FieldType::Bool,
+        "Host-authorized single-dispatch goals on dedicated ACP connections",
+    ),
+    FieldSchema::leaf(
         "nonblockingInteractions",
         FieldType::Bool,
         "Session-owned pending interactions (experimental)",

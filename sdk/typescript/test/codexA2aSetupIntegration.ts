@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
+import { readBindings } from '../src/codexBindings';
 
 const root = path.resolve(__dirname, '../..');
 const server = path.join(root, 'dist/server.cjs');
@@ -204,6 +205,105 @@ async function main(): Promise<void> {
     assert.equal(code, result.ok ? 0 : 1, 'the exit code follows ok');
     return result;
   };
+  /** The window notice: what the installed hook prints, as Codex runs it, and what setup does to the user's hooks. */
+  const noticeCase = async (target: Home, entry = server): Promise<void> => {
+    type Hooks = { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> };
+    const hooksFile = path.join(target.codexHome, 'hooks.json');
+    const event = windows ? 'Stop' : 'UserPromptSubmit';
+    const installed = JSON.parse(fs.readFileSync(hooksFile, 'utf8')) as Hooks;
+    const { command } = installed.hooks[event][0].hooks[0];
+    // Part of what Codex trusts: another value would ask every user again.
+    assert.equal((installed.hooks[event][0].hooks[0] as { timeout?: number }).timeout, windows ? 60 : 5);
+    assert(!command.includes(entry), 'the trusted command does not change with the package');
+    const agents = path.join(target.configRoot, 'codex', 'codex-agents');
+    const id = '01a2d481-5f34-7732-b127-b9262bc7eedc', file = path.join(agents, `${id}.json`);
+    const binding = { version: 2, threadId: id, actor: 'codex-notice', operationId: '11111111-1111-4111-8111-111111111111', origin: 'enrollment',
+      workspace: target.home, canonicalWorkspace: target.home, state: 'recovery_required' };
+    // Codex on Windows runs the command in the session's shell, in exactly these two forms.
+    let shell = 'cmd';
+    const prompt = (input = JSON.stringify({ session_id: id, prompt: 'say "session_id":"x" twice' })): string => {
+      const ran = !windows ? spawnSync('/bin/sh', ['-c', command], { input, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, timeout: 15000 })
+        : shell === 'cmd' ? spawnSync(system('cmd.exe'), ['/C', `"${command}"`], { input, encoding: 'utf8', windowsVerbatimArguments: true, windowsHide: true, timeout: 30000 })
+          : spawnSync(system('WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-Command',
+            `${command}\nif ($?) { exit 0 }\nif ($LASTEXITCODE) { exit $LASTEXITCODE }\nexit 1`], { input, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+      assert.equal(ran.status, 0, `${shell}: ${ran.stderr}`);
+      assert.equal(ran.stderr, '', shell);
+      return ran.stdout;
+    };
+    fs.mkdirSync(agents, { recursive: true });
+    assert.equal(prompt(), '', 'a conversation without a binding');
+    for (const state of ['pending', 'provisioning']) {
+      fs.writeFileSync(file, JSON.stringify({ ...binding, state }));
+      assert.equal(prompt(), '', `${state} can still finish by itself`);
+    }
+    fs.writeFileSync(file, '{"state": "recovery_required"');
+    assert.equal(prompt(), '', 'a damaged record');
+    fs.writeFileSync(file, JSON.stringify(binding, null, 2));
+    for (const input of ['', 'not json', '{"session_id":"../../x"}']) assert.equal(prompt(input), '');
+    if (windows) {
+      shell = 'powershell';
+      assert.match(prompt(), /systemMessage/);
+      assert.equal(prompt(), '', 'once, in PowerShell');
+      fs.rmSync(path.join(agents, `${id}.notice`));
+      shell = 'cmd';
+    }
+    const other = { ...binding, threadId: '01a2d481-0000-7732-b127-b9262bc7eedc' };
+    fs.writeFileSync(path.join(agents, `${other.threadId}.json`), JSON.stringify(other));
+    assert.equal(prompt(JSON.stringify({ session_id: '01a2d481-1111-7732-b127-b9262bc7eedc' })), '', 'another conversation is stuck, not this one');
+    fs.rmSync(path.join(agents, `${other.threadId}.json`));
+    const shown = JSON.parse(prompt()) as { systemMessage: string };
+    assert.deepEqual(Object.keys(shown), ['systemMessage'], 'nothing for the model');
+    assert.match(shown.systemMessage, /start a new conversation/);
+    assert(!shown.systemMessage.includes(id) && !shown.systemMessage.includes(target.home));
+    assert.equal(prompt(), '', 'once per failure');
+    fs.writeFileSync(file, JSON.stringify({ ...binding, operationId: '22222222-2222-4222-8222-222222222222' }));
+    // A binding keeps its operation, so the batch file goes by the mark alone.
+    if (!windows) assert.notEqual(prompt(), '', 'another failure is news');
+    fs.rmSync(file); fs.rmSync(path.join(agents, `${id}.notice`));
+
+    // The user's own hooks stay where they are: Codex trusts each by its position.
+    const own = { description: 'mine', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }], UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] } };
+    fs.writeFileSync(hooksFile, JSON.stringify(own));
+    assert((await setup(target, [], { entry })).instructions.some(line => line.includes('trust only the one that runs: ' + command)));
+    const merged = JSON.parse(fs.readFileSync(hooksFile, 'utf8')) as Hooks & { description: string };
+    assert.deepEqual({ ...merged, hooks: { ...merged.hooks, [event]: merged.hooks[event].slice(0, 1) } }, own);
+    assert.equal(merged.hooks[event][1].hooks[0].command, command);
+    if (windows) {
+      const lower = { hooks: { [event]: [{ hooks: [{ type: 'command', command: command.toLowerCase() }] }] } };
+      fs.writeFileSync(hooksFile, JSON.stringify(lower));
+      assert.deepEqual((await setup(target, [], { entry })).changed, [], 'the same file in another letter case is the same hook');
+    }
+    fs.writeFileSync(hooksFile, '{ broken');
+    const left = await setup(target, [], { entry });
+    assert(left.ok && left.instructions.some(line => line.includes('left as it is')), JSON.stringify(left));
+    assert.equal(fs.readFileSync(hooksFile, 'utf8'), '{ broken');
+    const backups = path.join(target.configRoot, 'codex', 'backups');
+    assert(fs.readdirSync(backups).some(name => name.startsWith('hooks-') && fs.readFileSync(path.join(backups, name), 'utf8') === JSON.stringify(own)));
+
+    // Windows links need rights a test does not have, and a read-only folder there still takes files.
+    if (!windows) {
+      // Kept in a dotfiles folder that cannot be written: setup still completes, and a later run is not told that the user removed the hook.
+      const dotfiles = path.join(target.home, 'dotfiles'), kept = path.join(dotfiles, 'hooks.json');
+      const script = path.join(target.configRoot, 'codex', windows ? 'stuck-notice.cmd' : 'stuck-notice.sh'), record = path.join(target.configRoot, 'codex', 'attachment.json');
+      fs.mkdirSync(dotfiles, { recursive: true });
+      fs.writeFileSync(kept, JSON.stringify(own), { mode: 0o640 });
+      fs.rmSync(hooksFile); fs.symlinkSync(kept, hooksFile);
+      fs.rmSync(script); fs.rmSync(record);
+      fs.chmodSync(dotfiles, 0o500);
+      try {
+        const unwritable = await setup(target, [], { entry });
+        assert(unwritable.ok && unwritable.instructions.some(line => line.includes('left as it is')), JSON.stringify(unwritable));
+        assert(fs.existsSync(record), 'the attachment is recorded all the same');
+        assert(!fs.existsSync(script), 'no script without its hook');
+      } finally { fs.chmodSync(dotfiles, 0o700); }
+      assert((await setup(target, [], { entry })).changed.some(line => line.includes('hook to ' + kept)));
+      assert(fs.lstatSync(hooksFile).isSymbolicLink() && fs.statSync(kept).mode % 0o1000 === 0o640);
+      assert.equal((JSON.parse(fs.readFileSync(kept, 'utf8')) as Hooks).hooks[event].length, 2);
+    }
+    fs.rmSync(hooksFile);
+    fs.writeFileSync(hooksFile, JSON.stringify(installed, null, 2) + '\n');
+    assert.deepEqual((await setup(target, [], { entry })).changed, []);
+  };
   const toml = (target: Home): string => fs.existsSync(target.toml) ? fs.readFileSync(target.toml, 'utf8') : '';
   const calls = (target: Home): string[] => fs.existsSync(path.join(target.codexHome, 'codex-cli.log'))
     ? fs.readFileSync(path.join(target.codexHome, 'codex-cli.log'), 'utf8').trim().split('\n').map(line => (JSON.parse(line) as string[]).slice(0, 3).join(' ')) : [];
@@ -286,7 +386,7 @@ async function main(): Promise<void> {
     // The whole setup in one command.
     const first = await setup(fresh, ['--issuer', 'https://founder.example:2126']);
     assert.equal(first.state, 'installed', JSON.stringify(first));
-    assert.equal(first.changed.length, windows ? 6 : 5, 'grant, operator record, bridge config, background server, on Windows the scheduled task, MCP entry');
+    assert.equal(first.changed.length, windows ? 8 : 7, 'grant, operator record, bridge config, background server, on Windows the scheduled task, MCP entry, notice script and hook');
     assertRegistered(fresh, server);
     const runtime = JSON.parse(fs.readFileSync(fresh.config, 'utf8')) as Record<string, unknown> & { endpoint: { port: number; token: string };
       native: { codexArgv: string[]; env?: Record<string, string> } };
@@ -383,7 +483,7 @@ async function main(): Promise<void> {
     assert.equal((await setup(fresh, ['--approve-tools'])).state, 'already_installed');
 
     // A newer package cannot take over while the old bridge serves open sessions.
-    const newer = path.join(base, 'newer sdk', 'dist');
+    const newer = path.join(base, 'newer sdk (x86)', 'dist');
     fs.mkdirSync(newer, { recursive: true });
     for (const name of ['server.cjs', 'index.cjs']) fs.copyFileSync(path.join(root, 'dist', name), path.join(newer, name));
     const newerServer = path.join(newer, 'server.cjs');
@@ -410,6 +510,27 @@ async function main(): Promise<void> {
     assert.deepEqual(after.endpoint, runtime.endpoint);
     assert.equal(after.enrollmentArgv[1], newerServer);
     assert.equal((await setup(fresh, [], { entry: newerServer, port: false })).state, 'already_installed');
+
+    {
+      const notice = await home('notice ü 通知');
+      assert.equal((await setup(notice, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+      await noticeCase(notice);
+      // An update moves the script and leaves the trusted hook alone. It does not put back a hook the user removed,
+      // and it adds one to an attachment made before there was a notice.
+      const hooksFile = path.join(notice.codexHome, 'hooks.json'), script = path.join(notice.configRoot, 'codex', windows ? 'stuck-notice.cmd' : 'stuck-notice.sh');
+      const hooks = fs.readFileSync(hooksFile, 'utf8');
+      assert.equal((await update(notice, { entry: newerServer })).state, 'moved');
+      assert.equal(fs.readFileSync(hooksFile, 'utf8'), hooks);
+      assert(fs.readFileSync(script, 'utf8').includes(newerServer) && !fs.readFileSync(script, 'utf8').includes(server));
+      await noticeCase(notice, newerServer);
+      fs.rmSync(hooksFile);
+      assert.equal((await update(notice)).state, 'moved');
+      assert(!fs.existsSync(hooksFile), 'a removed hook stays removed');
+      fs.rmSync(script);
+      const added = await update(notice, { entry: newerServer });
+      assert(added.instructions.some(line => line.includes('trust only the one')), JSON.stringify(added));
+      assert.equal(fs.readFileSync(hooksFile, 'utf8'), hooks);
+    }
 
     // After an scode update: the attachment an older package made is moved, with its
     // approvals and identities, and without the flags only setup has.
@@ -498,6 +619,92 @@ async function main(): Promise<void> {
       assert.equal(calls(gone).length, before);
       assert.equal(fs.existsSync(gone.codexHome), kind !== 'uninstalled');
     }
+
+    // A bridge config that is not a mailbox profile: an update and setup refuse it before anything
+    // moves and name the way to a current one, and the bridge starts nothing from it.
+    const stale = await home('stale-profile');
+    assert.equal((await setup(stale, ['--issuer', 'https://founder.example:2126'])).state, 'installed');
+    // One conversation with a ready binding, prepared by the bridge's own command and read back through the SDK.
+    const keptThread = '6f1d2c3b-4a59-4e68-8f70-123456789abc';
+    const keptWorkspace = path.join(stale.home, 'kept project');
+    fs.mkdirSync(keptWorkspace);
+    const keptProfile = path.join(stale.home, 'kept-acp-profile.json');
+    fs.writeFileSync(keptProfile, JSON.stringify({ scodeArgv: [process.execPath], workspace: keptWorkspace, acpSessionId: 'kept-session' }), { mode: 0o600 });
+    const keptMapping = path.join(stale.home, 'kept-mapping.json');
+    fs.writeFileSync(keptMapping, JSON.stringify({ threadId: keptThread, workspace: keptWorkspace, actor: 'codex-kept',
+      configFile: keptProfile, acpSessionId: 'kept-session' }), { mode: 0o600 });
+    assert.deepEqual(JSON.parse(execFileSync(process.execPath, [server, '--bind-codex', '--config', stale.config, '--binding', keptMapping],
+      { env: stale.env, encoding: 'utf8', windowsHide: true, timeout: 30000 })),
+    { prepared: true, startedAgent: false, threadId: keptThread, actor: 'codex-kept', acpSessionId: 'kept-session' });
+    const keptBinding = readBindings(path.join(stale.configRoot, 'codex', 'codex-agents')).get(keptThread);
+    assert(keptBinding?.state === 'ready' && keptBinding.actor === 'codex-kept', JSON.stringify(keptBinding));
+    const mailboxProfile = JSON.parse(fs.readFileSync(stale.config, 'utf8')) as Record<string, unknown>;
+    assert.equal(mailboxProfile.peerInputVersion, 3);
+    for (const [found, marker] of [['absent', undefined], ['2', 2]] as const) {
+      fs.writeFileSync(stale.config, JSON.stringify({ ...mailboxProfile, peerInputVersion: marker }));
+      const bytes = fs.readFileSync(stale.config), entryText = toml(stale), callCount = calls(stale).length;
+      const defect = `Codex bridge config ${stale.config} is not a mailbox profile: "peerInputVersion" must be 3 and is ${found}.`;
+      // The refusal says whether the port of the file is held, so the first step can be checked.
+      const portFree = `Port ${stale.port} of this file is free now: no bridge started from this file is running, so step 2 is finished.`;
+      const portHeld = `Port ${stale.port} of this file is in use now: a bridge started from this file is still running, so step 2 is not finished.`;
+      const notMoved = await update(stale, { entry: newerServer });
+      assert.equal(notMoved.state, 'needs_action', JSON.stringify(notMoved));
+      assert.equal(notMoved.instructions[0], 'Codex: ' + defect, 'an update says what is wrong first');
+      for (const refused of [notMoved.frontends[0], await setup(stale, [], { entry: newerServer, port: false }), await setup(stale)]) {
+        assert.equal(refused.state, 'refused', JSON.stringify(refused));
+        assert.equal(refused.error, 'The Codex bridge config in the config root is not a mailbox profile');
+        assert.equal(refused.changedAnything, false);
+        assert.equal(refused.instructions[0], defect);
+        // The first step names the state directory of the file, where an accepted message that was not presented would be.
+        assert(refused.instructions.includes(`1. Before the file is replaced, look in ${String(mailboxProfile.stateDirectory)} for folders named `
+          + '<thread id>.callback.jsonl.inbox. An entry in one of them that contains "state":"pending" is a peer message that was accepted and has '
+          + 'not been presented. This package does not present it; the bridge of the package that ran before does, when that thread is resumed '
+          + 'in Codex. So resume that thread first and wait until the entry contains "state":"done". '
+          + 'Once the file is replaced nothing presents it.'), JSON.stringify(refused.instructions));
+        assert(refused.instructions.includes(`3. Move ${stale.config} aside.`)
+          && refused.instructions.includes('4. Run "scode a2a setup codex". Every conversation keeps its agent name.'), JSON.stringify(refused.instructions));
+        assert(refused.instructions.includes(portFree) && !refused.instructions.includes(portHeld), JSON.stringify(refused.instructions));
+      }
+      const running = await occupy(stale.port);
+      const whileRunning = await setup(stale);
+      await release(running);
+      assert.equal(whileRunning.state, 'refused', JSON.stringify(whileRunning));
+      assert(whileRunning.instructions.includes(portHeld) && !whileRunning.instructions.includes(portFree), JSON.stringify(whileRunning.instructions));
+      assert(fs.readFileSync(stale.config).equals(bytes), 'the file is left as it is');
+      assert.equal(toml(stale), entryText, 'the entry Codex reads is not moved');
+      assert.equal(calls(stale).length, callCount, 'nothing is started and the server is asked nothing');
+      // What Codex starts for a session refuses the same file in the same words.
+      const startedBridge = spawnSync(process.execPath, [server, '--codex', '--config', stale.config],
+        { env: stale.env, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+      assert.equal(startedBridge.status, 1, startedBridge.stderr);
+      assert(startedBridge.stderr.includes(`${defect} Nothing is started from this file. Before the file is replaced, look in ${String(mailboxProfile.stateDirectory)} for folders named`)
+        && startedBridge.stderr.includes('Once the file is replaced nothing presents it. To replace the file, close every Codex session')
+        && startedBridge.stderr.includes('or "scode a2a setup codex" for a file in its config root. '
+          + 'The codex-agents folder beside the file is kept, so every conversation keeps its agent name.'), startedBridge.stderr);
+    }
+    // The way out it names: with the file moved aside, setup writes a current profile and every identity stays.
+    fs.renameSync(stale.config, stale.config + '.aside');
+    // While the port of the moved file is held, setup creates no file: a new file carries a new token.
+    const portHolder = await occupy(stale.port);
+    const notCreated = await setup(stale);
+    await release(portHolder);
+    assert.equal(notCreated.state, 'refused', JSON.stringify(notCreated));
+    assert.equal(notCreated.error, `Port ${stale.port} on this machine is in use and the bridge config is absent`);
+    assert.equal(notCreated.changedAnything, false);
+    assert.match(notCreated.instructions.join(' '), /Close every Codex session and wait about two minutes: the bridge stops by itself\. Then run this command again\./);
+    // What it offers is the same command again, on the same port.
+    assert.equal(notCreated.next.length, 1, JSON.stringify(notCreated.next));
+    assert.equal(notCreated.next[0].why, 'Run again once the port is free');
+    assert.deepEqual(notCreated.next[0].argv.slice(-2), ['--port', String(stale.port)]);
+    assert(!fs.existsSync(stale.config), 'no bridge config is created while the port is held');
+    const rewritten = await setup(stale);
+    assert.equal(rewritten.state, 'installed', JSON.stringify(rewritten));
+    const writtenProfile = JSON.parse(fs.readFileSync(stale.config, 'utf8')) as { peerInputVersion?: unknown; stateDirectory: string };
+    assert.equal(writtenProfile.peerInputVersion, 3);
+    // The written profile names the state directory, and the binding the SDK reads from it is the one prepared above.
+    assert.deepEqual(readBindings(writtenProfile.stateDirectory).get(keptThread), keptBinding);
+    assertRegistered(stale, server);
+    assert.equal((await setup(stale)).state, 'already_installed');
 
     if (!windows) {
       // A launcher is written only where the caller names it, and moves with the package.

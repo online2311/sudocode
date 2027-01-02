@@ -936,6 +936,8 @@ pub struct ToolDispatchContext {
     /// In a sub-agent, the turn whose goal its work counts toward. It grants no
     /// access to that goal.
     pub goal_turn: Option<crate::session_tasks::TaskTurn>,
+    /// Present only for workers executing without a durable session writer.
+    pub child_todos: Option<crate::session_tasks::ChildTodos>,
     /// Host-owned instance discovery; independent of transcript/model history.
     pub runtime_observation: Option<Arc<dyn crate::runtime_status::RuntimeObservationHost>>,
     /// The parent's assistant message that emitted the currently-
@@ -2959,8 +2961,16 @@ where
             estimate_source: "local_history_estimate_v1".into(),
         };
         let abort = self.hook_abort_signal.clone();
-        let operation =
-            self.run_compaction_attempts(source, config, custom, options, scope, &mut report);
+        // The retry future holds multiple session snapshots. Keep it out of
+        // the cancellation race's stack frame as session state grows.
+        let operation = Box::pin(self.run_compaction_attempts(
+            source,
+            config,
+            custom,
+            options,
+            scope,
+            &mut report,
+        ));
         let mut result = scope
             .scope(async {
                 tokio::select! {
@@ -3154,7 +3164,7 @@ where
                 }
             }
         });
-        let prepared = prepared.with_description(description);
+        let mut prepared = prepared.with_description(description);
         if !prepared.has_source() {
             if options.allow_repeat_skip && before <= report.safe_history_budget {
                 report.outcome = CompactionOutcome::Skipped;
@@ -3182,7 +3192,8 @@ where
                     "protected history makes revised target infeasible".into(),
                 ));
             }
-            let completed_before = scope.snapshot().completed_responses;
+            let begun = scope.snapshot();
+            let completed_before = begun.completed_responses;
             let attempt = prepared
                 .attempt(
                     &mut self.api_client,
@@ -3240,6 +3251,17 @@ where
                 }
                 Err(error) => {
                     let message = error.to_string();
+                    // Nothing was sent: the request does not fit. Give up the
+                    // optional description before the cached prefix.
+                    if error.is_context_window_blocked()
+                        && snapshot.attempts == begun.attempts
+                        && prepared.drop_description()
+                    {
+                        tracing::warn!(
+                            "no room to refresh the peer description; the last one stays"
+                        );
+                        continue;
+                    }
                     if cache_safe
                         && !completed
                         && (error.is_context_window_blocked()
