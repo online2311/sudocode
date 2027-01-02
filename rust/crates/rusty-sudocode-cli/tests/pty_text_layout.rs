@@ -410,14 +410,22 @@ fn compact_read_keeps_input_and_reveals_source_on_demand() {
     sess.send("fixture\r").unwrap();
     common::expect_screen(
         &sess,
-        |s| s.contains("totalLines") && s.contains("XXXXX"),
+        // The mock assistant also quotes the file in its reply.
+        |s| {
+            s.split_once("╭─ Tool details")
+                .is_some_and(|(_, view)| view.contains("totalLines") && view.contains("XXXXX"))
+        },
         env.timeout(),
         "unfolded read source",
     );
     sess.send("\x1b").unwrap();
     common::expect_screen(
         &sess,
-        |s| s.contains("Tool history") && s.contains("fixture.txt") && !s.contains("XXXXX"),
+        |s| {
+            s.contains("Tool history")
+                && s.contains("> Read · reading fixture.txt")
+                && !s.contains("totalLines")
+        },
         env.timeout(),
         "back to saved reads",
     );
