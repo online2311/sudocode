@@ -1,5 +1,6 @@
 //! Task browser with bounded, lazily decoded output and event-driven repaint.
 use super::choice_text::ChoiceText;
+use super::detail::{remaining, Body, Origin, Scroll};
 use crate::render::TextRole;
 use crate::render::{
     ansi_fg,
@@ -259,13 +260,11 @@ const COMMAND_PREVIEW_ROWS: usize = 3;
 
 struct Entry {
     task: BackgroundTask,
-    output: Option<StyledText>,
+    output: Option<Body>,
     read: bool,
     /// How many turns had begun when this task's failure was first seen.
     failure_seen_at: Option<u32>,
     received: Instant,
-    wrapped_width: usize,
-    wrapped: Vec<StyledText>,
     command_rows: Option<(usize, Vec<String>)>,
 }
 
@@ -279,7 +278,7 @@ pub(super) struct TaskBrowser {
     compact_summary: String,
     pub focus: TaskFocus,
     selected: Option<String>,
-    scroll: usize,
+    scroll: Scroll,
     /// The advice behind the cache-TTL tip, and whether the tip offers a switch.
     ttl_advice: Option<TtlAdvice>,
     tip_actionable: bool,
@@ -322,8 +321,6 @@ impl TaskBrowser {
                     }
                     if entry.task.output != task.output {
                         entry.output = None;
-                        entry.wrapped_width = 0;
-                        entry.wrapped.clear();
                     }
                     entry.task = task;
                     entry.read = read;
@@ -337,8 +334,6 @@ impl TaskBrowser {
                             read,
                             failure_seen_at,
                             received: Instant::now(),
-                            wrapped_width: 0,
-                            wrapped: Vec::new(),
                             command_rows: None,
                         },
                     );
@@ -810,15 +805,13 @@ impl TaskBrowser {
         let entry = self.entries.get_mut(&id)?;
         entry.read = true;
         self.focus = TaskFocus::Detail;
-        self.scroll = 0;
+        self.scroll = Scroll::default();
         self.refresh_summary();
         Some(id)
     }
-    pub fn scroll(&mut self, up: bool, amount: usize) {
-        if up {
-            self.scroll = self.scroll.saturating_add(amount);
-        } else {
-            self.scroll = self.scroll.saturating_sub(amount);
+    pub fn detail_key(&mut self, key: iocraft::KeyCode) {
+        if self.scroll.navigate(key, Origin::Tail) {
+            self.open();
         }
     }
     pub fn stop_id(&self) -> Option<String> {
@@ -959,7 +952,7 @@ impl TaskBrowser {
             }
             lines.extend(entry.detail_panel(
                 width,
-                max_rows.saturating_sub(lines.len().saturating_sub(1)),
+                remaining(max_rows, lines.len().saturating_sub(1)),
                 &mut self.scroll,
             ));
         }
@@ -983,10 +976,9 @@ fn request_label(request: &engine_events::AttentionRequest) -> &'static str {
 
 impl Entry {
     /// Format the inspected task from producer state and cached output.
-    fn detail_panel(&mut self, width: usize, max_rows: usize, scroll: &mut usize) -> Vec<String> {
+    fn detail_panel(&mut self, width: usize, max_rows: usize, scroll: &mut Scroll) -> Vec<String> {
         let task = &self.task;
         let muted = theme().fg_seq(TextRole::Secondary);
-        let border = theme().fg_seq(TextRole::Border);
         let compact = max_rows
             < 7 + usize::from(task.command.is_some())
                 + usize::from(!task.activity.is_empty())
@@ -1072,100 +1064,19 @@ impl Entry {
         // The shared InputSlot allocator owns height. Borders yield first in
         // a short window; controls and the full-output path remain outside it.
         let trailing = usize::from(task.output_path.is_some()) + 1;
-        let framed = width >= 12 && max_rows >= 1 + lines.len() + trailing + 3;
-        let captioned = framed || max_rows >= 1 + lines.len() + trailing + 2;
-        // Desired-height measurement and the allocated projection share one
-        // wrap width, even when the latter has to drop its frame.
-        let content_width = width.saturating_sub(if width >= 12 { 6 } else { 2 }).max(1);
-        let output = self
-            .output
-            .get_or_insert_with(|| StyledText::from_ansi(&task.output));
-        if self.wrapped_width != content_width {
-            self.wrapped.clear();
-            let mut offset = 0;
-            // A final newline terminates a record; internal blank lines count.
-            for line in output
-                .text
-                .strip_suffix('\n')
-                .unwrap_or(&output.text)
-                .split('\n')
-            {
-                self.wrapped.extend(
-                    wrap_line(output, offset..offset + line.len(), content_width, 0)
-                        .into_iter()
-                        .map(|(row, _)| row),
-                );
-                offset += line.len() + 1;
-            }
-            self.wrapped_width = content_width;
-        }
-        let rows = max_rows
-            .saturating_sub(
-                1 + lines.len() + trailing + if framed { 2 } else { usize::from(captioned) },
-            )
-            .clamp(1, 18);
-        let visible_scroll = (*scroll).min(self.wrapped.len().saturating_sub(rows));
-        // The first projection measures desired height before allocation. It
-        // must not change navigation using a viewport the user never sees.
-        if max_rows != usize::MAX {
-            *scroll = visible_scroll;
-        }
-        let end = self.wrapped.len().saturating_sub(visible_scroll);
-        let start = end.saturating_sub(rows);
-        let label = if output.text.is_empty() {
-            "Output".to_string()
-        } else {
-            format!(
-                "Output tail · rows {}–{end}/{}",
-                start + 1,
-                self.wrapped.len()
-            )
-        };
-        if framed {
-            let label = fit(&label, width.saturating_sub(5));
-            lines.push(format!(
-                "{RESET}{border}╭─ {label} {}╮{RESET}",
-                "─".repeat(width.saturating_sub(display_width(&label) + 5)),
-            ));
-        } else if captioned {
-            lines.push(format!("{muted}{label}{RESET}"));
-        }
-        for row in &self.wrapped[start..end] {
-            // Reset both sides: bold/colored output must not style the frame.
-            let mut line = if framed {
-                format!("{RESET}{border}│{RESET}  ")
+        let available = remaining(max_rows, 1 + lines.len() + trailing);
+        let output = self.output.get_or_insert_with(|| Body::new(&task.output));
+        lines.extend(output.render(
+            width,
+            available,
+            scroll,
+            Origin::Tail,
+            if task.status.is_active() {
+                "Waiting for output…"
             } else {
-                String::from("  ")
-            };
-            if output.text.is_empty() {
-                let message = if task.status.is_active() {
-                    "Waiting for output…"
-                } else {
-                    "No output"
-                };
-                let _ = write!(line, "{muted}{}{RESET}", fit(message, content_width));
-                if framed {
-                    line.push_str(
-                        &" ".repeat(content_width.saturating_sub(display_width(message))),
-                    );
-                }
-            } else {
-                row.write_ansi(0..row.text.len(), &mut line);
-                line.push_str(RESET);
-                if framed {
-                    line.push_str(
-                        &" ".repeat(content_width.saturating_sub(display_width(&row.text))),
-                    );
-                }
-            }
-            if framed {
-                let _ = write!(line, "  {border}│{RESET}");
-            }
-            lines.push(line);
-        }
-        if framed {
-            lines.push(format!("{RESET}{border}╰{}╯{RESET}", "─".repeat(width - 2)));
-        }
+                "No output"
+            },
+        ));
         if let Some(path) = &task.output_path {
             lines.push(format!(
                 "{muted}{}{RESET}",

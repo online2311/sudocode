@@ -960,7 +960,11 @@ other running test jobs and retains the original failure output and nonzero stat
 Unix retains `1:wait` so tools in independent process groups can finish cleanup.
 Aborted cases remain unsuccessful. Successful runs retain every selected case,
 worker count, retry setting and deadline. The required `NATIVE_FAILURE_STOP`
-response reports this behavior. The existing nextest guard compares both modes
+response reports this behavior. Scheduled and manual full workspace runs gate
+nothing and use `--max-fail all`, so one failed test does not hide the others.
+On Windows a full workspace run first builds its tests and starts Windows
+PowerShell and PowerShell 7 once: the first start on a fresh hosted runner can
+take longer than a test's deadline. The existing nextest guard compares both modes
 using a real PTY, its native child and grandchild, plus the pinned Windows
 OpenConsole host and nested jobs; Unix checks an independent process group under
 its original waiting mode. It verifies process identities, original failure status and

@@ -773,11 +773,11 @@ proposed operation before execution.
 Press `Ctrl+O` in the composer or type `/inspect` to browse completed calls
 in the current history, newest first. Type to filter the displayed page,
 choose **Older calls** for the next page, or use `/inspect <text>` to search
-across pages by action or input. Select with the arrows and press Enter for
-saved arguments, output and any recorded patch. Esc closes the picker.
-Short details print inline. Long output uses the same `$PAGER` as `/diff`.
-A draft stays in the composer. During document review, `Ctrl+O` still shows
-the review document.
+across pages by action or input. Press Enter or → to view the saved arguments,
+output and any recorded patch. Use ↑/↓, PgUp/PgDn or Home/End to scroll.
+Esc or ← returns to the same selection and filter. Esc from the list restores
+your draft. Details stay in the panel and leave terminal history unchanged.
+During document review, `Ctrl+O` still shows the review document.
 
 Inspection also works after `--resume`. It reads separately stored results
 only on selection. If the attachment is unavailable the inspector labels the

@@ -33,6 +33,7 @@
 //! [FooterSlot]    ← permission · tasks · one prioritized tip
 //! ```
 
+use crate::cli::inspect;
 use crate::render::layout_policy::{HistoryPart, LayoutPolicy};
 use crate::render::TextRole;
 use std::collections::BTreeSet;
@@ -54,6 +55,7 @@ mod agents;
 mod ansi_text;
 mod attention;
 mod choice_text;
+mod detail;
 mod footer;
 mod input_history;
 mod input_trace;
@@ -385,7 +387,14 @@ impl InputSlot {
 }
 
 #[derive(Clone, Debug)]
+struct History {
+    page: Arc<inspect::Page>,
+    detail: Option<Arc<Mutex<detail::ToolDetails>>>,
+}
+
+#[derive(Clone, Debug)]
 struct FuzzySelectState {
+    history: Option<History>,
     question: QuestionPromptView,
     filter: String,
     /// Indices into `question.options` that match the current filter.
@@ -409,6 +418,7 @@ impl FuzzySelectState {
             .filter(|_| question.allow_custom_input)
             .unwrap_or_default();
         let mut state = Self {
+            history: None,
             question,
             filter,
             filtered,
@@ -502,6 +512,24 @@ impl FuzzySelectState {
 
     /// While the input line has the keys, no row is marked and no key offered.
     fn format_panel(&self, has_keys: bool) -> String {
+        self.panel_rows(FUZZY_WINDOW_SIZE, has_keys).join("\n")
+    }
+
+    fn history_list(&self, width: usize, rows: usize) -> String {
+        // Long shell commands must not push the selection below the viewport.
+        let window = rows.saturating_sub(1).clamp(1, FUZZY_WINDOW_SIZE);
+        let lines = self.panel_rows(window, true);
+        let skip_title = rows == 1 && !self.filtered.is_empty();
+        lines
+            .iter()
+            .skip(usize::from(skip_title))
+            .take(rows)
+            .map(|line| crate::render::text_layout::truncate_to_width(line, width))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn panel_rows(&self, window: usize, has_keys: bool) -> Vec<String> {
         let mut lines = Vec::new();
         let theme = crate::render::theme();
         let support = crate::render::ColorSupport::detect();
@@ -523,9 +551,14 @@ impl FuzzySelectState {
                 caption.muted(")"),
             ));
         }
-        let end = (self.scroll + FUZZY_WINDOW_SIZE).min(self.filtered.len());
-        for (vi, &oi) in self.filtered[self.scroll..end].iter().enumerate() {
-            let abs_vi = self.scroll + vi;
+        let start = self.scroll.max(
+            (self.cursor + 1)
+                .saturating_sub(window)
+                .min(self.filtered.len().saturating_sub(window)),
+        );
+        let end = (start + window).min(self.filtered.len());
+        for (vi, &oi) in self.filtered[start..end].iter().enumerate() {
+            let abs_vi = start + vi;
             let option = &self.question.options[oi];
             let is_selected = has_keys && abs_vi == self.cursor;
             let selector = if is_selected { ">" } else { " " };
@@ -567,7 +600,7 @@ impl FuzzySelectState {
         if has_keys && self.question.is_interview() {
             lines.push(caption.muted(&format!("  {}", self.question.interview_keys())));
         }
-        lines.join("\n")
+        lines
     }
 }
 
@@ -621,6 +654,7 @@ pub enum UiCommand {
     },
     /// A question of the turn has an id.
     ShowQuestion(QuestionPromptView, QuestionOwner),
+    Inspector(Option<(Arc<inspect::Page>, usize)>, inspect::View),
     /// Clear the question on screen; with an owner, only that owner's.
     ClearQuestion {
         owner: Option<QuestionOwner>,
@@ -734,8 +768,8 @@ impl UiCommandSender {
         self.send(UiCommand::ShowQuestion(question, QuestionOwner::Repl));
     }
 
-    pub fn show_inspector(&self, question: QuestionPromptView) {
-        self.send(UiCommand::ShowQuestion(question, QuestionOwner::Inspector));
+    pub fn show_inspector(&self, from: Option<(Arc<inspect::Page>, usize)>, view: inspect::View) {
+        self.send(UiCommand::Inspector(from, view));
     }
 
     /// Show a question the running turn asks.
@@ -1377,6 +1411,10 @@ pub enum InputEvent {
     /// Inspect the frozen review without answering it.
     InspectDocument(String),
     InspectTools,
+    InspectEntry {
+        page: Arc<inspect::Page>,
+        index: usize,
+    },
     BackgroundTask(engine_events::BackgroundTaskAction),
     /// A prompt-cache TTL chosen in the TTL panel.
     SetCacheTtl {
@@ -1838,6 +1876,37 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 {
                     return;
                 }
+                // History is read-only. Neither choosing a record nor backing out
+                // answers a model question, flushes queued input or cancels a turn.
+                if let InputSlot::FuzzySelect(ref fs) = current_slot {
+                    if let Some(history) = &fs.history {
+                        let global = modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(code, KeyCode::Char('c' | 'd'));
+                        if let Some(details) = history.detail.as_ref().filter(|_| !global) {
+                            if details.lock().unwrap_or_else(std::sync::PoisonError::into_inner).navigate(code) {
+                                if let InputSlot::FuzzySelect(fs) = &mut *input_slot.write() {
+                                    if let Some(history) = &mut fs.history {
+                                        history.detail = None;
+                                    }
+                                }
+                            }
+                            frame.set(frame.get().wrapping_add(1));
+                            return;
+                        }
+                        if matches!(code, KeyCode::Enter | KeyCode::Right) {
+                            if let Some(&index) = fs.filtered.get(fs.cursor) {
+                                let _ = input_tx_for_events.send(InputEvent::InspectEntry {
+                                    page: history.page.clone(), index,
+                                });
+                            }
+                            return;
+                        }
+                        if code == KeyCode::Esc {
+                            input_slot.set(InputSlot::TextInput);
+                            return;
+                        }
+                    }
+                }
                 // One keyboard owner. Task browsing never sends a model prompt
                 // or cancels the parent turn, and questions retain priority.
                 if matches!(current_slot, InputSlot::TextInput) {
@@ -1873,12 +1942,10 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             }
                             (TaskFocus::List, KeyCode::Esc) => browser.close(),
                             (TaskFocus::Detail, KeyCode::Esc) if modifiers.contains(KeyModifiers::ALT) => browser.close(),
-                            (TaskFocus::Detail, KeyCode::Esc) => browser.open(),
-                            (TaskFocus::Detail, KeyCode::Up | KeyCode::PageUp) => browser.scroll(true, if code == KeyCode::PageUp { 10 } else { 1 }),
-                            (TaskFocus::Detail, KeyCode::Down | KeyCode::PageDown) => browser.scroll(false, if code == KeyCode::PageDown { 10 } else { 1 }),
                             (TaskFocus::List | TaskFocus::Detail, KeyCode::Char('k')) => {
                                 if let Some(id) = browser.stop_id() { let _ = input_tx_for_events.send(InputEvent::BackgroundTask(engine_events::BackgroundTaskAction::Stop { id })); }
                             }
+                            (TaskFocus::Detail, key) => browser.detail_key(key),
                             (TaskFocus::Footer, KeyCode::Char(_)) if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                                 browser.close();
                             }
@@ -2293,6 +2360,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         dialpad_input.set(new_val);
                         dialpad_cursor.set(q.options.len());
                     }
+                    InputSlot::FuzzySelect(fs) if fs.history.as_ref().is_some_and(|h| h.detail.is_some()) => {}
                     InputSlot::FuzzySelect(_) => {
                         // FuzzySelect filters in place; a paste is just more
                         // filter text (short pastes only — a giant paste as a
@@ -2455,6 +2523,32 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             footer_hint
                                 .set(Some((message, Instant::now() + Duration::from_secs(3))));
                         }
+                        Ok(UiCommand::Inspector(from, view)) => {
+                            // A pending read must never reopen a closed picker or
+                            // displace an approval that arrived during the read.
+                            if let Some((page, index)) = from {
+                                let mut slot = input_slot.write();
+                                let InputSlot::FuzzySelect(fs) = &mut *slot else { continue };
+                                let Some(history) = &mut fs.history else { continue };
+                                if !Arc::ptr_eq(&page, &history.page) || history.detail.is_some()
+                                    || fs.filtered.get(fs.cursor) != Some(&index) {
+                                    continue;
+                                }
+                                if let inspect::View::Detail(text) = view {
+                                    history.detail = Some(Arc::new(Mutex::new(detail::ToolDetails::new(&text))));
+                                    continue;
+                                }
+                            } else if !matches!(*input_slot.read(), InputSlot::TextInput) {
+                                continue;
+                            }
+                            if let inspect::View::List(page, question) = view {
+                                let mut fs = FuzzySelectState::new(*question);
+                                fs.history = Some(History { page, detail: None });
+                                tasks_for_future.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close();
+                                question_owner.set(QuestionOwner::Inspector);
+                                input_slot.set(InputSlot::FuzzySelect(fs));
+                            }
+                        }
                         Ok(command @ (UiCommand::ShowQuestion(..) | UiCommand::ShowInteraction(..))) => {
                             let (question, owner, focus) = match command {
                                 UiCommand::ShowQuestion(question, owner) => (question, owner, None),
@@ -2464,7 +2558,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             };
                             let is_question_shown =
                                 !matches!(*input_slot.read(), InputSlot::TextInput);
-                            if is_question_shown && owner != question_owner.get() {
+                            if is_question_shown && owner != question_owner.get() && question_owner.get() != QuestionOwner::Inspector {
                                 // Turn-owned prompts retain priority. Otherwise,
                                 // explicit user navigation selects the owner.
                                 let displaced = if question_owner.get() == QuestionOwner::Turn {
@@ -2783,7 +2877,9 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let activity_state = foreground_state.get();
     let w = usize::from(term_width);
     let val = input_value.read().clone();
-    let current_input_slot = input_slot.read().clone();
+    // Borrow this frame's slot. In particular, spinner ticks must not copy
+    // a full page of history labels while the user reads a single call.
+    let current_input_slot = &*input_slot.read();
     let submitted = *has_submitted.read();
     let turn_active = activity_state != EngineState::Idle;
 
@@ -2843,13 +2939,25 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
     // The frozen document belongs to history; both pickers retain only controls.
     let question = current_input_slot.question();
+    let history = match current_input_slot {
+        InputSlot::FuzzySelect(fs) if fs.history.is_some() => Some(fs),
+        _ => None,
+    };
+    let mut record = history
+        .and_then(|fs| fs.history.as_ref()?.detail.as_ref())
+        .map(|details| {
+            details
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+    let viewing_record = record.is_some();
     // A question that opened by itself leaves the keys to the line at first.
     let is_waiting = question.is_some()
         && question_owner.get() == QuestionOwner::Turn
         && prompt_keys.read().question_waits();
     let shows_line = question.is_none() || is_waiting && !val.trim().is_empty();
     // InputSlot rendering
-    let mut panel_text = match &current_input_slot {
+    let mut panel_text = match current_input_slot {
         InputSlot::TextInput => None,
         InputSlot::DialPad(q) => Some(format_question_panel(
             q,
@@ -2857,7 +2965,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             &dialpad_input.read(),
             &dialpad_checked.read(),
         )),
-        InputSlot::FuzzySelect(fs) => Some(fs.format_panel(!is_waiting)),
+        InputSlot::FuzzySelect(fs) => fs.history.is_none().then(|| fs.format_panel(!is_waiting)),
     };
     if let Some(panel) = panel_text.as_mut().filter(|_| is_waiting) {
         let caption = ChoiceText::new(
@@ -2880,7 +2988,15 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // contains tool cards and need not be scanned to choose the footer.
     let escape = escape.get();
     let pending_input = escape != EscapeAction::Cancel;
-    let keys = if question.is_some_and(QuestionPromptView::interview_owned) {
+    let keys = if history.is_some() {
+        if turn_active {
+            "Ctrl+C cancel turn"
+        } else if viewing_record {
+            "Esc to list"
+        } else {
+            "Esc to close"
+        }
+    } else if question.is_some_and(QuestionPromptView::interview_owned) {
         "Esc/Ctrl+C cancel"
     } else if turn_active {
         running_input_controls(escape)
@@ -2941,11 +3057,6 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         )
     };
 
-    let todos = if task_panel.is_some() {
-        Vec::new()
-    } else {
-        todo_items.lock().map_or_default(|items| items.clone())
-    };
     // Decode semantic initial styles before measurement. Painting consumes the
     // same spans, so explicit resets never acquire a parent fallback color.
     let chrome_theme = crate::render::theme();
@@ -2958,6 +3069,34 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // spinner is the active status's marker; background status places its own.
     let gutter =
         |text: &Arc<StyledText>| Arc::new(crate::render::text_layout::wrap_in_gutter(text, w));
+    let (todo_count, todo_slot) = if task_panel.is_some() {
+        (0, Slot::default())
+    } else {
+        todo_items.lock().map_or_default(|items| {
+            let panel = |limit| {
+                gutter(&ansi(crate::cli::format::todo::panel(
+                    &items,
+                    limit,
+                    w.saturating_sub(crate::render::GUTTER_COLS),
+                )))
+            };
+            // The inspector keeps one progress row above the selection when
+            // space permits. On short screens give that row to the record.
+            let slot = if history.is_some() {
+                Slot {
+                    full: panel(0),
+                    ..Slot::default()
+                }
+            } else {
+                Slot {
+                    full: panel(10),
+                    summary: panel(0),
+                    ..Slot::default()
+                }
+            };
+            (items.len(), slot)
+        })
+    };
     let status_text = match &status_slot {
         StatusSlot::Active(s) => ansi(s),
         StatusSlot::Background { full, .. } => full.clone(),
@@ -3011,11 +3150,19 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut measured = measurements.write();
     measured.begin(w);
     let heading_rows = measured.rows(&heading);
-    let mut controls_rows = measured.rows(&controls);
-    let input_row_count = if task_panel.is_some() {
+    let mut controls_rows = if let Some(details) = &mut record {
+        details.desired_rows(w)
+    } else if let Some(fs) = history {
+        fs.filtered.len().min(FUZZY_WINDOW_SIZE)
+            + 1
+            + usize::from(fs.filtered.len() > FUZZY_WINDOW_SIZE)
+    } else {
+        measured.rows(&controls)
+    };
+    let input_row_count = if task_panel.is_some() || viewing_record {
         0
     } else {
-        match &current_input_slot {
+        match current_input_slot {
             InputSlot::TextInput => desired_text_rows,
             _ if shows_line => desired_text_rows.min(QUESTION_LINE_ROWS),
             InputSlot::DialPad(_) => 0,
@@ -3032,6 +3179,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         w,
         term_height as usize,
         heading_rows + controls_rows + input_row_count,
+        history.is_some(),
         [
             Slot {
                 minimum_full_rows: 0,
@@ -3049,19 +3197,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 full: status_text,
                 summary: status_summary.clone(),
             },
-            Slot {
-                minimum_full_rows: 0,
-                full: gutter(&ansi(crate::cli::format::todo::panel(
-                    &todos,
-                    10,
-                    w.saturating_sub(crate::render::GUTTER_COLS),
-                ))),
-                summary: gutter(&ansi(crate::cli::format::todo::panel(
-                    &todos,
-                    0,
-                    w.saturating_sub(crate::render::GUTTER_COLS),
-                ))),
-            },
+            todo_slot,
             attention_slot,
             Slot {
                 minimum_full_rows: 0,
@@ -3071,7 +3207,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         ],
         format!(
             "{combined_summary}{} todos · {}",
-            todos.len(),
+            todo_count,
             if matches!(status_slot, StatusSlot::Background { .. }) {
                 status_summary.text.clone()
             } else {
@@ -3112,6 +3248,14 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         );
         controls_rows = measured.rows(&controls);
     }
+    if let Some(fs) = history {
+        controls = ansi(match &mut record {
+            Some(details) => details.panel(w, layout.input_rows),
+            None => fs.history_list(w, layout.input_rows.saturating_sub(input_row_count)),
+        });
+        controls_rows = measured.rows(&controls);
+    }
+    drop(record);
     let input_layout = InputLayout::allocate(
         layout.input_rows,
         [heading_rows, controls_rows, input_row_count],
@@ -3151,7 +3295,7 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         if !state.is_active()
             || !reviewable
             || task_panel.is_some()
-            || !matches!(&current_input_slot, InputSlot::TextInput)
+            || !matches!(current_input_slot, InputSlot::TextInput)
         {
             return None;
         }
@@ -3374,8 +3518,8 @@ fn ReplApp(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 }
             })
             }
-            #(if task_panel.is_none() {
-                if let (false, InputSlot::FuzzySelect(fs)) = (shows_line, &current_input_slot) {
+            #(if task_panel.is_none() && !viewing_record {
+                if let (false, InputSlot::FuzzySelect(fs)) = (shows_line, current_input_slot) {
                     Some(element! {
                         View(flex_direction: FlexDirection::Row, height: row_height(visible.editor)) {
                             Text(content: prompt_label, color: input_foreground)
