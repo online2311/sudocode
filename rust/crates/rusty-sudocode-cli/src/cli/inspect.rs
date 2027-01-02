@@ -7,14 +7,13 @@ use serde::Deserialize as _;
 use serde_json::Value;
 
 use super::format::{describe_tool_progress, shell_status, split_hook_feedback, ToolKind};
-use super::pager::print_with_pager;
 use crate::render::{styled_text::StyledText, text_layout::single_line, BOLD, RESET};
-use crate::repl_ui::{OutputSender, QuestionOptionView, QuestionPromptView, UiCommandSender};
-use crate::{SessionLifecycle, SlashSelectionHandler};
+use crate::repl_ui::{QuestionOptionView, QuestionPromptView};
+use crate::SessionLifecycle;
 
 const PAGE_SIZE: usize = 48;
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Key {
     message: Option<String>,
     position: usize,
@@ -50,8 +49,7 @@ impl Record<'_> {
         }
     }
 
-    fn label(&self) -> String {
-        let action = describe_tool_progress(self.name, self.input);
+    fn heading(&self) -> String {
         let name = ToolKind::visible_name(self.name);
         let outcome = if self.failed {
             "Failed · ".into()
@@ -66,11 +64,16 @@ impl Record<'_> {
         } else {
             String::new()
         };
-        single_line(&format!("{outcome}{name} · {action}")).into_owned()
+        single_line(&format!("{outcome}{name}")).into_owned()
+    }
+
+    fn label(&self) -> String {
+        let action = describe_tool_progress(self.name, self.input);
+        format!("{} · {}", self.heading(), single_line(&action))
     }
 
     fn details(&self, session: &Session) -> String {
-        let mut text = format!("{BOLD}{}{RESET}\n", self.label());
+        let mut text = format!("{BOLD}{}{RESET}", self.heading());
         section(&mut text, "Input", self.input);
         let result = session.stored_tool_output(self.output);
         let output = if let Ok(full) = &result {
@@ -89,7 +92,7 @@ impl Record<'_> {
 }
 
 /// Decode string fields so commands, stdout and source are directly readable.
-/// Never send terminal controls from the transcript to an external pager.
+/// Strip terminal instructions from the transcript before styling the view.
 fn section(text: &mut String, title: &str, value: &str) {
     let _ = writeln!(text, "\n{BOLD}{title}{RESET}");
     let Ok(Value::Object(fields)) = serde_json::from_str(value) else {
@@ -97,6 +100,10 @@ fn section(text: &mut String, title: &str, value: &str) {
         return;
     };
     for (key, value) in fields {
+        if value.is_number() || value.is_boolean() || value.is_null() {
+            let _ = writeln!(text, "{}  {value}", single_line(&key));
+            continue;
+        }
         let _ = writeln!(text, "{}", single_line(&key));
         if key == "structuredPatch" {
             if let Ok(patch) = Vec::<runtime::StructuredPatchHunk>::deserialize(&value) {
@@ -173,107 +180,116 @@ fn records(session: &Session) -> Vec<Record<'_>> {
     records
 }
 
-pub(crate) struct Inspector {
-    pub lifecycle: Arc<dyn SessionLifecycle>,
-    pub session_id: String,
-    pub filter: String,
+/// The UI holds one read-only page. It owns neither a session lease nor
+/// a pending answer, so reading details cannot hold up the next turn.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Page {
+    session_id: String,
+    filter: String,
+    keys: Vec<Key>,
 }
 
-impl Inspector {
-    pub fn open(self, ui: &UiCommandSender, out: &OutputSender) -> Option<SlashSelectionHandler> {
-        self.page(ui, out, None)
+#[derive(Clone, Debug)]
+pub(crate) enum View {
+    List(Arc<Page>, Box<QuestionPromptView>),
+    Detail(String),
+}
+
+impl Page {
+    pub fn open(
+        lifecycle: &dyn SessionLifecycle,
+        session_id: &str,
+        filter: &str,
+    ) -> Result<View, String> {
+        Self::page(lifecycle, session_id, filter, None)
     }
 
     fn page(
-        self,
-        ui: &UiCommandSender,
-        out: &OutputSender,
+        lifecycle: &dyn SessionLifecycle,
+        session_id: &str,
+        filter: &str,
         before: Option<&Key>,
-    ) -> Option<SlashSelectionHandler> {
+    ) -> Result<View, String> {
         let mut options = Vec::new();
         let mut keys = Vec::new();
         let mut older = false;
-        let filter = self.filter.to_lowercase();
-        let result = self
-            .lifecycle
-            .inspect_history(&self.session_id, &mut |session| {
-                let list = records(session);
-                let mut iter = list.iter().rev();
-                if let Some(key) = before {
-                    if !iter.any(|entry| entry.matches(key)) {
-                        return;
-                    }
+        let filter = filter.to_lowercase();
+        lifecycle.inspect_history(session_id, &mut |session| {
+            let list = records(session);
+            let mut iter = list.iter().rev();
+            if let Some(key) = before {
+                if !iter.any(|entry| entry.matches(key)) {
+                    return;
                 }
-                for entry in iter {
-                    let label = entry.label();
-                    if !filter.is_empty()
-                        && !label.to_lowercase().contains(&filter)
-                        && !entry.input.to_lowercase().contains(&filter)
-                    {
-                        continue;
-                    }
-                    if keys.len() == PAGE_SIZE {
-                        older = true;
-                        break;
-                    }
-                    options.push(option(label, keys.len().to_string()));
-                    keys.push(entry.key());
+            }
+            for entry in iter {
+                let label = entry.label();
+                if !filter.is_empty()
+                    && !label.to_lowercase().contains(&filter)
+                    && !entry.input.to_lowercase().contains(&filter)
+                {
+                    continue;
                 }
-            });
-        if let Err(error) = result {
-            out.println(&error);
-            return None;
-        }
+                if keys.len() == PAGE_SIZE {
+                    older = true;
+                    break;
+                }
+                options.push(option(label, keys.len().to_string()));
+                keys.push(entry.key());
+            }
+        })?;
         if keys.is_empty() {
-            out.println("No matching completed tool calls in this session.");
-            return None;
+            return Err("No matching completed tool calls in this session.".into());
         }
         if older {
             options.push(option("Older calls…".into(), "older".into()));
         }
-        ui.show_inspector(QuestionPromptView {
-            question_id: None,
-            presentation: runtime::QuestionPresentation::Question,
-            title: None,
-            description: None,
-            index: 0,
-            total: 1,
-            prompt: "Tool history · filter this page · Enter view · Esc close".into(),
-            options,
-            allow_custom_input: false,
-            custom_input_hint: None,
-            force_fuzzy_select: true,
-            back_value: None,
-            initial_value: None,
-            multi_select: false,
+        let page = Arc::new(Self {
+            session_id: session_id.to_owned(),
+            filter,
+            keys,
         });
-        let ui = ui.clone();
-        Some(SlashSelectionHandler(Box::new(move |choice, _, out| {
-            if choice == "older" {
-                return self.page(&ui, out, keys.last());
-            }
-            let key = keys.get(choice.parse::<usize>().ok()?)?;
-            let mut details = None;
-            let result = self
-                .lifecycle
-                .inspect_history(&self.session_id, &mut |session| {
-                    details = records(session)
-                        .iter()
-                        .rev()
-                        .find(|r| r.matches(key))
-                        .map(|r| r.details(session));
-                });
-            match (result, details) {
-                (Err(error), _) => out.println(&error),
-                (_, None) => out.println("Tool history changed. Reopen /inspect."),
-                (_, Some(text)) => {
-                    if let Err(error) = print_with_pager(&text, Some(out)) {
-                        out.println(&format!("Could not show tool details: {error}"));
-                    }
-                }
-            }
-            None
-        })))
+        Ok(View::List(
+            page,
+            Box::new(QuestionPromptView {
+                question_id: None,
+                presentation: runtime::QuestionPresentation::Question,
+                title: None,
+                description: None,
+                index: 0,
+                total: 1,
+                prompt: "Tool history · filter this page · Enter view · Esc close".into(),
+                options,
+                allow_custom_input: false,
+                custom_input_hint: None,
+                force_fuzzy_select: true,
+                back_value: None,
+                initial_value: None,
+                multi_select: false,
+            }),
+        ))
+    }
+
+    pub fn select(&self, lifecycle: &dyn SessionLifecycle, index: usize) -> View {
+        let Some(key) = self.keys.get(index) else {
+            // Only the final "Older calls" row has no corresponding record.
+            return Self::page(lifecycle, &self.session_id, &self.filter, self.keys.last())
+                .unwrap_or_else(View::Detail);
+        };
+        let mut details = None;
+        let result = lifecycle.inspect_history(&self.session_id, &mut |session| {
+            details = records(session)
+                .iter()
+                .rev()
+                .find(|r| r.matches(key))
+                .map(|r| r.details(session));
+        });
+        View::Detail(
+            result
+                .err()
+                .or(details)
+                .unwrap_or_else(|| "Tool history changed. Reopen /inspect.".into()),
+        )
     }
 }
 

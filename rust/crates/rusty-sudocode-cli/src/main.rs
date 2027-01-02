@@ -3451,13 +3451,13 @@ fn run_repl_iocraft_dispatch(
     // iocraft's InputSlot and store the callback here. The coordinator
     // loop routes the QuestionAnswer to this closure instead of the
     // tool-question path.
-    let inspect_tools = |session_id: &str, filter: Option<String>| {
-        cli::inspect::Inspector {
-            lifecycle: Arc::clone(&history_source),
-            session_id: session_id.to_owned(),
-            filter: filter.unwrap_or_default(),
-        }
-        .open(&repl_ui_cmd, &repl_output)
+    let inspect_tools = |session_id: &str, filter: &str| match cli::inspect::Page::open(
+        history_source.as_ref(),
+        session_id,
+        filter,
+    ) {
+        Ok(view) => repl_ui_cmd.show_inspector(None, view),
+        Err(error) => repl_output.println(&error),
     };
     let mut pending_slash_selection: Option<SlashSelectionHandler> = None;
     let mut selection_lease: Option<engine_core::LifecycleGuard> = None;
@@ -3712,8 +3712,12 @@ fn run_repl_iocraft_dispatch(
                         && mid_turn_selection.is_none()
                         && pending_question_answer.lock().unwrap().is_none()
                     {
-                        mid_turn_selection = inspect_tools(&session_display.session_id, None);
+                        inspect_tools(&session_display.session_id, "");
                     }
+                }
+                repl_ui::InputEvent::InspectEntry { page, index } => {
+                    let view = page.select(history_source.as_ref(), index);
+                    repl_ui_cmd.show_inspector(Some((page, index)), view);
                 }
                 repl_ui::InputEvent::InspectDocument(document) => {
                     // The turn owns LiveCli while awaiting its answer. Pager
@@ -3824,8 +3828,10 @@ fn run_repl_iocraft_dispatch(
                             && mid_turn_selection.is_none()
                             && pending_question_answer.lock().unwrap().is_none()
                         {
-                            mid_turn_selection =
-                                inspect_tools(&session_display.session_id, filter.clone());
+                            inspect_tools(
+                                &session_display.session_id,
+                                filter.as_deref().unwrap_or_default(),
+                            );
                         }
                         continue;
                     }
